@@ -43,6 +43,34 @@ enum Commands {
         #[command(subcommand)]
         action: BenchAction,
     },
+    /// Offline routing strategy comparison commands.
+    Route {
+        #[command(subcommand)]
+        action: RouteAction,
+    },
+    /// Tree-sitter context pruning and dynamic fallback evaluation commands.
+    Context {
+        #[command(subcommand)]
+        action: ContextAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RouteAction {
+    /// Compare SingleModel vs LowCostEscalate on the built-in offline synthetic trace.
+    Compare {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ContextAction {
+    /// Run real `node --test` evaluation of full vs target-only vs pruned vs fallback context.
+    Eval {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -183,6 +211,67 @@ fn main() -> ExitCode {
                     }
                 }
             }
+        },
+        Commands::Route { action } => match action {
+            RouteAction::Compare { json } => {
+                let dataset = axon_router::builtin_offline_trace();
+                let policy = axon_router::builtin_default_policy();
+                let baseline = axon_router::RoutingStrategy::SingleModel {
+                    model: "strong".into(),
+                };
+                let candidate = axon_router::RoutingStrategy::LowCostEscalate {
+                    tiers: vec!["cheap".into(), "strong".into()],
+                };
+                match axon_router::compare_strategies(&dataset, &baseline, &candidate, &policy) {
+                    Ok(report) => {
+                        if json {
+                            print_json(&report);
+                        } else {
+                            println!(
+                                "route compare origin={} baseline_delivered={}/{} candidate_delivered={}/{} candidate_cost_cov={}%",
+                                report.data_origin,
+                                report.baseline.final_delivered_count,
+                                report.baseline.evaluated_tasks,
+                                report.candidate.final_delivered_count,
+                                report.candidate.evaluated_tasks,
+                                report.candidate.cost_coverage_pct
+                            );
+                        }
+                        if report.ok {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::FAILURE
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("axon route compare error: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        },
+        Commands::Context { action } => match action {
+            ContextAction::Eval { json } => match axon_context::run_context_eval() {
+                Ok(report) => {
+                    if json {
+                        print_json(&report);
+                    } else {
+                        println!(
+                            "context eval ok={} cache_hits={} cache_invalidations={}",
+                            report.ok, report.cache_hits, report.cache_invalidations
+                        );
+                    }
+                    if report.ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(err) => {
+                    eprintln!("axon context eval error: {err}");
+                    ExitCode::FAILURE
+                }
+            },
         },
     }
 }

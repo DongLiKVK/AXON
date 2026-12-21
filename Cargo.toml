@@ -6,6 +6,7 @@ members = [
     "crates/axon-bench",
     "crates/axon-provider",
     "crates/axon-router",
+    "crates/axon-context",
     "crates/axon-cli",
 ]
 
@@ -21,6 +22,7 @@ axon-store = { path = "crates/axon-store" }
 axon-bench = { path = "crates/axon-bench" }
 axon-provider = { path = "crates/axon-provider" }
 axon-router = { path = "crates/axon-router" }
+axon-context = { path = "crates/axon-context" }
 
 clap = { version = "4.6", features = ["derive"] }
 rayon = "1.12"

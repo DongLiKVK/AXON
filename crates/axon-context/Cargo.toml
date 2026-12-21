@@ -1,0 +1,20 @@
+[package]
+name = "axon-context"
+description = "Tree-sitter incremental JS index, static dependency pruning with dynamic fallback, sandboxed repo tools, and real node --test context evaluation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axon-bench.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tree-sitter = "0.26"
+tree-sitter-javascript = "0.25"
+
+[lints]
+workspace = true
