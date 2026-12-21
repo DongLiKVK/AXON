@@ -1,0 +1,25 @@
+[package]
+name = "axon-cli"
+description = "AXON Rust CLI for offline Git demo, read-only replay verification, and benchmark self-checks."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "axon"
+path = "src/main.rs"
+
+[dependencies]
+axon-core.workspace = true
+axon-store.workspace = true
+axon-bench.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

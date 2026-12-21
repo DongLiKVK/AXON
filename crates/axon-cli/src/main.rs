@@ -1,0 +1,195 @@
+//! AXON CLI binary (`axon`).
+//!
+//! When `--json` is passed, stdout contains strictly one JSON value and diagnostics go to stderr.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use axon_bench::BenchSuite;
+use axon_cli::{bench_cmd, demo, replay};
+use clap::{Parser, Subcommand, ValueEnum};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "axon",
+    version,
+    about = "AXON deterministic Rust runtime (v0.1.0 offline)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Run the offline real-Git retry, verify, merge, re-verify, and idempotent budget demo.
+    Demo {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open a run database strictly read-only and verify event/checkpoint replay consistency.
+    Replay {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long = "run-id")]
+        run_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Benchmark validation and self-check commands.
+    Bench {
+        #[command(subcommand)]
+        action: BenchAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BenchAction {
+    /// Independently run starter and reference solutions with real `node --test`.
+    SelfCheck {
+        #[arg(long, value_enum)]
+        suite: SuiteArg,
+        #[arg(long = "input-dir")]
+        input_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 8)]
+        concurrency: usize,
+        #[arg(long = "timeout-ms", default_value_t = 15_000)]
+        timeout_ms: u64,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SuiteArg {
+    #[value(name = "w4_23")]
+    W4_23,
+    #[value(name = "base100")]
+    Base100,
+    #[value(name = "builtin")]
+    Builtin,
+}
+
+impl From<SuiteArg> for BenchSuite {
+    fn from(value: SuiteArg) -> Self {
+        match value {
+            SuiteArg::W4_23 => BenchSuite::W4_23,
+            SuiteArg::Base100 => BenchSuite::Base100,
+            SuiteArg::Builtin => BenchSuite::Builtin,
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Demo { db, json } => match demo::run_demo(&db) {
+            Ok(report) => {
+                if json {
+                    print_json(&report);
+                } else {
+                    println!(
+                        "demo ok run_id={} delivery={:?} budget={}/{}/{} (avail/settled/reserved)",
+                        report.run_id,
+                        report.four_state.delivery_status,
+                        report.budget.available,
+                        report.budget.settled,
+                        report.budget.reserved
+                    );
+                }
+                if report.ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("axon demo error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Commands::Replay { db, run_id, json } => match replay::run_replay(&db, &run_id) {
+            Ok(report) => {
+                if json {
+                    print_json(&report);
+                } else {
+                    println!(
+                        "replay ok={} run_id={} events={} checkpoint={:?} states_match={} db_tables_match={} conservation_ok={}",
+                        report.ok,
+                        report.run_id,
+                        report.event_count,
+                        report.checkpoint_seq,
+                        report.states_match,
+                        report.db_tables_match,
+                        report.conservation_ok
+                    );
+                }
+                if report.ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("axon replay error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Commands::Bench { action } => match action {
+            BenchAction::SelfCheck {
+                suite,
+                input_dir,
+                concurrency,
+                timeout_ms,
+                json,
+            } => {
+                let suite_kind: BenchSuite = suite.into();
+                match bench_cmd::run_bench_self_check(
+                    suite_kind,
+                    input_dir.as_deref(),
+                    concurrency,
+                    timeout_ms,
+                ) {
+                    Ok(report) => {
+                        if json {
+                            print_json(&report);
+                        } else {
+                            println!(
+                                "bench self-check suite={} ok={} starters_failed={}/{} refs_passed={}/{} infra_errors={} elapsed={}ms",
+                                report.suite,
+                                report.ok,
+                                report.starters_failed_as_expected,
+                                report.total_tasks,
+                                report.refs_passed,
+                                report.total_tasks,
+                                report.infra_errors,
+                                report.duration_ms
+                            );
+                            for a in &report.anomalies {
+                                eprintln!("ANOMALY [{} {}]: {}", a.id, a.stage, a.reason);
+                            }
+                        }
+                        if report.ok {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::FAILURE
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("axon bench self-check error: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn print_json<T: serde::Serialize>(value: &T) {
+    match serde_json::to_string_pretty(value) {
+        Ok(s) => println!("{s}"),
+        Err(e) => eprintln!("failed to serialize json output: {e}"),
+    }
+}

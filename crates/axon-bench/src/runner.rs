@@ -1,0 +1,584 @@
+//! Real `node --test --test-reporter=tap` runner with timeouts, bounded output, and strict
+//! separation between expected test failures and infrastructure errors.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
+
+use crate::schema::{BenchSuite, BenchTask};
+use crate::validator::safe_write_files;
+
+const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Configuration for running benchmark self-checks.
+#[derive(Debug, Clone)]
+pub struct BenchConfig {
+    pub node_bin: String,
+    pub timeout_ms: u64,
+    pub concurrency: usize,
+    pub max_output_bytes: usize,
+}
+
+impl Default for BenchConfig {
+    fn default() -> Self {
+        Self {
+            node_bin: "node".to_string(),
+            timeout_ms: 15_000,
+            concurrency: 8,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        }
+    }
+}
+
+/// Specific infrastructure failure modes that MUST NEVER count as expected starter failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InfraErrorKind {
+    SandboxWriteFailed,
+    NodeMissingOrSpawnFailed,
+    Timeout,
+    SkippedRecursiveFiles,
+    NoTestsDiscovered,
+    WaitFailed,
+}
+
+/// Result of executing one task variant (`files` or `referenceSolution`) in a fresh temp dir.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunOutcome {
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub tests_run: u32,
+    pub tests_passed: u32,
+    pub tests_failed: u32,
+    pub tests_cancelled: u32,
+    pub infra_error: Option<InfraErrorKind>,
+    pub duration_ms: u64,
+    pub output_truncated: bool,
+    pub output_excerpt: String,
+}
+
+/// Per-task self-check verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCheckResult {
+    pub id: String,
+    pub category: Option<String>,
+    pub difficulty: String,
+    pub starter: RunOutcome,
+    pub reference: RunOutcome,
+    pub starter_failed_as_expected: bool,
+    pub ref_passed: bool,
+    pub ok: bool,
+}
+
+/// Diagnostic record for any task anomaly found during self-check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BenchAnomaly {
+    pub id: String,
+    pub stage: String,
+    pub reason: String,
+    pub repro_hint: String,
+    pub output_excerpt: String,
+}
+
+/// Summary report emitted by `axon bench self-check --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfCheckReport {
+    pub ok: bool,
+    pub suite: String,
+    pub total_tasks: usize,
+    pub starters_failed_as_expected: usize,
+    pub refs_passed: usize,
+    pub infra_errors: usize,
+    pub duration_ms: u64,
+    pub results: Vec<TaskCheckResult>,
+    pub anomalies: Vec<BenchAnomaly>,
+}
+
+/// Run real `node --test` self-check across all tasks in parallel, preserving original order.
+pub fn run_self_check(
+    suite: BenchSuite,
+    tasks: &[BenchTask],
+    config: &BenchConfig,
+) -> SelfCheckReport {
+    let t0 = Instant::now();
+    let workers = config.concurrency.max(1).min(tasks.len().max(1));
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .build()
+        .ok();
+
+    let results: Vec<TaskCheckResult> = match pool {
+        Some(p) => p.install(|| {
+            tasks
+                .par_iter()
+                .map(|task| check_single_task(task, config))
+                .collect()
+        }),
+        None => tasks
+            .iter()
+            .map(|task| check_single_task(task, config))
+            .collect(),
+    };
+
+    let mut starters_failed_as_expected = 0usize;
+    let mut refs_passed = 0usize;
+    let mut infra_errors = 0usize;
+    let mut anomalies = Vec::new();
+
+    for r in &results {
+        if r.starter_failed_as_expected {
+            starters_failed_as_expected += 1;
+        }
+        if r.ref_passed {
+            refs_passed += 1;
+        }
+        if r.starter.infra_error.is_some() {
+            infra_errors += 1;
+            anomalies.push(BenchAnomaly {
+                id: r.id.clone(),
+                stage: "starter".into(),
+                reason: format!("infra error: {:?}", r.starter.infra_error),
+                repro_hint: format!(
+                    "rerun task `{}` starter files with `node --test --test-reporter=tap`",
+                    r.id
+                ),
+                output_excerpt: r.starter.output_excerpt.clone(),
+            });
+        } else if !r.starter_failed_as_expected {
+            anomalies.push(BenchAnomaly {
+                id: r.id.clone(),
+                stage: "starter".into(),
+                reason: if r.starter.passed {
+                    "starter unexpectedly passed acceptance tests".into()
+                } else {
+                    format!(
+                        "starter exited {:?} without failing test assertions (tests_run={}, tests_failed={})",
+                        r.starter.exit_code, r.starter.tests_run, r.starter.tests_failed
+                    )
+                },
+                repro_hint: format!("inspect starter files and tests for task `{}`", r.id),
+                output_excerpt: r.starter.output_excerpt.clone(),
+            });
+        }
+
+        if r.reference.infra_error.is_some() {
+            infra_errors += 1;
+            anomalies.push(BenchAnomaly {
+                id: r.id.clone(),
+                stage: "reference".into(),
+                reason: format!("infra error: {:?}", r.reference.infra_error),
+                repro_hint: format!(
+                    "rerun task `{}` referenceSolution with `node --test --test-reporter=tap`",
+                    r.id
+                ),
+                output_excerpt: r.reference.output_excerpt.clone(),
+            });
+        } else if !r.ref_passed {
+            anomalies.push(BenchAnomaly {
+                id: r.id.clone(),
+                stage: "reference".into(),
+                reason: format!(
+                    "reference solution failed (exit={:?}, tests_run={}, tests_failed={})",
+                    r.reference.exit_code, r.reference.tests_run, r.reference.tests_failed
+                ),
+                repro_hint: format!("inspect referenceSolution and tests for task `{}`", r.id),
+                output_excerpt: r.reference.output_excerpt.clone(),
+            });
+        }
+    }
+
+    let ok = !results.is_empty()
+        && starters_failed_as_expected == results.len()
+        && refs_passed == results.len()
+        && infra_errors == 0;
+
+    SelfCheckReport {
+        ok,
+        suite: suite.as_str().to_string(),
+        total_tasks: results.len(),
+        starters_failed_as_expected,
+        refs_passed,
+        infra_errors,
+        duration_ms: t0.elapsed().as_millis() as u64,
+        results,
+        anomalies,
+    }
+}
+
+fn check_single_task(task: &BenchTask, config: &BenchConfig) -> TaskCheckResult {
+    let starter = run_task_variant(&task.files, &task.tests, config);
+    let reference = run_task_variant(&task.reference_solution, &task.tests, config);
+
+    let starter_failed_as_expected = starter.infra_error.is_none()
+        && !starter.passed
+        && starter.exit_code.is_some_and(|code| code != 0)
+        && starter.tests_run > 0
+        && starter.tests_failed > 0;
+    let ref_passed = reference.infra_error.is_none()
+        && reference.passed
+        && reference.exit_code == Some(0)
+        && reference.tests_run > 0
+        && reference.tests_failed == 0;
+
+    TaskCheckResult {
+        id: task.id.clone(),
+        category: task.category.clone(),
+        difficulty: task.difficulty.clone(),
+        starter,
+        reference,
+        starter_failed_as_expected,
+        ref_passed,
+        ok: starter_failed_as_expected && ref_passed,
+    }
+}
+
+/// Materialize `code_files` and `tests` into a fresh temporary directory and run `node --test`.
+pub fn run_task_variant(
+    code_files: &BTreeMap<String, String>,
+    tests: &BTreeMap<String, String>,
+    config: &BenchConfig,
+) -> RunOutcome {
+    let t0 = Instant::now();
+    let dir = match TempDir::new() {
+        Ok(d) => d,
+        Err(e) => {
+            return infra_outcome(
+                InfraErrorKind::SandboxWriteFailed,
+                t0,
+                format!("failed to create tempdir: {e}"),
+            );
+        }
+    };
+
+    if let Err(err) = safe_write_files(dir.path(), code_files) {
+        return infra_outcome(InfraErrorKind::SandboxWriteFailed, t0, err);
+    }
+    if let Err(err) = safe_write_files(dir.path(), tests) {
+        return infra_outcome(InfraErrorKind::SandboxWriteFailed, t0, err);
+    }
+
+    let test_files: Vec<String> = tests.keys().cloned().collect();
+    let mut cmd = Command::new(&config.node_bin);
+    cmd.arg("--test")
+        .arg("--test-reporter=tap")
+        .args(&test_files)
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    // Remove inherited NODE_TEST_* variables to prevent nested test-runner interference.
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("NODE_TEST_") {
+            cmd.env_remove(k);
+        }
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return infra_outcome(
+                InfraErrorKind::NodeMissingOrSpawnFailed,
+                t0,
+                format!("failed to spawn `{}`: {e}", config.node_bin),
+            );
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let cap = config.max_output_bytes.max(1024);
+
+    let out_reader = thread::spawn(move || read_bounded(stdout_pipe, cap));
+    let err_reader = thread::spawn(move || read_bounded(stderr_pipe, cap));
+
+    let timeout = Duration::from_millis(config.timeout_ms.max(50));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => {
+                if t0.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait();
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => break Err(e),
+        }
+    };
+
+    let (stdout_buf, stdout_tail, out_trunc) = out_reader.join().unwrap_or_default();
+    let (stderr_buf, stderr_tail, err_trunc) = err_reader.join().unwrap_or_default();
+    let truncated = out_trunc || err_trunc;
+
+    let stdout_text = String::from_utf8_lossy(&stdout_buf);
+    let stdout_parse_text = if out_trunc {
+        format!("{stdout_text}\n{}", String::from_utf8_lossy(&stdout_tail))
+    } else {
+        stdout_text.to_string()
+    };
+    let stderr_text = String::from_utf8_lossy(&stderr_buf);
+    let stderr_tail_text = String::from_utf8_lossy(&stderr_tail);
+    let combined = format!("{stdout_text}\n{stderr_text}").trim().to_string();
+    let excerpt = truncate_chars(&combined, 1200);
+
+    if timed_out {
+        return RunOutcome {
+            passed: false,
+            exit_code: None,
+            tests_run: 0,
+            tests_passed: 0,
+            tests_failed: 0,
+            tests_cancelled: 0,
+            infra_error: Some(InfraErrorKind::Timeout),
+            duration_ms: t0.elapsed().as_millis() as u64,
+            output_truncated: truncated,
+            output_excerpt: excerpt,
+        };
+    }
+
+    let exit_status = match status {
+        Ok(s) => s,
+        Err(e) => {
+            return infra_outcome(
+                InfraErrorKind::WaitFailed,
+                t0,
+                format!("wait failed: {e}; output={excerpt}"),
+            );
+        }
+    };
+
+    let exit_code = exit_status.code();
+    let skipped_recursive = stderr_text
+        .to_ascii_lowercase()
+        .contains("skipping running files")
+        || stderr_tail_text
+            .to_ascii_lowercase()
+            .contains("skipping running files");
+    if skipped_recursive {
+        return RunOutcome {
+            passed: false,
+            exit_code,
+            tests_run: 0,
+            tests_passed: 0,
+            tests_failed: 0,
+            tests_cancelled: 0,
+            infra_error: Some(InfraErrorKind::SkippedRecursiveFiles),
+            duration_ms: t0.elapsed().as_millis() as u64,
+            output_truncated: truncated,
+            output_excerpt: excerpt,
+        };
+    }
+
+    let tap = parse_tap_summary(&stdout_parse_text, &test_files);
+    if tap.tests_run == 0 || tap.only_file_placeholders {
+        return RunOutcome {
+            passed: false,
+            exit_code,
+            tests_run: 0,
+            tests_passed: 0,
+            tests_failed: 0,
+            tests_cancelled: 0,
+            infra_error: Some(InfraErrorKind::NoTestsDiscovered),
+            duration_ms: t0.elapsed().as_millis() as u64,
+            output_truncated: truncated,
+            output_excerpt: excerpt,
+        };
+    }
+
+    let passed = exit_code == Some(0) && tap.tests_failed == 0 && tap.tests_cancelled == 0;
+    RunOutcome {
+        passed,
+        exit_code,
+        tests_run: tap.tests_run,
+        tests_passed: tap.tests_passed,
+        tests_failed: tap.tests_failed,
+        tests_cancelled: tap.tests_cancelled,
+        infra_error: None,
+        duration_ms: t0.elapsed().as_millis() as u64,
+        output_truncated: truncated,
+        output_excerpt: excerpt,
+    }
+}
+
+#[derive(Default)]
+struct TapCounts {
+    tests_run: u32,
+    tests_passed: u32,
+    tests_failed: u32,
+    tests_cancelled: u32,
+    only_file_placeholders: bool,
+}
+
+fn parse_tap_summary(stdout: &str, test_files: &[String]) -> TapCounts {
+    let mut c = TapCounts::default();
+    let mut saw_summary_tests = false;
+    let mut fallback_ok = 0u32;
+    let mut fallback_not_ok = 0u32;
+    let mut top_level_names: Vec<(bool, String)> = Vec::new();
+
+    let norm_files: Vec<String> = test_files.iter().map(|f| f.replace('\\', "/")).collect();
+
+    for line in stdout.lines() {
+        let t = line.trim();
+        let is_top_level = !line.starts_with(' ');
+        if let Some(rest) = t.strip_prefix("# tests ") {
+            if let Ok(n) = rest.trim().parse::<u32>() {
+                c.tests_run = n;
+                saw_summary_tests = true;
+            }
+        } else if let Some(rest) = t.strip_prefix("# pass ") {
+            if let Ok(n) = rest.trim().parse::<u32>() {
+                c.tests_passed = n;
+            }
+        } else if let Some(rest) = t.strip_prefix("# fail ") {
+            if let Ok(n) = rest.trim().parse::<u32>() {
+                c.tests_failed = n;
+            }
+        } else if let Some(rest) = t.strip_prefix("# cancelled ") {
+            if let Ok(n) = rest.trim().parse::<u32>() {
+                c.tests_cancelled = n;
+            }
+        } else if let Some(rest) = t.strip_prefix("ok ") {
+            fallback_ok += 1;
+            if is_top_level && let Some((_, name)) = rest.split_once(" - ") {
+                top_level_names.push((true, name.trim().replace('\\', "/")));
+            }
+        } else if let Some(rest) = t.strip_prefix("not ok ") {
+            fallback_not_ok += 1;
+            if is_top_level && let Some((_, name)) = rest.split_once(" - ") {
+                top_level_names.push((false, name.trim().replace('\\', "/")));
+            }
+        }
+    }
+
+    if !saw_summary_tests && (fallback_ok > 0 || fallback_not_ok > 0) {
+        c.tests_run = fallback_ok + fallback_not_ok;
+        c.tests_passed = fallback_ok;
+        c.tests_failed = fallback_not_ok;
+    }
+
+    // Node 26 reports a passing top-level `ok 1 - <filename>` entry when a test file defines zero tests.
+    // Only treat it as NoTestsDiscovered when ALL top-level entries are passing filename placeholders.
+    if !top_level_names.is_empty()
+        && top_level_names.iter().all(|(ok, name)| {
+            *ok && norm_files.iter().any(|f| {
+                f == name || f.ends_with(&format!("/{name}")) || name.ends_with(&format!("/{f}"))
+            })
+        })
+    {
+        c.only_file_placeholders = true;
+    }
+    c
+}
+
+fn read_bounded<R: Read>(pipe: Option<R>, max_bytes: usize) -> (Vec<u8>, Vec<u8>, bool) {
+    let Some(mut r) = pipe else {
+        return (Vec::new(), Vec::new(), false);
+    };
+    const TAIL_CAP: usize = 8 * 1024;
+    let mut head = Vec::new();
+    let mut tail = std::collections::VecDeque::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match r.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = &chunk[..n];
+                if head.len() < max_bytes {
+                    let take = (max_bytes - head.len()).min(n);
+                    head.extend_from_slice(&slice[..take]);
+                    if take < n {
+                        truncated = true;
+                        push_tail(&mut tail, &slice[take..], TAIL_CAP);
+                    }
+                } else {
+                    truncated = true;
+                    push_tail(&mut tail, slice, TAIL_CAP);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let tail_vec: Vec<u8> = tail.into_iter().collect();
+    (head, tail_vec, truncated)
+}
+
+fn push_tail(tail: &mut std::collections::VecDeque<u8>, bytes: &[u8], cap: usize) {
+    if bytes.len() >= cap {
+        tail.clear();
+        tail.extend(&bytes[bytes.len() - cap..]);
+    } else {
+        let overflow = (tail.len() + bytes.len()).saturating_sub(cap);
+        for _ in 0..overflow {
+            tail.pop_front();
+        }
+        tail.extend(bytes);
+    }
+}
+
+fn infra_outcome(kind: InfraErrorKind, t0: Instant, msg: String) -> RunOutcome {
+    RunOutcome {
+        passed: false,
+        exit_code: None,
+        tests_run: 0,
+        tests_passed: 0,
+        tests_failed: 0,
+        tests_cancelled: 0,
+        infra_error: Some(kind),
+        duration_ms: t0.elapsed().as_millis() as u64,
+        output_truncated: false,
+        output_excerpt: truncate_chars(&msg, 1200),
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().take(max_chars).collect::<String>() + "...[truncated]"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_tap_summary;
+
+    #[test]
+    fn parses_crlf_empty_plan_as_zero_tests() {
+        let tap = "TAP version 13\r\n1..0\r\n# tests 0\r\n# pass 0\r\n# fail 0\r\n";
+        let c = parse_tap_summary(tap, &["a.test.mjs".into()]);
+        assert_eq!(c.tests_run, 0);
+        assert_eq!(c.tests_passed, 0);
+        assert_eq!(c.tests_failed, 0);
+    }
+
+    #[test]
+    fn detects_passing_file_placeholder_as_no_tests() {
+        let tap = "TAP version 13\nok 1 - t.test.mjs\n1..1\n# tests 1\n# pass 1\n# fail 0\n";
+        let c = parse_tap_summary(tap, &["t.test.mjs".into()]);
+        assert!(c.only_file_placeholders);
+    }
+
+    #[test]
+    fn parses_passing_tap_without_treating_real_test_as_placeholder() {
+        let tap = "TAP version 13\nok 1 - check\n1..1\n# tests 1\n# pass 1\n# fail 0\n";
+        let c = parse_tap_summary(tap, &["check.test.mjs".into()]);
+        assert!(!c.only_file_placeholders);
+        assert_eq!((c.tests_run, c.tests_passed, c.tests_failed), (1, 1, 0));
+    }
+}

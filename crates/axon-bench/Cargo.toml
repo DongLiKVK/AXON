@@ -1,0 +1,17 @@
+[package]
+name = "axon-bench"
+description = "Strict benchmark corpus validator, sandboxed runner, and real node --test self-checker for AXON."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

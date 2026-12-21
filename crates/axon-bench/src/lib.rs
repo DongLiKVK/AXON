@@ -1,0 +1,14 @@
+//! Strict benchmark corpus loader, security validator, and real `node --test` self-checker.
+
+pub mod builtin;
+pub mod runner;
+pub mod schema;
+pub mod validator;
+
+pub use builtin::builtin_tasks;
+pub use runner::{
+    BenchAnomaly, BenchConfig, InfraErrorKind, RunOutcome, SelfCheckReport, TaskCheckResult,
+    run_self_check, run_task_variant,
+};
+pub use schema::{BenchSuite, BenchTask, CorpusFile, ModelTaskInput, load_suite};
+pub use validator::{ValidationError, safe_write_files, validate_relative_path, validate_tasks};

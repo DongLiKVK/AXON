@@ -1,0 +1,10 @@
+/target/
+.local/
+*.db
+*.db-wal
+*.db-shm
+*.log
+.env
+.env.*
+*.key
+*.pem
