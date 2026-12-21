@@ -1,0 +1,35 @@
+[package]
+name = "axon-monty"
+description = "Feature-gated experimental Monty subprocess dynamic execution probe (disabled by default)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+monty-experimental = [
+    "dep:monty-pool",
+    "dep:monty-alloc",
+    "dep:monty-proto",
+    "dep:monty-types",
+    "dep:tokio",
+]
+
+[[bin]]
+name = "axon-monty-runner"
+path = "src/bin/axon_monty_runner.rs"
+required-features = ["monty-experimental"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+monty-pool = { version = "=1.8.0-beta.4", optional = true }
+monty-alloc = { version = "=1.8.0-beta.4", features = ["exit-code"], optional = true }
+monty-proto = { version = "=1.8.0-beta.4", features = ["worker"], optional = true }
+monty-types = { version = "=1.8.0-beta.4", features = ["tzdb"], optional = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"], optional = true }
+
+[lints]
+workspace = true
