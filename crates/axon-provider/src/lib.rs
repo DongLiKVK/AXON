@@ -1,0 +1,14 @@
+//! Model provider abstraction, loopback HTTP/SSE client, default-disabled legacy adapter,
+//! and deterministic offline replay provider.
+
+pub mod http_client;
+pub mod legacy;
+pub mod replay;
+pub mod types;
+
+pub use legacy::{LegacyAdapterConfig, LegacyAxonAdapter};
+pub use replay::{OfflineReplayProvider, RecordedExchange};
+pub use types::{
+    ChatMessage, CostVisibility, Provider, ProviderError, ProviderRequest, ProviderResponse,
+    ProviderSourceKind, StreamEvent, UsageReport,
+};

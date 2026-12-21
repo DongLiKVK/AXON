@@ -89,6 +89,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-provider"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "axon-router"
+version = "0.1.0"
+dependencies = [
+ "axon-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "axon-store"
 version = "0.1.0"
 dependencies = [
