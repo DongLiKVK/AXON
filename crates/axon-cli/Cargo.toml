@@ -16,6 +16,7 @@ axon-store.workspace = true
 axon-bench.workspace = true
 axon-router.workspace = true
 axon-context.workspace = true
+axon-swarm.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

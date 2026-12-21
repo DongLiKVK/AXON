@@ -53,6 +53,22 @@ enum Commands {
         #[command(subcommand)]
         action: ContextAction,
     },
+    /// Concurrent multi-worker DAG delivery commands.
+    Swarm {
+        #[command(subcommand)]
+        action: SwarmAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SwarmAction {
+    /// Run a 2-worker concurrent isolated-worktree demo preserving uncommitted user edits.
+    Demo {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -269,6 +285,34 @@ fn main() -> ExitCode {
                 }
                 Err(err) => {
                     eprintln!("axon context eval error: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+        },
+        Commands::Swarm { action } => match action {
+            SwarmAction::Demo { db, json } => match axon_swarm::run_concurrent_demo(&db) {
+                Ok(report) => {
+                    if json {
+                        print_json(&report);
+                    } else {
+                        println!(
+                            "swarm demo ok={} run_id={} workers={} rolled_back={} user_wip_intact={} user_untracked_intact={}",
+                            report.ok,
+                            report.run_id,
+                            report.workers.len(),
+                            report.rolled_back,
+                            report.user_wip_intact,
+                            report.user_untracked_intact
+                        );
+                    }
+                    if report.ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(err) => {
+                    eprintln!("axon swarm demo error: {err}");
                     ExitCode::FAILURE
                 }
             },
