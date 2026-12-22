@@ -13,7 +13,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 #[command(
     name = "axon",
     version,
-    about = "AXON deterministic Rust runtime (v0.1.7 offline)"
+    about = "AXON deterministic Rust runtime (v0.1.8 offline)"
 )]
 struct Cli {
     #[command(subcommand)]
