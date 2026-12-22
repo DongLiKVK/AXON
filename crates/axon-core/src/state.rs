@@ -75,6 +75,8 @@ pub struct TaskRecord {
     pub patch_path: Option<String>,
     pub last_diagnostic: Option<String>,
     pub unknown_pending_reservations: u64,
+    #[serde(default)]
+    pub cancel_requested: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -141,10 +143,66 @@ impl KernelState {
         Ok(sha256_hex(self.to_canonical_json()?.as_bytes()))
     }
 
-    /// Verify all budget conservation and task four-state invariants.
+    /// Verify all budget conservation, reservation reconciliation, attempt lifecycle,
+    /// and task four-state invariants.
     pub fn verify_invariants(&self) -> Result<(), CoreError> {
         for account in self.budgets.values() {
             account.verify_conservation()?;
+
+            let mut reserved_sum = 0u64;
+            let mut unknown_held_sum = 0u64;
+            let mut unknown_count = 0u64;
+            for res in self.reservations.values() {
+                if res.unit != account.unit {
+                    continue;
+                }
+                match res.status {
+                    ReservationStatus::Active { amount } => {
+                        reserved_sum = reserved_sum.checked_add(amount).ok_or_else(|| {
+                            CoreError::ArithmeticOverflow {
+                                context: format!("reservation sum for unit {}", account.unit),
+                            }
+                        })?;
+                    }
+                    ReservationStatus::UnknownPending { held, .. } => {
+                        reserved_sum = reserved_sum.checked_add(held).ok_or_else(|| {
+                            CoreError::ArithmeticOverflow {
+                                context: format!("reservation sum for unit {}", account.unit),
+                            }
+                        })?;
+                        unknown_held_sum = unknown_held_sum.checked_add(held).ok_or_else(|| {
+                            CoreError::ArithmeticOverflow {
+                                context: format!(
+                                    "unknown reservation sum for unit {}",
+                                    account.unit
+                                ),
+                            }
+                        })?;
+                        unknown_count = unknown_count.checked_add(1).ok_or_else(|| {
+                            CoreError::ArithmeticOverflow {
+                                context: format!(
+                                    "unknown reservation count for unit {}",
+                                    account.unit
+                                ),
+                            }
+                        })?;
+                    }
+                    ReservationStatus::Settled { .. } | ReservationStatus::Released { .. } => {}
+                }
+            }
+            if reserved_sum != account.reserved
+                || unknown_held_sum != account.unknown_held
+                || unknown_count != account.unknown_pending_count
+            {
+                return Err(CoreError::ConservationViolated {
+                    unit: account.unit.clone(),
+                    initial: account.initial,
+                    available: account.available,
+                    reserved: account.reserved,
+                    settled: account.settled,
+                    unknown_held: account.unknown_held,
+                });
+            }
         }
         for task in self.tasks.values() {
             task.four_state
@@ -153,6 +211,61 @@ impl KernelState {
                     task_id: task.task_id.clone(),
                     reason,
                 })?;
+
+            let running_attempts: Vec<&AttemptRecord> = self
+                .attempts
+                .values()
+                .filter(|a| {
+                    a.task_id == task.task_id && a.execution_status == ExecutionStatus::Running
+                })
+                .collect();
+            if running_attempts.len() > 1 {
+                return Err(CoreError::InvalidTransition {
+                    task_id: task.task_id.clone(),
+                    reason: format!(
+                        "task has {} simultaneously running attempts (maximum 1)",
+                        running_attempts.len()
+                    ),
+                });
+            }
+            if let Some(att) = running_attempts.first() {
+                if task.phase != TaskPhase::Running {
+                    return Err(CoreError::InvalidTransition {
+                        task_id: task.task_id.clone(),
+                        reason: format!(
+                            "attempt {} is running while task phase is {:?}",
+                            att.attempt_id, task.phase
+                        ),
+                    });
+                }
+                if task.active_attempt_id.as_deref() != Some(att.attempt_id.as_str()) {
+                    return Err(CoreError::InvalidTransition {
+                        task_id: task.task_id.clone(),
+                        reason: format!(
+                            "running attempt {} does not match active_attempt_id {:?}",
+                            att.attempt_id, task.active_attempt_id
+                        ),
+                    });
+                }
+                let valid_res = self
+                    .reservations
+                    .get(&att.reservation_id)
+                    .is_some_and(|r| matches!(r.status, ReservationStatus::Active { .. }));
+                if !valid_res {
+                    return Err(CoreError::InvalidTransition {
+                        task_id: task.task_id.clone(),
+                        reason: format!(
+                            "running attempt {} does not hold an active budget reservation ({})",
+                            att.attempt_id, att.reservation_id
+                        ),
+                    });
+                }
+            } else if task.phase == TaskPhase::Running {
+                return Err(CoreError::InvalidTransition {
+                    task_id: task.task_id.clone(),
+                    reason: "task is in Running phase with no running attempt".into(),
+                });
+            }
         }
         Ok(())
     }
@@ -422,7 +535,7 @@ impl KernelState {
                 validate_id("task_id", &task_id)?;
                 validate_id("budget_unit", &unit)?;
                 let task = self.require_task(&task_id)?;
-                if matches!(task.phase, TaskPhase::Completed | TaskPhase::Cancelled) {
+                if !matches!(task.phase, TaskPhase::Pending | TaskPhase::Failed) {
                     return Err(CoreError::InvalidTransition {
                         task_id,
                         reason: format!(
@@ -441,6 +554,29 @@ impl KernelState {
                     return Err(CoreError::InvalidTransition {
                         task_id,
                         reason: "task already has an active reservation".into(),
+                    });
+                }
+                if self
+                    .attempts
+                    .values()
+                    .any(|a| a.task_id == task_id && a.execution_status == ExecutionStatus::Running)
+                {
+                    return Err(CoreError::InvalidTransition {
+                        task_id,
+                        reason: "cannot reserve budget while an attempt is still running".into(),
+                    });
+                }
+                if self.reservations.values().any(|r| {
+                    r.task_id == task_id
+                        && matches!(
+                            r.status,
+                            ReservationStatus::Active { .. }
+                                | ReservationStatus::UnknownPending { .. }
+                        )
+                }) {
+                    return Err(CoreError::InvalidTransition {
+                        task_id,
+                        reason: "task already has an active or unknown-pending reservation".into(),
                     });
                 }
                 if self.reservations.contains_key(&reservation_id) {
@@ -509,7 +645,23 @@ impl KernelState {
                         reason: "reservation does not match task's active reservation".into(),
                     });
                 }
+                if self
+                    .attempts
+                    .values()
+                    .any(|a| a.task_id == task_id && a.execution_status == ExecutionStatus::Running)
+                {
+                    return Err(CoreError::InvalidTransition {
+                        task_id,
+                        reason: "cannot dispatch while another attempt is still running".into(),
+                    });
+                }
                 let res = self.require_reservation(&reservation_id)?;
+                if res.task_id != task_id {
+                    return Err(CoreError::InvalidTransition {
+                        task_id,
+                        reason: "reservation belongs to a different task".into(),
+                    });
+                }
                 if !matches!(res.status, ReservationStatus::Active { .. })
                     || res.attempt_id.is_some()
                 {
@@ -911,6 +1063,17 @@ impl KernelState {
                         });
                     }
                 };
+                if let Some(aid) = &res.attempt_id
+                    && self
+                        .attempts
+                        .get(aid)
+                        .is_some_and(|a| a.execution_status == ExecutionStatus::Running)
+                {
+                    return Err(CoreError::InvalidTransition {
+                        task_id: res.task_id.clone(),
+                        reason: "cannot settle budget while dispatched attempt is still running; finish execution or mark budget unknown first".into(),
+                    });
+                }
                 let account =
                     self.budgets
                         .get(&res.unit)
@@ -955,14 +1118,29 @@ impl KernelState {
                         });
                     }
                 };
-                Ok((
-                    vec![EventPayload::BudgetMarkedUnknown {
-                        reservation_id: reservation_id.clone(),
+                let mut payloads = Vec::new();
+                if let Some(aid) = &res.attempt_id
+                    && self
+                        .attempts
+                        .get(aid)
+                        .is_some_and(|a| a.execution_status == ExecutionStatus::Running)
+                {
+                    payloads.push(EventPayload::ExecutionFinished {
                         task_id: res.task_id.clone(),
-                        unit: res.unit.clone(),
-                        held_amount: held,
-                        reason: reason.clone(),
-                    }],
+                        attempt_id: aid.clone(),
+                        status: ExecutionStatus::Failed,
+                        summary: format!("execution stopped with unknown cost: {reason}"),
+                    });
+                }
+                payloads.push(EventPayload::BudgetMarkedUnknown {
+                    reservation_id: reservation_id.clone(),
+                    task_id: res.task_id.clone(),
+                    unit: res.unit.clone(),
+                    held_amount: held,
+                    reason: reason.clone(),
+                });
+                Ok((
+                    payloads,
                     vec![Effect::AwaitReconciliation {
                         task_id: res.task_id.clone(),
                         reservation_id,
@@ -1032,6 +1210,26 @@ impl KernelState {
                         });
                     }
                 };
+                if res.attempt_id.is_some() {
+                    return Err(CoreError::InvalidTransition {
+                        task_id: res.task_id.clone(),
+                        reason: "cannot release budget reservation after attempt was dispatched; settle confirmed cost or mark budget unknown instead".into(),
+                    });
+                }
+                let task = self.require_task(&res.task_id)?;
+                if task.phase != TaskPhase::Reserved
+                    || self.attempts.values().any(|a| {
+                        a.task_id == res.task_id && a.execution_status == ExecutionStatus::Running
+                    })
+                {
+                    return Err(CoreError::InvalidTransition {
+                        task_id: res.task_id.clone(),
+                        reason: format!(
+                            "cannot release budget when task phase is {:?} or an attempt is running",
+                            task.phase
+                        ),
+                    });
+                }
                 Ok((
                     vec![EventPayload::BudgetReleased {
                         reservation_id,
@@ -1046,7 +1244,10 @@ impl KernelState {
             Command::CancelTask { task_id, reason } => {
                 self.require_initialized(run_id)?;
                 let task = self.require_task(&task_id)?;
-                if matches!(task.phase, TaskPhase::Completed | TaskPhase::Cancelled) {
+                if matches!(
+                    task.phase,
+                    TaskPhase::Completed | TaskPhase::Cancelled | TaskPhase::ReconciliationPending
+                ) {
                     return Err(CoreError::InvalidTransition {
                         task_id,
                         reason: format!("cannot cancel task in phase {:?}", task.phase),
@@ -1058,17 +1259,63 @@ impl KernelState {
                         reason: "cannot cancel task while unknown-cost reservation awaits reconciliation".into(),
                     });
                 }
-                let mut payloads = Vec::new();
-                if let Some(res_id) = &task.active_reservation_id
-                    && let Some(res) = self.reservations.get(res_id)
-                    && let ReservationStatus::Active { amount } = res.status
+                let active_res = task
+                    .active_reservation_id
+                    .as_deref()
+                    .and_then(|res_id| self.reservations.get(res_id))
+                    .and_then(|res| match res.status {
+                        ReservationStatus::Active { amount } => Some((res, amount)),
+                        _ => None,
+                    });
+                if let Some((res, amount)) = active_res
+                    && res.attempt_id.is_some()
                 {
+                    let mut payloads = Vec::new();
+                    if let Some(aid) = &task.active_attempt_id
+                        && self
+                            .attempts
+                            .get(aid)
+                            .is_some_and(|a| a.execution_status == ExecutionStatus::Running)
+                    {
+                        payloads.push(EventPayload::ExecutionFinished {
+                            task_id: task_id.clone(),
+                            attempt_id: aid.clone(),
+                            status: ExecutionStatus::Cancelled,
+                            summary: format!("task cancelled while running: {reason}"),
+                        });
+                    }
+                    payloads.push(EventPayload::TaskCancelled {
+                        task_id: task_id.clone(),
+                        reason: reason.clone(),
+                    });
+                    payloads.push(EventPayload::BudgetMarkedUnknown {
+                        reservation_id: res.reservation_id.clone(),
+                        task_id: task_id.clone(),
+                        unit: res.unit.clone(),
+                        held_amount: amount,
+                        reason: format!(
+                            "task cancelled after dispatch before cost confirmation: {reason}"
+                        ),
+                    });
+                    return Ok((
+                        payloads,
+                        vec![Effect::AwaitReconciliation {
+                            task_id,
+                            reservation_id: res.reservation_id.clone(),
+                            unit: res.unit.clone(),
+                            held_amount: amount,
+                            reason,
+                        }],
+                    ));
+                }
+                let mut payloads = Vec::new();
+                if let Some((res, amount)) = active_res {
                     payloads.push(EventPayload::BudgetReleased {
-                        reservation_id: res_id.clone(),
+                        reservation_id: res.reservation_id.clone(),
                         task_id: task_id.clone(),
                         unit: res.unit.clone(),
                         released_amount: amount,
-                        reason: format!("task cancelled: {reason}"),
+                        reason: format!("task cancelled before dispatch: {reason}"),
                     });
                 }
                 payloads.push(EventPayload::TaskCancelled { task_id, reason });
@@ -1125,6 +1372,7 @@ impl KernelState {
                         patch_path: None,
                         last_diagnostic: None,
                         unknown_pending_reservations: 0,
+                        cancel_requested: false,
                         created_at_ms: timestamp_ms,
                         updated_at_ms: timestamp_ms,
                     },
@@ -1586,6 +1834,10 @@ impl KernelState {
                 {
                     task.phase = if task.four_state.delivery_status == DeliveryStatus::Delivered {
                         TaskPhase::Completed
+                    } else if task.cancel_requested
+                        || task.four_state.execution_status == ExecutionStatus::Cancelled
+                    {
+                        TaskPhase::Cancelled
                     } else {
                         TaskPhase::Failed
                     };
@@ -1623,7 +1875,11 @@ impl KernelState {
                     task.active_reservation_id = None;
                 }
                 if task.phase == TaskPhase::Reserved {
-                    task.phase = TaskPhase::Pending;
+                    task.phase = if task.attempt_count == 0 {
+                        TaskPhase::Pending
+                    } else {
+                        TaskPhase::Failed
+                    };
                 }
                 task.updated_at_ms = timestamp_ms;
             }
@@ -1634,8 +1890,14 @@ impl KernelState {
                     .ok_or_else(|| CoreError::TaskNotFound {
                         task_id: task_id.clone(),
                     })?;
+                task.cancel_requested = true;
                 task.phase = TaskPhase::Cancelled;
-                task.four_state.execution_status = ExecutionStatus::Cancelled;
+                if matches!(
+                    task.four_state.execution_status,
+                    ExecutionStatus::NotStarted | ExecutionStatus::Running
+                ) {
+                    task.four_state.execution_status = ExecutionStatus::Cancelled;
+                }
                 if task.four_state.merge_status == MergeStatus::Pending {
                     task.four_state.merge_status = MergeStatus::NotApplicable;
                 }

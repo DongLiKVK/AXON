@@ -805,3 +805,453 @@ fn adopted_adversarial_counterexamples_ec1_ec3_ec4_ec8() {
     let a = &s_can.budgets["demo_logical_units"];
     assert_eq!((a.available, a.reserved, a.settled), (40, 0, 60));
 }
+
+#[test]
+fn p0_2_cancel_before_vs_after_dispatch_unknown_reconcile_late_response_and_dup_cancel() {
+    use axon_core::{Effect, TaskPhase};
+
+    let s = KernelState::new_empty();
+    let (s, _) = apply_cmd(
+        &s,
+        "ev",
+        1,
+        Command::InitializeRun {
+            budgets: demo_spec(),
+        },
+    );
+
+    // 1. Pre-dispatch cancel releases 100% of reservation and moves to Cancelled.
+    let (s_pre, _) = apply_cmd(
+        &s,
+        "ev",
+        2,
+        Command::CreateTask {
+            task_id: "t-pre".into(),
+            title: "Pre-dispatch cancel".into(),
+        },
+    );
+    let (s_pre, _) = apply_cmd(
+        &s_pre,
+        "ev",
+        3,
+        Command::ReserveBudget {
+            reservation_id: "r-pre".into(),
+            task_id: "t-pre".into(),
+            unit: "demo_logical_units".into(),
+            amount: 40,
+        },
+    );
+    let out_pre = s_pre
+        .transition(
+            Command::CancelTask {
+                task_id: "t-pre".into(),
+                reason: "cancelled before dispatch".into(),
+            },
+            "run_1",
+            "ev",
+            None,
+            4,
+        )
+        .unwrap();
+    assert!(out_pre.effects.is_empty());
+    let acct = &out_pre.state.budgets["demo_logical_units"];
+    assert_eq!((acct.available, acct.reserved, acct.settled), (100, 0, 0));
+    assert_eq!((acct.unknown_pending_count, acct.unknown_held), (0, 0));
+    assert_eq!(out_pre.state.tasks["t-pre"].phase, TaskPhase::Cancelled);
+
+    // 2. Post-dispatch cancel while Running keeps frozen hold, syncs attempt & task status,
+    //    enters ReconciliationPending, rejects duplicate cancel & late responses, and settles once.
+    let (s_run, _) = apply_cmd(
+        &s,
+        "ev",
+        2,
+        Command::CreateTask {
+            task_id: "t-post".into(),
+            title: "Post-dispatch cancel".into(),
+        },
+    );
+    let (s_run, _) = apply_cmd(
+        &s_run,
+        "ev",
+        3,
+        Command::ReserveBudget {
+            reservation_id: "r-post".into(),
+            task_id: "t-post".into(),
+            unit: "demo_logical_units".into(),
+            amount: 100,
+        },
+    );
+    let (s_run, _) = apply_cmd(
+        &s_run,
+        "ev",
+        4,
+        Command::DispatchAttempt {
+            task_id: "t-post".into(),
+            attempt_id: "a-post".into(),
+            reservation_id: "r-post".into(),
+            baseline_commit: "abc123".into(),
+        },
+    );
+    let out_cancel = s_run
+        .transition(
+            Command::CancelTask {
+                task_id: "t-post".into(),
+                reason: "no usage response yet".into(),
+            },
+            "run_1",
+            "ev",
+            None,
+            5,
+        )
+        .unwrap();
+    assert!(out_cancel.effects.iter().any(|e| matches!(
+        e,
+        Effect::AwaitReconciliation {
+            held_amount: 100,
+            ..
+        }
+    )));
+    let s_hold = out_cancel.state;
+    let b = &s_hold.budgets["demo_logical_units"];
+    assert_eq!((b.available, b.reserved, b.settled), (0, 100, 0));
+    assert_eq!((b.unknown_pending_count, b.unknown_held), (1, 100));
+    assert_eq!(
+        s_hold.tasks["t-post"].phase,
+        TaskPhase::ReconciliationPending
+    );
+    assert!(s_hold.tasks["t-post"].cancel_requested);
+    assert_eq!(
+        s_hold.tasks["t-post"].four_state.execution_status,
+        ExecutionStatus::Cancelled
+    );
+    assert_eq!(
+        s_hold.attempts["a-post"].execution_status,
+        ExecutionStatus::Cancelled
+    );
+
+    // Duplicate cancel and all late execution/verification/budget actions must fail.
+    for cmd in [
+        Command::CancelTask {
+            task_id: "t-post".into(),
+            reason: "dup cancel".into(),
+        },
+        Command::FinishExecution {
+            task_id: "t-post".into(),
+            attempt_id: "a-post".into(),
+            status: ExecutionStatus::Succeeded,
+            summary: "late response".into(),
+        },
+        Command::RecordVerification {
+            task_id: "t-post".into(),
+            attempt_id: "a-post".into(),
+            status: VerificationStatus::Passed,
+            exit_code: Some(0),
+            tests_run: 1,
+            tests_failed: 0,
+            summary: "late verify".into(),
+        },
+        Command::ReleaseBudget {
+            reservation_id: "r-post".into(),
+            reason: "premature release".into(),
+        },
+        Command::SettleBudget {
+            reservation_id: "r-post".into(),
+            actual_amount: 10,
+            note: None,
+        },
+        Command::ReserveBudget {
+            reservation_id: "r-new".into(),
+            task_id: "t-post".into(),
+            unit: "demo_logical_units".into(),
+            amount: 1,
+        },
+        Command::DispatchAttempt {
+            task_id: "t-post".into(),
+            attempt_id: "a-new".into(),
+            reservation_id: "r-post".into(),
+            baseline_commit: "abc123".into(),
+        },
+    ] {
+        assert!(
+            s_hold
+                .transition(cmd.clone(), "run_1", "ev", None, 6)
+                .is_err(),
+            "expected command to be rejected during ReconciliationPending: {cmd:?}"
+        );
+    }
+
+    // Reconcile non-zero actual cost (27) once -> avail 73, settled 27, phase Cancelled.
+    let (s_rec, _) = apply_cmd(
+        &s_hold,
+        "ev",
+        7,
+        Command::ReconcileBudgetUnknown {
+            reservation_id: "r-post".into(),
+            actual_amount: 27,
+            note: Some("confirmed invoice".into()),
+        },
+    );
+    let b = &s_rec.budgets["demo_logical_units"];
+    assert_eq!((b.available, b.reserved, b.settled), (73, 0, 27));
+    assert_eq!((b.unknown_pending_count, b.unknown_held), (0, 0));
+    assert_eq!(s_rec.tasks["t-post"].phase, TaskPhase::Cancelled);
+
+    // Duplicate cancel/reconcile/settle/release after reconciliation must fail.
+    for cmd in [
+        Command::CancelTask {
+            task_id: "t-post".into(),
+            reason: "cancel after reconcile".into(),
+        },
+        Command::ReconcileBudgetUnknown {
+            reservation_id: "r-post".into(),
+            actual_amount: 0,
+            note: None,
+        },
+        Command::SettleBudget {
+            reservation_id: "r-post".into(),
+            actual_amount: 0,
+            note: None,
+        },
+        Command::ReleaseBudget {
+            reservation_id: "r-post".into(),
+            reason: "release after reconcile".into(),
+        },
+    ] {
+        assert!(
+            s_rec
+                .transition(cmd.clone(), "run_1", "ev", None, 8)
+                .is_err(),
+            "expected command to be rejected after reconcile: {cmd:?}"
+        );
+    }
+
+    // Reconcile with zero confirmed cost refunds 100 and still ends in Cancelled.
+    let (s_rec0, _) = apply_cmd(
+        &s_hold,
+        "ev",
+        7,
+        Command::ReconcileBudgetUnknown {
+            reservation_id: "r-post".into(),
+            actual_amount: 0,
+            note: Some("provider confirmed zero charge".into()),
+        },
+    );
+    let b0 = &s_rec0.budgets["demo_logical_units"];
+    assert_eq!((b0.available, b0.reserved, b0.settled), (100, 0, 0));
+    assert_eq!(s_rec0.tasks["t-post"].phase, TaskPhase::Cancelled);
+
+    // 3. Post-dispatch cancel while in Merging (after Verification Passed) preserves FourState invariants.
+    let (s_m, _) = apply_cmd(
+        &s_run,
+        "ev",
+        5,
+        Command::FinishExecution {
+            task_id: "t-post".into(),
+            attempt_id: "a-post".into(),
+            status: ExecutionStatus::Succeeded,
+            summary: "ok".into(),
+        },
+    );
+    let (s_m, _) = apply_cmd(
+        &s_m,
+        "ev",
+        6,
+        Command::RecordVerification {
+            task_id: "t-post".into(),
+            attempt_id: "a-post".into(),
+            status: VerificationStatus::Passed,
+            exit_code: Some(0),
+            tests_run: 2,
+            tests_failed: 0,
+            summary: "passed".into(),
+        },
+    );
+    let (s_m_hold, _) = apply_cmd(
+        &s_m,
+        "ev",
+        7,
+        Command::CancelTask {
+            task_id: "t-post".into(),
+            reason: "user cancelled before merge".into(),
+        },
+    );
+    assert_eq!(
+        s_m_hold.tasks["t-post"].phase,
+        TaskPhase::ReconciliationPending
+    );
+    assert_eq!(s_m_hold.budgets["demo_logical_units"].unknown_held, 100);
+    assert_eq!(
+        s_m_hold.tasks["t-post"].four_state.execution_status,
+        ExecutionStatus::Succeeded
+    );
+    assert_eq!(
+        s_m_hold.tasks["t-post"].four_state.verification_status,
+        VerificationStatus::Passed
+    );
+    let (s_m_rec, _) = apply_cmd(
+        &s_m_hold,
+        "ev",
+        8,
+        Command::ReconcileBudgetUnknown {
+            reservation_id: "r-post".into(),
+            actual_amount: 15,
+            note: None,
+        },
+    );
+    assert_eq!(s_m_rec.tasks["t-post"].phase, TaskPhase::Cancelled);
+    assert_eq!(s_m_rec.budgets["demo_logical_units"].settled, 15);
+}
+
+#[test]
+fn p0_3_cannot_release_or_double_dispatch_while_running_but_normal_retry_works() {
+    use axon_core::TaskPhase;
+
+    let s = KernelState::new_empty();
+    let (s, _) = apply_cmd(
+        &s,
+        "ev",
+        1,
+        Command::InitializeRun {
+            budgets: demo_spec(),
+        },
+    );
+    let (s, _) = apply_cmd(
+        &s,
+        "ev",
+        2,
+        Command::CreateTask {
+            task_id: "t1".into(),
+            title: "Single running attempt".into(),
+        },
+    );
+    let (s, _) = apply_cmd(
+        &s,
+        "ev",
+        3,
+        Command::ReserveBudget {
+            reservation_id: "r1".into(),
+            task_id: "t1".into(),
+            unit: "demo_logical_units".into(),
+            amount: 100,
+        },
+    );
+    let (s_run, _) = apply_cmd(
+        &s,
+        "ev",
+        4,
+        Command::DispatchAttempt {
+            task_id: "t1".into(),
+            attempt_id: "a1".into(),
+            reservation_id: "r1".into(),
+            baseline_commit: "base1".into(),
+        },
+    );
+
+    // While running: release, settle, second reserve, and second dispatch MUST all fail.
+    for cmd in [
+        Command::ReleaseBudget {
+            reservation_id: "r1".into(),
+            reason: "worker still running".into(),
+        },
+        Command::SettleBudget {
+            reservation_id: "r1".into(),
+            actual_amount: 10,
+            note: None,
+        },
+        Command::ReserveBudget {
+            reservation_id: "r2".into(),
+            task_id: "t1".into(),
+            unit: "demo_logical_units".into(),
+            amount: 10,
+        },
+        Command::DispatchAttempt {
+            task_id: "t1".into(),
+            attempt_id: "a2".into(),
+            reservation_id: "r1".into(),
+            baseline_commit: "base1".into(),
+        },
+    ] {
+        assert!(
+            s_run
+                .transition(cmd.clone(), "run_1", "ev", None, 5)
+                .is_err(),
+            "expected command rejected while attempt running: {cmd:?}"
+        );
+    }
+
+    // MarkBudgetUnknown stops the running attempt cleanly, and after reconciliation retry works.
+    let (s_unk, _) = apply_cmd(
+        &s_run,
+        "ev",
+        5,
+        Command::MarkBudgetUnknown {
+            reservation_id: "r1".into(),
+            reason: "provider disconnect".into(),
+        },
+    );
+    assert_eq!(
+        s_unk.attempts["a1"].execution_status,
+        ExecutionStatus::Failed
+    );
+    assert_eq!(s_unk.tasks["t1"].phase, TaskPhase::ReconciliationPending);
+    assert_eq!(s_unk.budgets["demo_logical_units"].unknown_held, 100);
+    let (s_after_rec, _) = apply_cmd(
+        &s_unk,
+        "ev",
+        6,
+        Command::ReconcileBudgetUnknown {
+            reservation_id: "r1".into(),
+            actual_amount: 20,
+            note: None,
+        },
+    );
+    assert_eq!(s_after_rec.tasks["t1"].phase, TaskPhase::Failed);
+    let (s_retry_res, _) = apply_cmd(
+        &s_after_rec,
+        "ev",
+        7,
+        Command::ReserveBudget {
+            reservation_id: "r2".into(),
+            task_id: "t1".into(),
+            unit: "demo_logical_units".into(),
+            amount: 40,
+        },
+    );
+    // Undispatched retry reservation can still be released and returns task to Failed (since attempt_count==1).
+    let (s_rel, _) = apply_cmd(
+        &s_retry_res,
+        "ev",
+        8,
+        Command::ReleaseBudget {
+            reservation_id: "r2".into(),
+            reason: "operator pause".into(),
+        },
+    );
+    assert_eq!(s_rel.tasks["t1"].phase, TaskPhase::Failed);
+    // Normal retry succeeds and delivers cleanly.
+    let (s_r3, _) = apply_cmd(
+        &s_rel,
+        "ev",
+        9,
+        Command::ReserveBudget {
+            reservation_id: "r3".into(),
+            task_id: "t1".into(),
+            unit: "demo_logical_units".into(),
+            amount: 40,
+        },
+    );
+    let (s_d2, _) = apply_cmd(
+        &s_r3,
+        "ev",
+        10,
+        Command::DispatchAttempt {
+            task_id: "t1".into(),
+            attempt_id: "a2".into(),
+            reservation_id: "r3".into(),
+            baseline_commit: "base1".into(),
+        },
+    );
+    assert_eq!(s_d2.tasks["t1"].attempt_count, 2);
+    assert_eq!(s_d2.budgets["demo_logical_units"].reserved, 40);
+    assert_eq!(s_d2.budgets["demo_logical_units"].settled, 20);
+}

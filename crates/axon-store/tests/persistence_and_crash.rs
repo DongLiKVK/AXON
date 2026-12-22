@@ -736,3 +736,198 @@ fn adopted_ec5_i64_max_boundary_checked_atomically() {
     assert!(v.ok);
     assert_eq!(v.budgets[0].available, i64::MAX as u64);
 }
+
+#[test]
+fn p0_2_p0_3_restart_recovery_idempotency_and_concurrent_single_dispatch() {
+    use axon_core::TaskPhase;
+
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("cancel-dispatch.db");
+    let run_id = "run_p02_p03";
+    let cancel_cmd = Command::CancelTask {
+        task_id: "t1".into(),
+        reason: "abort while running".into(),
+    };
+
+    {
+        let mut store = SqliteStore::open(&db).unwrap();
+        setup_run(&mut store, run_id, 100);
+        store
+            .execute_command(
+                run_id,
+                Some("res-1"),
+                3,
+                Command::ReserveBudget {
+                    reservation_id: "r1".into(),
+                    task_id: "t1".into(),
+                    unit: "demo_logical_units".into(),
+                    amount: 100,
+                },
+            )
+            .unwrap();
+        store
+            .execute_command(
+                run_id,
+                Some("disp-1"),
+                4,
+                Command::DispatchAttempt {
+                    task_id: "t1".into(),
+                    attempt_id: "a1".into(),
+                    reservation_id: "r1".into(),
+                    baseline_commit: "base0".into(),
+                },
+            )
+            .unwrap();
+        let out = store
+            .execute_command(run_id, Some("cancel-1"), 5, cancel_cmd.clone())
+            .unwrap();
+        assert_eq!(
+            out.state.tasks["t1"].phase,
+            TaskPhase::ReconciliationPending
+        );
+        assert_eq!(out.state.budgets["demo_logical_units"].unknown_held, 100);
+        store.save_checkpoint(run_id, 5).unwrap();
+        store.checkpoint_wal().unwrap();
+    }
+
+    // Reopen fresh store to simulate restart recovery.
+    {
+        let mut store = SqliteStore::open(&db).unwrap();
+        let ro = SqliteStore::open_read_only(&db).unwrap();
+        let verify = ro.replay_verify(run_id).unwrap();
+        assert!(verify.ok, "replay failed after restart: {verify:?}");
+        assert_eq!(verify.budgets[0].available, 0);
+        assert_eq!(verify.budgets[0].reserved, 100);
+        assert_eq!(verify.budgets[0].unknown_held, 100);
+
+        // Duplicate cancel with same idempotency key replays idempotently.
+        let dup_idem = store
+            .execute_command(run_id, Some("cancel-1"), 6, cancel_cmd.clone())
+            .unwrap();
+        assert!(dup_idem.replayed_idempotently);
+        assert_eq!(
+            dup_idem.state.budgets["demo_logical_units"].unknown_held,
+            100
+        );
+
+        // Duplicate cancel with new key fails.
+        assert!(
+            store
+                .execute_command(run_id, Some("cancel-2"), 6, cancel_cmd)
+                .is_err()
+        );
+        // Late response fails.
+        assert!(
+            store
+                .execute_command(
+                    run_id,
+                    Some("late-finish"),
+                    7,
+                    Command::FinishExecution {
+                        task_id: "t1".into(),
+                        attempt_id: "a1".into(),
+                        status: ExecutionStatus::Succeeded,
+                        summary: "too late".into(),
+                    },
+                )
+                .is_err()
+        );
+        // Reconcile once settles once and survives replay.
+        let rec = store
+            .execute_command(
+                run_id,
+                Some("rec-1"),
+                8,
+                Command::ReconcileBudgetUnknown {
+                    reservation_id: "r1".into(),
+                    actual_amount: 33,
+                    note: Some("final invoice".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(rec.state.tasks["t1"].phase, TaskPhase::Cancelled);
+        let acct = &rec.state.budgets["demo_logical_units"];
+        assert_eq!((acct.available, acct.reserved, acct.settled), (67, 0, 33));
+        assert!(
+            store
+                .execute_command(
+                    run_id,
+                    Some("rec-2"),
+                    9,
+                    Command::ReconcileBudgetUnknown {
+                        reservation_id: "r1".into(),
+                        actual_amount: 0,
+                        note: None,
+                    },
+                )
+                .is_err()
+        );
+        store.checkpoint_wal().unwrap();
+        let ro2 = SqliteStore::open_read_only(&db).unwrap();
+        assert!(ro2.replay_verify(run_id).unwrap().ok);
+    }
+
+    // Two concurrent threads trying to reserve/dispatch the same task: strictly 1 wins.
+    let db2 = dir.path().join("single-dispatch.db");
+    let run2 = "run_single_dispatch";
+    {
+        let mut store = SqliteStore::open(&db2).unwrap();
+        setup_run(&mut store, run2, 200);
+        store.checkpoint_wal().unwrap();
+    }
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for idx in 1..=2 {
+        let db_clone = db2.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let mut store = SqliteStore::open(&db_clone).unwrap();
+            b.wait();
+            let res_id = format!("r-{idx}");
+            let att_id = format!("a-{idx}");
+            if store
+                .execute_command(
+                    run2,
+                    Some(&format!("idem-r-{idx}")),
+                    10,
+                    Command::ReserveBudget {
+                        reservation_id: res_id.clone(),
+                        task_id: "t1".into(),
+                        unit: "demo_logical_units".into(),
+                        amount: 50,
+                    },
+                )
+                .is_ok()
+            {
+                store
+                    .execute_command(
+                        run2,
+                        Some(&format!("idem-d-{idx}")),
+                        11,
+                        Command::DispatchAttempt {
+                            task_id: "t1".into(),
+                            attempt_id: att_id,
+                            reservation_id: res_id,
+                            baseline_commit: "base0".into(),
+                        },
+                    )
+                    .is_ok()
+            } else {
+                false
+            }
+        }));
+    }
+    let wins = handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .filter(|&ok| ok)
+        .count();
+    assert_eq!(
+        wins, 1,
+        "strictly one concurrent caller may reserve+dispatch t1"
+    );
+    let ro = SqliteStore::open_read_only(&db2).unwrap();
+    let v = ro.replay_verify(run2).unwrap();
+    assert!(v.ok);
+    assert_eq!((v.budgets[0].available, v.budgets[0].reserved), (150, 50));
+}
