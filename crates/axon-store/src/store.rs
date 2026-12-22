@@ -112,8 +112,8 @@ pub struct ReplayVerification {
 
 /// Handle to a SQLite WAL database backing AXON runs.
 pub struct SqliteStore {
-    conn: Connection,
-    read_only: bool,
+    pub(crate) conn: Connection,
+    pub(crate) read_only: bool,
 }
 
 impl fmt::Debug for SqliteStore {

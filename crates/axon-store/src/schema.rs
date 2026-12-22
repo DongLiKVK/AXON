@@ -135,6 +135,40 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     PRIMARY KEY (run_id, last_seq),
     FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS task_queue (
+    run_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'leased', 'dispatched', 'reconciliation_pending', 'completed', 'failed', 'cancelled')),
+    fencing_epoch INTEGER NOT NULL DEFAULT 0 CHECK (fencing_epoch >= 0),
+    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    max_attempts INTEGER NOT NULL DEFAULT 1 CHECK (max_attempts >= 1),
+    reservation_id TEXT,
+    payload_json TEXT,
+    last_error TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (run_id, task_id),
+    FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS worker_leases (
+    run_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    fencing_epoch INTEGER NOT NULL CHECK (fencing_epoch >= 1),
+    lease_token TEXT NOT NULL UNIQUE,
+    worker_id TEXT NOT NULL,
+    dispatched INTEGER NOT NULL DEFAULT 0 CHECK (dispatched IN (0, 1)),
+    reservation_id TEXT,
+    acquired_at_ms INTEGER NOT NULL,
+    heartbeat_at_ms INTEGER NOT NULL,
+    lease_until_ms INTEGER NOT NULL,
+    released_at_ms INTEGER,
+    outcome TEXT,
+    PRIMARY KEY (run_id, task_id, fencing_epoch),
+    FOREIGN KEY (run_id, task_id) REFERENCES task_queue(run_id, task_id) ON DELETE CASCADE
+);
 "#;
 
 pub fn configure_wal(conn: &Connection) -> Result<(), StoreError> {

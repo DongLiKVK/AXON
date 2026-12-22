@@ -35,4 +35,13 @@ pub enum StoreError {
 
     #[error("busy timeout exceeded while acquiring write transaction")]
     BusyTimeout,
+
+    #[error("stale or invalid worker lease for task {task_id} (epoch/token mismatch or expired)")]
+    StaleLease { task_id: String },
+
+    #[error("concurrency limit reached ({active}/{limit} live leases)")]
+    ConcurrencyLimitReached { active: usize, limit: usize },
+
+    #[error("queued task {task_id} not found in run {run_id}")]
+    QueueTaskNotFound { run_id: String, task_id: String },
 }

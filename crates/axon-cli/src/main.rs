@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "axon",
     version,
-    about = "AXON deterministic Rust runtime (v0.1.4 offline)"
+    about = "AXON deterministic Rust runtime (v0.1.5 offline)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -45,6 +45,25 @@ enum Commands {
         idempotency_prefix: Option<String>,
         #[arg(long = "timeout-ms", default_value_t = 15_000)]
         timeout_ms: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect queue/leases/unknown holds or run lease reclamation and budget reconciliation.
+    Recover {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long = "run-id")]
+        run_id: String,
+        #[arg(long = "reclaim-now-ms")]
+        reclaim_now_ms: Option<u64>,
+        #[arg(long = "reconcile")]
+        reconcile: Option<String>,
+        #[arg(long = "actual")]
+        actual: Option<u64>,
+        #[arg(long = "note")]
+        note: Option<String>,
+        #[arg(long = "now-ms")]
+        now_ms: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -232,6 +251,90 @@ fn main() -> ExitCode {
                 }
                 Err(err) => {
                     eprintln!("axon run error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::Recover {
+            db,
+            run_id,
+            reclaim_now_ms,
+            reconcile,
+            actual,
+            note,
+            now_ms,
+            json,
+        } => {
+            let eff_now = now_ms.or(reclaim_now_ms).unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0)
+            });
+            let mut reclaim_report = None;
+            if let Some(rm_ms) = reclaim_now_ms {
+                match axon_store::SqliteStore::open(&db)
+                    .and_then(|mut s| s.reclaim_expired_leases(&run_id, rm_ms))
+                {
+                    Ok(r) => reclaim_report = Some(r),
+                    Err(err) => {
+                        eprintln!("axon recover reclaim error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            if let Some(res_id) = reconcile {
+                let Some(actual_amount) = actual else {
+                    eprintln!("axon recover error: --reconcile requires --actual <amount>");
+                    return ExitCode::FAILURE;
+                };
+                if let Err(err) = axon_store::SqliteStore::open(&db).and_then(|mut s| {
+                    s.reconcile_unknown_and_close_queue(
+                        &run_id,
+                        &res_id,
+                        actual_amount,
+                        note,
+                        eff_now,
+                    )
+                }) {
+                    eprintln!("axon recover reconcile error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            match axon_store::SqliteStore::open_read_only(&db)
+                .and_then(|s| s.diagnose_recovery(&db, &run_id, eff_now))
+            {
+                Ok(diag) => {
+                    if json {
+                        let out = serde_json::json!({
+                            "ok": diag.ok,
+                            "reclaim": reclaim_report,
+                            "diagnosis": diag,
+                        });
+                        print_json(&out);
+                    } else {
+                        println!(
+                            "recover ok={} run_id={} queued={} active_leases={} expired_leases={} reconciliation_pending={} unknown_reservations={}",
+                            diag.ok,
+                            diag.run_id,
+                            diag.queued_tasks.len(),
+                            diag.active_leases.len(),
+                            diag.expired_leases.len(),
+                            diag.reconciliation_pending_tasks.len(),
+                            diag.unknown_reservations.len()
+                        );
+                        for cmd in &diag.recommended_commands {
+                            eprintln!("RECOMMEND: {cmd}");
+                        }
+                    }
+                    if diag.ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(err) => {
+                    eprintln!("axon recover error: {err}");
                     ExitCode::FAILURE
                 }
             }
