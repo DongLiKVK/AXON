@@ -357,3 +357,192 @@ fn v018_parent_interrupt_joint_regression_rollback_and_late_edit_guard() {
         "export const a = () => 777;\n"
     );
 }
+
+#[test]
+fn v018_partial_and_overrun_budget_compensation_and_nested_tests() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Partial budget (30 available for two workers reserving 20 each):
+    //    no worker dispatched or merged, reserved/settled/unknown all 0, healthy recovery diagnosis.
+    let r_partial = tmp.path().join("r-partial");
+    let base_partial = init_dag_repo(&r_partial);
+    let db_partial = tmp.path().join("partial.db");
+    let two_workers = vec![
+        WorkerSpec {
+            task: DagTaskSpec {
+                task_id: "w-a".into(),
+                title: "A".into(),
+                depends_on: vec![],
+                owned_files: BTreeSet::from(["src/a.mjs".into()]),
+                budget_unit: "units".into(),
+                reserve_amount: 20,
+            },
+            edits: vec![("src/a.mjs".into(), "export const a = () => 2;\n".into())],
+            unit_tests: vec!["test/a.test.mjs".into()],
+            actual_cost: 5,
+        },
+        WorkerSpec {
+            task: DagTaskSpec {
+                task_id: "w-b".into(),
+                title: "B".into(),
+                depends_on: vec![],
+                owned_files: BTreeSet::from(["src/b.mjs".into()]),
+                budget_unit: "units".into(),
+                reserve_amount: 20,
+            },
+            edits: vec![("src/b.mjs".into(), "export const b = () => 3;\n".into())],
+            unit_tests: vec!["test/b.test.mjs".into()],
+            actual_cost: 5,
+        },
+    ];
+    let rep_partial = run_swarm_dag(
+        &r_partial,
+        &tmp.path().join("p-partial"),
+        &db_partial,
+        30,
+        "units",
+        &two_workers,
+        &["test/a.test.mjs".into(), "test/b.test.mjs".into()],
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(!rep_partial.ok, "rep_partial={rep_partial:?}");
+    assert!(rep_partial.replay_ok);
+    assert_eq!(rep_partial.settled_budget, 0);
+    assert_eq!(rep_partial.reserved_budget, 0);
+    assert_eq!(git(&r_partial, &["rev-parse", "HEAD"]), base_partial);
+    let ro_partial = axon_store::SqliteStore::open_read_only(&db_partial).unwrap();
+    let rv_partial = ro_partial.replay_verify(&rep_partial.run_id).unwrap();
+    assert!(rv_partial.ok);
+    assert_eq!(rv_partial.budgets[0].reserved, 0);
+    assert_eq!(rv_partial.budgets[0].unknown_held, 0);
+    assert!(
+        rv_partial
+            .tasks
+            .iter()
+            .all(|t| t.execution_status == "not_started" && t.delivery_status == "pending")
+    );
+    let diag_partial = ro_partial
+        .diagnose_recovery(&db_partial, &rep_partial.run_id, 999_999)
+        .unwrap();
+    assert!(diag_partial.ok);
+
+    // 2. Overrun budget (initial 60, two reserves of 20, actual costs 73 and 5):
+    //    nothing merged, affordable worker settled (5), overrun worker held unknown (20).
+    let r_over = tmp.path().join("r-over");
+    let base_over = init_dag_repo(&r_over);
+    let db_over = tmp.path().join("over.db");
+    let mut over_workers = two_workers.clone();
+    over_workers[0].actual_cost = 73;
+    over_workers[1].actual_cost = 5;
+    let rep_over = run_swarm_dag(
+        &r_over,
+        &tmp.path().join("p-over"),
+        &db_over,
+        60,
+        "units",
+        &over_workers,
+        &["test/a.test.mjs".into(), "test/b.test.mjs".into()],
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(!rep_over.ok, "rep_over={rep_over:?}");
+    assert!(rep_over.replay_ok);
+    assert_eq!(rep_over.settled_budget, 5);
+    assert_eq!(rep_over.reserved_budget, 20);
+    assert_eq!(git(&r_over, &["rev-parse", "HEAD"]), base_over);
+    let ro_over = axon_store::SqliteStore::open_read_only(&db_over).unwrap();
+    let rv_over = ro_over.replay_verify(&rep_over.run_id).unwrap();
+    assert!(rv_over.ok);
+    assert_eq!(rv_over.budgets[0].unknown_held, 20);
+    assert!(
+        rv_over
+            .tasks
+            .iter()
+            .all(|t| t.delivery_status != "delivered")
+    );
+
+    // 3. Normal control with nested non-`src` directory file (`lib/nested/helper.mjs`).
+    let r_nested = tmp.path().join("r-nested");
+    fs::create_dir_all(r_nested.join("lib/nested")).unwrap();
+    fs::create_dir_all(r_nested.join("test")).unwrap();
+    git(&r_nested, &["init", "-b", "main"]);
+    git(&r_nested, &["config", "user.name", "AXON DAG Test"]);
+    git(&r_nested, &["config", "user.email", "dag@example.invalid"]);
+    git(&r_nested, &["config", "core.autocrlf", "false"]);
+    fs::write(
+        r_nested.join("lib/nested/helper.mjs"),
+        "export const h = () => 0;\n",
+    )
+    .unwrap();
+    fs::write(
+        r_nested.join("lib/nested/other.mjs"),
+        "export const o = () => 0;\n",
+    )
+    .unwrap();
+    fs::write(
+        r_nested.join("test/h.test.mjs"),
+        "import test from 'node:test'; import assert from 'node:assert/strict'; import { h } from '../lib/nested/helper.mjs'; test('h', () => assert.equal(h(), 11));\n",
+    )
+    .unwrap();
+    fs::write(
+        r_nested.join("test/o.test.mjs"),
+        "import test from 'node:test'; import assert from 'node:assert/strict'; import { o } from '../lib/nested/other.mjs'; test('o', () => assert.equal(o(), 22));\n",
+    )
+    .unwrap();
+    git(&r_nested, &["add", "-A"]);
+    git(&r_nested, &["commit", "-m", "init nested repo"]);
+
+    let nested_workers = vec![
+        WorkerSpec {
+            task: DagTaskSpec {
+                task_id: "w-h".into(),
+                title: "H".into(),
+                depends_on: vec![],
+                owned_files: BTreeSet::from(["lib/nested/helper.mjs".into()]),
+                budget_unit: "units".into(),
+                reserve_amount: 20,
+            },
+            edits: vec![(
+                "lib/nested/helper.mjs".into(),
+                "export const h = () => 11;\n".into(),
+            )],
+            unit_tests: vec!["test/h.test.mjs".into()],
+            actual_cost: 5,
+        },
+        WorkerSpec {
+            task: DagTaskSpec {
+                task_id: "w-o".into(),
+                title: "O".into(),
+                depends_on: vec![],
+                owned_files: BTreeSet::from(["lib/nested/other.mjs".into()]),
+                budget_unit: "units".into(),
+                reserve_amount: 20,
+            },
+            edits: vec![(
+                "lib/nested/other.mjs".into(),
+                "export const o = () => 22;\n".into(),
+            )],
+            unit_tests: vec!["test/o.test.mjs".into()],
+            actual_cost: 5,
+        },
+    ];
+    let rep_nested = run_swarm_dag(
+        &r_nested,
+        &tmp.path().join("p-nested"),
+        &tmp.path().join("nested.db"),
+        60,
+        "units",
+        &nested_workers,
+        &["test/h.test.mjs".into(), "test/o.test.mjs".into()],
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(rep_nested.ok, "rep_nested={rep_nested:?}");
+    assert!(rep_nested.replay_ok);
+    assert_eq!(rep_nested.settled_budget, 10);
+    assert_eq!(rep_nested.reserved_budget, 0);
+}

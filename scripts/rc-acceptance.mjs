@@ -11,6 +11,7 @@
 
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
@@ -86,6 +87,31 @@ async function runAxonJson(runner, args, label) {
     console.error(`[FAIL] ${label}: invalid JSON: ${err.message}\n${out.slice(0, 600)}`)
     process.exit(1)
   }
+}
+
+function runAxonAllowFail(runner, args) {
+  return new Promise((resolve) => {
+    const child = spawn(runner.cmd, [...runner.prefix, ...args], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', (chunk) => { stdout += chunk })
+    child.stderr.on('data', (chunk) => { stderr += chunk })
+    child.on('error', (err) => {
+      resolve({ code: -1, stdout: '', stderr: err.message, json: null })
+    })
+    child.on('close', (code) => {
+      let json = null
+      const trimmed = stdout.trim()
+      if (trimmed) {
+        try { json = JSON.parse(trimmed) } catch { json = null }
+      }
+      resolve({ code: code ?? -1, stdout: trimmed, stderr: stderr.trim(), json })
+    })
+  })
 }
 
 function runGit(cwd, args) {
@@ -319,7 +345,13 @@ async function main() {
     assert.equal(cmp.dataOrigin, 'offline_mock_synthetic')
     assert.equal(cmp.realModelQualityClaimAllowed, false)
     assert.equal(cmp.quotaSavingsClaimAllowed, false)
-    record('compare', `origin=${cmp.dataOrigin} replayMatches=${cmp.stateMachineReplay.replayMatches}`)
+    assert.equal(cmp.endToEndBatch.ok, true)
+    assert.equal(cmp.endToEndBatch.stages.length, 5)
+    assert.ok(cmp.endToEndBatch.stages.every((s) => s.ok === true), 'all 5 end-to-end batch stages must pass')
+    assert.equal(cmp.endToEndBatch.replayAllByteIdentical, true)
+    assert.equal(cmp.endToEndBatch.scopeDisclosure.leanMachineChecked, false)
+    assert.equal(cmp.endToEndBatch.scopeDisclosure.realBillingCostKnown, false)
+    record('compare', `origin=${cmp.dataOrigin} replayMatches=${cmp.stateMachineReplay.replayMatches} batchStages=5/5`)
 
     // 9. `soak` (12 rounds with injected interrupts)
     const soak = await runAxonJson(
@@ -331,10 +363,113 @@ async function main() {
     assert.equal(soak.roundsCompleted, 12)
     assert.equal(soak.danglingWorktreeViolations, 0)
     assert.equal(soak.staleLockViolations, 0)
+    assert.equal(soak.residualProcessViolations, 0)
     assert.equal(soak.frozenBalanceViolations, 0)
     assert.equal(soak.sqliteIntegrityFailures, 0)
     assert.equal(soak.replayFailures, 0)
-    record('soak-12', `clean=${soak.cleanDelivered} faulted=${soak.injectedFaultRounds} recovered=${soak.recoveredRounds} rolledBack=${soak.rolledBackRounds} leaks=0/0/0`)
+    record('soak-12', `clean=${soak.cleanDelivered} faulted=${soak.injectedFaultRounds} recovered=${soak.recoveredRounds} rolledBack=${soak.rolledBackRounds} leaks=0/0/0/0`)
+
+    // 10. Real OS kill + double recover idempotency + idempotent retry + reconcile
+    const crashRepo = path.join(tmpDir, 'crash-repo')
+    await initCalcRepo(crashRepo)
+    const crashBaseHead = await runGit(crashRepo, ['rev-parse', 'HEAD'])
+    const crashDb = path.join(tmpDir, 'crash.db')
+    const crashSockets = new Set()
+    let crashHits = 0
+    let resolveFirstHit = null
+    const firstHitSeen = new Promise((resolve) => { resolveFirstHit = resolve })
+    const crashServer = http.createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        crashHits += 1
+        if (crashHits === 1 && resolveFirstHit) {
+          resolveFirstHit()
+        }
+        // Intentionally stall until child is killed.
+        void res
+      })
+    })
+    crashServer.on('connection', (sock) => {
+      crashSockets.add(sock)
+      sock.on('close', () => crashSockets.delete(sock))
+    })
+    await new Promise((resolve) => crashServer.listen(0, '127.0.0.1', resolve))
+    try {
+      const crashUrl = `http://127.0.0.1:${crashServer.address().port}`
+      const crashChild = spawn(
+        runner.cmd,
+        [
+          ...runner.prefix,
+          'run',
+          '--task', runTask,
+          '--repo', crashRepo,
+          '--db', crashDb,
+          '--provider-url', crashUrl,
+          '--idempotency-prefix', 'rc-crash',
+          '--json',
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      )
+      const crashClosed = new Promise((resolve) => crashChild.on('close', (code) => resolve(code)))
+      await Promise.race([
+        firstHitSeen,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for crash server hit')), 15_000)),
+      ])
+      crashChild.kill()
+      await crashClosed
+      assert.equal(crashHits, 1, 'expected exactly 1 provider request before kill')
+
+      const crashRunId = 'run_' + crypto.createHash('sha256').update('rc-crash').digest('hex').slice(0, 24)
+      const r1 = await runAxonAllowFail(runner, [
+        'recover', '--db', crashDb, '--run-id', crashRunId, '--reclaim-now-ms', '9000000000000', '--json',
+      ])
+      assert.notEqual(r1.code, 0)
+      assert.equal(r1.json?.ok, false)
+      assert.equal(r1.json?.diagnosis?.replay?.ok, true)
+      assert.equal(r1.json?.diagnosis?.replay?.budgets?.[0]?.unknownHeld, 30)
+      assert.ok((r1.json?.diagnosis?.recommendedCommands?.length ?? 0) > 0)
+      const wtList = await runGit(crashRepo, ['worktree', 'list', '--porcelain'])
+      assert.equal(wtList.split(/\r?\n/).filter((l) => l.startsWith('worktree ')).length, 1)
+
+      const r2 = await runAxonAllowFail(runner, [
+        'recover', '--db', crashDb, '--run-id', crashRunId, '--reclaim-now-ms', '9000000000000', '--json',
+      ])
+      assert.notEqual(r2.code, 0)
+      assert.equal(r2.json?.ok, false)
+      assert.equal(r2.json?.diagnosis?.replay?.budgets?.[0]?.unknownHeld, 30)
+      assert.equal(r2.json?.diagnosis?.replay?.eventCount, r1.json?.diagnosis?.replay?.eventCount)
+      assert.equal(r2.json?.reclaim?.reservationsMarkedUnknown?.length, 0)
+      assert.equal(r2.json?.reclaim?.requeuedTasks?.length, 0)
+
+      const retry = await runAxonAllowFail(runner, [
+        'run',
+        '--task', runTask,
+        '--repo', crashRepo,
+        '--db', crashDb,
+        '--provider-url', crashUrl,
+        '--idempotency-prefix', 'rc-crash',
+        '--json',
+      ])
+      assert.notEqual(retry.code, 0)
+      assert.equal(retry.json?.ok, false)
+      assert.equal(retry.json?.replayedIdempotently, true)
+      assert.equal(crashHits, 1, 'idempotent retry must not re-dispatch to provider')
+      assert.equal(await runGit(crashRepo, ['rev-parse', 'HEAD']), crashBaseHead)
+
+      const recOk = await runAxonAllowFail(runner, [
+        'recover', '--db', crashDb, '--run-id', crashRunId, '--reconcile', 'res-1', '--actual', '12', '--json',
+      ])
+      assert.equal(recOk.code, 0)
+      assert.equal(recOk.json?.ok, true)
+      assert.equal(recOk.json?.diagnosis?.replay?.ok, true)
+      assert.equal(recOk.json?.diagnosis?.unknownReservations?.length, 0)
+      assert.equal(recOk.json?.diagnosis?.replay?.budgets?.[0]?.settled, 12)
+      assert.equal(recOk.json?.diagnosis?.replay?.budgets?.[0]?.unknownHeld, 0)
+      record('crash+double-recover+reconcile', `runId=${crashRunId} hits=${crashHits} wt=1 settled=12 unknownHeld=0`)
+    } finally {
+      for (const sock of crashSockets) sock.destroy()
+      await new Promise((resolve) => crashServer.close(resolve))
+    }
 
     // 10. `bench self-check` (builtin + optional legacy corpora)
     const builtin = await runAxonJson(
