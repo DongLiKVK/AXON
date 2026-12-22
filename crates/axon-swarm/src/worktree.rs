@@ -10,8 +10,11 @@ use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::dag::{SwarmError, norm_ci};
+
+const WORKTREE_OWNER_STAMP: &str = "axon-worktree-owner.json";
 
 /// Outcome of merging a verified worker branch back into the repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,10 +208,39 @@ struct MergeReceipt {
     target_head: HeadIdentity,
 }
 
+fn normalize_fs_path(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut s = resolved.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/UNC/") {
+        s = format!("//{rest}");
+    } else if let Some(rest) = s.strip_prefix("//?/unc/") {
+        s = format!("//{rest}");
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    let trimmed = s.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn clean_display_path(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
 fn canonicalize_git_path(repo_dir: &Path, raw: &str) -> Result<PathBuf, SwarmError> {
     let p = PathBuf::from(raw);
     let abs = if p.is_absolute() { p } else { repo_dir.join(p) };
-    Ok(fs::canonicalize(abs)?)
+    Ok(clean_display_path(fs::canonicalize(abs)?))
 }
 
 /// Capture canonical repository, worktree, git-dir, branch/detached, and commit identity.
@@ -508,6 +540,20 @@ pub(crate) fn commit_all(repo_dir: &Path, msg: &str) -> Result<String, SwarmErro
     head_commit(repo_dir)
 }
 
+/// Ownership stamp tying a swarm worker thread to the exact Git worktree instance it created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmWorktreeOwnership {
+    pub instance_id: String,
+    pub run_id: String,
+    pub task_id: String,
+    pub repo_common_dir: PathBuf,
+    pub worktree_root: PathBuf,
+    pub worktree_git_dir: PathBuf,
+    pub branch_ref: String,
+    pub owner_pid: u32,
+}
+
 pub(crate) fn create_worktree(
     repo_dir: &Path,
     wt_dir: &Path,
@@ -522,16 +568,160 @@ pub(crate) fn create_worktree(
     Ok(())
 }
 
-pub(crate) fn remove_worktree(repo_dir: &Path, wt_dir: &Path) {
-    let wt = wt_dir.to_string_lossy();
-    let _ = Command::new("git")
-        .args(["worktree", "remove", "--force", wt.as_ref()])
+/// Create a swarm worker worktree stamped with ownership metadata in its private Git admin dir.
+pub fn create_owned_worktree(
+    repo_dir: &Path,
+    wt_dir: &Path,
+    branch: &str,
+    base_commit: &str,
+    run_id: &str,
+    task_id: &str,
+) -> Result<SwarmWorktreeOwnership, SwarmError> {
+    create_worktree(repo_dir, wt_dir, branch, base_commit)?;
+    let ws = capture_workspace_identity(wt_dir)?;
+    let branch_ref = if branch.starts_with("refs/heads/") {
+        branch.to_string()
+    } else {
+        format!("refs/heads/{branch}")
+    };
+    let rec = SwarmWorktreeOwnership {
+        instance_id: format!("swt_{}", Uuid::new_v4().simple()),
+        run_id: run_id.to_string(),
+        task_id: task_id.to_string(),
+        repo_common_dir: ws.repo_common_dir,
+        worktree_root: ws.worktree_root,
+        worktree_git_dir: ws.git_dir.clone(),
+        branch_ref,
+        owner_pid: std::process::id(),
+    };
+    let json = serde_json::to_string_pretty(&rec)
+        .map_err(|e| SwarmError::Invariant(format!("serialize swarm worktree stamp: {e}")))?;
+    fs::write(ws.git_dir.join(WORKTREE_OWNER_STAMP), json)?;
+    Ok(rec)
+}
+
+/// Remove a swarm worker worktree only after verifying registered secondary path, lock state,
+/// branch ref, admin git-dir identity, and ownership stamp. Returns `Ok(true)` if removed or
+/// `Ok(false)` if preserved because ownership could not be verified.
+pub fn remove_owned_worktree(
+    repo_dir: &Path,
+    owner: &SwarmWorktreeOwnership,
+    allow_force_self: bool,
+) -> Result<bool, SwarmError> {
+    let wt_norm = normalize_fs_path(&owner.worktree_root);
+    let repo_norm = normalize_fs_path(repo_dir);
+    if wt_norm == repo_norm {
+        return Ok(false);
+    }
+    let out = Command::new("git")
+        .args(["--no-optional-locks", "worktree", "list", "--porcelain"])
         .current_dir(repo_dir)
-        .output();
+        .output()?;
+    if !out.status.success() {
+        return Ok(false);
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let mut stanzas = Vec::new();
+    let mut path_opt: Option<String> = None;
+    let mut br_opt: Option<String> = None;
+    let mut det = false;
+    let mut locked = false;
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            if let Some(p) = path_opt.take() {
+                stanzas.push((p, br_opt.take(), det, locked));
+            }
+            det = false;
+            locked = false;
+        } else if let Some(p) = line.strip_prefix("worktree ") {
+            if let Some(prev) = path_opt.take() {
+                stanzas.push((prev, br_opt.take(), det, locked));
+            }
+            path_opt = Some(normalize_fs_path(Path::new(p.trim())));
+            br_opt = None;
+            det = false;
+            locked = false;
+        } else if let Some(b) = line.strip_prefix("branch ") {
+            br_opt = Some(b.trim().to_string());
+        } else if line == "detached" {
+            det = true;
+        } else if line == "locked" || line.starts_with("locked ") {
+            locked = true;
+        }
+    }
+    if let Some(p) = path_opt.take() {
+        stanzas.push((p, br_opt.take(), det, locked));
+    }
+    let Some((_, branch_ref, detached, is_locked)) = stanzas
+        .iter()
+        .enumerate()
+        .find(|(idx, (p, _, _, _))| *idx > 0 && p == &wt_norm)
+        .map(|(_, s)| s)
+    else {
+        if !owner.worktree_root.exists() {
+            let _ = Command::new("git")
+                .args(["worktree", "prune"])
+                .current_dir(repo_dir)
+                .output();
+        }
+        return Ok(false);
+    };
+    if *is_locked
+        || *detached
+        || branch_ref.as_deref() != Some(owner.branch_ref.as_str())
+        || owner.worktree_git_dir.join("locked").exists()
+    {
+        return Ok(false);
+    }
+    let Ok(live_ws) = capture_workspace_identity(&owner.worktree_root) else {
+        return Ok(false);
+    };
+    if normalize_fs_path(&live_ws.repo_common_dir) != normalize_fs_path(&owner.repo_common_dir)
+        || normalize_fs_path(&live_ws.worktree_root) != wt_norm
+        || normalize_fs_path(&live_ws.git_dir) != normalize_fs_path(&owner.worktree_git_dir)
+    {
+        return Ok(false);
+    }
+    let Ok(stamp_raw) = fs::read_to_string(live_ws.git_dir.join(WORKTREE_OWNER_STAMP)) else {
+        return Ok(false);
+    };
+    let Ok(stamp) = serde_json::from_str::<SwarmWorktreeOwnership>(&stamp_raw) else {
+        return Ok(false);
+    };
+    if stamp.instance_id != owner.instance_id
+        || stamp.run_id != owner.run_id
+        || stamp.task_id != owner.task_id
+        || stamp.branch_ref != owner.branch_ref
+    {
+        return Ok(false);
+    }
+    let dirty = capture_tracked_dirty_files(&owner.worktree_root)?;
+    let use_force = if dirty.is_empty() {
+        false
+    } else if allow_force_self && owner.owner_pid == std::process::id() {
+        true
+    } else {
+        return Ok(false);
+    };
+    let wt = owner.worktree_root.to_string_lossy();
+    let mut args = vec!["worktree", "remove"];
+    if use_force {
+        args.push("--force");
+    }
+    args.push(wt.as_ref());
+    let rm_out = Command::new("git")
+        .args(&args)
+        .current_dir(repo_dir)
+        .output()?;
+    if !rm_out.status.success() || owner.worktree_root.exists() {
+        return Ok(false);
+    }
     let _ = Command::new("git")
         .args(["worktree", "prune"])
         .current_dir(repo_dir)
         .output();
+    Ok(true)
 }
 
 /// Capture all files changed between `base_commit` and `branch` using `--name-only`.

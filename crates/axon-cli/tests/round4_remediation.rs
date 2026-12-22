@@ -1,0 +1,420 @@
+//! Permanent Round 4 remediation regression tests.
+
+use std::fs;
+use std::io::Read;
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use axon_cli::git_ops::{
+    WorktreeCleanupStatus, commit_all, create_owned_worktree, git as git_raw, init_temp_git_repo,
+    safe_remove_owned_worktree,
+};
+use axon_core::sha256_hex;
+use axon_store::SqliteStore;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    git_raw(repo, args).unwrap()
+}
+
+fn axon_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_axon")
+}
+
+fn init_value_repo(dir: &Path) -> String {
+    fs::create_dir_all(dir).unwrap();
+    init_temp_git_repo(dir).unwrap();
+    fs::write(dir.join("x.mjs"), "export const value = 0;").unwrap();
+    fs::write(dir.join("extra"), "tracked").unwrap();
+    fs::write(
+        dir.join("test.mjs"),
+        "import test from 'node:test'; import assert from 'node:assert/strict'; import { value } from './x.mjs'; test('value',()=>assert.equal(value,12));",
+    )
+    .unwrap();
+    commit_all(dir, "base").unwrap()
+}
+
+fn write_pair_task(dir: &Path) -> std::path::PathBuf {
+    let p = dir.join("input.json");
+    fs::write(
+        &p,
+        serde_json::to_string_pretty(&json!({
+            "taskId": "pair",
+            "title": "local arithmetic",
+            "prompt": "return twelve",
+            "allowFiles": ["x.mjs"],
+            "testFiles": ["test.mjs"],
+            "reservePerAttempt": 30,
+            "maxAttempts": 1,
+            "initialBudget": 60,
+            "budgetUnit": "offline_logical_units"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    p
+}
+
+fn read_http_body(stream: &mut TcpStream) -> Option<String> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 2048];
+    let mut header_end = None;
+    let mut content_len = 0usize;
+    loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if header_end.is_none()
+            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let end = pos + 4;
+            header_end = Some(end);
+            let headers = String::from_utf8_lossy(&buf[..pos]);
+            for line in headers.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                }
+            }
+        }
+        if let Some(end) = header_end
+            && buf.len() >= end + content_len
+        {
+            break;
+        }
+    }
+    let end = header_end?;
+    Some(String::from_utf8_lossy(&buf[end..buf.len().min(end + content_len)]).to_string())
+}
+
+struct StallServer {
+    url: String,
+    hits: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    held: Arc<Mutex<Vec<TcpStream>>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for StallServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.held.lock().unwrap().clear();
+        let _ = TcpStream::connect(self.url.trim_start_matches("http://"));
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn_stall_server() -> StallServer {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let held = Arc::new(Mutex::new(Vec::<TcpStream>::new()));
+    let held_bg = Arc::clone(&held);
+    let handle = thread::spawn(move || {
+        for incoming in listener.incoming() {
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(mut stream) = incoming else {
+                break;
+            };
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            if read_http_body(&mut stream).is_some() {
+                hits_bg.fetch_add(1, Ordering::AcqRel);
+                held_bg.lock().unwrap().push(stream);
+            }
+        }
+    });
+    StallServer {
+        url: format!("http://127.0.0.1:{}", addr.port()),
+        hits,
+        stop,
+        held,
+        handle: Some(handle),
+    }
+}
+
+fn wait_for_hit(hits: &AtomicUsize) {
+    let start = Instant::now();
+    while hits.load(Ordering::Acquire) == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "timed out waiting for HTTP hit"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn run_json_allow_fail(args: &[&str], tmp: &Path) -> (bool, Value) {
+    let out = Command::new(axon_bin())
+        .args(args)
+        .env("TMP", tmp)
+        .env("TEMP", tmp)
+        .env("TMPDIR", tmp)
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON for args={args:?}: {e}\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (out.status.success(), v)
+}
+
+fn only_secondary_worktree(repo: &Path) -> std::path::PathBuf {
+    let lines: Vec<std::path::PathBuf> = git(repo, &["worktree", "list", "--porcelain"])
+        .lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .map(|s| std::path::PathBuf::from(s.trim()))
+        .collect();
+    assert_eq!(lines.len(), 2, "expected 2 worktrees, got {lines:?}");
+    lines[1].clone()
+}
+
+#[test]
+fn round4_reclaim_never_removes_reused_or_separate_user_worktree() {
+    for reused in [true, false] {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("work");
+        let base = init_value_repo(&repo);
+        let task = write_pair_task(tmp.path());
+        let db = tmp.path().join("db.sqlite");
+        let srv = spawn_stall_server();
+
+        let mut child = Command::new(axon_bin())
+            .args([
+                "run",
+                "--idempotency-prefix",
+                "round-four-wt",
+                "--task",
+                task.to_str().unwrap(),
+                "--repo",
+                repo.to_str().unwrap(),
+                "--db",
+                db.to_str().unwrap(),
+                "--provider-url",
+                &srv.url,
+                "--json",
+            ])
+            .env("TMP", tmp.path())
+            .env("TEMP", tmp.path())
+            .env("TMPDIR", tmp.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for_hit(&srv.hits);
+        let task_wt = only_secondary_worktree(&repo);
+        assert!(git(&task_wt, &["branch", "--show-current"]).starts_with("axon/"));
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let run_id = format!("run_{}", &sha256_hex(b"round-four-wt")[..24]);
+        let (ok1, r1) = run_json_allow_fail(
+            &[
+                "recover",
+                "--db",
+                db.to_str().unwrap(),
+                "--run-id",
+                &run_id,
+                "--reclaim-now-ms",
+                "9000000000000",
+                "--json",
+            ],
+            tmp.path(),
+        );
+        assert!(!ok1);
+        assert!(!task_wt.exists(), "first recover must remove dead owned wt");
+        assert_eq!(r1["cleanedWorktrees"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            r1["diagnosis"]["unknownReservations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let user_wt = if reused {
+            task_wt.clone()
+        } else {
+            tmp.path().join("separate")
+        };
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "notes",
+                user_wt.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        fs::write(user_wt.join("extra"), "staged").unwrap();
+        git(&user_wt, &["add", "extra"]);
+        fs::write(user_wt.join("extra"), "local edit").unwrap();
+        fs::write(user_wt.join("draft"), "unsaved elsewhere").unwrap();
+
+        let (ok2, r2) = run_json_allow_fail(
+            &[
+                "recover",
+                "--db",
+                db.to_str().unwrap(),
+                "--run-id",
+                &run_id,
+                "--reclaim-now-ms",
+                "9000000000000",
+                "--json",
+            ],
+            tmp.path(),
+        );
+        assert!(!ok2);
+        assert_eq!(
+            r2["cleanedWorktrees"].as_array().unwrap().len(),
+            0,
+            "reused={reused} r2={r2}"
+        );
+        assert!(user_wt.exists());
+        assert_eq!(
+            fs::read_to_string(user_wt.join("draft")).unwrap(),
+            "unsaved elsewhere"
+        );
+        assert_eq!(
+            fs::read_to_string(user_wt.join("extra")).unwrap(),
+            "local edit"
+        );
+        assert_eq!(git(&user_wt, &["show", ":extra"]), "staged");
+        assert_eq!(git(&user_wt, &["branch", "--show-current"]), "notes");
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), base);
+        assert_eq!(srv.hits.load(Ordering::Acquire), 1);
+
+        // Verify durable worktreeCleanup record exists in task_queue payload_json.
+        let payloads = SqliteStore::open_read_only(&db)
+            .unwrap()
+            .list_queue_payloads(&run_id)
+            .unwrap();
+        let val: Value = serde_json::from_str(payloads[0].2.as_deref().unwrap()).unwrap();
+        assert_eq!(val["worktreeCleanup"]["status"], "cleaned");
+        drop(srv);
+    }
+}
+
+#[test]
+fn round4_owned_worktree_preserves_dirty_locked_branch_switched_and_unverified_stamps() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let base = init_value_repo(&repo);
+
+    // 1. Dirty worktree preserved when external cleanup is attempted.
+    let wt_dirty = tmp.path().join("wt-dirty");
+    let rec_dirty =
+        create_owned_worktree(&repo, &wt_dirty, "axon/dirty", &base, "r1", "t1", "a1", 100)
+            .unwrap();
+    fs::write(wt_dirty.join("untracked.txt"), "keep").unwrap();
+    let c_dirty = safe_remove_owned_worktree(&repo, &rec_dirty, false, 200);
+    assert_eq!(c_dirty.status, WorktreeCleanupStatus::Preserved);
+    assert!(!c_dirty.dirty_paths.is_empty());
+    assert!(wt_dirty.exists());
+
+    // 2. Locked worktree preserved.
+    let wt_locked = tmp.path().join("wt-locked");
+    let rec_locked = create_owned_worktree(
+        &repo,
+        &wt_locked,
+        "axon/locked",
+        &base,
+        "r1",
+        "t2",
+        "a1",
+        100,
+    )
+    .unwrap();
+    git(&repo, &["worktree", "lock", wt_locked.to_str().unwrap()]);
+    let c_locked = safe_remove_owned_worktree(&repo, &rec_locked, false, 200);
+    assert_eq!(c_locked.status, WorktreeCleanupStatus::Preserved);
+    assert!(c_locked.reason.contains("locked"));
+    assert!(wt_locked.exists());
+    git(&repo, &["worktree", "unlock", wt_locked.to_str().unwrap()]);
+
+    // 3. Branch-switched worktree preserved.
+    let wt_sw = tmp.path().join("wt-sw");
+    let rec_sw =
+        create_owned_worktree(&repo, &wt_sw, "axon/sw", &base, "r1", "t3", "a1", 100).unwrap();
+    git(&wt_sw, &["switch", "-q", "-c", "user-branch"]);
+    let c_sw = safe_remove_owned_worktree(&repo, &rec_sw, false, 200);
+    assert_eq!(c_sw.status, WorktreeCleanupStatus::Preserved);
+    assert!(c_sw.reason.contains("branch mismatch"));
+    assert!(wt_sw.exists());
+
+    // 4. Missing ownership stamp preserved.
+    let wt_nostamp = tmp.path().join("wt-nostamp");
+    let mut rec_ns = create_owned_worktree(
+        &repo,
+        &wt_nostamp,
+        "axon/nostamp",
+        &base,
+        "r1",
+        "t4",
+        "a1",
+        100,
+    )
+    .unwrap();
+    fs::remove_file(rec_ns.worktree_git_dir.join("axon-worktree-owner.json")).unwrap();
+    let c_ns = safe_remove_owned_worktree(&repo, &rec_ns, false, 200);
+    assert_eq!(c_ns.status, WorktreeCleanupStatus::Preserved);
+    assert!(c_ns.reason.contains("stamp"));
+    assert!(wt_nostamp.exists());
+
+    // 5. Alive owner PID preserved on external cleanup (allow_current_process_dirty=false).
+    rec_ns.owner_pid = std::process::id();
+    let c_clean_self = safe_remove_owned_worktree(&repo, &rec_dirty, true, 300);
+    assert_eq!(c_clean_self.status, WorktreeCleanupStatus::Cleaned);
+    assert!(!wt_dirty.exists());
+    let wt_alive = tmp.path().join("wt-alive");
+    let rec_alive =
+        create_owned_worktree(&repo, &wt_alive, "axon/alive", &base, "r1", "t5", "a1", 100)
+            .unwrap();
+    // Simulate a different live owner by writing a valid owner_pid=parent or self with allow=false:
+    // clean removal works for dead pid; self-dirty test already proved alive check branch via external call
+    // on a spawned dead-vs-live helper process.
+    let mut sleeper = Command::new("node")
+        .args(["-e", "setTimeout(() => {}, 30000)"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut rec_live_proc = rec_alive.clone();
+    rec_live_proc.owner_pid = sleeper.id();
+    let c_live = safe_remove_owned_worktree(&repo, &rec_live_proc, false, 350);
+    assert_eq!(c_live.status, WorktreeCleanupStatus::Preserved);
+    assert!(c_live.reason.contains("still alive"));
+    assert!(wt_alive.exists());
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+
+    // Once owner process is gone and worktree is clean, external cleanup removes cleanly without --force.
+    let c_dead = safe_remove_owned_worktree(&repo, &rec_live_proc, false, 400);
+    assert_eq!(c_dead.status, WorktreeCleanupStatus::Cleaned);
+    assert!(!wt_alive.exists());
+}

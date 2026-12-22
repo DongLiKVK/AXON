@@ -16,8 +16,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::git_ops::{
-    GitOpError, MergeOutcome, commit_all, create_worktree, head_commit, init_temp_git_repo,
-    merge_branch_safely, remove_worktree,
+    GitOpError, MergeOutcome, commit_all, create_owned_worktree, head_commit, init_temp_git_repo,
+    merge_branch_safely, safe_remove_owned_worktree,
 };
 
 const BUGGY_INITIAL_CALC: &str = "export function add(a, b) {\n  return a - b\n}\n";
@@ -156,11 +156,20 @@ pub fn run_demo(db_path: &Path) -> Result<DemoReport, DemoError> {
     )?;
 
     let wt1 = sandbox.path().join("wt-1");
-    create_worktree(&main_repo, &wt1, "axon/att-1", &baseline_commit)?;
+    let wt1_rec = create_owned_worktree(
+        &main_repo,
+        &wt1,
+        "axon/att-1",
+        &baseline_commit,
+        &run_id,
+        &task_id,
+        "att-1",
+        1_000,
+    )?;
     fs::write(wt1.join("src/calc.mjs"), CANDIDATE_1_STILL_BUGGY)?;
     let _ = commit_all(&wt1, "fix(att-1): buggy candidate 1")?;
     let v1 = run_repo_node_test(&wt1, &bench_cfg)?;
-    remove_worktree(&main_repo, &wt1);
+    let _ = safe_remove_owned_worktree(&main_repo, &wt1_rec, true, 1_001);
 
     if v1.infra_error.is_some() || v1.passed {
         return Err(DemoError::Invariant(format!(
@@ -229,11 +238,20 @@ pub fn run_demo(db_path: &Path) -> Result<DemoReport, DemoError> {
     )?;
 
     let wt2 = sandbox.path().join("wt-2");
-    create_worktree(&main_repo, &wt2, "axon/att-2", &baseline_commit)?;
+    let wt2_rec = create_owned_worktree(
+        &main_repo,
+        &wt2,
+        "axon/att-2",
+        &baseline_commit,
+        &run_id,
+        &task_id,
+        "att-2",
+        2_000,
+    )?;
     fs::write(wt2.join("src/calc.mjs"), CANDIDATE_2_FIXED)?;
     let _ = commit_all(&wt2, "fix(att-2): correct add implementation")?;
     let v2 = run_repo_node_test(&wt2, &bench_cfg)?;
-    remove_worktree(&main_repo, &wt2);
+    let _ = safe_remove_owned_worktree(&main_repo, &wt2_rec, true, 2_001);
 
     if v2.infra_error.is_some() || !v2.passed {
         return Err(DemoError::Invariant(format!(

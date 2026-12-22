@@ -10,6 +10,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
+
+const WORKTREE_OWNER_STAMP: &str = "axon-worktree-owner.json";
 
 #[derive(Debug, Error)]
 pub enum GitOpError {
@@ -233,11 +236,64 @@ struct MergeReceipt {
     target_head: HeadIdentity,
 }
 
+/// Durable ownership metadata tying a task attempt to the exact Git worktree instance it created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeInstanceRecord {
+    pub instance_id: String,
+    pub run_id: String,
+    pub task_id: String,
+    pub attempt_id: String,
+    pub repo_common_dir: PathBuf,
+    pub worktree_root: PathBuf,
+    pub worktree_git_dir: PathBuf,
+    pub branch_ref: String,
+    pub baseline_commit: String,
+    pub owner_pid: u32,
+    pub created_at_ms: u64,
+}
+
+/// Outcome of an ownership-verified worktree cleanup attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeCleanupStatus {
+    Cleaned,
+    AlreadyCleaned,
+    AlreadyAbsent,
+    Preserved,
+}
+
+/// Persistent audit record describing the result of inspecting/cleaning one worktree instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeCleanupRecord {
+    pub status: WorktreeCleanupStatus,
+    pub instance_id: String,
+    pub path: String,
+    pub branch_ref: String,
+    pub cleaned_at_ms: u64,
+    pub reason: String,
+    #[serde(default)]
+    pub dirty_paths: Vec<String>,
+}
+
+/// Parsed stanza from `git worktree list --porcelain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreePorcelainEntry {
+    pub path: PathBuf,
+    pub head: Option<String>,
+    pub branch_ref: Option<String>,
+    pub detached: bool,
+    pub locked: bool,
+    pub prunable: bool,
+}
+
 /// RAII guard that removes and prunes an isolated secondary Git worktree on drop unless disarmed.
 #[derive(Debug)]
 pub struct WorktreeGuard<'a> {
     repo_dir: &'a Path,
     wt_dir: PathBuf,
+    owned: Option<WorktreeInstanceRecord>,
     armed: bool,
 }
 
@@ -246,6 +302,17 @@ impl<'a> WorktreeGuard<'a> {
         Self {
             repo_dir,
             wt_dir,
+            owned: None,
+            armed: true,
+        }
+    }
+
+    pub fn new_owned(repo_dir: &'a Path, record: WorktreeInstanceRecord) -> Self {
+        let wt_dir = record.worktree_root.clone();
+        Self {
+            repo_dir,
+            wt_dir,
+            owned: Some(record),
             armed: true,
         }
     }
@@ -254,29 +321,78 @@ impl<'a> WorktreeGuard<'a> {
         &self.wt_dir
     }
 
-    pub fn cleanup(mut self) {
-        self.remove_now();
+    pub fn record(&self) -> Option<&WorktreeInstanceRecord> {
+        self.owned.as_ref()
     }
 
-    fn remove_now(&mut self) {
-        if self.armed {
-            self.armed = false;
+    pub fn cleanup(mut self) -> Option<WorktreeCleanupRecord> {
+        self.remove_now()
+    }
+
+    fn remove_now(&mut self) -> Option<WorktreeCleanupRecord> {
+        if !self.armed {
+            return None;
+        }
+        self.armed = false;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if let Some(ref record) = self.owned {
+            Some(safe_remove_owned_worktree(
+                self.repo_dir,
+                record,
+                true,
+                now_ms,
+            ))
+        } else {
             remove_worktree(self.repo_dir, &self.wt_dir);
             prune_worktrees(self.repo_dir);
+            None
         }
     }
 }
 
 impl Drop for WorktreeGuard<'_> {
     fn drop(&mut self) {
-        self.remove_now();
+        let _ = self.remove_now();
+    }
+}
+
+/// Normalize a filesystem path for cross-platform identity comparisons (strips Windows `\\?\`).
+pub fn normalize_fs_path(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut s = resolved.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/UNC/") {
+        s = format!("//{rest}");
+    } else if let Some(rest) = s.strip_prefix("//?/unc/") {
+        s = format!("//{rest}");
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    let trimmed = s.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn clean_display_path(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
     }
 }
 
 fn canonicalize_git_path(repo_dir: &Path, raw: &str) -> Result<PathBuf, GitOpError> {
     let p = PathBuf::from(raw);
     let abs = if p.is_absolute() { p } else { repo_dir.join(p) };
-    Ok(fs::canonicalize(abs)?)
+    Ok(clean_display_path(fs::canonicalize(abs)?))
 }
 
 /// Capture canonical repository, worktree, git-dir, branch/detached, and commit identity.
@@ -746,6 +862,424 @@ pub fn create_worktree(
         &["worktree", "add", "-b", branch, wt.as_ref(), base_commit],
     )?;
     Ok(())
+}
+
+/// Create an isolated Git worktree and stamp its private Git admin directory with an ownership
+/// record so future cleanup/recovery can prove exact instance ownership without polluting `git status`.
+#[allow(clippy::too_many_arguments)]
+pub fn create_owned_worktree(
+    repo_dir: &Path,
+    wt_dir: &Path,
+    branch: &str,
+    base_commit: &str,
+    run_id: &str,
+    task_id: &str,
+    attempt_id: &str,
+    created_at_ms: u64,
+) -> Result<WorktreeInstanceRecord, GitOpError> {
+    create_worktree(repo_dir, wt_dir, branch, base_commit)?;
+    let ws = capture_workspace_identity(wt_dir)?;
+    let branch_ref = if branch.starts_with("refs/heads/") {
+        branch.to_string()
+    } else {
+        format!("refs/heads/{branch}")
+    };
+    let record = WorktreeInstanceRecord {
+        instance_id: format!("wt_{}", Uuid::new_v4().simple()),
+        run_id: run_id.to_string(),
+        task_id: task_id.to_string(),
+        attempt_id: attempt_id.to_string(),
+        repo_common_dir: ws.repo_common_dir,
+        worktree_root: ws.worktree_root,
+        worktree_git_dir: ws.git_dir.clone(),
+        branch_ref,
+        baseline_commit: base_commit.to_string(),
+        owner_pid: std::process::id(),
+        created_at_ms,
+    };
+    let stamp_path = ws.git_dir.join(WORKTREE_OWNER_STAMP);
+    let json = serde_json::to_string_pretty(&record).map_err(|e| GitOpError::GitFailed {
+        args: "serialize worktree owner stamp".into(),
+        stderr: e.to_string(),
+    })?;
+    fs::write(&stamp_path, json)?;
+    Ok(record)
+}
+
+/// Parse `git worktree list --porcelain` into full per-worktree stanzas.
+pub fn parse_worktree_porcelain(raw: &str) -> Vec<WorktreePorcelainEntry> {
+    let mut entries = Vec::new();
+    let mut current: Option<WorktreePorcelainEntry> = None;
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            if let Some(e) = current.take() {
+                entries.push(e);
+            }
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if let Some(e) = current.take() {
+                entries.push(e);
+            }
+            current = Some(WorktreePorcelainEntry {
+                path: PathBuf::from(path.trim()),
+                head: None,
+                branch_ref: None,
+                detached: false,
+                locked: false,
+                prunable: false,
+            });
+        } else if let Some(entry) = current.as_mut() {
+            if let Some(head) = line.strip_prefix("HEAD ") {
+                entry.head = Some(head.trim().to_string());
+            } else if let Some(br) = line.strip_prefix("branch ") {
+                entry.branch_ref = Some(br.trim().to_string());
+            } else if line == "detached" {
+                entry.detached = true;
+            } else if line == "locked" || line.starts_with("locked ") {
+                entry.locked = true;
+            } else if line == "prunable" || line.starts_with("prunable ") {
+                entry.prunable = true;
+            }
+        }
+    }
+    if let Some(e) = current.take() {
+        entries.push(e);
+    }
+    entries
+}
+
+/// Return true if OS process `pid` appears to be running.
+#[cfg(windows)]
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Ok(out) = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .output()
+    else {
+        return false;
+    };
+    let needle = format!("\"{pid}\"");
+    String::from_utf8_lossy(&out.stdout).contains(&needle)
+}
+
+#[cfg(unix)]
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn worktree_cleanup_audit_path(repo_common_dir: &Path, instance_id: &str) -> PathBuf {
+    repo_common_dir
+        .join("axon-recovery")
+        .join("worktree-cleanups")
+        .join(format!("{instance_id}.json"))
+}
+
+/// Load a durable cleanup audit record for `instance_id`, if previously persisted.
+pub fn load_persisted_worktree_cleanup(
+    repo_common_dir: &Path,
+    instance_id: &str,
+) -> Option<WorktreeCleanupRecord> {
+    let path = worktree_cleanup_audit_path(repo_common_dir, instance_id);
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn persist_worktree_cleanup(repo_common_dir: &Path, rec: &WorktreeCleanupRecord) {
+    let path = worktree_cleanup_audit_path(repo_common_dir, &rec.instance_id);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(rec) {
+        let _ = fs::write(path, json);
+    }
+}
+
+/// Verify exact instance ownership, branch, lock state, live owner occupancy, and cleanliness
+/// before removing a secondary Git worktree. Never removes the main worktree or an unverified
+/// directory occupying a reused path.
+pub fn safe_remove_owned_worktree(
+    repo_dir: &Path,
+    record: &WorktreeInstanceRecord,
+    allow_current_process_dirty: bool,
+    now_ms: u64,
+) -> WorktreeCleanupRecord {
+    let make = |status, reason: String, dirty_paths: Vec<String>| WorktreeCleanupRecord {
+        status,
+        instance_id: record.instance_id.clone(),
+        path: record.worktree_root.display().to_string(),
+        branch_ref: record.branch_ref.clone(),
+        cleaned_at_ms: now_ms,
+        reason,
+        dirty_paths,
+    };
+
+    if let Some(prev) =
+        load_persisted_worktree_cleanup(&record.repo_common_dir, &record.instance_id)
+        && matches!(
+            prev.status,
+            WorktreeCleanupStatus::Cleaned
+                | WorktreeCleanupStatus::AlreadyCleaned
+                | WorktreeCleanupStatus::AlreadyAbsent
+        )
+    {
+        if record.worktree_root.exists() {
+            return make(
+                WorktreeCleanupStatus::Preserved,
+                format!(
+                    "worktree instance {} was already cleaned at {}; current directory at path is not owned by this task",
+                    record.instance_id, prev.cleaned_at_ms
+                ),
+                Vec::new(),
+            );
+        }
+        return make(
+            WorktreeCleanupStatus::AlreadyCleaned,
+            format!(
+                "worktree instance {} was already cleaned at {}",
+                record.instance_id, prev.cleaned_at_ms
+            ),
+            Vec::new(),
+        );
+    }
+
+    let wt_path = &record.worktree_root;
+    let wt_norm = normalize_fs_path(wt_path);
+    let repo_norm = normalize_fs_path(repo_dir);
+    if wt_norm == repo_norm {
+        return make(
+            WorktreeCleanupStatus::Preserved,
+            "refusing to remove main repository worktree".into(),
+            Vec::new(),
+        );
+    }
+
+    let list_out = match Command::new("git")
+        .args(["--no-optional-locks", "worktree", "list", "--porcelain"])
+        .current_dir(repo_dir)
+        .output()
+    {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).to_string(),
+        Ok(out) => {
+            return make(
+                WorktreeCleanupStatus::Preserved,
+                format!(
+                    "failed to list git worktrees: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+                Vec::new(),
+            );
+        }
+        Err(e) => {
+            return make(
+                WorktreeCleanupStatus::Preserved,
+                format!("failed to invoke git worktree list: {e}"),
+                Vec::new(),
+            );
+        }
+    };
+
+    let entries = parse_worktree_porcelain(&list_out);
+    let matched = entries
+        .iter()
+        .enumerate()
+        .find(|(idx, e)| *idx > 0 && normalize_fs_path(&e.path) == wt_norm)
+        .map(|(_, e)| e);
+
+    let Some(entry) = matched else {
+        if !wt_path.exists() {
+            prune_worktrees(repo_dir);
+            let rec = make(
+                WorktreeCleanupStatus::AlreadyAbsent,
+                "owned worktree path is no longer registered or present".into(),
+                Vec::new(),
+            );
+            persist_worktree_cleanup(&record.repo_common_dir, &rec);
+            return rec;
+        }
+        return make(
+            WorktreeCleanupStatus::Preserved,
+            "path exists on disk but is not a registered secondary worktree".into(),
+            Vec::new(),
+        );
+    };
+
+    if entry.locked || record.worktree_git_dir.join("locked").exists() {
+        return make(
+            WorktreeCleanupStatus::Preserved,
+            "worktree is locked; refusing removal".into(),
+            Vec::new(),
+        );
+    }
+    if entry.detached || entry.branch_ref.as_deref() != Some(record.branch_ref.as_str()) {
+        return make(
+            WorktreeCleanupStatus::Preserved,
+            format!(
+                "worktree branch mismatch: expected `{}`, observed `{:?}` (detached={})",
+                record.branch_ref, entry.branch_ref, entry.detached
+            ),
+            Vec::new(),
+        );
+    }
+
+    let live_ws = match capture_workspace_identity(wt_path) {
+        Ok(ws) => ws,
+        Err(e) => {
+            return make(
+                WorktreeCleanupStatus::Preserved,
+                format!("failed to inspect live worktree identity: {e}"),
+                Vec::new(),
+            );
+        }
+    };
+    if normalize_fs_path(&live_ws.repo_common_dir) != normalize_fs_path(&record.repo_common_dir)
+        || normalize_fs_path(&live_ws.worktree_root) != wt_norm
+        || normalize_fs_path(&live_ws.git_dir) != normalize_fs_path(&record.worktree_git_dir)
+    {
+        return make(
+            WorktreeCleanupStatus::Preserved,
+            format!(
+                "worktree admin git-dir or repo identity mismatch: expected={}, observed={}",
+                record.worktree_git_dir.display(),
+                live_ws.git_dir.display()
+            ),
+            Vec::new(),
+        );
+    }
+
+    let stamp_path = live_ws.git_dir.join(WORKTREE_OWNER_STAMP);
+    let stamp_raw = match fs::read_to_string(&stamp_path) {
+        Ok(s) => s,
+        Err(e) => {
+            return make(
+                WorktreeCleanupStatus::Preserved,
+                format!(
+                    "worktree ownership stamp missing or unreadable ({}): {e}",
+                    stamp_path.display()
+                ),
+                Vec::new(),
+            );
+        }
+    };
+    let stamp: WorktreeInstanceRecord = match serde_json::from_str(&stamp_raw) {
+        Ok(r) => r,
+        Err(e) => {
+            return make(
+                WorktreeCleanupStatus::Preserved,
+                format!("corrupt worktree ownership stamp: {e}"),
+                Vec::new(),
+            );
+        }
+    };
+    let stamp_matches = stamp.instance_id == record.instance_id
+        && stamp.run_id == record.run_id
+        && stamp.task_id == record.task_id
+        && stamp.attempt_id == record.attempt_id
+        && stamp.branch_ref == record.branch_ref
+        && normalize_fs_path(&stamp.worktree_root) == wt_norm
+        && normalize_fs_path(&stamp.repo_common_dir) == normalize_fs_path(&record.repo_common_dir);
+    if !stamp_matches {
+        return make(
+            WorktreeCleanupStatus::Preserved,
+            format!(
+                "worktree ownership stamp mismatch: expected instance `{}`, found `{}`",
+                record.instance_id, stamp.instance_id
+            ),
+            Vec::new(),
+        );
+    }
+
+    let is_self_owner = allow_current_process_dirty && record.owner_pid == std::process::id();
+    if !is_self_owner && record.owner_pid != std::process::id() && is_pid_alive(record.owner_pid) {
+        return make(
+            WorktreeCleanupStatus::Preserved,
+            format!(
+                "worktree owner process {} is still alive; refusing external removal",
+                record.owner_pid
+            ),
+            Vec::new(),
+        );
+    }
+
+    let dirty_paths = match list_dirty_and_ignored_paths(wt_path) {
+        Ok(paths) => paths,
+        Err(e) => {
+            return make(
+                WorktreeCleanupStatus::Preserved,
+                format!("failed to verify worktree cleanliness: {e}"),
+                Vec::new(),
+            );
+        }
+    };
+    if !dirty_paths.is_empty() && !is_self_owner {
+        return make(
+            WorktreeCleanupStatus::Preserved,
+            "worktree contains uncommitted, untracked, or ignored changes; refusing removal".into(),
+            dirty_paths,
+        );
+    }
+
+    let use_force = is_self_owner && !dirty_paths.is_empty();
+    let wt_str = wt_path.to_string_lossy();
+    let mut args = vec!["worktree", "remove"];
+    if use_force {
+        args.push("--force");
+    }
+    args.push(wt_str.as_ref());
+    let rm_out = match Command::new("git")
+        .args(&args)
+        .current_dir(repo_dir)
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => {
+            return make(
+                WorktreeCleanupStatus::Preserved,
+                format!("failed to invoke git worktree remove: {e}"),
+                Vec::new(),
+            );
+        }
+    };
+    if !rm_out.status.success() {
+        return make(
+            WorktreeCleanupStatus::Preserved,
+            format!(
+                "git worktree remove refused: {}",
+                String::from_utf8_lossy(&rm_out.stderr).trim()
+            ),
+            Vec::new(),
+        );
+    }
+    if wt_path.exists() {
+        return make(
+            WorktreeCleanupStatus::Preserved,
+            "worktree directory still exists after git worktree remove".into(),
+            Vec::new(),
+        );
+    }
+    prune_worktrees(repo_dir);
+    let rec = make(
+        WorktreeCleanupStatus::Cleaned,
+        if use_force {
+            "owner process cleaned verified self-owned worktree".into()
+        } else {
+            "removed verified clean owned worktree without --force".into()
+        },
+        Vec::new(),
+    );
+    persist_worktree_cleanup(&record.repo_common_dir, &rec);
+    rec
 }
 
 /// Save a candidate branch's diff against its baseline (using merge-base when diverged) to `patch_path`.

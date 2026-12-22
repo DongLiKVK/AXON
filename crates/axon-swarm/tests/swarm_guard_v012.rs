@@ -5,7 +5,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use axon_swarm::{SwarmError, SwarmMergeOutcome, merge_branch_safely_with_hook, targeted_rollback};
+use axon_swarm::{
+    SwarmError, SwarmMergeOutcome, create_owned_worktree, merge_branch_safely_with_hook,
+    remove_owned_worktree, targeted_rollback,
+};
 use tempfile::TempDir;
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -128,4 +131,35 @@ fn v012_swarm_merge_rejects_late_same_file_save_and_same_commit_branch_switch() 
     assert_eq!(git(&repo, &["symbolic-ref", "--short", "HEAD"]), "alt");
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
     assert_eq!(git(&repo, &["rev-parse", "refs/heads/main"]), base);
+}
+
+#[test]
+fn round4_swarm_owned_worktree_refuses_removing_hijacked_path() {
+    let (sandbox, repo, base) = setup_repo();
+    let wt = sandbox.path().join("wt-owned");
+    let owner = create_owned_worktree(&repo, &wt, "axon-swarm/r4/t1", &base, "r4", "t1").unwrap();
+    assert!(remove_owned_worktree(&repo, &owner, true).unwrap());
+    assert!(!wt.exists());
+
+    // Recreate a user worktree on the exact same path on branch `notes` with local edits.
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "notes",
+            wt.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    fs::write(wt.join("draft.txt"), "user draft").unwrap();
+    assert!(!remove_owned_worktree(&repo, &owner, true).unwrap());
+    assert!(wt.exists());
+    assert_eq!(
+        fs::read_to_string(wt.join("draft.txt")).unwrap(),
+        "user draft"
+    );
+    assert_eq!(git(&wt, &["branch", "--show-current"]), "notes");
 }

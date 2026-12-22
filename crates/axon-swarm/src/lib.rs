@@ -11,7 +11,8 @@ pub use orchestrator::{
     WorkerOutcomeSummary, WorkerSpec, run_concurrent_demo, run_swarm_dag, run_swarm_wave,
 };
 pub use worktree::{
-    HeadIdentity, SwarmMergeOutcome, WorkspaceIdentity, capture_changed_files,
-    capture_tracked_dirty_files, capture_workspace_identity, merge_branch_safely_with_hook,
-    merge_branch_safely_with_identity, targeted_rollback, targeted_rollback_with_identity,
+    HeadIdentity, SwarmMergeOutcome, SwarmWorktreeOwnership, WorkspaceIdentity,
+    capture_changed_files, capture_tracked_dirty_files, capture_workspace_identity,
+    create_owned_worktree, merge_branch_safely_with_hook, merge_branch_safely_with_identity,
+    remove_owned_worktree, targeted_rollback, targeted_rollback_with_identity,
 };

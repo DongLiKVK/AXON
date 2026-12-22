@@ -16,9 +16,9 @@ use uuid::Uuid;
 
 use crate::dag::{DagTaskSpec, SwarmDag, SwarmError, norm_ci, verify_diff_within_ownership};
 use crate::worktree::{
-    SwarmMergeOutcome, capture_changed_files, capture_workspace_identity,
-    check_no_user_edit_overlap, commit_all, create_worktree, head_commit, init_temp_git_repo,
-    is_dirty_tracked, merge_branch_safely_with_identity, preserve_patch, remove_worktree,
+    SwarmMergeOutcome, SwarmWorktreeOwnership, capture_changed_files, capture_workspace_identity,
+    check_no_user_edit_overlap, commit_all, create_owned_worktree, head_commit, init_temp_git_repo,
+    is_dirty_tracked, merge_branch_safely_with_identity, preserve_patch, remove_owned_worktree,
     targeted_rollback_with_identity,
 };
 
@@ -142,9 +142,9 @@ fn settle_or_mark_unknown(
     }
 }
 
-fn cleanup_worktrees(repo_dir: &Path, wt_paths: &[(PathBuf, String)]) {
-    for (wt_dir, _) in wt_paths {
-        remove_worktree(repo_dir, wt_dir);
+fn cleanup_worktrees(repo_dir: &Path, wt_paths: &[(PathBuf, String, SwarmWorktreeOwnership)]) {
+    for (_, _, owner) in wt_paths {
+        let _ = remove_owned_worktree(repo_dir, owner, true);
     }
 }
 
@@ -336,15 +336,25 @@ pub fn run_swarm_wave(
     // Create isolated worktrees sequentially (avoiding concurrent `.git/index.lock` races on `worktree add`),
     // then edit + run `node --test` in parallel threads!
     let wt_parent = TempDir::new()?;
-    let mut wt_paths: Vec<(PathBuf, String)> = Vec::with_capacity(workers.len());
+    let mut wt_paths: Vec<(PathBuf, String, SwarmWorktreeOwnership)> =
+        Vec::with_capacity(workers.len());
     for w in workers {
         let branch = format!("axon-swarm/{}/{}", run_id, w.task.task_id);
         let wt_dir = wt_parent.path().join(format!("wt-{}", w.task.task_id));
-        if let Err(err) = create_worktree(repo_dir, &wt_dir, &branch, &pre_swarm_head) {
-            cleanup_worktrees(repo_dir, &wt_paths);
-            return Err(err);
+        match create_owned_worktree(
+            repo_dir,
+            &wt_dir,
+            &branch,
+            &pre_swarm_head,
+            &run_id,
+            &w.task.task_id,
+        ) {
+            Ok(owner) => wt_paths.push((wt_dir, branch, owner)),
+            Err(err) => {
+                cleanup_worktrees(repo_dir, &wt_paths);
+                return Err(err);
+            }
         }
-        wt_paths.push((wt_dir, branch));
     }
 
     let cfg = BenchConfig::default();
@@ -1570,15 +1580,25 @@ pub fn run_swarm_dag(
         }
 
         let wt_parent = TempDir::new()?;
-        let mut wt_paths: Vec<(PathBuf, String)> = Vec::with_capacity(ready.len());
+        let mut wt_paths: Vec<(PathBuf, String, SwarmWorktreeOwnership)> =
+            Vec::with_capacity(ready.len());
         for w in &ready {
             let branch = format!("axon-dag/{}/w{}/{}", run_id, wave_idx, w.task.task_id);
             let wt_dir = wt_parent.path().join(format!("wt-{}", w.task.task_id));
-            if let Err(err) = create_worktree(repo_dir, &wt_dir, &branch, &wave_start_head) {
-                cleanup_worktrees(repo_dir, &wt_paths);
-                return Err(err);
+            match create_owned_worktree(
+                repo_dir,
+                &wt_dir,
+                &branch,
+                &wave_start_head,
+                &run_id,
+                &w.task.task_id,
+            ) {
+                Ok(owner) => wt_paths.push((wt_dir, branch, owner)),
+                Err(err) => {
+                    cleanup_worktrees(repo_dir, &wt_paths);
+                    return Err(err);
+                }
             }
-            wt_paths.push((wt_dir, branch));
         }
 
         let prepared_res: Result<Vec<PreparedWorker>, SwarmError> = thread::scope(|s| {

@@ -360,15 +360,19 @@ fn main() -> ExitCode {
             });
             let mut reclaim_report = None;
             let mut cleaned_worktrees = Vec::new();
+            let mut worktree_diagnostics = Vec::new();
             if let Some(rm_ms) = reclaim_now_ms {
                 match axon_store::SqliteStore::open(&db).and_then(|mut s| {
                     let r = s.reclaim_expired_leases(&run_id, rm_ms)?;
                     let payloads = s.list_queue_payloads(&run_id).unwrap_or_default();
+                    let (cleaned, diags) =
+                        cleanup_recorded_worktrees(&mut s, &run_id, &payloads, rm_ms);
                     let _ = s.checkpoint_wal();
-                    Ok((r, payloads))
+                    Ok((r, cleaned, diags))
                 }) {
-                    Ok((r, payloads)) => {
-                        cleaned_worktrees = cleanup_recorded_worktrees(&payloads);
+                    Ok((r, cleaned, diags)) => {
+                        cleaned_worktrees = cleaned;
+                        worktree_diagnostics = diags;
                         reclaim_report = Some(r);
                     }
                     Err(err) => {
@@ -406,6 +410,7 @@ fn main() -> ExitCode {
                             "ok": diag.ok,
                             "reclaim": reclaim_report,
                             "cleanedWorktrees": cleaned_worktrees,
+                            "worktreeDiagnostics": worktree_diagnostics,
                             "diagnosis": diag,
                         });
                         print_json(&out);
@@ -738,9 +743,20 @@ fn main() -> ExitCode {
     }
 }
 
-fn cleanup_recorded_worktrees(payloads: &[(String, String, Option<String>)]) -> Vec<String> {
+fn cleanup_recorded_worktrees(
+    store: &mut axon_store::SqliteStore,
+    run_id: &str,
+    payloads: &[(String, String, Option<String>)],
+    now_ms: u64,
+) -> (Vec<String>, Vec<axon_cli::git_ops::WorktreeCleanupRecord>) {
+    use axon_cli::git_ops::{
+        WorktreeCleanupRecord, WorktreeCleanupStatus, WorktreeInstanceRecord,
+        safe_remove_owned_worktree,
+    };
+
     let mut cleaned = Vec::new();
-    for (_task_id, status, raw_opt) in payloads {
+    let mut diagnostics = Vec::new();
+    for (task_id, status, raw_opt) in payloads {
         if !matches!(
             status.as_str(),
             "reconciliation_pending" | "queued" | "failed"
@@ -753,58 +769,126 @@ fn cleanup_recorded_worktrees(payloads: &[(String, String, Option<String>)]) -> 
         let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
             continue;
         };
-        let Some(repo_str) = val.get("repoDir").and_then(serde_json::Value::as_str) else {
+        let repo_str = val.get("repoDir").and_then(serde_json::Value::as_str);
+        let wt_str = val.get("worktreePath").and_then(serde_json::Value::as_str);
+
+        if let Some(prev_val) = val.get("worktreeCleanup")
+            && let Ok(prev) = serde_json::from_value::<WorktreeCleanupRecord>(prev_val.clone())
+            && matches!(
+                prev.status,
+                WorktreeCleanupStatus::Cleaned
+                    | WorktreeCleanupStatus::AlreadyCleaned
+                    | WorktreeCleanupStatus::AlreadyAbsent
+            )
+        {
+            let target = wt_str.unwrap_or(&prev.path);
+            if std::path::Path::new(target).exists() {
+                diagnostics.push(WorktreeCleanupRecord {
+                    status: WorktreeCleanupStatus::Preserved,
+                    instance_id: prev.instance_id,
+                    path: target.to_string(),
+                    branch_ref: prev.branch_ref,
+                    cleaned_at_ms: now_ms,
+                    reason: "worktree instance was previously cleaned; current directory at path is not owned by this task".into(),
+                    dirty_paths: Vec::new(),
+                });
+            } else {
+                diagnostics.push(WorktreeCleanupRecord {
+                    status: WorktreeCleanupStatus::AlreadyCleaned,
+                    instance_id: prev.instance_id,
+                    path: target.to_string(),
+                    branch_ref: prev.branch_ref,
+                    cleaned_at_ms: prev.cleaned_at_ms,
+                    reason: "worktree instance was already cleaned".into(),
+                    dirty_paths: Vec::new(),
+                });
+            }
             continue;
-        };
-        let Some(wt_str) = val.get("worktreePath").and_then(serde_json::Value::as_str) else {
+        }
+
+        let Some(repo_str) = repo_str else {
             continue;
         };
         let repo_dir = std::path::Path::new(repo_str);
-        let wt_path = std::path::Path::new(wt_str);
         if !repo_dir.is_dir() {
+            if let Some(wt) = wt_str {
+                diagnostics.push(WorktreeCleanupRecord {
+                    status: WorktreeCleanupStatus::Preserved,
+                    instance_id: String::new(),
+                    path: wt.to_string(),
+                    branch_ref: String::new(),
+                    cleaned_at_ms: now_ms,
+                    reason: format!("repository directory `{repo_str}` is unavailable"),
+                    dirty_paths: Vec::new(),
+                });
+            }
             continue;
         }
-        let norm = |p: &std::path::Path| {
-            std::fs::canonicalize(p)
-                .unwrap_or_else(|_| p.to_path_buf())
-                .to_string_lossy()
-                .replace('\\', "/")
-                .to_ascii_lowercase()
+
+        let Some(instance_val) = val.get("worktreeInstance") else {
+            if let Some(wt) = wt_str {
+                let rec = WorktreeCleanupRecord {
+                    status: WorktreeCleanupStatus::Preserved,
+                    instance_id: String::new(),
+                    path: wt.to_string(),
+                    branch_ref: val
+                        .get("branch")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    cleaned_at_ms: now_ms,
+                    reason:
+                        "missing worktreeInstance ownership metadata; refusing unverified removal"
+                            .into(),
+                    dirty_paths: Vec::new(),
+                };
+                let _ = store.merge_queue_payload_json(
+                    run_id,
+                    task_id,
+                    &serde_json::json!({ "worktreeCleanup": rec }),
+                    now_ms,
+                );
+                diagnostics.push(rec);
+            }
+            continue;
         };
-        let repo_norm = norm(repo_dir);
-        let wt_norm = norm(wt_path);
-        if wt_norm == repo_norm {
-            continue;
-        }
-        let Ok(list_out) = std::process::Command::new("git")
-            .args(["--no-optional-locks", "worktree", "list", "--porcelain"])
-            .current_dir(repo_dir)
-            .output()
+
+        let Ok(record) = serde_json::from_value::<WorktreeInstanceRecord>(instance_val.clone())
         else {
+            if let Some(wt) = wt_str {
+                let rec = WorktreeCleanupRecord {
+                    status: WorktreeCleanupStatus::Preserved,
+                    instance_id: String::new(),
+                    path: wt.to_string(),
+                    branch_ref: String::new(),
+                    cleaned_at_ms: now_ms,
+                    reason: "corrupt worktreeInstance ownership metadata; refusing removal".into(),
+                    dirty_paths: Vec::new(),
+                };
+                let _ = store.merge_queue_payload_json(
+                    run_id,
+                    task_id,
+                    &serde_json::json!({ "worktreeCleanup": rec }),
+                    now_ms,
+                );
+                diagnostics.push(rec);
+            }
             continue;
         };
-        if !list_out.status.success() {
-            continue;
+
+        let rec = safe_remove_owned_worktree(repo_dir, &record, false, now_ms);
+        if rec.status == WorktreeCleanupStatus::Cleaned {
+            cleaned.push(rec.path.clone());
         }
-        let listed: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
-            .lines()
-            .filter_map(|l| l.strip_prefix("worktree "))
-            .map(|s| norm(std::path::Path::new(s.trim())))
-            .collect();
-        // Only remove verified secondary worktrees (never index 0, which is the main worktree).
-        let is_registered_secondary = listed
-            .iter()
-            .enumerate()
-            .any(|(idx, entry)| idx > 0 && entry == &wt_norm);
-        if is_registered_secondary {
-            axon_cli::git_ops::remove_worktree(repo_dir, wt_path);
-            axon_cli::git_ops::prune_worktrees(repo_dir);
-            cleaned.push(wt_str.to_string());
-        } else if !wt_path.exists() {
-            axon_cli::git_ops::prune_worktrees(repo_dir);
-        }
+        let _ = store.merge_queue_payload_json(
+            run_id,
+            task_id,
+            &serde_json::json!({ "worktreeCleanup": rec }),
+            now_ms,
+        );
+        diagnostics.push(rec);
     }
-    cleaned
+    (cleaned, diagnostics)
 }
 
 fn print_json<T: serde::Serialize>(value: &T) {

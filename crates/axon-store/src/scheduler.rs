@@ -106,6 +106,8 @@ pub struct RecoveryDiagnosis {
     pub unknown_reservations: Vec<UnknownReservationInfo>,
     #[serde(default)]
     pub orphaned_active_reservations: Vec<UnknownReservationInfo>,
+    #[serde(default)]
+    pub worktree_diagnostics: Vec<String>,
     pub recommended_commands: Vec<String>,
     pub replay: ReplayVerification,
 }
@@ -402,6 +404,61 @@ impl SqliteStore {
             tx.execute(
                 "UPDATE task_queue SET payload_json = ?1, updated_at_ms = ?2 WHERE run_id = ?3 AND task_id = ?4",
                 params![payload_json, now_i, run_id, task_id],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
+    }
+
+    /// Merge top-level fields from `patch` (must be a JSON object) into `task_queue.payload_json`
+    /// atomically without clobbering unrelated persisted metadata.
+    pub fn merge_queue_payload_json(
+        &mut self,
+        run_id: &str,
+        task_id: &str,
+        patch: &serde_json::Value,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let Some(patch_obj) = patch.as_object() else {
+            return Err(StoreError::Serialization(
+                "queue payload patch must be a JSON object".into(),
+            ));
+        };
+        let now_i = to_i64(now_ms, "merge_payload.now_ms")?;
+        let mut attempt = 0u32;
+        loop {
+            let tx = match self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+            {
+                Ok(t) => t,
+                Err(e) if is_busy(&e) && attempt < MAX_BUSY_RETRIES => {
+                    attempt += 1;
+                    thread::sleep(Duration::from_millis(10 + u64::from(attempt % 20)));
+                    continue;
+                }
+                Err(e) => return Err(StoreError::Sqlite(e)),
+            };
+            let existing: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT payload_json FROM task_queue WHERE run_id = ?1 AND task_id = ?2",
+                    params![run_id, task_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut base = existing
+                .flatten()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            for (k, v) in patch_obj {
+                base.insert(k.clone(), v.clone());
+            }
+            let merged = serde_json::Value::Object(base).to_string();
+            tx.execute(
+                "UPDATE task_queue SET payload_json = ?1, updated_at_ms = ?2 WHERE run_id = ?3 AND task_id = ?4",
+                params![merged, now_i, run_id, task_id],
             )?;
             tx.commit()?;
             return Ok(());
@@ -960,6 +1017,7 @@ impl SqliteStore {
         }
 
         let db_str = db_path.display().to_string();
+        let mut worktree_diagnostics = Vec::new();
         let mut recommended_commands = Vec::new();
         if !expired_leases.is_empty() || !orphaned_active_reservations.is_empty() {
             recommended_commands.push(format!(
@@ -970,13 +1028,53 @@ impl SqliteStore {
             for (tid, status, pj) in payloads {
                 if !matches!(
                     status.as_str(),
-                    "reconciliation_pending" | "leased" | "dispatched"
+                    "reconciliation_pending" | "leased" | "dispatched" | "queued" | "failed"
                 ) {
                     continue;
                 }
-                if let Some(raw) = pj
-                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-                    && let Some(wt) = val.get("worktreePath").and_then(serde_json::Value::as_str)
+                if matches!(status.as_str(), "leased" | "dispatched")
+                    && live_task_ids.contains(&tid)
+                {
+                    continue;
+                }
+                let Some(raw) = pj else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    continue;
+                };
+                let cleanup_status = val
+                    .get("worktreeCleanup")
+                    .and_then(|c| c.get("status"))
+                    .and_then(serde_json::Value::as_str);
+                let cleanup_reason = val
+                    .get("worktreeCleanup")
+                    .and_then(|c| c.get("reason"))
+                    .and_then(serde_json::Value::as_str);
+                if matches!(
+                    cleanup_status,
+                    Some("cleaned" | "already_cleaned" | "already_absent")
+                ) {
+                    if let Some(wt) = val.get("worktreePath").and_then(serde_json::Value::as_str)
+                        && Path::new(wt).exists()
+                    {
+                        worktree_diagnostics.push(format!(
+                            "task `{tid}` worktree was previously cleaned; directory at `{wt}` is not owned by this task and was preserved"
+                        ));
+                    }
+                    continue;
+                }
+                if cleanup_status == Some("preserved") {
+                    worktree_diagnostics.push(format!(
+                        "task `{tid}` worktree preserved: {}",
+                        cleanup_reason.unwrap_or("ownership or clean-state check failed")
+                    ));
+                    continue;
+                }
+                if matches!(
+                    status.as_str(),
+                    "reconciliation_pending" | "leased" | "dispatched"
+                ) && let Some(wt) = val.get("worktreePath").and_then(serde_json::Value::as_str)
                     && Path::new(wt).exists()
                 {
                     let rec_cmd = format!(
@@ -985,7 +1083,6 @@ impl SqliteStore {
                     if !recommended_commands.contains(&rec_cmd) {
                         recommended_commands.push(rec_cmd);
                     }
-                    let _ = tid;
                 }
             }
         }
@@ -1017,6 +1114,7 @@ impl SqliteStore {
             reconciliation_pending_tasks,
             unknown_reservations,
             orphaned_active_reservations,
+            worktree_diagnostics,
             recommended_commands,
             replay,
         })

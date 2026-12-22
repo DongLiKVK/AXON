@@ -32,8 +32,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::git_ops::{
-    GitOpError, MergeOutcome, commit_all, create_worktree, git, head_commit, init_temp_git_repo,
-    merge_branch_safely, remove_worktree, rollback_merge_with_artifacts,
+    GitOpError, MergeOutcome, commit_all, create_owned_worktree, git, head_commit,
+    init_temp_git_repo, merge_branch_safely, rollback_merge_with_artifacts,
+    safe_remove_owned_worktree,
 };
 use crate::pipeline::run_dir_node_tests;
 use crate::route_cmd::{RouteRunOptions, run_routed_pipeline};
@@ -1012,7 +1013,9 @@ pub fn run_soak(rounds: usize, inject_interrupts: bool) -> Result<SoakReport, So
                 recovered_rounds += 1;
                 let wt = tmp.path().join("wt-crash");
                 let branch = format!("axon-soak/crash-r{r}");
-                create_worktree(&repo, &wt, &branch, &baseline)?;
+                let wt_rec = create_owned_worktree(
+                    &repo, &wt, &branch, &baseline, &run_id, "t1", "att-1", 1_000,
+                )?;
                 let mut child = Command::new("node")
                     .args(["-e", "setTimeout(() => {}, 60000)"])
                     .stdin(Stdio::null())
@@ -1025,6 +1028,7 @@ pub fn run_soak(rounds: usize, inject_interrupts: bool) -> Result<SoakReport, So
                     "worktreePath": wt.display().to_string(),
                     "branch": branch,
                     "pid": pid,
+                    "worktreeInstance": wt_rec,
                 })
                 .to_string();
                 store.enqueue_task(&run_id, "t1", 1, 2, Some(&payload), 1_000)?;
@@ -1034,7 +1038,7 @@ pub fn run_soak(rounds: usize, inject_interrupts: bool) -> Result<SoakReport, So
                 let _ = store.mark_lease_dispatched(&lease, Some("res-1"), 1_060)?;
                 let _ = child.kill();
                 let _ = child.wait();
-                remove_worktree(&repo, &wt);
+                let _ = safe_remove_owned_worktree(&repo, &wt_rec, true, 1_900);
                 if is_pid_alive(pid) {
                     residual_processes_found += 1;
                     residual_process_violations += 1;
@@ -1055,7 +1059,9 @@ pub fn run_soak(rounds: usize, inject_interrupts: bool) -> Result<SoakReport, So
                 rolled_back_rounds += 1;
                 let wt = tmp.path().join("wt-drift");
                 let branch = format!("axon-soak/r{r}");
-                create_worktree(&repo, &wt, &branch, &baseline)?;
+                let wt_rec = create_owned_worktree(
+                    &repo, &wt, &branch, &baseline, &run_id, "t1", "att-1", 1_000,
+                )?;
                 fs::write(
                     wt.join("src/fn.mjs"),
                     "export const add = (a, b) => a + b;\n",
@@ -1063,7 +1069,7 @@ pub fn run_soak(rounds: usize, inject_interrupts: bool) -> Result<SoakReport, So
                 let _ = commit_all(&wt, "fix")?;
                 let v = run_dir_node_tests(&wt, &["test/fn.test.mjs".into()], &bench_cfg)
                     .map_err(|e| SoakError::InvalidParam(e.to_string()))?;
-                remove_worktree(&repo, &wt);
+                let _ = safe_remove_owned_worktree(&repo, &wt_rec, true, 1_100);
                 fs::write(repo.join("USER.txt"), "drift\n")?;
                 let observed = commit_all(&repo, "external drift")?;
                 store.execute_command(
@@ -1121,7 +1127,9 @@ pub fn run_soak(rounds: usize, inject_interrupts: bool) -> Result<SoakReport, So
                 rolled_back_rounds += 1;
                 let wt = tmp.path().join("wt-pm");
                 let branch = format!("axon-soak/r{r}");
-                create_worktree(&repo, &wt, &branch, &baseline)?;
+                let wt_rec = create_owned_worktree(
+                    &repo, &wt, &branch, &baseline, &run_id, "t1", "att-1", 1_000,
+                )?;
                 fs::write(
                     wt.join("src/fn.mjs"),
                     "export const add = (a, b) => a + b;\n",
@@ -1129,7 +1137,7 @@ pub fn run_soak(rounds: usize, inject_interrupts: bool) -> Result<SoakReport, So
                 let _ = commit_all(&wt, "fix")?;
                 let v = run_dir_node_tests(&wt, &["test/fn.test.mjs".into()], &bench_cfg)
                     .map_err(|e| SoakError::InvalidParam(e.to_string()))?;
-                remove_worktree(&repo, &wt);
+                let _ = safe_remove_owned_worktree(&repo, &wt_rec, true, 1_100);
                 store.execute_command(
                     &run_id,
                     Some("fin"),
@@ -1235,7 +1243,9 @@ pub fn run_soak(rounds: usize, inject_interrupts: bool) -> Result<SoakReport, So
             _ => {
                 let wt = tmp.path().join("wt-clean");
                 let branch = format!("axon-soak/r{r}");
-                create_worktree(&repo, &wt, &branch, &baseline)?;
+                let wt_rec = create_owned_worktree(
+                    &repo, &wt, &branch, &baseline, &run_id, "t1", "att-1", 1_000,
+                )?;
                 fs::write(
                     wt.join("src/fn.mjs"),
                     "export const add = (a, b) => a + b;\n",
@@ -1243,7 +1253,7 @@ pub fn run_soak(rounds: usize, inject_interrupts: bool) -> Result<SoakReport, So
                 let _ = commit_all(&wt, "fix")?;
                 let v = run_dir_node_tests(&wt, &["test/fn.test.mjs".into()], &bench_cfg)
                     .map_err(|e| SoakError::InvalidParam(e.to_string()))?;
-                remove_worktree(&repo, &wt);
+                let _ = safe_remove_owned_worktree(&repo, &wt_rec, true, 1_100);
                 store.execute_command(
                     &run_id,
                     Some("fin"),

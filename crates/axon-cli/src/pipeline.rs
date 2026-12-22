@@ -28,8 +28,8 @@ use uuid::Uuid;
 
 use crate::git_ops::{
     GitOpError, MergeOutcome, WorktreeGuard, capture_workspace_identity, commit_all,
-    compute_repo_fingerprint, create_worktree, is_dirty_tracked, merge_branch_safely_with_identity,
-    preserve_patch, rollback_merge_with_identity,
+    compute_repo_fingerprint, create_owned_worktree, is_dirty_tracked,
+    merge_branch_safely_with_identity, preserve_patch, rollback_merge_with_identity,
 };
 
 const DEFAULT_BUDGET_UNIT: &str = "offline_logical_units";
@@ -702,26 +702,39 @@ pub fn run_task_pipeline_with_hook(
 
         let wt_dir = sandbox.path().join(format!("wt-{attempt_num}"));
         last_worktree = wt_dir.display().to_string();
-        if let Err(err) = create_worktree(&opts.repo_dir, &wt_dir, &branch, &baseline_commit) {
-            let _ = store.complete_leased_task(
-                &lease,
-                QueueStatus::Failed,
-                Some(&err.to_string()),
-                wall_now_ms(),
-            );
-            return Err(PipelineError::Git(err));
-        }
-        let wt_guard = WorktreeGuard::new(&opts.repo_dir, wt_dir.clone());
+        let wt_record = match create_owned_worktree(
+            &opts.repo_dir,
+            &wt_dir,
+            &branch,
+            &baseline_commit,
+            &run_id,
+            &task.task_id,
+            &att_id,
+            wall_now_ms(),
+        ) {
+            Ok(rec) => rec,
+            Err(err) => {
+                let _ = store.complete_leased_task(
+                    &lease,
+                    QueueStatus::Failed,
+                    Some(&err.to_string()),
+                    wall_now_ms(),
+                );
+                return Err(PipelineError::Git(err));
+            }
+        };
+        let wt_guard = WorktreeGuard::new_owned(&opts.repo_dir, wt_record.clone());
         let attempt_payload = serde_json::json!({
             "repoDir": opts.repo_dir.display().to_string(),
-            "worktreePath": wt_dir.display().to_string(),
+            "worktreePath": wt_record.worktree_root.display().to_string(),
             "branch": branch,
             "attemptId": att_id,
             "reservationId": res_id,
             "pid": std::process::id(),
-        })
-        .to_string();
-        store.update_queue_payload(&run_id, &task.task_id, &attempt_payload, wall_now_ms())?;
+            "worktreeInstance": wt_record,
+            "worktreeCleanup": serde_json::Value::Null,
+        });
+        store.merge_queue_payload_json(&run_id, &task.task_id, &attempt_payload, wall_now_ms())?;
         lease = store.mark_lease_dispatched(&lease, Some(&res_id), wall_now_ms())?;
 
         let cancel = AtomicBool::new(false);
@@ -746,7 +759,14 @@ pub fn run_task_pipeline_with_hook(
         let resp = match invoke_res {
             Ok(r) => r,
             Err(err) => {
-                wt_guard.cleanup();
+                if let Some(cleanup_rec) = wt_guard.cleanup() {
+                    let _ = store.merge_queue_payload_json(
+                        &run_id,
+                        &task.task_id,
+                        &serde_json::json!({ "worktreeCleanup": cleanup_rec }),
+                        wall_now_ms(),
+                    );
+                }
                 let msg = format!("provider error on attempt {attempt_num}: {err}");
                 errors.push(msg.clone());
                 let exec_status = if matches!(err, ProviderError::Timeout) {
@@ -829,7 +849,14 @@ pub fn run_task_pipeline_with_hook(
         let payload: CandidatePayload = match serde_json::from_str(&resp.text) {
             Ok(p) => p,
             Err(e) => {
-                wt_guard.cleanup();
+                if let Some(cleanup_rec) = wt_guard.cleanup() {
+                    let _ = store.merge_queue_payload_json(
+                        &run_id,
+                        &task.task_id,
+                        &serde_json::json!({ "worktreeCleanup": cleanup_rec }),
+                        wall_now_ms(),
+                    );
+                }
                 let msg = format!("invalid candidate payload JSON on attempt {attempt_num}: {e}");
                 errors.push(msg.clone());
                 let _ = store.execute_command(
@@ -891,7 +918,14 @@ pub fn run_task_pipeline_with_hook(
         if let Err(err_msg) =
             safe_write_worktree_edits(&wt_dir, &payload.edits.0, &test_ci, allow_ci.as_ref())
         {
-            wt_guard.cleanup();
+            if let Some(cleanup_rec) = wt_guard.cleanup() {
+                let _ = store.merge_queue_payload_json(
+                    &run_id,
+                    &task.task_id,
+                    &serde_json::json!({ "worktreeCleanup": cleanup_rec }),
+                    wall_now_ms(),
+                );
+            }
             errors.push(err_msg.clone());
             let _ = store.execute_command(
                 &run_id,
@@ -953,7 +987,14 @@ pub fn run_task_pipeline_with_hook(
         }
 
         if !is_dirty_tracked(&wt_dir)? {
-            wt_guard.cleanup();
+            if let Some(cleanup_rec) = wt_guard.cleanup() {
+                let _ = store.merge_queue_payload_json(
+                    &run_id,
+                    &task.task_id,
+                    &serde_json::json!({ "worktreeCleanup": cleanup_rec }),
+                    wall_now_ms(),
+                );
+            }
             let msg = format!(
                 "candidate edits produced no file changes (empty diff) on attempt {attempt_num}"
             );
@@ -1034,7 +1075,14 @@ pub fn run_task_pipeline_with_hook(
                 .unwrap_or("axon run candidate commit"),
         )?;
         let verify_res = run_dir_node_tests(&wt_dir, &task.test_files, &bench_cfg);
-        wt_guard.cleanup();
+        if let Some(cleanup_rec) = wt_guard.cleanup() {
+            let _ = store.merge_queue_payload_json(
+                &run_id,
+                &task.task_id,
+                &serde_json::json!({ "worktreeCleanup": cleanup_rec }),
+                wall_now_ms(),
+            );
+        }
         if let Ok(renewed) = store.heartbeat_lease(&lease, wall_now_ms(), lease_ttl_ms) {
             lease = renewed;
         }
