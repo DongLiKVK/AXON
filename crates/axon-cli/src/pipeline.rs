@@ -19,7 +19,7 @@ use axon_provider::{
     CostVisibility, LegacyAxonAdapter, Provider, ProviderError, ProviderRequest, ProviderResponse,
     ProviderSourceKind, StreamEvent, UsageReport,
 };
-use axon_store::{ReplayVerification, SqliteStore};
+use axon_store::{QueueStatus, ReplayVerification, SqliteStore};
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use tempfile::TempDir;
@@ -27,8 +27,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::git_ops::{
-    GitOpError, MergeOutcome, capture_workspace_identity, commit_all, create_worktree,
-    merge_branch_safely_with_identity, preserve_patch, remove_worktree,
+    GitOpError, MergeOutcome, WorktreeGuard, capture_workspace_identity, commit_all,
+    create_worktree, merge_branch_safely_with_identity, preserve_patch,
     rollback_merge_with_identity,
 };
 
@@ -436,6 +436,13 @@ pub struct PipelineReport {
     pub artifacts: Vec<String>,
 }
 
+pub(crate) fn wall_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn norm_ci(raw: &str) -> String {
     raw.replace('\\', "/").to_ascii_lowercase()
 }
@@ -623,6 +630,23 @@ pub fn run_task_pipeline_with_hook(
         diagnostic: None,
     };
     let mut current_state = create_out.state;
+    let init_payload = serde_json::json!({
+        "repoDir": opts.repo_dir.display().to_string(),
+        "runId": run_id,
+        "taskId": task.task_id,
+        "pid": std::process::id(),
+    })
+    .to_string();
+    store.enqueue_task(
+        &run_id,
+        &task.task_id,
+        0,
+        task.max_attempts.max(1),
+        Some(&init_payload),
+        wall_now_ms(),
+    )?;
+    let lease_ttl_ms = opts.timeout_ms.max(15_000).saturating_add(60_000);
+    let worker_id = format!("run-pid-{}", std::process::id());
     let run_short: String = run_id.chars().take(12).collect();
 
     for attempt_num in 1..=task.max_attempts {
@@ -638,6 +662,15 @@ pub fn run_task_pipeline_with_hook(
         let res_id = format!("res-{attempt_num}");
         let att_id = format!("att-{attempt_num}");
         let branch = format!("axon/{run_short}/{att_id}");
+
+        let mut lease = store
+            .claim_next_task(&run_id, &worker_id, wall_now_ms(), lease_ttl_ms, 1)?
+            .ok_or_else(|| {
+                PipelineError::InvalidTaskSpec(format!(
+                    "scheduler failed to lease task `{}` for attempt {attempt_num}",
+                    task.task_id
+                ))
+            })?;
 
         let _ = store.execute_command(
             &run_id,
@@ -665,7 +698,27 @@ pub fn run_task_pipeline_with_hook(
 
         let wt_dir = sandbox.path().join(format!("wt-{attempt_num}"));
         last_worktree = wt_dir.display().to_string();
-        create_worktree(&opts.repo_dir, &wt_dir, &branch, &baseline_commit)?;
+        if let Err(err) = create_worktree(&opts.repo_dir, &wt_dir, &branch, &baseline_commit) {
+            let _ = store.complete_leased_task(
+                &lease,
+                QueueStatus::Failed,
+                Some(&err.to_string()),
+                wall_now_ms(),
+            );
+            return Err(PipelineError::Git(err));
+        }
+        let wt_guard = WorktreeGuard::new(&opts.repo_dir, wt_dir.clone());
+        let attempt_payload = serde_json::json!({
+            "repoDir": opts.repo_dir.display().to_string(),
+            "worktreePath": wt_dir.display().to_string(),
+            "branch": branch,
+            "attemptId": att_id,
+            "reservationId": res_id,
+            "pid": std::process::id(),
+        })
+        .to_string();
+        store.update_queue_payload(&run_id, &task.task_id, &attempt_payload, wall_now_ms())?;
+        lease = store.mark_lease_dispatched(&lease, Some(&res_id), wall_now_ms())?;
 
         let cancel = AtomicBool::new(false);
         let req = ProviderRequest {
@@ -683,10 +736,13 @@ pub fn run_task_pipeline_with_hook(
         };
 
         let invoke_res = provider_box.invoke(&req, &cancel, &mut |_| {});
+        if let Ok(renewed) = store.heartbeat_lease(&lease, wall_now_ms(), lease_ttl_ms) {
+            lease = renewed;
+        }
         let resp = match invoke_res {
             Ok(r) => r,
             Err(err) => {
-                remove_worktree(&opts.repo_dir, &wt_dir);
+                wt_guard.cleanup();
                 let msg = format!("provider error on attempt {attempt_num}: {err}");
                 errors.push(msg.clone());
                 let exec_status = if matches!(err, ProviderError::Timeout) {
@@ -737,6 +793,14 @@ pub fn run_task_pipeline_with_hook(
                     current_state = out.state;
                     (Some(0), None)
                 };
+                let next_q = if ambiguous {
+                    QueueStatus::ReconciliationPending
+                } else if attempt_num < task.max_attempts {
+                    QueueStatus::Queued
+                } else {
+                    QueueStatus::Failed
+                };
+                let _ = store.complete_leased_task(&lease, next_q, Some(&msg), wall_now_ms());
                 attempt_reports.push(PipelineAttemptReport {
                     attempt_id: att_id,
                     attempt_number: attempt_num,
@@ -761,7 +825,7 @@ pub fn run_task_pipeline_with_hook(
         let payload: CandidatePayload = match serde_json::from_str(&resp.text) {
             Ok(p) => p,
             Err(e) => {
-                remove_worktree(&opts.repo_dir, &wt_dir);
+                wt_guard.cleanup();
                 let msg = format!("invalid candidate payload JSON on attempt {attempt_num}: {e}");
                 errors.push(msg.clone());
                 let _ = store.execute_command(
@@ -786,6 +850,12 @@ pub fn run_task_pipeline_with_hook(
                     },
                 )?;
                 current_state = out.state;
+                let _ = store.complete_leased_task(
+                    &lease,
+                    QueueStatus::Failed,
+                    Some(&msg),
+                    wall_now_ms(),
+                );
                 attempt_reports.push(PipelineAttemptReport {
                     attempt_id: att_id,
                     attempt_number: attempt_num,
@@ -808,7 +878,7 @@ pub fn run_task_pipeline_with_hook(
         if let Err(err_msg) =
             safe_write_worktree_edits(&wt_dir, &payload.edits.0, &test_ci, allow_ci.as_ref())
         {
-            remove_worktree(&opts.repo_dir, &wt_dir);
+            wt_guard.cleanup();
             errors.push(err_msg.clone());
             let _ = store.execute_command(
                 &run_id,
@@ -832,6 +902,12 @@ pub fn run_task_pipeline_with_hook(
                 },
             )?;
             current_state = out.state;
+            let _ = store.complete_leased_task(
+                &lease,
+                QueueStatus::Failed,
+                Some(&err_msg),
+                wall_now_ms(),
+            );
             attempt_reports.push(PipelineAttemptReport {
                 attempt_id: att_id,
                 attempt_number: attempt_num,
@@ -857,7 +933,10 @@ pub fn run_task_pipeline_with_hook(
                 .unwrap_or("axon run candidate commit"),
         )?;
         let verify_res = run_dir_node_tests(&wt_dir, &task.test_files, &bench_cfg);
-        remove_worktree(&opts.repo_dir, &wt_dir);
+        wt_guard.cleanup();
+        if let Ok(renewed) = store.heartbeat_lease(&lease, wall_now_ms(), lease_ttl_ms) {
+            lease = renewed;
+        }
         let outcome = verify_res?;
         last_verification = Some(outcome.clone());
 
@@ -952,6 +1031,14 @@ pub fn run_task_pipeline_with_hook(
                 idem_key(&format!("unknown-{attempt_num}")).as_deref(),
             )?;
             let stop_after = held_unknown.is_some();
+            let next_q = if stop_after {
+                QueueStatus::ReconciliationPending
+            } else if attempt_num < task.max_attempts {
+                QueueStatus::Queued
+            } else {
+                QueueStatus::Failed
+            };
+            let _ = store.complete_leased_task(&lease, next_q, err_opt.as_deref(), wall_now_ms());
             attempt_reports.push(PipelineAttemptReport {
                 attempt_id: att_id,
                 attempt_number: attempt_num,
@@ -1004,6 +1091,12 @@ pub fn run_task_pipeline_with_hook(
                 },
             )?;
             current_state = out.state;
+            let _ = store.complete_leased_task(
+                &lease,
+                QueueStatus::ReconciliationPending,
+                Some(&reason),
+                wall_now_ms(),
+            );
             attempt_reports.push(PipelineAttemptReport {
                 attempt_id: att_id,
                 attempt_number: attempt_num,
@@ -1094,6 +1187,16 @@ pub fn run_task_pipeline_with_hook(
                 idem_key(&format!("settle-{attempt_num}")).as_deref(),
                 idem_key(&format!("unknown-{attempt_num}")).as_deref(),
             )?;
+            let _ = store.complete_leased_task(
+                &lease,
+                if held_unknown.is_some() {
+                    QueueStatus::ReconciliationPending
+                } else {
+                    QueueStatus::Failed
+                },
+                merge_report.diagnostic.as_deref(),
+                wall_now_ms(),
+            );
             attempt_reports.push(PipelineAttemptReport {
                 attempt_id: att_id,
                 attempt_number: attempt_num,
@@ -1229,6 +1332,16 @@ pub fn run_task_pipeline_with_hook(
                         idem_key(&format!("settle-{attempt_num}")).as_deref(),
                         idem_key(&format!("unknown-{attempt_num}")).as_deref(),
                     )?;
+                    let _ = store.complete_leased_task(
+                        &lease,
+                        if held_unknown.is_some() {
+                            QueueStatus::ReconciliationPending
+                        } else {
+                            QueueStatus::Failed
+                        },
+                        merge_report.diagnostic.as_deref(),
+                        wall_now_ms(),
+                    );
                     attempt_reports.push(PipelineAttemptReport {
                         attempt_id: att_id,
                         attempt_number: attempt_num,
@@ -1302,6 +1415,12 @@ pub fn run_task_pipeline_with_hook(
                             },
                         )?;
                         current_state = unk.state;
+                        let _ = store.complete_leased_task(
+                            &lease,
+                            QueueStatus::ReconciliationPending,
+                            Some(&reason),
+                            wall_now_ms(),
+                        );
                         attempt_reports.push(PipelineAttemptReport {
                             attempt_id: att_id,
                             attempt_number: attempt_num,
@@ -1329,6 +1448,8 @@ pub fn run_task_pipeline_with_hook(
                     },
                 )?;
                 current_state = del_out.state;
+                let _ =
+                    store.complete_leased_task(&lease, QueueStatus::Completed, None, wall_now_ms());
                 attempt_reports.push(PipelineAttemptReport {
                     attempt_id: att_id,
                     attempt_number: attempt_num,
@@ -1384,6 +1505,16 @@ pub fn run_task_pipeline_with_hook(
                     idem_key(&format!("settle-{attempt_num}")).as_deref(),
                     idem_key(&format!("unknown-{attempt_num}")).as_deref(),
                 )?;
+                let _ = store.complete_leased_task(
+                    &lease,
+                    if held_unknown.is_some() {
+                        QueueStatus::ReconciliationPending
+                    } else {
+                        QueueStatus::Failed
+                    },
+                    Some(&diagnostic),
+                    wall_now_ms(),
+                );
                 attempt_reports.push(PipelineAttemptReport {
                     attempt_id: att_id,
                     attempt_number: attempt_num,
@@ -1436,6 +1567,16 @@ pub fn run_task_pipeline_with_hook(
                     idem_key(&format!("settle-{attempt_num}")).as_deref(),
                     idem_key(&format!("unknown-{attempt_num}")).as_deref(),
                 )?;
+                let _ = store.complete_leased_task(
+                    &lease,
+                    if held_unknown.is_some() {
+                        QueueStatus::ReconciliationPending
+                    } else {
+                        QueueStatus::Failed
+                    },
+                    Some(&diagnostic),
+                    wall_now_ms(),
+                );
                 attempt_reports.push(PipelineAttemptReport {
                     attempt_id: att_id,
                     attempt_number: attempt_num,

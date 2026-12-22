@@ -4,6 +4,7 @@
 //! stale workers cannot overwrite newer state and dispatched in-flight crashes move to
 //! `reconciliation_pending` instead of blind re-dispatch.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -103,6 +104,8 @@ pub struct RecoveryDiagnosis {
     pub expired_leases: Vec<LeaseHandle>,
     pub reconciliation_pending_tasks: Vec<QueueTaskRow>,
     pub unknown_reservations: Vec<UnknownReservationInfo>,
+    #[serde(default)]
+    pub orphaned_active_reservations: Vec<UnknownReservationInfo>,
     pub recommended_commands: Vec<String>,
     pub replay: ReplayVerification,
 }
@@ -370,6 +373,56 @@ impl SqliteStore {
             next.lease_until_ms = new_until;
             return Ok(next);
         }
+    }
+
+    /// Persist active attempt resource ownership (repo/worktree/branch/pid) in `task_queue.payload_json`.
+    pub fn update_queue_payload(
+        &mut self,
+        run_id: &str,
+        task_id: &str,
+        payload_json: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let now_i = to_i64(now_ms, "update_payload.now_ms")?;
+        let mut attempt = 0u32;
+        loop {
+            let tx = match self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+            {
+                Ok(t) => t,
+                Err(e) if is_busy(&e) && attempt < MAX_BUSY_RETRIES => {
+                    attempt += 1;
+                    thread::sleep(Duration::from_millis(10 + u64::from(attempt % 20)));
+                    continue;
+                }
+                Err(e) => return Err(StoreError::Sqlite(e)),
+            };
+            tx.execute(
+                "UPDATE task_queue SET payload_json = ?1, updated_at_ms = ?2 WHERE run_id = ?3 AND task_id = ?4",
+                params![payload_json, now_i, run_id, task_id],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
+    }
+
+    /// Return `(task_id, status, payload_json)` rows for `run_id`, or empty if scheduler tables are absent.
+    pub fn list_queue_payloads(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<(String, String, Option<String>)>, StoreError> {
+        if !table_exists(&self.conn, "task_queue")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT task_id, status, payload_json FROM task_queue WHERE run_id = ?1 ORDER BY task_id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Persist external dispatch intent BEFORE making an external call.
@@ -657,15 +710,36 @@ impl SqliteStore {
             break;
         }
 
-        // Mark any still-active reservations for reaped dispatched tasks as UnknownPending.
+        // Mark any still-active reservations for reaped dispatched tasks as UnknownPending,
+        // and also detect orphaned Active reservations that have no live lease covering them.
         let mut reservations_marked_unknown = Vec::new();
+        let mut handled_res_ids = BTreeSet::new();
+        let live_res_ids: BTreeSet<String>;
+        let live_task_ids: BTreeSet<String>;
+        {
+            let mut lstmt = self.conn.prepare(
+                "SELECT task_id, reservation_id FROM worker_leases
+                 WHERE run_id = ?1 AND released_at_ms IS NULL AND lease_until_ms >= ?2",
+            )?;
+            let pairs: Vec<(String, Option<String>)> = lstmt
+                .query_map(params![run_id, now_i], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            live_task_ids = pairs.iter().map(|(t, _)| t.clone()).collect();
+            live_res_ids = pairs.iter().filter_map(|(_, r)| r.clone()).collect();
+        }
+
+        let load_state = |s: &SqliteStore| {
+            let cp = s.load_latest_checkpoint(run_id).ok().flatten();
+            let after = cp.as_ref().map_or(0, |c| c.last_seq);
+            let evs = s.load_events(run_id, after).ok()?;
+            axon_core::replay_events(cp.as_ref(), &evs).ok()
+        };
+
         if !to_mark_unknown.is_empty() {
-            let state = self.replay_verify(run_id).ok().and_then(|_| {
-                let cp = self.load_latest_checkpoint(run_id).ok().flatten();
-                let after = cp.as_ref().map_or(0, |c| c.last_seq);
-                let evs = self.load_events(run_id, after).ok()?;
-                axon_core::replay_events(cp.as_ref(), &evs).ok()
-            });
+            let state = self
+                .replay_verify(run_id)
+                .ok()
+                .and_then(|_| load_state(self));
             for (task_id, epoch, rid) in to_mark_unknown {
                 let is_active = state.as_ref().is_some_and(|st| {
                     st.reservations
@@ -685,7 +759,70 @@ impl SqliteStore {
                             ),
                         },
                     )?;
+                    handled_res_ids.insert(rid.clone());
                     reservations_marked_unknown.push(rid);
+                }
+            }
+        }
+
+        if let Some(state) = load_state(self) {
+            let orphan_res: Vec<(String, String, bool)> = state
+                .reservations
+                .values()
+                .filter_map(|res| {
+                    if !matches!(res.status, ReservationStatus::Active { .. }) {
+                        return None;
+                    }
+                    if handled_res_ids.contains(&res.reservation_id)
+                        || live_res_ids.contains(&res.reservation_id)
+                        || live_task_ids.contains(&res.task_id)
+                    {
+                        return None;
+                    }
+                    Some((
+                        res.reservation_id.clone(),
+                        res.task_id.clone(),
+                        res.attempt_id.is_some(),
+                    ))
+                })
+                .collect();
+            for (rid, tid, was_dispatched) in orphan_res {
+                if was_dispatched {
+                    let idem = format!("reclaim-orphan-unknown-{run_id}-{rid}");
+                    self.execute_command(
+                        run_id,
+                        Some(&idem),
+                        now_ms,
+                        Command::MarkBudgetUnknown {
+                            reservation_id: rid.clone(),
+                            reason: format!(
+                                "orphaned active reservation for dispatched task {tid} without live worker lease"
+                            ),
+                        },
+                    )?;
+                    let _ = self.conn.execute(
+                        "UPDATE task_queue
+                         SET status = 'reconciliation_pending',
+                             last_error = 'orphaned active reservation recovered to reconciliation_pending',
+                             updated_at_ms = ?1
+                         WHERE run_id = ?2 AND task_id = ?3
+                           AND status NOT IN ('reconciliation_pending', 'completed', 'failed', 'cancelled')",
+                        params![now_i, run_id, tid],
+                    );
+                    reservations_marked_unknown.push(rid);
+                } else {
+                    let idem = format!("reclaim-orphan-release-{run_id}-{rid}");
+                    self.execute_command(
+                        run_id,
+                        Some(&idem),
+                        now_ms,
+                        Command::ReleaseBudget {
+                            reservation_id: rid,
+                            reason: format!(
+                                "orphaned undispatched reservation for task {tid} without live worker lease"
+                            ),
+                        },
+                    )?;
                 }
             }
         }
@@ -781,25 +918,76 @@ impl SqliteStore {
         let after = cp.as_ref().map_or(0, |c| c.last_seq);
         let evs = self.load_events(run_id, after)?;
         let state = axon_core::replay_events(cp.as_ref(), &evs)?;
+        let live_res_ids: BTreeSet<String> = active_leases
+            .iter()
+            .filter_map(|l| l.reservation_id.clone())
+            .collect();
+        let live_task_ids: BTreeSet<String> =
+            active_leases.iter().map(|l| l.task_id.clone()).collect();
         let mut unknown_reservations = Vec::new();
+        let mut orphaned_active_reservations = Vec::new();
         for res in state.reservations.values() {
-            if let ReservationStatus::UnknownPending { held, reason } = &res.status {
-                unknown_reservations.push(UnknownReservationInfo {
-                    reservation_id: res.reservation_id.clone(),
-                    task_id: res.task_id.clone(),
-                    unit: res.unit.clone(),
-                    held_amount: *held,
-                    reason: reason.clone(),
-                });
+            match &res.status {
+                ReservationStatus::UnknownPending { held, reason } => {
+                    unknown_reservations.push(UnknownReservationInfo {
+                        reservation_id: res.reservation_id.clone(),
+                        task_id: res.task_id.clone(),
+                        unit: res.unit.clone(),
+                        held_amount: *held,
+                        reason: reason.clone(),
+                    });
+                }
+                ReservationStatus::Active { amount } => {
+                    let covered_by_live_lease = live_res_ids.contains(&res.reservation_id)
+                        || live_task_ids.contains(&res.task_id);
+                    if !covered_by_live_lease {
+                        orphaned_active_reservations.push(UnknownReservationInfo {
+                            reservation_id: res.reservation_id.clone(),
+                            task_id: res.task_id.clone(),
+                            unit: res.unit.clone(),
+                            held_amount: *amount,
+                            reason: if res.attempt_id.is_some() {
+                                "active dispatched reservation has no live worker lease".to_string()
+                            } else {
+                                "active undispatched reservation has no live worker lease"
+                                    .to_string()
+                            },
+                        });
+                    }
+                }
+                ReservationStatus::Settled { .. } | ReservationStatus::Released { .. } => {}
             }
         }
 
         let db_str = db_path.display().to_string();
         let mut recommended_commands = Vec::new();
-        if !expired_leases.is_empty() {
+        if !expired_leases.is_empty() || !orphaned_active_reservations.is_empty() {
             recommended_commands.push(format!(
                 "axon recover --db \"{db_str}\" --run-id \"{run_id}\" --reclaim-now-ms {now_ms} --json"
             ));
+        }
+        if has_scheduler_tables && let Ok(payloads) = self.list_queue_payloads(run_id) {
+            for (tid, status, pj) in payloads {
+                if !matches!(
+                    status.as_str(),
+                    "reconciliation_pending" | "leased" | "dispatched"
+                ) {
+                    continue;
+                }
+                if let Some(raw) = pj
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && let Some(wt) = val.get("worktreePath").and_then(serde_json::Value::as_str)
+                    && Path::new(wt).exists()
+                {
+                    let rec_cmd = format!(
+                        "axon recover --db \"{db_str}\" --run-id \"{run_id}\" --reclaim-now-ms {now_ms} --json"
+                    );
+                    if !recommended_commands.contains(&rec_cmd) {
+                        recommended_commands.push(rec_cmd);
+                    }
+                    let _ = tid;
+                }
+            }
         }
         for u in &unknown_reservations {
             recommended_commands.push(format!(
@@ -816,7 +1004,8 @@ impl SqliteStore {
         let ok = replay.ok
             && expired_leases.is_empty()
             && reconciliation_pending_tasks.is_empty()
-            && unknown_reservations.is_empty();
+            && unknown_reservations.is_empty()
+            && orphaned_active_reservations.is_empty();
 
         Ok(RecoveryDiagnosis {
             ok,
@@ -827,6 +1016,7 @@ impl SqliteStore {
             expired_leases,
             reconciliation_pending_tasks,
             unknown_reservations,
+            orphaned_active_reservations,
             recommended_commands,
             replay,
         })

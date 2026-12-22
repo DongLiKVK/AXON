@@ -90,6 +90,12 @@ pub fn inspect_run(db_path: &Path, run_id: &str) -> InspectReport {
                     u.reservation_id, u.task_id, u.held_amount, u.unit, u.reason
                 )));
             }
+            for o in diag.orphaned_active_reservations {
+                report.failure_attributions.push(redact_secrets(&format!(
+                    "orphaned active reservation `{}` on task `{}` holds {} {} ({})",
+                    o.reservation_id, o.task_id, o.held_amount, o.unit, o.reason
+                )));
+            }
             for q in diag.reconciliation_pending_tasks {
                 report.failure_attributions.push(redact_secrets(&format!(
                     "queue task `{}` in reconciliation_pending (epoch {}): {}",

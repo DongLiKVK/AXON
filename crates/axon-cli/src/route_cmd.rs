@@ -19,20 +19,20 @@ use axon_provider::{
     ProviderError, ProviderRequest, ProviderSourceKind,
 };
 use axon_router::{DispatchGuard, RoutingStrategy};
-use axon_store::{ReplayVerification, SqliteStore};
+use axon_store::{QueueStatus, ReplayVerification, SqliteStore};
 use serde::Serialize;
 use tempfile::TempDir;
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::git_ops::{
-    GitOpError, MergeOutcome, capture_workspace_identity, commit_all, create_worktree,
-    merge_branch_safely_with_identity, preserve_patch, remove_worktree,
+    GitOpError, MergeOutcome, WorktreeGuard, capture_workspace_identity, commit_all,
+    create_worktree, merge_branch_safely_with_identity, preserve_patch,
     rollback_merge_with_identity,
 };
 use crate::pipeline::{
     CandidatePayload, PipelineError, ResolvedCost, TaskSpec, finalize_attempt_budget,
-    resolve_attempt_cost, run_dir_node_tests, safe_write_worktree_edits,
+    resolve_attempt_cost, run_dir_node_tests, safe_write_worktree_edits, wall_now_ms,
 };
 
 #[derive(Debug, Error)]
@@ -188,6 +188,23 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
     )?;
 
     let mut current_state = create.state;
+    let init_payload = serde_json::json!({
+        "repoDir": opts.repo_dir.display().to_string(),
+        "runId": run_id,
+        "taskId": task.task_id,
+        "pid": std::process::id(),
+    })
+    .to_string();
+    store.enqueue_task(
+        &run_id,
+        &task.task_id,
+        0,
+        max_attempts,
+        Some(&init_payload),
+        wall_now_ms(),
+    )?;
+    let lease_ttl_ms = opts.timeout_ms.max(15_000).saturating_add(60_000);
+    let worker_id = format!("route-pid-{}", std::process::id());
     let mut guard = DispatchGuard::default();
     let mut attempts = Vec::new();
     let mut errors = Vec::new();
@@ -235,6 +252,16 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
         let att_id = format!("att-{}", idx + 1);
         let branch = format!("axon-route/{run_short}/{att_id}");
 
+        let mut lease = store
+            .claim_next_task(&run_id, &worker_id, wall_now_ms(), lease_ttl_ms, 1)?
+            .ok_or_else(|| {
+                RouteRunError::Pipeline(PipelineError::InvalidTaskSpec(format!(
+                    "scheduler failed to lease task `{}` for attempt {}",
+                    task.task_id,
+                    idx + 1
+                )))
+            })?;
+
         let _ = store.execute_command(
             &run_id,
             Some(&format!("res-{}", idx + 1)),
@@ -259,6 +286,29 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
         )?;
         current_state = disp.state;
 
+        let wt_dir = sandbox.path().join(format!("wt-{}", idx + 1));
+        if let Err(err) = create_worktree(&opts.repo_dir, &wt_dir, &branch, &baseline_commit) {
+            let _ = store.complete_leased_task(
+                &lease,
+                QueueStatus::Failed,
+                Some(&err.to_string()),
+                wall_now_ms(),
+            );
+            return Err(RouteRunError::Git(err));
+        }
+        let wt_guard = WorktreeGuard::new(&opts.repo_dir, wt_dir.clone());
+        let attempt_payload = serde_json::json!({
+            "repoDir": opts.repo_dir.display().to_string(),
+            "worktreePath": wt_dir.display().to_string(),
+            "branch": branch,
+            "attemptId": att_id,
+            "reservationId": res_id,
+            "pid": std::process::id(),
+        })
+        .to_string();
+        store.update_queue_payload(&run_id, &task.task_id, &attempt_payload, wall_now_ms())?;
+        lease = store.mark_lease_dispatched(&lease, Some(&res_id), wall_now_ms())?;
+
         let req = ProviderRequest {
             request_id: format!("{run_id}-{att_id}"),
             idempotency_key: Some(format!("{run_id}:{dispatch_key}")),
@@ -273,9 +323,14 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
             max_cost_tier: "free_pool".into(),
         };
 
-        let resp = match provider.invoke(&req, &AtomicBool::new(false), &mut |_| {}) {
+        let invoke_res = provider.invoke(&req, &AtomicBool::new(false), &mut |_| {});
+        if let Ok(renewed) = store.heartbeat_lease(&lease, wall_now_ms(), lease_ttl_ms) {
+            lease = renewed;
+        }
+        let resp = match invoke_res {
             Ok(r) => r,
             Err(err) => {
+                wt_guard.cleanup();
                 let msg = format!("model `{model}` provider error: {err}");
                 errors.push(msg.clone());
                 let exec_status = if matches!(err, ProviderError::Timeout) {
@@ -326,6 +381,14 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                     current_state = out.state;
                     (Some(0), None)
                 };
+                let next_q = if ambiguous {
+                    QueueStatus::ReconciliationPending
+                } else if idx + 1 < max_attempts {
+                    QueueStatus::Queued
+                } else {
+                    QueueStatus::Failed
+                };
+                let _ = store.complete_leased_task(&lease, next_q, Some(&msg), wall_now_ms());
                 attempts.push(RoutedAttemptEntry {
                     attempt_number: idx + 1,
                     model: model.clone(),
@@ -350,6 +413,7 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
         let payload: CandidatePayload = match serde_json::from_str(&resp.text) {
             Ok(p) => p,
             Err(e) => {
+                wt_guard.cleanup();
                 let msg = format!("invalid candidate JSON from `{model}`: {e}");
                 errors.push(msg.clone());
                 let _ = store.execute_command(
@@ -373,6 +437,12 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                     },
                 )?;
                 current_state = out.state;
+                let _ = store.complete_leased_task(
+                    &lease,
+                    QueueStatus::ReconciliationPending,
+                    Some(&msg),
+                    wall_now_ms(),
+                );
                 attempts.push(RoutedAttemptEntry {
                     attempt_number: idx + 1,
                     model: model.clone(),
@@ -389,12 +459,10 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
             }
         };
 
-        let wt_dir = sandbox.path().join(format!("wt-{}", idx + 1));
-        create_worktree(&opts.repo_dir, &wt_dir, &branch, &baseline_commit)?;
         if let Err(e) =
             safe_write_worktree_edits(&wt_dir, &payload.edits.0, &test_ci, allow_ci.as_ref())
         {
-            remove_worktree(&opts.repo_dir, &wt_dir);
+            wt_guard.cleanup();
             errors.push(e.clone());
             let _ = store.execute_command(
                 &run_id,
@@ -418,6 +486,8 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                 },
             )?;
             current_state = out.state;
+            let _ =
+                store.complete_leased_task(&lease, QueueStatus::Failed, Some(&e), wall_now_ms());
             attempts.push(RoutedAttemptEntry {
                 attempt_number: idx + 1,
                 model: model.clone(),
@@ -433,8 +503,12 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
             break;
         }
         let _ = commit_all(&wt_dir, &format!("route({model}): candidate {}", idx + 1))?;
-        let ver = run_dir_node_tests(&wt_dir, &task.test_files, &bench_cfg)?;
-        remove_worktree(&opts.repo_dir, &wt_dir);
+        let ver = run_dir_node_tests(&wt_dir, &task.test_files, &bench_cfg);
+        wt_guard.cleanup();
+        if let Ok(renewed) = store.heartbeat_lease(&lease, wall_now_ms(), lease_ttl_ms) {
+            lease = renewed;
+        }
+        let ver = ver?;
         let ver_passed = ver.infra_error.is_none()
             && ver.passed
             && ver.exit_code == Some(0)
@@ -508,6 +582,14 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                 Some(&format!("unk-{}", idx + 1)),
             )?;
             let stop_after = held_unknown.is_some();
+            let next_q = if stop_after {
+                QueueStatus::ReconciliationPending
+            } else if idx + 1 < max_attempts {
+                QueueStatus::Queued
+            } else {
+                QueueStatus::Failed
+            };
+            let _ = store.complete_leased_task(&lease, next_q, err_opt.as_deref(), wall_now_ms());
             attempts.push(RoutedAttemptEntry {
                 attempt_number: idx + 1,
                 model: model.clone(),
@@ -551,6 +633,12 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
             )?;
             current_state = out.state;
             errors.push(reason.clone());
+            let _ = store.complete_leased_task(
+                &lease,
+                QueueStatus::ReconciliationPending,
+                Some(&reason),
+                wall_now_ms(),
+            );
             attempts.push(RoutedAttemptEntry {
                 attempt_number: idx + 1,
                 model: model.clone(),
@@ -591,7 +679,10 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
         )?;
         if !clean {
             merge_status = MergeStatus::Drifted;
-            errors.push("baseline drifted before routed merge".into());
+            let diag = "baseline drifted before routed merge".to_string();
+            errors.push(diag.clone());
+            let _ =
+                store.complete_leased_task(&lease, QueueStatus::Failed, Some(&diag), wall_now_ms());
             break;
         }
 
@@ -668,6 +759,12 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                         },
                     )?;
                     errors.push("routed post-merge verification failed; rolled back".into());
+                    let _ = store.complete_leased_task(
+                        &lease,
+                        QueueStatus::Failed,
+                        Some("routed post-merge verification failed; rolled back"),
+                        wall_now_ms(),
+                    );
                     break;
                 }
                 // Settle budget FIRST; never record delivery if settlement fails.
@@ -720,6 +817,12 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                             },
                         )?;
                         current_state = unk.state;
+                        let _ = store.complete_leased_task(
+                            &lease,
+                            QueueStatus::ReconciliationPending,
+                            Some(&reason),
+                            wall_now_ms(),
+                        );
                         attempts.push(RoutedAttemptEntry {
                             attempt_number: idx + 1,
                             model: model.clone(),
@@ -745,6 +848,8 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                     },
                 )?;
                 current_state = del.state;
+                let _ =
+                    store.complete_leased_task(&lease, QueueStatus::Completed, None, wall_now_ms());
                 attempts.push(RoutedAttemptEntry {
                     attempt_number: idx + 1,
                     model: model.clone(),
@@ -761,12 +866,24 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
             }
             MergeOutcome::Drifted { diagnostic, .. } => {
                 merge_status = MergeStatus::Drifted;
-                errors.push(diagnostic);
+                errors.push(diagnostic.clone());
+                let _ = store.complete_leased_task(
+                    &lease,
+                    QueueStatus::Failed,
+                    Some(&diagnostic),
+                    wall_now_ms(),
+                );
                 break;
             }
             MergeOutcome::Conflict { diagnostic, .. } => {
                 merge_status = MergeStatus::Conflict;
-                errors.push(diagnostic);
+                errors.push(diagnostic.clone());
+                let _ = store.complete_leased_task(
+                    &lease,
+                    QueueStatus::Failed,
+                    Some(&diagnostic),
+                    wall_now_ms(),
+                );
                 break;
             }
         }

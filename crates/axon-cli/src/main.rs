@@ -359,11 +359,18 @@ fn main() -> ExitCode {
                     .unwrap_or(0)
             });
             let mut reclaim_report = None;
+            let mut cleaned_worktrees = Vec::new();
             if let Some(rm_ms) = reclaim_now_ms {
-                match axon_store::SqliteStore::open(&db)
-                    .and_then(|mut s| s.reclaim_expired_leases(&run_id, rm_ms))
-                {
-                    Ok(r) => reclaim_report = Some(r),
+                match axon_store::SqliteStore::open(&db).and_then(|mut s| {
+                    let r = s.reclaim_expired_leases(&run_id, rm_ms)?;
+                    let payloads = s.list_queue_payloads(&run_id).unwrap_or_default();
+                    let _ = s.checkpoint_wal();
+                    Ok((r, payloads))
+                }) {
+                    Ok((r, payloads)) => {
+                        cleaned_worktrees = cleanup_recorded_worktrees(&payloads);
+                        reclaim_report = Some(r);
+                    }
                     Err(err) => {
                         eprintln!("axon recover reclaim error: {err}");
                         return ExitCode::FAILURE;
@@ -382,7 +389,9 @@ fn main() -> ExitCode {
                         actual_amount,
                         note,
                         eff_now,
-                    )
+                    )?;
+                    let _ = s.checkpoint_wal();
+                    Ok(())
                 }) {
                     eprintln!("axon recover reconcile error: {err}");
                     return ExitCode::FAILURE;
@@ -396,19 +405,22 @@ fn main() -> ExitCode {
                         let out = serde_json::json!({
                             "ok": diag.ok,
                             "reclaim": reclaim_report,
+                            "cleanedWorktrees": cleaned_worktrees,
                             "diagnosis": diag,
                         });
                         print_json(&out);
                     } else {
                         println!(
-                            "recover ok={} run_id={} queued={} active_leases={} expired_leases={} reconciliation_pending={} unknown_reservations={}",
+                            "recover ok={} run_id={} queued={} active_leases={} expired_leases={} reconciliation_pending={} unknown_reservations={} orphaned_reservations={} cleaned_worktrees={}",
                             diag.ok,
                             diag.run_id,
                             diag.queued_tasks.len(),
                             diag.active_leases.len(),
                             diag.expired_leases.len(),
                             diag.reconciliation_pending_tasks.len(),
-                            diag.unknown_reservations.len()
+                            diag.unknown_reservations.len(),
+                            diag.orphaned_active_reservations.len(),
+                            cleaned_worktrees.len()
                         );
                         for cmd in &diag.recommended_commands {
                             eprintln!("RECOMMEND: {cmd}");
@@ -724,6 +736,75 @@ fn main() -> ExitCode {
             }
         },
     }
+}
+
+fn cleanup_recorded_worktrees(payloads: &[(String, String, Option<String>)]) -> Vec<String> {
+    let mut cleaned = Vec::new();
+    for (_task_id, status, raw_opt) in payloads {
+        if !matches!(
+            status.as_str(),
+            "reconciliation_pending" | "queued" | "failed"
+        ) {
+            continue;
+        }
+        let Some(raw) = raw_opt else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+            continue;
+        };
+        let Some(repo_str) = val.get("repoDir").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(wt_str) = val.get("worktreePath").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let repo_dir = std::path::Path::new(repo_str);
+        let wt_path = std::path::Path::new(wt_str);
+        if !repo_dir.is_dir() {
+            continue;
+        }
+        let norm = |p: &std::path::Path| {
+            std::fs::canonicalize(p)
+                .unwrap_or_else(|_| p.to_path_buf())
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase()
+        };
+        let repo_norm = norm(repo_dir);
+        let wt_norm = norm(wt_path);
+        if wt_norm == repo_norm {
+            continue;
+        }
+        let Ok(list_out) = std::process::Command::new("git")
+            .args(["--no-optional-locks", "worktree", "list", "--porcelain"])
+            .current_dir(repo_dir)
+            .output()
+        else {
+            continue;
+        };
+        if !list_out.status.success() {
+            continue;
+        }
+        let listed: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
+            .lines()
+            .filter_map(|l| l.strip_prefix("worktree "))
+            .map(|s| norm(std::path::Path::new(s.trim())))
+            .collect();
+        // Only remove verified secondary worktrees (never index 0, which is the main worktree).
+        let is_registered_secondary = listed
+            .iter()
+            .enumerate()
+            .any(|(idx, entry)| idx > 0 && entry == &wt_norm);
+        if is_registered_secondary {
+            axon_cli::git_ops::remove_worktree(repo_dir, wt_path);
+            axon_cli::git_ops::prune_worktrees(repo_dir);
+            cleaned.push(wt_str.to_string());
+        } else if !wt_path.exists() {
+            axon_cli::git_ops::prune_worktrees(repo_dir);
+        }
+    }
+    cleaned
 }
 
 fn print_json<T: serde::Serialize>(value: &T) {
