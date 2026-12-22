@@ -6,14 +6,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use axon_bench::BenchSuite;
-use axon_cli::{bench_cmd, demo, pipeline, replay};
-use clap::{Parser, Subcommand, ValueEnum};
+use axon_cli::{bench_cmd, demo, pipeline, replay, route_cmd};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "axon",
     version,
-    about = "AXON deterministic Rust runtime (v0.1.5 offline)"
+    about = "AXON deterministic Rust runtime (v0.1.6 offline)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -109,6 +109,42 @@ enum SwarmAction {
     },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum RouteStrategyArg {
+    #[value(name = "single")]
+    Single,
+    #[value(name = "low-cost-escalate")]
+    LowCostEscalate,
+}
+
+#[derive(Debug, Args)]
+struct RouteRunArgs {
+    #[arg(long, value_enum)]
+    strategy: RouteStrategyArg,
+    #[arg(long)]
+    task: PathBuf,
+    #[arg(long)]
+    repo: PathBuf,
+    #[arg(long)]
+    db: PathBuf,
+    #[arg(long = "provider-url")]
+    provider_url: String,
+    #[arg(long)]
+    budget: u64,
+    #[arg(long = "reserve-per-attempt")]
+    reserve_per_attempt: Option<u64>,
+    #[arg(long = "cheap-model", default_value = "cheap")]
+    cheap_model: String,
+    #[arg(long = "strong-model", default_value = "strong")]
+    strong_model: String,
+    #[arg(long = "timeout-ms", default_value_t = 15_000)]
+    timeout_ms: u64,
+    #[arg(long = "max-concurrency", default_value_t = 2)]
+    max_concurrency: usize,
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum RouteAction {
     /// Compare SingleModel vs LowCostEscalate on the built-in offline synthetic trace.
@@ -116,6 +152,8 @@ enum RouteAction {
         #[arg(long)]
         json: bool,
     },
+    /// Execute a task through a loopback HTTP mock provider using a routing strategy.
+    Run(Box<RouteRunArgs>),
 }
 
 #[derive(Debug, Subcommand)]
@@ -451,6 +489,70 @@ fn main() -> ExitCode {
                     }
                     Err(err) => {
                         eprintln!("axon route compare error: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            RouteAction::Run(args) => {
+                let RouteRunArgs {
+                    strategy,
+                    task,
+                    repo,
+                    db,
+                    provider_url,
+                    budget,
+                    reserve_per_attempt,
+                    cheap_model,
+                    strong_model,
+                    timeout_ms,
+                    max_concurrency,
+                    json,
+                } = *args;
+                let strat = match strategy {
+                    RouteStrategyArg::Single => axon_router::RoutingStrategy::SingleModel {
+                        model: strong_model,
+                    },
+                    RouteStrategyArg::LowCostEscalate => {
+                        axon_router::RoutingStrategy::LowCostEscalate {
+                            tiers: vec![cheap_model, strong_model],
+                        }
+                    }
+                };
+                let opts = route_cmd::RouteRunOptions {
+                    strategy: strat,
+                    task_path: task,
+                    repo_dir: repo,
+                    db_path: db,
+                    provider_url,
+                    budget,
+                    reserve_per_attempt,
+                    timeout_ms,
+                    max_concurrency,
+                };
+                match route_cmd::run_routed_pipeline(&opts) {
+                    Ok(report) => {
+                        if json {
+                            print_json(&report);
+                        } else {
+                            println!(
+                                "route run ok={} strategy={} delivery={:?} settled={}/{} unknown_held={} attempts={}",
+                                report.ok,
+                                report.strategy,
+                                report.delivery_status,
+                                report.settled_budget,
+                                report.initial_budget,
+                                report.unknown_held,
+                                report.attempts.len()
+                            );
+                        }
+                        if report.ok {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::FAILURE
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("axon route run error: {err}");
                         ExitCode::FAILURE
                     }
                 }

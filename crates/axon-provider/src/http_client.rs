@@ -328,47 +328,49 @@ fn parse_sse_stream<R: BufRead>(
     let mut saw_done = false;
     let mut pending_data = String::new();
 
-    // Decode chunked transfer encoding cleanly if upstream used it for SSE.
-    let mut raw_buf = String::new();
+    // Decode chunked transfer encoding cleanly into raw bytes so multi-byte UTF-8 sequences
+    // split across chunk boundaries are only decoded once a full newline-terminated line arrives.
+    let mut raw_buf: Vec<u8> = Vec::new();
     let mut remaining_chunk = 0usize;
     let mut need_chunk_header = is_chunked;
 
     loop {
         check_deadline_and_cancel(deadline, cancel)?;
         let line = if is_chunked {
-            if need_chunk_header {
-                let hdr = read_line_with_cancel(reader, deadline, cancel)?;
-                if hdr.is_empty() {
-                    break;
-                }
-                let hex = hdr.trim().split(';').next().unwrap_or("").trim();
-                if hex.is_empty() {
-                    continue;
-                }
-                let sz = usize::from_str_radix(hex, 16).map_err(|_| {
-                    ProviderError::ProtocolError(format!("invalid SSE chunk size: {hex}"))
-                })?;
-                if sz == 0 {
-                    break;
-                }
-                remaining_chunk = sz;
-                need_chunk_header = false;
-            }
-            let bytes = read_exact_with_cancel(reader, remaining_chunk, deadline, cancel)?;
-            if bytes.is_empty() {
-                break;
-            }
-            remaining_chunk -= bytes.len();
-            if remaining_chunk == 0 {
-                let _ = read_line_with_cancel(reader, deadline, cancel)?;
-                need_chunk_header = true;
-            }
-            raw_buf.push_str(&String::from_utf8_lossy(&bytes));
-            if let Some(pos) = raw_buf.find('\n') {
-                let one = raw_buf[..=pos].to_string();
-                raw_buf.drain(..=pos);
-                one
+            if let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+                let bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
+                String::from_utf8(bytes).map_err(|e| {
+                    ProviderError::ProtocolError(format!("invalid UTF-8 in SSE line: {e}"))
+                })?
             } else {
+                if need_chunk_header {
+                    let hdr = read_line_with_cancel(reader, deadline, cancel)?;
+                    if hdr.is_empty() {
+                        break;
+                    }
+                    let hex = hdr.trim().split(';').next().unwrap_or("").trim();
+                    if hex.is_empty() {
+                        continue;
+                    }
+                    let sz = usize::from_str_radix(hex, 16).map_err(|_| {
+                        ProviderError::ProtocolError(format!("invalid SSE chunk size: {hex}"))
+                    })?;
+                    if sz == 0 {
+                        break;
+                    }
+                    remaining_chunk = sz;
+                    need_chunk_header = false;
+                }
+                let bytes = read_exact_with_cancel(reader, remaining_chunk, deadline, cancel)?;
+                if bytes.is_empty() {
+                    break;
+                }
+                remaining_chunk -= bytes.len();
+                if remaining_chunk == 0 {
+                    let _ = read_line_with_cancel(reader, deadline, cancel)?;
+                    need_chunk_header = true;
+                }
+                raw_buf.extend_from_slice(&bytes);
                 continue;
             }
         } else {

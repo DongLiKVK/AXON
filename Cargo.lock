@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "axon-bench"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rayon",
  "serde",
@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "axon-cli"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "axon-bench",
  "axon-context",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "axon-context"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "axon-bench",
  "serde",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "axon-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "axon-monty"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "monty-alloc",
  "monty-pool",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "axon-provider"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "axon-router"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "axon-core",
  "serde",
@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "axon-store"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "axon-core",
  "rusqlite",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "axon-swarm"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "axon-bench",
  "axon-core",

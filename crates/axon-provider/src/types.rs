@@ -153,6 +153,14 @@ pub enum ProviderError {
 
     #[error("network error: {0}")]
     Network(String),
+
+    #[error(
+        "circuit breaker open after {failures} consecutive failures (retry after {retry_after_ms}ms)"
+    )]
+    CircuitOpen { failures: u32, retry_after_ms: u64 },
+
+    #[error("provider backpressure limiter exhausted")]
+    BackpressureExhausted,
 }
 
 /// Minimal synchronous provider contract supporting streaming, cancellation, and explicit errors.
