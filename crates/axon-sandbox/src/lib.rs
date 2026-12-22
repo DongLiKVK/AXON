@@ -1,5 +1,7 @@
 //! Process isolation for Windows test snapshots. No host path is granted new permissions.
 #![cfg(windows)]
+#[cfg(all(target_env = "gnu", target_arch = "x86_64"))]
+mod cargo_tools;
 pub mod platform;
 mod windows;
 pub use windows::{
@@ -168,8 +170,8 @@ impl Sandbox {
         ] {
             vars.insert(key, scratch.clone().into_os_string());
         }
-        let exe = if let Some(name) = node {
-            executable(name)?
+        let (exe, _needs_cc) = if let Some(name) = node {
+            (executable(name)?, false)
         } else {
             prepare_cargo(root, &cwd, &scratch, &mut vars)?
         };
@@ -192,6 +194,9 @@ impl Sandbox {
                 // GNU dlltool delegates assembly to as.exe. Copy only that
                 // executable from the trusted compiler installation. Do not
                 // grant access to its parent directory or inherit host PATH.
+                #[cfg(all(target_env = "gnu", target_arch = "x86_64"))]
+                cargo_tools::prepare(source, root, &imports, _needs_cc, &mut vars)?;
+                #[cfg(not(all(target_env = "gnu", target_arch = "x86_64")))]
                 if let Ok(assembler) = executable(OsStr::new("as.exe")) {
                     mirror(&assembler, &imports.join("as.exe"))?;
                 }
@@ -234,7 +239,7 @@ fn prepare_cargo(
     source: &Path,
     scratch: &Path,
     vars: &mut BTreeMap<&str, OsString>,
-) -> io::Result<PathBuf> {
+) -> io::Result<(PathBuf, bool)> {
     // Resolve the installed compiler outside the submitted repository. Never run
     // Cargo, a build script or a rustup override from the snapshot on the host.
     let version = Command::new(executable(OsStr::new("rustc"))?)
@@ -284,17 +289,17 @@ fn prepare_cargo(
     }
     let home = scratch.join("cargo");
     fs::create_dir(&home)?;
-    copy_registry(source, &home)?;
+    let needs_cc = copy_registry(source, &home)?;
     vars.insert("CARGO_HOME", home.into_os_string());
     vars.insert("CARGO_TARGET_DIR", scratch.join("target").into_os_string());
     vars.insert("CARGO_BUILD_JOBS", "4".into());
     vars.insert("CARGO_NET_OFFLINE", "true".into());
     vars.insert("CARGO_TERM_COLOR", "never".into());
     vars.insert("RUSTC", bin.join("rustc.exe").into_os_string());
-    Ok(bin.join("cargo.exe"))
+    Ok((bin.join("cargo.exe"), needs_cc))
 }
 
-fn copy_registry(source: &Path, home: &Path) -> io::Result<()> {
+fn copy_registry(source: &Path, home: &Path) -> io::Result<bool> {
     const REGISTRY: &str = "index.crates.io-1949cf8c6b5b557f";
     let lock = fs::read_to_string(source.join("Cargo.lock"))?;
     let lock = lock.parse::<toml::Table>().map_err(io::Error::other)?;
@@ -314,6 +319,7 @@ fn copy_registry(source: &Path, home: &Path) -> io::Result<()> {
         home.join(&index).join("config.json"),
         r#"{"dl":"https://static.crates.io/crates"}"#,
     )?;
+    let mut needs_cc = false;
     for pkg in packages {
         let Some(origin) = pkg.get("source") else {
             continue;
@@ -342,6 +348,7 @@ fn copy_registry(source: &Path, home: &Path) -> io::Result<()> {
         {
             return Err(io::Error::other("invalid registry package"));
         }
+        needs_cc |= name == "cc";
         let lower = name.to_ascii_lowercase();
         let prefix = match name.len() {
             1 | 2 => name.len().to_string(),
@@ -360,7 +367,7 @@ fn copy_registry(source: &Path, home: &Path) -> io::Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(needs_cc)
 }
 
 #[cfg(test)]
