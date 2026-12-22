@@ -259,3 +259,57 @@ fn missing_usage_is_never_coerced_to_zero_cost() {
     assert_eq!(resp.usage.total_tokens, None);
     assert!(matches!(resp.usage.cost, CostVisibility::Unknown { .. }));
 }
+
+#[test]
+fn invalid_usage_cost_fields_stay_unknown_in_json_and_sse() {
+    for usage in [
+        r#"{"prompt_tokens":5,"completion_tokens":5,"total_tokens":10,"cost_unit":"","cost_amount":1}"#,
+        r#"{"prompt_tokens":5,"completion_tokens":5,"total_tokens":10,"cost_unit":"   ","cost_amount":8}"#,
+        r#"{"prompt_tokens":5,"completion_tokens":5,"total_tokens":10,"cost_unit":"offline_logical_units","cost_amount":-1}"#,
+        r#"{"prompt_tokens":5,"completion_tokens":5,"total_tokens":10,"cost_unit":"offline_logical_units","cost_amount":"8"}"#,
+        r#"{"cost_unit":"","cost_amount":1}"#,
+    ] {
+        let body = format!(
+            r#"{{"id":"c-bad","model":"mock","choices":[{{"index":0,"message":{{"role":"assistant","content":"ok"}},"finish_reason":"stop"}}],"usage":{usage}}}"#
+        );
+        let (url, h) = spawn_mock_server(move |mut s| {
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+        let adapter = LegacyAxonAdapter::new_mock_protocol_client(url);
+        let req = ProviderRequest::simple("req-bad-usage", "axon/free", "hi");
+        let resp = adapter
+            .invoke(&req, &AtomicBool::new(false), &mut |_| {})
+            .unwrap();
+        h.join().unwrap();
+        assert!(
+            matches!(resp.usage.cost, CostVisibility::Unknown { .. }),
+            "usage={usage} got={:?}",
+            resp.usage.cost
+        );
+    }
+
+    let sse = concat!(
+        "data: {\"id\":\"s1\",\"model\":\"mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5,\"cost_unit\":\"\",\"cost_amount\":1}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (url, h) = spawn_mock_server(move |mut s| {
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+            sse
+        );
+        let _ = s.write_all(resp.as_bytes());
+    });
+    let adapter = LegacyAxonAdapter::new_mock_protocol_client(url);
+    let mut req = ProviderRequest::simple("req-sse-bad-unit", "axon/free", "stream");
+    req.stream = true;
+    let resp = adapter
+        .invoke(&req, &AtomicBool::new(false), &mut |_| {})
+        .unwrap();
+    h.join().unwrap();
+    assert!(matches!(resp.usage.cost, CostVisibility::Unknown { .. }));
+}

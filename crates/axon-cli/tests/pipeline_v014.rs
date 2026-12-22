@@ -249,7 +249,14 @@ fn v014_multi_file_delivery_and_loopback_http_provider() {
     let body = serde_json::to_string(&json!({
         "id": "chatcmpl-local-1",
         "model": "mock-loopback",
-        "choices": [{ "message": { "role": "assistant", "content": payload }, "finish_reason": "stop" }]
+        "choices": [{ "message": { "role": "assistant", "content": payload }, "finish_reason": "stop" }],
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 8,
+            "total_tokens": 18,
+            "cost_unit": "offline_logical_units",
+            "cost_amount": 18
+        }
     }))
     .unwrap();
 

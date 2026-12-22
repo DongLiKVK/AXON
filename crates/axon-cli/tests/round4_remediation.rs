@@ -1,7 +1,7 @@
 //! Permanent Round 4 remediation regression tests.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -417,4 +417,177 @@ fn round4_owned_worktree_preserves_dirty_locked_branch_switched_and_unverified_s
     let c_dead = safe_remove_owned_worktree(&repo, &rec_live_proc, false, 400);
     assert_eq!(c_dead.status, WorktreeCleanupStatus::Cleaned);
     assert!(!wt_alive.exists());
+}
+
+fn spawn_reply_server(reply_body: Value) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let body_str = reply_body.to_string();
+    let h = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = read_http_body(&mut stream);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                body_str.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (
+        format!("http://127.0.0.1:{addr_port}", addr_port = addr.port()),
+        h,
+    )
+}
+
+#[test]
+fn round4_http_billing_provenance_blocks_candidate_body_fallback() {
+    let matrix = [
+        (
+            "matched",
+            Some(
+                json!({"prompt_tokens":7,"completion_tokens":5,"total_tokens":12,"cost_unit":"offline_logical_units","cost_amount":8}),
+            ),
+            Some(8u64),
+            true,
+        ),
+        ("missing", None, None, false),
+        ("body_only", None, Some(0u64), false),
+        (
+            "empty_unit",
+            Some(
+                json!({"prompt_tokens":7,"completion_tokens":5,"total_tokens":12,"cost_unit":"","cost_amount":8}),
+            ),
+            Some(1u64),
+            false,
+        ),
+    ];
+    for mode in ["run", "route"] {
+        for (label, usage, body_cost, expect_delivered) in &matrix {
+            let tmp = TempDir::new().unwrap();
+            let repo = tmp.path().join("work");
+            let base = init_value_repo(&repo);
+            let task = write_pair_task(tmp.path());
+            let db = tmp.path().join("db.sqlite");
+            let mut content = json!({ "edits": { "x.mjs": "export const value = 12;" } });
+            if let Some(c) = body_cost {
+                content["actualCost"] = json!(c);
+            }
+            let mut body = json!({
+                "id": "qa-r4",
+                "model": "mock",
+                "choices": [{
+                    "message": { "role": "assistant", "content": content.to_string() },
+                    "finish_reason": "stop"
+                }]
+            });
+            if let Some(u) = usage {
+                body["usage"] = u.clone();
+            }
+            let (url, h) = spawn_reply_server(body);
+            let args: Vec<&str> = if mode == "run" {
+                vec![
+                    "run",
+                    "--idempotency-prefix",
+                    "r4-cost",
+                    "--task",
+                    task.to_str().unwrap(),
+                    "--repo",
+                    repo.to_str().unwrap(),
+                    "--db",
+                    db.to_str().unwrap(),
+                    "--json",
+                    "--provider-url",
+                    &url,
+                ]
+            } else {
+                vec![
+                    "route",
+                    "run",
+                    "--strategy",
+                    "single",
+                    "--budget",
+                    "60",
+                    "--task",
+                    task.to_str().unwrap(),
+                    "--repo",
+                    repo.to_str().unwrap(),
+                    "--db",
+                    db.to_str().unwrap(),
+                    "--json",
+                    "--provider-url",
+                    &url,
+                ]
+            };
+            let (ok, j) = run_json_allow_fail(&args, tmp.path());
+            h.join().unwrap();
+            let moved = git(&repo, &["rev-parse", "HEAD"]) != base;
+            assert_eq!(ok, *expect_delivered, "{mode}/{label} json={j}");
+            assert_eq!(moved, *expect_delivered, "{mode}/{label}");
+            if *expect_delivered {
+                assert_eq!(j["deliveryStatus"], "delivered", "{mode}/{label}");
+                let settled = if mode == "run" {
+                    j["settlement"]["settled"].as_u64().unwrap()
+                } else {
+                    j["settledBudget"].as_u64().unwrap()
+                };
+                assert_eq!(settled, 8, "{mode}/{label}");
+            } else {
+                assert_ne!(j["deliveryStatus"], "delivered", "{mode}/{label}");
+                let (settled, held) = if mode == "run" {
+                    (
+                        j["settlement"]["settled"].as_u64().unwrap(),
+                        j["settlement"]["unknownHeld"].as_u64().unwrap(),
+                    )
+                } else {
+                    (
+                        j["settledBudget"].as_u64().unwrap(),
+                        j["unknownHeld"].as_u64().unwrap(),
+                    )
+                };
+                assert_eq!(settled, 0, "{mode}/{label}");
+                assert_eq!(held, 30, "{mode}/{label}");
+            }
+            assert_eq!(j["replay"]["ok"], true, "{mode}/{label}");
+        }
+    }
+
+    // Local --provider-script fixture still accepts its own declared actualCost.
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("work");
+    let _ = init_value_repo(&repo);
+    let task = write_pair_task(tmp.path());
+    let db = tmp.path().join("script.sqlite");
+    let script = tmp.path().join("script.json");
+    fs::write(
+        &script,
+        serde_json::to_string_pretty(&json!({
+            "schemaVersion": 1,
+            "sourceKind": "mock",
+            "attempts": [{
+                "edits": { "x.mjs": "export const value = 12;" },
+                "actualCost": 7
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (ok, j) = run_json_allow_fail(
+        &[
+            "run",
+            "--task",
+            task.to_str().unwrap(),
+            "--repo",
+            repo.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--provider-script",
+            script.to_str().unwrap(),
+            "--json",
+        ],
+        tmp.path(),
+    );
+    assert!(ok, "{j}");
+    assert_eq!(j["deliveryStatus"], "delivered");
+    assert_eq!(j["settlement"]["settled"], 7);
 }

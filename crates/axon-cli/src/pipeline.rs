@@ -482,22 +482,33 @@ pub fn run_task_pipeline_with_hook(
     let task: TaskSpec = serde_json::from_slice(&task_bytes)?;
     let (test_ci, allow_ci) = task.validate()?;
 
-    let (provider_box, provider_script_hash, source_kind): (
+    let (provider_box, provider_script_hash, source_kind, cost_mode): (
         Box<dyn Provider>,
         Option<String>,
         ProviderSourceKind,
+        CostProvenanceMode,
     ) = match &opts.provider {
         PipelineProviderSource::ScriptPath(path) => {
             let bytes = fs::read(path)?;
             let hash = sha256_hex(&bytes);
             let spec: ScriptedProviderSpec = serde_json::from_slice(&bytes)?;
             let p = ScriptedMockProvider::new(spec)?;
-            (Box::new(p), Some(hash), ProviderSourceKind::Mock)
+            (
+                Box::new(p),
+                Some(hash),
+                ProviderSourceKind::Mock,
+                CostProvenanceMode::LocalScriptFixture,
+            )
         }
         PipelineProviderSource::LoopbackUrl(url) => {
             validate_loopback_url(url)?;
             let p = LegacyAxonAdapter::new_mock_protocol_client(url.clone());
-            (Box::new(p), None, ProviderSourceKind::Mock)
+            (
+                Box::new(p),
+                None,
+                ProviderSourceKind::Mock,
+                CostProvenanceMode::UpstreamUsageOnly,
+            )
         }
     };
 
@@ -870,8 +881,14 @@ pub fn run_task_pipeline_with_hook(
                         summary: msg.clone(),
                     },
                 )?;
-                let parse_cost =
-                    resolve_attempt_cost(&task.budget_unit, &resp.usage, None, false, None);
+                let parse_cost = resolve_attempt_cost(
+                    cost_mode,
+                    &task.budget_unit,
+                    &resp.usage,
+                    None,
+                    false,
+                    None,
+                );
                 let (settled, held_unknown, _) = finalize_attempt_budget(
                     &mut store,
                     &run_id,
@@ -939,6 +956,7 @@ pub fn run_task_pipeline_with_hook(
                 },
             )?;
             let edit_cost = resolve_attempt_cost(
+                cost_mode,
                 &task.budget_unit,
                 &resp.usage,
                 payload.actual_cost,
@@ -1011,6 +1029,7 @@ pub fn run_task_pipeline_with_hook(
                 },
             )?;
             let noop_cost = resolve_attempt_cost(
+                cost_mode,
                 &task.budget_unit,
                 &resp.usage,
                 payload.actual_cost,
@@ -1090,6 +1109,7 @@ pub fn run_task_pipeline_with_hook(
         last_verification = Some(outcome.clone());
 
         let resolved_cost = resolve_attempt_cost(
+            cost_mode,
             &task.budget_unit,
             &resp.usage,
             payload.actual_cost,
@@ -1330,7 +1350,7 @@ pub fn run_task_pipeline_with_hook(
                 cost_amount,
                 task.reserve_per_attempt,
                 settlement_invalid,
-                payload.unknown_reason.as_deref(),
+                invalid_reason.as_deref(),
                 &mut errors,
                 &mut current_state,
                 idem_key(&format!("settle-{attempt_num}")).as_deref(),
@@ -1475,7 +1495,7 @@ pub fn run_task_pipeline_with_hook(
                         cost_amount,
                         task.reserve_per_attempt,
                         settlement_invalid,
-                        payload.unknown_reason.as_deref(),
+                        invalid_reason.as_deref(),
                         &mut errors,
                         &mut current_state,
                         idem_key(&format!("settle-{attempt_num}")).as_deref(),
@@ -1648,7 +1668,7 @@ pub fn run_task_pipeline_with_hook(
                     cost_amount,
                     task.reserve_per_attempt,
                     settlement_invalid,
-                    payload.unknown_reason.as_deref(),
+                    invalid_reason.as_deref(),
                     &mut errors,
                     &mut current_state,
                     idem_key(&format!("settle-{attempt_num}")).as_deref(),
@@ -1710,7 +1730,7 @@ pub fn run_task_pipeline_with_hook(
                     cost_amount,
                     task.reserve_per_attempt,
                     settlement_invalid,
-                    payload.unknown_reason.as_deref(),
+                    invalid_reason.as_deref(),
                     &mut errors,
                     &mut current_state,
                     idem_key(&format!("settle-{attempt_num}")).as_deref(),
@@ -1798,6 +1818,15 @@ pub fn run_task_pipeline_with_hook(
     })
 }
 
+/// Provenance policy separating trusted local script fixtures from upstream HTTP providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CostProvenanceMode {
+    /// Local `--provider-script` mock fixture where candidate `actualCost` is part of the fixture.
+    LocalScriptFixture,
+    /// Loopback/remote HTTP provider where only authoritative upstream `usage` may confirm cost.
+    UpstreamUsageOnly,
+}
+
 /// Verified provenance result for one attempt's billing cost.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedCost {
@@ -1821,6 +1850,7 @@ impl ResolvedCost {
 /// Resolve an attempt's billing cost without letting candidate payload text override upstream
 /// usage reports or ignoring unit mismatches / missing costs.
 pub fn resolve_attempt_cost(
+    mode: CostProvenanceMode,
     expected_unit: &str,
     usage: &UsageReport,
     payload_actual_cost: Option<u64>,
@@ -1857,18 +1887,28 @@ pub fn resolve_attempt_cost(
                 source: "provider_usage",
             }
         }
-        CostVisibility::Unknown { reason } => {
-            if let Some(body_amt) = payload_actual_cost {
-                ResolvedCost::Confirmed {
-                    amount: body_amt,
-                    source: "candidate_mock_fallback",
-                }
-            } else {
-                ResolvedCost::Unknown {
-                    reason: reason.clone(),
+        CostVisibility::Unknown { reason } => match mode {
+            CostProvenanceMode::UpstreamUsageOnly => ResolvedCost::Unknown {
+                reason: match payload_actual_cost {
+                    Some(body_amt) => {
+                        format!("{reason}; refusing untrusted candidate body actualCost={body_amt}")
+                    }
+                    None => reason.clone(),
+                },
+            },
+            CostProvenanceMode::LocalScriptFixture => {
+                if let Some(body_amt) = payload_actual_cost {
+                    ResolvedCost::Confirmed {
+                        amount: body_amt,
+                        source: "local_script_fixture",
+                    }
+                } else {
+                    ResolvedCost::Unknown {
+                        reason: reason.clone(),
+                    }
                 }
             }
-        }
+        },
     }
 }
 

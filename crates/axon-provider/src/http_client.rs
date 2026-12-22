@@ -607,18 +607,27 @@ fn parse_usage_object(opt: Option<&Value>) -> Option<UsageReport> {
     });
     let usage_known =
         prompt_tokens.is_some() || completion_tokens.is_some() || total_tokens.is_some();
-    if !usage_known {
+    let has_cost_unit = obj.contains_key("cost_unit");
+    let has_cost_amount = obj.contains_key("cost_amount");
+    if !usage_known && !has_cost_unit && !has_cost_amount {
         return None;
     }
-    let cost = match (
-        obj.get("cost_unit")
-            .and_then(Value::as_str)
-            .filter(|u| !u.trim().is_empty()),
-        obj.get("cost_amount").and_then(Value::as_u64),
-    ) {
+    let valid_unit = obj
+        .get("cost_unit")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+    let valid_amount = obj.get("cost_amount").and_then(Value::as_u64);
+    let cost = match (valid_unit, valid_amount) {
         (Some(unit), Some(amount)) => CostVisibility::Known {
             unit: unit.to_string(),
             amount,
+        },
+        (None, _) if has_cost_unit => CostVisibility::Unknown {
+            reason: "upstream reported empty or invalid cost_unit".into(),
+        },
+        (_, None) if has_cost_amount => CostVisibility::Unknown {
+            reason: "upstream reported invalid or non-integer cost_amount".into(),
         },
         _ => CostVisibility::Unknown {
             reason: "upstream reported tokens without billing cost".into(),
@@ -629,7 +638,7 @@ fn parse_usage_object(opt: Option<&Value>) -> Option<UsageReport> {
         completion_tokens,
         cached_tokens,
         total_tokens,
-        usage_known: true,
+        usage_known,
         cost,
     })
 }

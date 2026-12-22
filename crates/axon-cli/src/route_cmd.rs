@@ -31,8 +31,9 @@ use crate::git_ops::{
     rollback_merge_with_identity,
 };
 use crate::pipeline::{
-    CandidatePayload, PipelineError, ResolvedCost, TaskSpec, finalize_attempt_budget,
-    resolve_attempt_cost, run_dir_node_tests, safe_write_worktree_edits, wall_now_ms,
+    CandidatePayload, CostProvenanceMode, PipelineError, ResolvedCost, TaskSpec,
+    finalize_attempt_budget, resolve_attempt_cost, run_dir_node_tests, safe_write_worktree_edits,
+    wall_now_ms,
 };
 
 #[derive(Debug, Error)]
@@ -428,8 +429,14 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
             }
         };
 
-        let cost_known_val =
-            resolve_attempt_cost(&task.budget_unit, &resp.usage, None, false, None);
+        let cost_known_val = resolve_attempt_cost(
+            CostProvenanceMode::UpstreamUsageOnly,
+            &task.budget_unit,
+            &resp.usage,
+            None,
+            false,
+            None,
+        );
         let payload: CandidatePayload = match serde_json::from_str(&resp.text) {
             Ok(p) => p,
             Err(e) => {
@@ -518,6 +525,7 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                 },
             )?;
             let edit_cost = resolve_attempt_cost(
+                CostProvenanceMode::UpstreamUsageOnly,
                 &task.budget_unit,
                 &resp.usage,
                 payload.actual_cost,
@@ -588,6 +596,7 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                 },
             )?;
             let noop_cost = resolve_attempt_cost(
+                CostProvenanceMode::UpstreamUsageOnly,
                 &task.budget_unit,
                 &resp.usage,
                 payload.actual_cost,
@@ -689,6 +698,7 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
         )?;
 
         let resolved_cost = resolve_attempt_cost(
+            CostProvenanceMode::UpstreamUsageOnly,
             &task.budget_unit,
             &resp.usage,
             payload.actual_cost,
