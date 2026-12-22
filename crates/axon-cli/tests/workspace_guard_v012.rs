@@ -87,24 +87,25 @@ fn v012_preserves_late_same_file_edit_and_allows_unrelated_late_edit() {
 
 #[test]
 fn v012_rejects_same_commit_branch_switch_after_preflight() {
-    let (sandbox, repo, base) = setup_shared_repo();
+    let (_sandbox, repo, base) = setup_shared_repo();
     git(&repo, &["branch", "unrelated", &base]).unwrap();
     git(&repo, &["checkout", "-b", "candidate"]).unwrap();
     fs::write(repo.join("shared.txt"), "candidate").unwrap();
     commit_all(&repo, "cand").unwrap();
     git(&repo, &["checkout", "main"]).unwrap();
 
-    let patch = sandbox.path().join("switch.patch");
+    // Pass a patch path inside the repo worktree and verify it is redirected to .git/axon-recovery
+    // so the switched branch's `git status --porcelain` stays completely clean.
+    let patch = repo.join("switch.patch");
     let hook = |r: &std::path::Path| {
         git(r, &["checkout", "unrelated"]).unwrap();
     };
     let outcome =
         merge_branch_safely_with_hook(&repo, &base, "candidate", &patch, "merge cand", Some(&hook))
             .unwrap();
-    assert!(
-        matches!(outcome, MergeOutcome::Drifted { .. }),
-        "expected Drifted on branch switch at same commit, got {outcome:?}"
-    );
+    let MergeOutcome::Drifted { patch_path, .. } = outcome else {
+        panic!("expected Drifted on branch switch at same commit, got {outcome:?}");
+    };
     assert_eq!(
         git(&repo, &["symbolic-ref", "--short", "HEAD"]).unwrap(),
         "unrelated"
@@ -119,7 +120,8 @@ fn v012_rejects_same_commit_branch_switch_after_preflight() {
         fs::read_to_string(repo.join("shared.txt")).unwrap(),
         "baseline"
     );
-    assert!(patch.exists());
+    assert!(!patch.exists());
+    assert!(std::path::Path::new(&patch_path).exists());
 }
 
 #[test]

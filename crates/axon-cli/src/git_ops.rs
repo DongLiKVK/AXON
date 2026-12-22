@@ -437,6 +437,31 @@ fn resolve_commit(repo_dir: &Path, rev: &str) -> Result<String, GitOpError> {
     git(repo_dir, &["rev-parse", "--verify", &spec])
 }
 
+fn effective_refusal_patch_path(repo_dir: &Path, patch_path: &Path) -> PathBuf {
+    let parent = patch_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let inside_worktree = match (
+        repo_dir.canonicalize(),
+        parent.canonicalize(),
+        git_dir_path(repo_dir).and_then(|g| Ok(g.canonicalize()?)),
+    ) {
+        (Ok(repo_c), Ok(parent_c), Ok(git_c)) => {
+            parent_c.starts_with(&repo_c) && !parent_c.starts_with(&git_c)
+        }
+        (Ok(repo_c), Ok(parent_c), Err(_)) => parent_c.starts_with(&repo_c),
+        _ => false,
+    };
+    if inside_worktree && let Ok(git_dir) = git_dir_path(repo_dir) {
+        let name = patch_path
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("refused.patch"));
+        return git_dir.join("axon-recovery").join(name);
+    }
+    patch_path.to_path_buf()
+}
+
 fn write_merge_diagnostic(
     repo_dir: &Path,
     patch_path: &Path,
@@ -605,9 +630,14 @@ pub fn merge_branch_safely_with_hook(
     let expected_sha = resolve_commit(repo_dir, base_commit)?;
     let branch_sha = resolve_commit(repo_dir, branch)?;
 
+    let save_refusal_patch = |b: &str, br: &str| -> Result<PathBuf, GitOpError> {
+        let dest = effective_refusal_patch_path(repo_dir, patch_path);
+        preserve_patch(repo_dir, b, br, &dest)
+    };
+
     let initial_head = read_head_identity(repo_dir)?;
     if initial_head.commit() != expected_sha {
-        let saved = preserve_patch(repo_dir, &expected_sha, branch, patch_path)?;
+        let saved = save_refusal_patch(&expected_sha, branch)?;
         let diagnostic = format!(
             "baseline drift detected before merge: expected_baseline={expected_sha}, observed_head={}, branch={branch}",
             initial_head.describe()
@@ -622,7 +652,7 @@ pub fn merge_branch_safely_with_hook(
     }
 
     if let Some(op) = has_in_progress_git_op(repo_dir)? {
-        let saved = preserve_patch(repo_dir, &expected_sha, branch, patch_path)?;
+        let saved = save_refusal_patch(&expected_sha, branch)?;
         let diagnostic = format!("refusing merge during in-progress git operation: {op}");
         let _ = write_merge_diagnostic(repo_dir, &saved, "conflict", &diagnostic);
         return Ok(MergeOutcome::Conflict {
@@ -643,7 +673,7 @@ pub fn merge_branch_safely_with_hook(
         let stderr = String::from_utf8_lossy(&merge_tree_out.stderr)
             .trim()
             .to_string();
-        let saved = preserve_patch(repo_dir, &expected_sha, branch, patch_path)?;
+        let saved = save_refusal_patch(&expected_sha, branch)?;
         let diagnostic = format!("merge-tree conflict: {stdout} {stderr}")
             .trim()
             .to_string();
@@ -670,7 +700,7 @@ pub fn merge_branch_safely_with_hook(
     let overlapping =
         verify_target_paths_clean_for_commit(repo_dir, &expected_sha, &changes, false)?;
     if !overlapping.is_empty() {
-        let saved = preserve_patch(repo_dir, &expected_sha, branch, patch_path)?;
+        let saved = save_refusal_patch(&expected_sha, branch)?;
         let diagnostic = format!(
             "refusing merge because local uncommitted or ignored files overlap candidate paths: {overlapping:?}"
         );
@@ -704,7 +734,7 @@ pub fn merge_branch_safely_with_hook(
     // bytes on every target path immediately before updating the ref or checking out files.
     let post_hook_head = read_head_identity(repo_dir)?;
     if post_hook_head != initial_head {
-        let saved = preserve_patch(repo_dir, &expected_sha, branch, patch_path)?;
+        let saved = save_refusal_patch(&expected_sha, branch)?;
         let diagnostic = format!(
             "HEAD branch or commit changed before merge ref update: initial={}, observed={}, branch={branch}",
             initial_head.describe(),
@@ -719,7 +749,7 @@ pub fn merge_branch_safely_with_hook(
         });
     }
     if let Some(op) = has_in_progress_git_op(repo_dir)? {
-        let saved = preserve_patch(repo_dir, &expected_sha, branch, patch_path)?;
+        let saved = save_refusal_patch(&expected_sha, branch)?;
         let diagnostic = format!("refusing merge during late in-progress git operation: {op}");
         let _ = write_merge_diagnostic(repo_dir, &saved, "conflict", &diagnostic);
         return Ok(MergeOutcome::Conflict {
@@ -730,7 +760,7 @@ pub fn merge_branch_safely_with_hook(
     let late_overlapping =
         verify_target_paths_clean_for_commit(repo_dir, &expected_sha, &changes, false)?;
     if !late_overlapping.is_empty() {
-        let saved = preserve_patch(repo_dir, &expected_sha, branch, patch_path)?;
+        let saved = save_refusal_patch(&expected_sha, branch)?;
         let diagnostic = format!(
             "refusing merge because local files or index changed on candidate paths after preflight: {late_overlapping:?}"
         );
@@ -771,7 +801,7 @@ pub fn merge_branch_safely_with_hook(
     if !cas_out.status.success() {
         let observed_head = head_commit(repo_dir)?;
         let stderr = String::from_utf8_lossy(&cas_out.stderr).trim().to_string();
-        let saved = preserve_patch(repo_dir, &expected_sha, branch, patch_path)?;
+        let saved = save_refusal_patch(&expected_sha, branch)?;
         let diagnostic = format!(
             "atomic CAS baseline drift rejected merge: expected_baseline={expected_sha}, observed_head={observed_head}, stderr={stderr}"
         );

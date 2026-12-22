@@ -479,6 +479,31 @@ pub(crate) fn check_no_user_edit_overlap(
     }
 }
 
+fn effective_refusal_patch_path(repo_dir: &Path, patch_path: &Path) -> PathBuf {
+    let parent = patch_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let inside_worktree = match (
+        repo_dir.canonicalize(),
+        parent.canonicalize(),
+        git_dir_path(repo_dir).and_then(|g| Ok(g.canonicalize()?)),
+    ) {
+        (Ok(repo_c), Ok(parent_c), Ok(git_c)) => {
+            parent_c.starts_with(&repo_c) && !parent_c.starts_with(&git_c)
+        }
+        (Ok(repo_c), Ok(parent_c), Err(_)) => parent_c.starts_with(&repo_c),
+        _ => false,
+    };
+    if inside_worktree && let Ok(git_dir) = git_dir_path(repo_dir) {
+        let name = patch_path
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("refused.patch"));
+        return git_dir.join("axon-recovery").join(name);
+    }
+    patch_path.to_path_buf()
+}
+
 /// Export binary diff patch for `base_commit..branch` into `patch_path`.
 pub(crate) fn preserve_patch(
     repo_dir: &Path,
@@ -542,13 +567,19 @@ pub fn merge_branch_safely_with_hook(
     let expected_sha = resolve_commit(repo_dir, expected_head)?;
     let branch_sha = resolve_commit(repo_dir, branch)?;
 
+    let save_refusal_patch = || -> Result<PathBuf, SwarmError> {
+        let dest = effective_refusal_patch_path(repo_dir, patch_path);
+        preserve_patch(repo_dir, patch_base, branch, &dest)?;
+        Ok(dest)
+    };
+
     let initial_head = read_head_identity(repo_dir)?;
     if initial_head.commit() != expected_sha {
-        preserve_patch(repo_dir, patch_base, branch, patch_path)?;
+        let saved = save_refusal_patch()?;
         return Ok(SwarmMergeOutcome::Drifted {
             expected_head: expected_sha,
             observed_head: initial_head.commit().to_string(),
-            patch_path: patch_path.display().to_string(),
+            patch_path: saved.display().to_string(),
             diagnostic: format!(
                 "HEAD drifted before swarm merge ({}, branch={branch})",
                 initial_head.describe()
@@ -557,9 +588,9 @@ pub fn merge_branch_safely_with_hook(
     }
 
     if let Some(op) = has_in_progress_git_op(repo_dir)? {
-        preserve_patch(repo_dir, patch_base, branch, patch_path)?;
+        let saved = save_refusal_patch()?;
         return Ok(SwarmMergeOutcome::Conflict {
-            patch_path: patch_path.display().to_string(),
+            patch_path: saved.display().to_string(),
             diagnostic: format!("refusing swarm merge during in-progress git operation: {op}"),
         });
     }
@@ -575,9 +606,9 @@ pub fn merge_branch_safely_with_hook(
         let stderr = String::from_utf8_lossy(&merge_tree_out.stderr)
             .trim()
             .to_string();
-        preserve_patch(repo_dir, patch_base, branch, patch_path)?;
+        let saved = save_refusal_patch()?;
         return Ok(SwarmMergeOutcome::Conflict {
-            patch_path: patch_path.display().to_string(),
+            patch_path: saved.display().to_string(),
             diagnostic: format!("{stdout} {stderr}").trim().to_string(),
         });
     }
@@ -591,9 +622,9 @@ pub fn merge_branch_safely_with_hook(
     let overlapping =
         verify_target_paths_clean_for_commit(repo_dir, &expected_sha, &changes, false)?;
     if !overlapping.is_empty() {
-        preserve_patch(repo_dir, patch_base, branch, patch_path)?;
+        let saved = save_refusal_patch()?;
         return Ok(SwarmMergeOutcome::Conflict {
-            patch_path: patch_path.display().to_string(),
+            patch_path: saved.display().to_string(),
             diagnostic: format!("user edits overlap swarm merge paths: {overlapping:?}"),
         });
     }
@@ -618,11 +649,11 @@ pub fn merge_branch_safely_with_hook(
 
     let post_hook_head = read_head_identity(repo_dir)?;
     if post_hook_head != initial_head {
-        preserve_patch(repo_dir, patch_base, branch, patch_path)?;
+        let saved = save_refusal_patch()?;
         return Ok(SwarmMergeOutcome::Drifted {
             expected_head: expected_sha,
             observed_head: post_hook_head.commit().to_string(),
-            patch_path: patch_path.display().to_string(),
+            patch_path: saved.display().to_string(),
             diagnostic: format!(
                 "HEAD branch or commit changed before swarm CAS merge: initial={}, observed={}",
                 initial_head.describe(),
@@ -631,18 +662,18 @@ pub fn merge_branch_safely_with_hook(
         });
     }
     if let Some(op) = has_in_progress_git_op(repo_dir)? {
-        preserve_patch(repo_dir, patch_base, branch, patch_path)?;
+        let saved = save_refusal_patch()?;
         return Ok(SwarmMergeOutcome::Conflict {
-            patch_path: patch_path.display().to_string(),
+            patch_path: saved.display().to_string(),
             diagnostic: format!("refusing swarm merge during late in-progress git operation: {op}"),
         });
     }
     let late_overlapping =
         verify_target_paths_clean_for_commit(repo_dir, &expected_sha, &changes, false)?;
     if !late_overlapping.is_empty() {
-        preserve_patch(repo_dir, patch_base, branch, patch_path)?;
+        let saved = save_refusal_patch()?;
         return Ok(SwarmMergeOutcome::Conflict {
-            patch_path: patch_path.display().to_string(),
+            patch_path: saved.display().to_string(),
             diagnostic: format!(
                 "local files or index changed on swarm merge paths after preflight: {late_overlapping:?}"
             ),
@@ -678,11 +709,11 @@ pub fn merge_branch_safely_with_hook(
     if !cas_out.status.success() {
         let observed = head_commit(repo_dir)?;
         let stderr = String::from_utf8_lossy(&cas_out.stderr).trim().to_string();
-        preserve_patch(repo_dir, patch_base, branch, patch_path)?;
+        let saved = save_refusal_patch()?;
         return Ok(SwarmMergeOutcome::Drifted {
             expected_head: expected_sha,
             observed_head: observed,
-            patch_path: patch_path.display().to_string(),
+            patch_path: saved.display().to_string(),
             diagnostic: format!("atomic CAS rejected swarm merge: {stderr}"),
         });
     }
