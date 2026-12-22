@@ -1722,7 +1722,7 @@ fn rollback_merge_inner(
                 .map(|h| h.describe())
                 .unwrap_or_else(|_| "<unknown>".into());
             let diag = format!(
-                "AXON rollback refused\nreason: {reason}\nexpected_baseline: {expected_baseline}\nmerged_commit: {merged_commit}\ncurrent_head: {current_txt}\nconflicting_files: {conflicting_files:?}\npatch_path: {saved_patch:?}\ngit_status:\n{status_txt}\nrecovery: inspect merged.patch and resolve overlapping edits manually before resetting.\n"
+                "AXON rollback refused\nreason: {reason}\nexpected_baseline: {expected_baseline}\nmerged_commit: {merged_commit}\ncurrent_head: {current_txt}\nconflicting_files: {conflicting_files:?}\npatch_path: {saved_patch:?}\ngit_status:\n{status_txt}\nrecovery: 1) inspect merged.patch; 2) check `git status` and `git branch --show-current`; 3) resolve overlapping edits or switch back to the original branch; 4) re-run `axon recover --rollback-merge <task-id>` or revert manually.\n"
             );
             let d = rec_dir.join("diagnostic.txt");
             if fs::write(&d, diag).is_ok() {
@@ -1968,11 +1968,26 @@ fn rollback_merge_inner(
         reverted_files.push(path.clone());
     }
 
-    let after_head = head_commit(repo_dir)?;
-    if after_head != baseline_sha {
+    let after_ws = capture_workspace_identity(repo_dir)?;
+    let expected_after_ws = current_ws.with_commit(baseline_sha.clone());
+    if after_ws != expected_after_ws {
         return Err(GitOpError::GitFailed {
-            args: "rollback_merge_with_artifacts".into(),
-            stderr: format!("expected HEAD {baseline_sha} after rollback, got {after_head}"),
+            args: "rollback_merge_verify_identity".into(),
+            stderr: format!(
+                "workspace identity mismatch after rollback: expected=({}), observed=({})",
+                expected_after_ws.describe(),
+                after_ws.describe()
+            ),
+        });
+    }
+    let post_conflicts =
+        verify_target_paths_clean_for_commit(repo_dir, &baseline_sha, &changes, false)?;
+    if !post_conflicts.is_empty() {
+        return Err(GitOpError::GitFailed {
+            args: "rollback_merge_verify_paths".into(),
+            stderr: format!(
+                "files or index did not match baseline {baseline_sha} after rollback: {post_conflicts:?}"
+            ),
         });
     }
     if let Some(rp) = receipt_to_remove {

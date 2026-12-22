@@ -1481,9 +1481,40 @@ pub fn run_task_pipeline_with_hook(
                             )?;
                         }
                         Err(e) => {
+                            let (refusal_patch, refusal_diag) = match &e {
+                                GitOpError::RollbackRefused {
+                                    patch_path,
+                                    diagnostic_path,
+                                    ..
+                                } => (patch_path.clone(), diagnostic_path.clone()),
+                                _ => (None, None),
+                            };
+                            if let Some(p) = refusal_patch.clone() {
+                                artifacts.push(p.clone());
+                                merge_report.patch_path = Some(p);
+                            }
+                            if let Some(d) = refusal_diag.clone() {
+                                artifacts.push(d);
+                            }
                             let msg = format!("post-merge rollback refused: {e}");
                             errors.push(msg.clone());
-                            merge_report.diagnostic = Some(msg);
+                            merge_report.status = MergeStatus::Applied;
+                            merge_report.rolled_back = false;
+                            merge_report.diagnostic = Some(msg.clone());
+                            let _ = store.merge_queue_payload_json(
+                                &run_id,
+                                &task.task_id,
+                                &serde_json::json!({
+                                    "rollbackRefusal": {
+                                        "reason": msg,
+                                        "mergedCommit": merged_commit,
+                                        "baselineCommit": baseline_commit,
+                                        "patchPath": refusal_patch,
+                                        "diagnosticPath": refusal_diag,
+                                    }
+                                }),
+                                wall_now_ms(),
+                            );
                         }
                     }
                     errors.push("post-merge verification failed; delivery blocked".into());
@@ -1544,35 +1575,74 @@ pub fn run_task_pipeline_with_hook(
                         let reason = format!("settlement failed after post-merge verify: {err}");
                         errors.push(reason.clone());
                         let rb_dir = artifacts_dir.join(format!("rollback-settle-{att_id}"));
-                        if let Ok(rb) = rollback_merge_with_identity(
+                        match rollback_merge_with_identity(
                             &opts.repo_dir,
                             &baseline_ws,
                             &merged_commit,
                             Some(&rb_dir),
                         ) {
-                            if let Some(p) = rb.patch_path.clone() {
-                                artifacts.push(p.clone());
-                                merge_report.patch_path = Some(p);
+                            Ok(rb) => {
+                                if let Some(p) = rb.patch_path.clone() {
+                                    artifacts.push(p.clone());
+                                    merge_report.patch_path = Some(p);
+                                }
+                                if let Some(d) = rb.diagnostic_path.clone() {
+                                    artifacts.push(d);
+                                }
+                                merge_report.status = MergeStatus::RolledBack;
+                                merge_report.rolled_back = true;
+                                merge_report.diagnostic = Some(reason.clone());
+                                let _ = store.execute_command(
+                                    &run_id,
+                                    idem_key(&format!("rollback-settle-{attempt_num}")).as_deref(),
+                                    next_ts(),
+                                    Command::RecordMerge {
+                                        task_id: task.task_id.clone(),
+                                        attempt_id: att_id.clone(),
+                                        status: MergeStatus::RolledBack,
+                                        merged_commit: Some(merged_commit.clone()),
+                                        patch_path: merge_report.patch_path.clone(),
+                                        diagnostic: Some(reason.clone()),
+                                    },
+                                )?;
                             }
-                            if let Some(d) = rb.diagnostic_path.clone() {
-                                artifacts.push(d);
+                            Err(rb_err) => {
+                                let (refusal_patch, refusal_diag) = match &rb_err {
+                                    GitOpError::RollbackRefused {
+                                        patch_path,
+                                        diagnostic_path,
+                                        ..
+                                    } => (patch_path.clone(), diagnostic_path.clone()),
+                                    _ => (None, None),
+                                };
+                                if let Some(p) = refusal_patch.clone() {
+                                    artifacts.push(p.clone());
+                                    merge_report.patch_path = Some(p);
+                                }
+                                if let Some(d) = refusal_diag.clone() {
+                                    artifacts.push(d);
+                                }
+                                let rb_msg =
+                                    format!("rollback refused after settlement failure: {rb_err}");
+                                errors.push(rb_msg.clone());
+                                merge_report.status = MergeStatus::Applied;
+                                merge_report.rolled_back = false;
+                                merge_report.diagnostic = Some(rb_msg.clone());
+                                let _ = store.merge_queue_payload_json(
+                                    &run_id,
+                                    &task.task_id,
+                                    &serde_json::json!({
+                                        "rollbackRefusal": {
+                                            "reason": rb_msg,
+                                            "mergedCommit": merged_commit,
+                                            "baselineCommit": baseline_commit,
+                                            "patchPath": refusal_patch,
+                                            "diagnosticPath": refusal_diag,
+                                        }
+                                    }),
+                                    wall_now_ms(),
+                                );
                             }
-                            merge_report.status = MergeStatus::RolledBack;
-                            merge_report.rolled_back = true;
-                            merge_report.diagnostic = Some(reason.clone());
-                            let _ = store.execute_command(
-                                &run_id,
-                                idem_key(&format!("rollback-settle-{attempt_num}")).as_deref(),
-                                next_ts(),
-                                Command::RecordMerge {
-                                    task_id: task.task_id.clone(),
-                                    attempt_id: att_id.clone(),
-                                    status: MergeStatus::RolledBack,
-                                    merged_commit: Some(merged_commit.clone()),
-                                    patch_path: merge_report.patch_path.clone(),
-                                    diagnostic: Some(reason.clone()),
-                                },
-                            )?;
                         }
                         let unk = store.execute_command(
                             &run_id,

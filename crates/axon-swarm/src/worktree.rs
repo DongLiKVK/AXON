@@ -1302,6 +1302,22 @@ fn targeted_rollback_inner(
             _ => unreachable!("status validated above"),
         }
     }
+    let after_ws = capture_workspace_identity(repo_dir)?;
+    let expected_after_ws = current_ws.with_commit(baseline_sha.clone());
+    if after_ws != expected_after_ws {
+        return Err(SwarmError::Invariant(format!(
+            "targeted rollback identity verification failed: expected=({}), observed=({})",
+            expected_after_ws.describe(),
+            after_ws.describe()
+        )));
+    }
+    let post_conflicts =
+        verify_target_paths_clean_for_commit(repo_dir, &baseline_sha, &changes, false)?;
+    if !post_conflicts.is_empty() {
+        return Err(SwarmError::Invariant(format!(
+            "targeted rollback path/index verification failed against baseline {baseline_sha}: {post_conflicts:?}"
+        )));
+    }
     for rp in consumed_receipts {
         let _ = fs::remove_file(rp);
     }

@@ -591,3 +591,142 @@ fn round4_http_billing_provenance_blocks_candidate_body_fallback() {
     assert_eq!(j["deliveryStatus"], "delivered");
     assert_eq!(j["settlement"]["settled"], 7);
 }
+
+fn wait_for_file(path: &Path, child: &mut std::process::Child) {
+    let stop = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < stop {
+        if path.is_file() {
+            return;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!(
+                "child exited early ({status}) waiting for {}",
+                path.display()
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out waiting for {}", path.display());
+}
+
+fn init_gated_repo(dir: &Path, gate_root: &Path) -> String {
+    fs::create_dir_all(dir).unwrap();
+    init_temp_git_repo(dir).unwrap();
+    fs::write(dir.join("x.mjs"), "export const value = 0;").unwrap();
+    fs::write(dir.join("extra"), "tracked").unwrap();
+    let folder = serde_json::to_string(&gate_root.to_string_lossy().replace('\\', "/")).unwrap();
+    let test_src = format!(
+        "import test from 'node:test'; import assert from 'node:assert/strict'; import fs from 'node:fs'; import {{ value }} from './x.mjs'; test('value',()=>{{ assert.equal(value,12); const folder={folder}; const pass=fs.existsSync(folder+'/first')?'second':'first'; fs.writeFileSync(folder+'/'+pass,'ready'); const start=Date.now(); while(!fs.existsSync(folder+'/go-'+pass) && Date.now()-start<11500) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,30); assert.ok(fs.existsSync(folder+'/go-'+pass)); assert.ok(!fs.existsSync(folder+'/force-fail'),'induced post-merge regression'); }});"
+    );
+    fs::write(dir.join("test.mjs"), test_src).unwrap();
+    commit_all(dir, "controlled verification").unwrap()
+}
+
+#[test]
+fn round4_rollback_refusal_never_reports_rolled_back_for_run_or_route() {
+    for mode in ["run", "route"] {
+        for label in ["clean", "edit", "switch"] {
+            let tmp = TempDir::new().unwrap();
+            let repo = tmp.path().join("work");
+            let base = init_gated_repo(&repo, tmp.path());
+            let task = write_pair_task(tmp.path());
+            let db = tmp.path().join("db.sqlite");
+            let content = json!({ "edits": { "x.mjs": "export const value = 12;" } }).to_string();
+            let reply = json!({
+                "id": "qa-rb",
+                "model": "mock",
+                "choices": [{ "message": { "role": "assistant", "content": content }, "finish_reason": "stop" }],
+                "usage": {
+                    "prompt_tokens": 7,
+                    "completion_tokens": 5,
+                    "total_tokens": 12,
+                    "cost_unit": "offline_logical_units",
+                    "cost_amount": 8
+                }
+            });
+            let (url, h) = spawn_reply_server(reply);
+            let mut cmd = Command::new(axon_bin());
+            if mode == "run" {
+                cmd.args(["run", "--idempotency-prefix", "r4-rb"]);
+            } else {
+                cmd.args(["route", "run", "--strategy", "single", "--budget", "60"]);
+            }
+            let mut child = cmd
+                .args([
+                    "--task",
+                    task.to_str().unwrap(),
+                    "--repo",
+                    repo.to_str().unwrap(),
+                    "--db",
+                    db.to_str().unwrap(),
+                    "--json",
+                    "--provider-url",
+                    &url,
+                ])
+                .env("TMP", tmp.path())
+                .env("TEMP", tmp.path())
+                .env("TMPDIR", tmp.path())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+
+            wait_for_file(&tmp.path().join("first"), &mut child);
+            fs::write(tmp.path().join("go-first"), "").unwrap();
+            wait_for_file(&tmp.path().join("second"), &mut child);
+            let merged = git(&repo, &["rev-parse", "HEAD"]);
+            assert_ne!(merged, base);
+            if label == "edit" {
+                fs::write(repo.join("x.mjs"), "local draft after merge").unwrap();
+            } else if label == "switch" {
+                git(&repo, &["switch", "-q", "-c", "manual"]);
+            }
+            fs::write(tmp.path().join("force-fail"), "").unwrap();
+            fs::write(tmp.path().join("go-second"), "").unwrap();
+            let out = child.wait_with_output().unwrap();
+            h.join().unwrap();
+            assert!(!out.status.success(), "{mode}/{label}");
+            let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let main_sha = git(&repo, &["rev-parse", "main"]);
+            let cur_sha = git(&repo, &["rev-parse", "HEAD"]);
+            let branch = git(&repo, &["branch", "--show-current"]);
+            let file_txt = fs::read_to_string(repo.join("x.mjs")).unwrap();
+            let idx_txt = git(&repo, &["show", ":x.mjs"]);
+            let errs_lower = j["errors"].to_string().to_ascii_lowercase();
+
+            if label == "clean" {
+                assert_eq!(main_sha, base, "{mode}/{label}");
+                assert_eq!(cur_sha, base, "{mode}/{label}");
+                assert_eq!(branch, "main", "{mode}/{label}");
+                assert_eq!(file_txt, "export const value = 0;", "{mode}/{label}");
+                assert_eq!(idx_txt, "export const value = 0;", "{mode}/{label}");
+                assert_eq!(j["replay"]["tasks"][0]["mergeStatus"], "rolled_back");
+                assert_eq!(j["replay"]["tasks"][0]["deliveryStatus"], "rolled_back");
+            } else {
+                assert_eq!(main_sha, merged, "{mode}/{label}");
+                assert_eq!(cur_sha, merged, "{mode}/{label}");
+                assert_eq!(idx_txt, "export const value = 12;", "{mode}/{label}");
+                assert_eq!(
+                    file_txt,
+                    if label == "edit" {
+                        "local draft after merge"
+                    } else {
+                        "export const value = 12;"
+                    }
+                );
+                assert_eq!(branch, if label == "switch" { "manual" } else { "main" });
+                assert!(
+                    !errs_lower.contains("rolled back"),
+                    "{mode}/{label} falsely reported rollback: {}",
+                    j["errors"]
+                );
+                assert_eq!(j["replay"]["tasks"][0]["mergeStatus"], "applied");
+                assert_eq!(j["replay"]["tasks"][0]["deliveryStatus"], "pending");
+                assert!(
+                    !j["artifacts"].as_array().unwrap().is_empty(),
+                    "{mode}/{label} must save patch/diagnostic artifacts"
+                );
+            }
+        }
+    }
+}

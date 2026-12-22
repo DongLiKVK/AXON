@@ -100,6 +100,7 @@ pub struct RouteRunReport {
     pub delivery_status: DeliveryStatus,
     pub merge_status: MergeStatus,
     pub merged_commit: Option<String>,
+    pub rolled_back: bool,
     pub budget_unit: String,
     pub initial_budget: u64,
     pub available_budget: u64,
@@ -110,6 +111,10 @@ pub struct RouteRunReport {
     pub attempts: Vec<RoutedAttemptEntry>,
     pub replay: ReplayVerification,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+    #[serde(default)]
+    pub recovery_commands: Vec<String>,
 }
 
 fn validate_loopback(url: &str) -> Result<(), RouteRunError> {
@@ -209,8 +214,11 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
     let mut guard = DispatchGuard::default();
     let mut attempts = Vec::new();
     let mut errors = Vec::new();
+    let mut artifacts = Vec::new();
+    let mut recovery_commands = Vec::new();
     let mut merge_status = MergeStatus::Pending;
     let mut merged_commit = None;
+    let mut rolled_back = false;
     let sandbox = TempDir::new()?;
     let artifacts_dir = opts
         .db_path
@@ -947,29 +955,82 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                 )?;
                 if !pm_ok {
                     let rb_dir = artifacts_dir.join(format!("rollback-{att_id}"));
-                    let rb_patch = rollback_merge_with_identity(
+                    let diag = match rollback_merge_with_identity(
                         &opts.repo_dir,
                         &baseline_ws,
                         &mc,
                         Some(&rb_dir),
-                    )
-                    .ok()
-                    .and_then(|r| r.patch_path);
-                    merge_status = MergeStatus::RolledBack;
-                    let diag = "routed post-merge verification failed; rolled back".to_string();
-                    let _ = store.execute_command(
-                        &run_id,
-                        Some(&format!("rb-{}", idx + 1)),
-                        next_ts(),
-                        Command::RecordMerge {
-                            task_id: task.task_id.clone(),
-                            attempt_id: att_id.clone(),
-                            status: MergeStatus::RolledBack,
-                            merged_commit: Some(mc),
-                            patch_path: rb_patch,
-                            diagnostic: Some(diag.clone()),
-                        },
-                    )?;
+                    ) {
+                        Ok(rb) => {
+                            if let Some(p) = rb.patch_path.clone() {
+                                artifacts.push(p);
+                            }
+                            if let Some(d) = rb.diagnostic_path.clone() {
+                                artifacts.push(d);
+                            }
+                            merge_status = MergeStatus::RolledBack;
+                            rolled_back = true;
+                            let d = "routed post-merge verification failed; rolled back cleanly"
+                                .to_string();
+                            let _ = store.execute_command(
+                                &run_id,
+                                Some(&format!("rb-{}", idx + 1)),
+                                next_ts(),
+                                Command::RecordMerge {
+                                    task_id: task.task_id.clone(),
+                                    attempt_id: att_id.clone(),
+                                    status: MergeStatus::RolledBack,
+                                    merged_commit: Some(mc),
+                                    patch_path: rb.patch_path,
+                                    diagnostic: Some(d.clone()),
+                                },
+                            )?;
+                            d
+                        }
+                        Err(rb_err) => {
+                            let (refusal_patch, refusal_diag) = match &rb_err {
+                                GitOpError::RollbackRefused {
+                                    patch_path,
+                                    diagnostic_path,
+                                    ..
+                                } => (patch_path.clone(), diagnostic_path.clone()),
+                                _ => (None, None),
+                            };
+                            if let Some(p) = refusal_patch.clone() {
+                                artifacts.push(p);
+                            }
+                            if let Some(d) = refusal_diag.clone() {
+                                artifacts.push(d);
+                            }
+                            merge_status = MergeStatus::Applied;
+                            rolled_back = false;
+                            let msg = format!("post-merge rollback refused: {rb_err}");
+                            errors.push(msg.clone());
+                            let db_str = opts.db_path.display().to_string();
+                            recovery_commands.push(format!(
+                                "axon inspect --db \"{db_str}\" --run-id \"{run_id}\" --format text"
+                            ));
+                            recovery_commands.push(format!(
+                                "axon recover --db \"{db_str}\" --run-id \"{run_id}\" --rollback-merge \"{}\" --json",
+                                task.task_id
+                            ));
+                            let _ = store.merge_queue_payload_json(
+                                &run_id,
+                                &task.task_id,
+                                &serde_json::json!({
+                                    "rollbackRefusal": {
+                                        "reason": msg,
+                                        "mergedCommit": mc,
+                                        "baselineCommit": baseline_commit,
+                                        "patchPath": refusal_patch,
+                                        "diagnosticPath": refusal_diag,
+                                    }
+                                }),
+                                wall_now_ms(),
+                            );
+                            "routed post-merge verification failed; delivery blocked".to_string()
+                        }
+                    };
                     errors.push(diag.clone());
                     let (settled, held_unknown, _) = finalize_attempt_budget(
                         &mut store,
@@ -1026,28 +1087,79 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                         let reason = format!("routed settlement failed after post-merge: {err}");
                         errors.push(reason.clone());
                         let rb_dir = artifacts_dir.join(format!("rollback-settle-{att_id}"));
-                        if rollback_merge_with_identity(
+                        match rollback_merge_with_identity(
                             &opts.repo_dir,
                             &baseline_ws,
                             &mc,
                             Some(&rb_dir),
-                        )
-                        .is_ok()
-                        {
-                            merge_status = MergeStatus::RolledBack;
-                            let _ = store.execute_command(
-                                &run_id,
-                                Some(&format!("rb-settle-{}", idx + 1)),
-                                next_ts(),
-                                Command::RecordMerge {
-                                    task_id: task.task_id.clone(),
-                                    attempt_id: att_id.clone(),
-                                    status: MergeStatus::RolledBack,
-                                    merged_commit: Some(mc),
-                                    patch_path: None,
-                                    diagnostic: Some(reason.clone()),
-                                },
-                            )?;
+                        ) {
+                            Ok(rb) => {
+                                if let Some(p) = rb.patch_path.clone() {
+                                    artifacts.push(p);
+                                }
+                                if let Some(d) = rb.diagnostic_path.clone() {
+                                    artifacts.push(d);
+                                }
+                                merge_status = MergeStatus::RolledBack;
+                                rolled_back = true;
+                                let _ = store.execute_command(
+                                    &run_id,
+                                    Some(&format!("rb-settle-{}", idx + 1)),
+                                    next_ts(),
+                                    Command::RecordMerge {
+                                        task_id: task.task_id.clone(),
+                                        attempt_id: att_id.clone(),
+                                        status: MergeStatus::RolledBack,
+                                        merged_commit: Some(mc),
+                                        patch_path: rb.patch_path,
+                                        diagnostic: Some(reason.clone()),
+                                    },
+                                )?;
+                            }
+                            Err(rb_err) => {
+                                let (refusal_patch, refusal_diag) = match &rb_err {
+                                    GitOpError::RollbackRefused {
+                                        patch_path,
+                                        diagnostic_path,
+                                        ..
+                                    } => (patch_path.clone(), diagnostic_path.clone()),
+                                    _ => (None, None),
+                                };
+                                if let Some(p) = refusal_patch.clone() {
+                                    artifacts.push(p);
+                                }
+                                if let Some(d) = refusal_diag.clone() {
+                                    artifacts.push(d);
+                                }
+                                merge_status = MergeStatus::Applied;
+                                rolled_back = false;
+                                let rb_msg = format!(
+                                    "rollback refused after routed settlement failure: {rb_err}"
+                                );
+                                errors.push(rb_msg.clone());
+                                let db_str = opts.db_path.display().to_string();
+                                recovery_commands.push(format!(
+                                    "axon inspect --db \"{db_str}\" --run-id \"{run_id}\" --format text"
+                                ));
+                                recovery_commands.push(format!(
+                                    "axon recover --db \"{db_str}\" --run-id \"{run_id}\" --rollback-merge \"{}\" --json",
+                                    task.task_id
+                                ));
+                                let _ = store.merge_queue_payload_json(
+                                    &run_id,
+                                    &task.task_id,
+                                    &serde_json::json!({
+                                        "rollbackRefusal": {
+                                            "reason": rb_msg,
+                                            "mergedCommit": mc,
+                                            "baselineCommit": baseline_commit,
+                                            "patchPath": refusal_patch,
+                                            "diagnosticPath": refusal_diag,
+                                        }
+                                    }),
+                                    wall_now_ms(),
+                                );
+                            }
                         }
                         let unk = store.execute_command(
                             &run_id,
@@ -1244,6 +1356,7 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
         delivery_status: t.four_state.delivery_status,
         merge_status,
         merged_commit,
+        rolled_back,
         budget_unit: acct.unit.clone(),
         initial_budget: acct.initial,
         available_budget: acct.available,
@@ -1254,5 +1367,7 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
         attempts,
         replay,
         errors,
+        artifacts,
+        recovery_commands,
     })
 }

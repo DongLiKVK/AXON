@@ -163,3 +163,66 @@ fn round4_swarm_owned_worktree_refuses_removing_hijacked_path() {
     );
     assert_eq!(git(&wt, &["branch", "--show-current"]), "notes");
 }
+
+#[test]
+fn round4_swarm_wave_handles_rollback_refusal_honestly() {
+    let (sandbox, repo, _base) = setup_repo();
+    let shared_path =
+        serde_json::to_string(&repo.join("shared.mjs").to_string_lossy().replace('\\', "/"))
+            .unwrap();
+    let marker = repo.join(".git/FORCE_WAVE_PM_FAIL");
+    fs::write(&marker, "fail").unwrap();
+    let marker_js = serde_json::to_string(&marker.to_string_lossy().replace('\\', "/")).unwrap();
+    let counter = sandbox.path().join("run-count");
+    let counter_js = serde_json::to_string(&counter.to_string_lossy().replace('\\', "/")).unwrap();
+    fs::write(repo.join("shared.mjs"), "export const val = 0;\n").unwrap();
+    fs::write(
+        repo.join("wave.test.mjs"),
+        format!(
+            "import test from 'node:test'; import assert from 'node:assert/strict'; import fs from 'node:fs'; import {{ val }} from './shared.mjs'; test('val', () => {{ assert.equal(val, 1); const c = {counter_js}; if (fs.existsSync(c)) {{ fs.writeFileSync({shared_path}, 'user draft during post-merge'); assert.ok(!fs.existsSync({marker_js}), 'post-merge fail'); }} else {{ fs.writeFileSync(c, '1'); }} }});"
+        ),
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-m", "update wave fixture"]);
+    let base2 = git(&repo, &["rev-parse", "HEAD"]);
+
+    let workers = vec![axon_swarm::WorkerSpec {
+        task: axon_swarm::DagTaskSpec {
+            task_id: "w1".into(),
+            title: "w1".into(),
+            depends_on: vec![],
+            owned_files: BTreeSet::from(["shared.mjs".into()]),
+            budget_unit: "units".into(),
+            reserve_amount: 20,
+        },
+        edits: vec![("shared.mjs".into(), "export const val = 1;\n".into())],
+        unit_tests: vec!["wave.test.mjs".into()],
+        actual_cost: 5,
+    }];
+    let patch_dir = sandbox.path().join("patches");
+    let rep = axon_swarm::run_swarm_wave(
+        &repo,
+        &patch_dir,
+        &sandbox.path().join("wave.db"),
+        60,
+        "units",
+        &workers,
+        &["wave.test.mjs".into()],
+        None,
+    )
+    .unwrap();
+    assert!(!rep.ok);
+    assert!(!rep.rolled_back);
+    assert_eq!(rep.workers[0].merge_status, axon_core::MergeStatus::Applied);
+    assert_eq!(
+        rep.workers[0].delivery_status,
+        axon_core::DeliveryStatus::Blocked
+    );
+    assert_ne!(rep.final_head, base2);
+    assert_eq!(
+        fs::read_to_string(repo.join("shared.mjs")).unwrap(),
+        "user draft during post-merge"
+    );
+    assert!(patch_dir.join("wave-rollback-refused.diag.txt").is_file());
+}

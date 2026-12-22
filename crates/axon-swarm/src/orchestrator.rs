@@ -986,13 +986,26 @@ pub fn run_swarm_wave(
                     &patch_dir.join(format!("{tid}.rollback.patch")),
                 )?;
             }
-            targeted_rollback_with_identity(
+            let rb_res = targeted_rollback_with_identity(
                 repo_dir,
                 &baseline_ws,
                 &last_merged_commit,
                 &applied_owned_files,
-            )?;
-            rolled_back = true;
+            );
+            let rb_ok = rb_res.is_ok();
+            let rb_err_msg = rb_res.err().map(|e| e.to_string());
+            if rb_ok {
+                rolled_back = true;
+            } else {
+                any_failed_or_blocked = true;
+                let diag_file = patch_dir.join("wave-rollback-refused.diag.txt");
+                let _ = fs::write(
+                    &diag_file,
+                    format!(
+                        "wave rollback refused\nbaseline={pre_swarm_head}\nmerged={last_merged_commit}\nerr={rb_err_msg:?}\n"
+                    ),
+                );
+            }
             for (idx, _branch, mc) in &applied_workers {
                 let w = &workers[*idx];
                 let tid = &w.task.task_id;
@@ -1014,24 +1027,33 @@ pub fn run_swarm_wave(
                         exit_code: pm.exit_code,
                         tests_run: pm.tests_run,
                         tests_failed: pm.tests_failed,
-                        summary: "post-merge regression triggered targeted rollback".into(),
+                        summary: if rb_ok {
+                            "post-merge regression triggered targeted rollback".into()
+                        } else {
+                            format!(
+                                "post-merge regression rollback refused: {}",
+                                rb_err_msg.as_deref().unwrap_or("unknown error")
+                            )
+                        },
                     },
                 )?;
-                store.execute_command(
-                    &run_id,
-                    Some(&format!("rb-{tid}")),
-                    next_ts(),
-                    Command::RecordMerge {
-                        task_id: tid.clone(),
-                        attempt_id: aid,
-                        status: MergeStatus::RolledBack,
-                        merged_commit: Some(mc.clone()),
-                        patch_path: Some(pp.display().to_string()),
-                        diagnostic: Some(
-                            "targeted rollback restored swarm-owned files only".into(),
-                        ),
-                    },
-                )?;
+                if rb_ok {
+                    store.execute_command(
+                        &run_id,
+                        Some(&format!("rb-{tid}")),
+                        next_ts(),
+                        Command::RecordMerge {
+                            task_id: tid.clone(),
+                            attempt_id: aid,
+                            status: MergeStatus::RolledBack,
+                            merged_commit: Some(mc.clone()),
+                            patch_path: Some(pp.display().to_string()),
+                            diagnostic: Some(
+                                "targeted rollback restored swarm-owned files only".into(),
+                            ),
+                        },
+                    )?;
+                }
                 let (settled_amt, _, _) = settle_or_mark_unknown(
                     &mut store,
                     &run_id,
@@ -1039,7 +1061,11 @@ pub fn run_swarm_wave(
                     budget_unit,
                     w.task.reserve_amount,
                     w.actual_cost,
-                    "rolled back",
+                    if rb_ok {
+                        "rolled back"
+                    } else {
+                        "rollback refused"
+                    },
                     &mut next_ts,
                     &mut current_state,
                 )?;
@@ -1048,8 +1074,16 @@ pub fn run_swarm_wave(
                     owned_files: w.task.owned_files.iter().cloned().collect(),
                     execution_status: ExecutionStatus::Succeeded,
                     verification_status: VerificationStatus::Passed,
-                    merge_status: MergeStatus::RolledBack,
-                    delivery_status: DeliveryStatus::RolledBack,
+                    merge_status: if rb_ok {
+                        MergeStatus::RolledBack
+                    } else {
+                        MergeStatus::Applied
+                    },
+                    delivery_status: if rb_ok {
+                        DeliveryStatus::RolledBack
+                    } else {
+                        DeliveryStatus::Blocked
+                    },
                     patch_path: Some(pp.display().to_string()),
                     settled: settled_amt,
                 });
