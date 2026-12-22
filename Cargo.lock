@@ -193,6 +193,8 @@ dependencies = [
 name = "axon-bench"
 version = "0.2.0-rc.1"
 dependencies = [
+ "axon-sandbox",
+ "axon-security",
  "rayon",
  "serde",
  "serde_json",
@@ -210,11 +212,14 @@ dependencies = [
  "axon-core",
  "axon-provider",
  "axon-router",
+ "axon-sandbox",
+ "axon-security",
  "axon-store",
  "axon-swarm",
  "clap",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror",
  "uuid",
@@ -248,6 +253,7 @@ dependencies = [
 name = "axon-monty"
 version = "0.2.0-rc.1"
 dependencies = [
+ "axon-security",
  "monty-alloc",
  "monty-pool",
  "monty-proto",
@@ -280,6 +286,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-sandbox"
+version = "0.2.0-rc.1"
+dependencies = [
+ "tempfile",
+ "toml",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "axon-security"
+version = "0.2.0-rc.1"
+dependencies = [
+ "axon-sandbox",
+ "serde",
+]
+
+[[package]]
 name = "axon-store"
 version = "0.2.0-rc.1"
 dependencies = [
@@ -299,6 +323,7 @@ version = "0.2.0-rc.1"
 dependencies = [
  "axon-bench",
  "axon-core",
+ "axon-security",
  "axon-store",
  "serde",
  "serde_json",

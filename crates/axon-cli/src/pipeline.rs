@@ -1,8 +1,8 @@
 //! Complete offline task execution pipeline (`axon run`).
 //!
 //! Wires `axon-provider` (scripted mock or loopback HTTP mock protocol) -> isolated Git worktree ->
-//! validated file edits -> real `node --test` verification -> `axon-core`/`axon-store` events &
-//! budget ledger -> baseline-drift check -> CAS merge -> post-merge `node --test` (or
+//! validated file edits -> Node or Cargo verification -> `axon-core`/`axon-store` events &
+//! budget ledger -> baseline-drift check -> CAS merge -> post-merge verification (or
 //! non-destructive rollback) -> WAL checkpoint -> strict read-only replay verification.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,14 +84,18 @@ pub enum PipelineError {
 
 /// Strict task specification loaded from `--task <file>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TaskSpec {
+    #[serde(default)]
+    pub minimum_security: axon_security::Level,
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     pub task_id: String,
     pub title: String,
     pub prompt: String,
     pub test_files: Vec<String>,
+    #[serde(default)]
+    pub verifier: crate::verifier::Verifier,
     #[serde(default)]
     pub allow_files: Option<Vec<String>>,
     #[serde(default = "default_budget_unit")]
@@ -192,6 +196,8 @@ impl TaskSpec {
             None
         };
 
+        self.verifier
+            .validate(&self.test_files, self.allow_files.as_deref())?;
         Ok((test_ci, allow_ci))
     }
 }
@@ -482,6 +488,7 @@ pub fn run_task_pipeline_with_hook(
     let task_spec_hash = sha256_hex(&task_bytes);
     let task: TaskSpec = serde_json::from_slice(&task_bytes)?;
     let (test_ci, allow_ci) = task.validate()?;
+    task.verifier.check_security(task.minimum_security)?;
 
     let (provider_box, provider_script_hash, source_kind, cost_mode): (
         Box<dyn Provider>,
@@ -1094,7 +1101,7 @@ pub fn run_task_pipeline_with_hook(
                 .as_deref()
                 .unwrap_or("axon run candidate commit"),
         )?;
-        let verify_res = run_dir_node_tests(&wt_dir, &task.test_files, &bench_cfg);
+        let verify_res = task.verifier.run(&wt_dir, &task.test_files, &bench_cfg);
         if let Some(cleanup_rec) = wt_guard.cleanup() {
             let _ = store.merge_queue_payload_json(
                 &run_id,
@@ -1174,14 +1181,7 @@ pub fn run_task_pipeline_with_hook(
                 exit_code: outcome.exit_code,
                 tests_run: outcome.tests_run,
                 tests_failed: outcome.tests_failed,
-                summary: if passed_clean {
-                    "worktree node --test passed".into()
-                } else {
-                    format!(
-                        "worktree node --test failed (infra={:?}, failed={})",
-                        outcome.infra_error, outcome.tests_failed
-                    )
-                },
+                summary: task.verifier.summary("worktree", passed_clean, &outcome),
             },
         )?;
 
@@ -1424,6 +1424,7 @@ pub fn run_task_pipeline_with_hook(
                         "mergeReceiptPath": merge_receipt_path(&baseline_ws.git_dir, &merged_commit).display().to_string(),
                         "attemptId": att_id,
                         "testFiles": task.test_files,
+                        "verifier": task.verifier,
                         "timeoutMs": opts.timeout_ms.max(50),
                     }
                 });
@@ -1434,7 +1435,9 @@ pub fn run_task_pipeline_with_hook(
                     wall_now_ms(),
                 );
 
-                let pm = run_dir_node_tests(&opts.repo_dir, &task.test_files, &bench_cfg)?;
+                let pm = task
+                    .verifier
+                    .run(&opts.repo_dir, &task.test_files, &bench_cfg)?;
                 post_merge_verify = Some(pm.clone());
                 let pm_passed = pm.infra_error.is_none()
                     && pm.passed
@@ -1457,14 +1460,7 @@ pub fn run_task_pipeline_with_hook(
                         exit_code: pm.exit_code,
                         tests_run: pm.tests_run,
                         tests_failed: pm.tests_failed,
-                        summary: if pm_passed {
-                            "post-merge node --test passed".into()
-                        } else {
-                            format!(
-                                "post-merge node --test failed (infra={:?}, failed={})",
-                                pm.infra_error, pm.tests_failed
-                            )
-                        },
+                        summary: task.verifier.summary("post-merge", pm_passed, &pm),
                     },
                 )?;
 
@@ -2237,15 +2233,15 @@ pub fn safe_write_worktree_edits(
     Ok(())
 }
 
-/// Read all regular files from `repo_dir` (skipping `.git` and symlinks) and run `test_files`
+/// Read filtered repository inputs and run `test_files`
 /// through `axon_bench::run_task_variant`.
 pub fn run_dir_node_tests(
     repo_dir: &Path,
     test_files: &[String],
     cfg: &BenchConfig,
 ) -> Result<RunOutcome, PipelineError> {
-    let mut all_files = BTreeMap::new();
-    collect_regular_files(repo_dir, repo_dir, &mut all_files)?;
+    axon_security::Operation::GeneratedCode.check(axon_security::Level::L0)?;
+    let all_files = axon_bench::sandbox::node_inputs(repo_dir)?;
 
     let test_ci: BTreeSet<String> = test_files.iter().map(|t| norm_ci(t)).collect();
     let mut code = BTreeMap::new();
@@ -2265,39 +2261,4 @@ pub fn run_dir_node_tests(
         }
     }
     Ok(run_task_variant(&code, &tests, cfg))
-}
-
-fn collect_regular_files(
-    root: &Path,
-    dir: &Path,
-    out: &mut BTreeMap<String, String>,
-) -> Result<(), PipelineError> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name == ".git" || name == "node_modules" {
-            continue;
-        }
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            collect_regular_files(root, &path, out)?;
-        } else if meta.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .map_err(|e| PipelineError::InvalidTaskSpec(e.to_string()))?
-                .to_string_lossy()
-                .replace('\\', "/");
-            if validate_relative_path(&rel).is_err() {
-                continue;
-            }
-            if let Ok(text) = fs::read_to_string(&path) {
-                out.insert(rel, text);
-            }
-        }
-    }
-    Ok(())
 }

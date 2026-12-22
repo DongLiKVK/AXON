@@ -2,11 +2,14 @@
 //!
 //! When `--json` is passed, stdout contains strictly one JSON value and diagnostics go to stderr.
 
+#[cfg(windows)]
+mod governed;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use axon_bench::BenchSuite;
 use axon_cli::{bench_cmd, demo, inspect, pipeline, replay, route_cmd, soak};
+use axon_security::{Level, Operation};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
@@ -16,6 +19,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
     about = "AXON deterministic Rust runtime (v0.2.0-rc.1 offline)"
 )]
 struct Cli {
+    /// Raise the execution minimum (L0..L3). Read-only commands remain available.
+    #[arg(long, global = true, default_value = "L0", value_name = "LEVEL")]
+    min_security: Level,
     #[command(subcommand)]
     command: Commands,
 }
@@ -29,6 +35,11 @@ enum InspectFormatArg {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Inspect host signals and policy without launching a sandbox or changing settings.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
     /// Read-only diagnostics, redacted timeline replay, and HTML/text/JSON export.
     Inspect {
         #[arg(long)]
@@ -142,6 +153,37 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum SwarmAction {
+    /// Compute the exact input and edit grants without executing any tests.
+    Preview {
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long)]
+        plan: PathBuf,
+    },
+    /// Execute a plan in a fresh candidate under an external policy.
+    Run {
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long)]
+        plan: PathBuf,
+    },
+    /// Read the last receipt and live Windows accounting counters.
+    Status {
+        #[arg(long)]
+        id: String,
+    },
+    /// Change the target within the initial immutable maximum.
+    Scale {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        workers: usize,
+    },
+    /// Terminate one entire managed job, including its scheduler.
+    Stop {
+        #[arg(long)]
+        id: String,
+    },
     /// Run a 2-worker concurrent isolated-worktree demo preserving uncommitted user edits.
     Demo {
         #[arg(long)]
@@ -249,9 +291,114 @@ impl From<SuiteArg> for BenchSuite {
     }
 }
 
+impl Commands {
+    // Keep this exhaustive. A new command must explicitly declare its execution path.
+    fn operation(&self) -> Operation {
+        use Commands::*;
+        match self {
+            Doctor { .. }
+            | Inspect { .. }
+            | Replay { .. }
+            | Route {
+                action: RouteAction::Compare { .. },
+            } => Operation::ReadOnly,
+            Recover {
+                reverify_merge: Some(_),
+                ..
+            }
+            | Run { .. }
+            | Bench { .. }
+            | Route {
+                action: RouteAction::Run(_),
+            }
+            | Context { .. } => Operation::GeneratedCode,
+            Demo { .. } => Operation::GeneratedCode,
+            Recover { .. } => Operation::TrustedTool,
+            Compare { .. } | Soak { .. } => Operation::Swarm,
+            Swarm { action } => match action {
+                SwarmAction::Preview { .. } | SwarmAction::Status { .. } => Operation::ReadOnly,
+                SwarmAction::Scale { .. } | SwarmAction::Stop { .. } => Operation::TrustedTool,
+                SwarmAction::Run { .. } | SwarmAction::Demo { .. } => Operation::Swarm,
+            },
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // Clap propagates global values across subcommands and keeps the deepest
+    // occurrence. Reject duplicates across scopes before any side effects.
+    if std::env::args_os()
+        .skip(1)
+        .filter(|arg| {
+            arg == "--min-security" || arg.as_encoded_bytes().starts_with(b"--min-security=")
+        })
+        .nth(1)
+        .is_some()
+    {
+        eprintln!("security: --min-security may only be specified once");
+        return ExitCode::FAILURE;
+    }
+    let operation = cli.command.operation();
+    if operation != Operation::ReadOnly
+        && let Err(e) = operation.check(cli.min_security)
+    {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    #[cfg(windows)]
+    if matches!(
+        cli.command,
+        Commands::Swarm {
+            action: SwarmAction::Demo { .. }
+        } | Commands::Soak { .. }
+    ) && let Err(error) = axon_sandbox::bind_swarm(
+        uuid::Uuid::new_v4(),
+        axon_sandbox::Limits {
+            active_processes: 64,
+            memory_mib: 4096,
+            cpu_percent: 70,
+        },
+    ) {
+        eprintln!("swarm containment failed: {error}");
+        return ExitCode::FAILURE;
+    }
     match cli.command {
+        Commands::Doctor { json } => {
+            let report = axon_security::doctor();
+            if json {
+                print_json(&report);
+            } else {
+                let host = &report.host;
+                println!("Axon doctor (read-only, no sandbox launch)");
+                println!("Operating system: {}", host.os);
+                if host.os == "windows" {
+                    let signal = |value| match value {
+                        Some(true) => "yes",
+                        Some(false) => "no",
+                        None => "unknown",
+                    };
+                    println!(
+                        "Windows build: {}",
+                        host.windows_build
+                            .map_or_else(|| "unknown".to_owned(), |b| b.to_string())
+                    );
+                    println!(
+                        "Firmware virtualization reported by Windows: {}",
+                        signal(host.firmware_virtualization_reported)
+                    );
+                    println!("vmcompute running: {}", signal(host.vmcompute_running));
+                    println!("These signals do not determine L2 availability or grant L3 access.");
+                }
+                for item in report.operations {
+                    println!(
+                        "{:?} {:?} {:?} - {}",
+                        item.required, item.operation, item.status, item.reason
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
         Commands::Inspect { db, run_id, format } => {
             let report = inspect::inspect_run(&db, &run_id);
             match format {
@@ -702,6 +849,34 @@ fn main() -> ExitCode {
             },
         },
         Commands::Swarm { action } => match action {
+            #[cfg(windows)]
+            managed @ (SwarmAction::Run { .. }
+            | SwarmAction::Preview { .. }
+            | SwarmAction::Status { .. }
+            | SwarmAction::Stop { .. }
+            | SwarmAction::Scale { .. }) => match governed::command(managed, cli.min_security) {
+                Ok(output) => {
+                    print_json(&output);
+                    if output["phase"] == "failed" {
+                        ExitCode::FAILURE
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => {
+                    eprintln!("swarm: {e}");
+                    ExitCode::FAILURE
+                }
+            },
+            #[cfg(not(windows))]
+            SwarmAction::Run { .. }
+            | SwarmAction::Preview { .. }
+            | SwarmAction::Status { .. }
+            | SwarmAction::Stop { .. }
+            | SwarmAction::Scale { .. } => {
+                eprintln!("managed Swarm requires Windows job and LPAC support");
+                ExitCode::FAILURE
+            }
             SwarmAction::Demo { db, json } => match axon_swarm::run_concurrent_demo(&db) {
                 Ok(report) => {
                     if json {
@@ -817,6 +992,7 @@ struct PendingMergeContext {
     merged_commit: String,
     attempt_id: String,
     test_files: Vec<String>,
+    verifier: axon_cli::verifier::Verifier,
     timeout_ms: u64,
 }
 
@@ -899,6 +1075,12 @@ fn resolve_pending_merge_context(
                 .collect()
         })
         .unwrap_or_default();
+    let verifier = applied
+        .and_then(|a| a.get("verifier"))
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|e| format!("invalid recorded verifier: {e}"))?
+        .unwrap_or_default();
     let timeout_ms = applied
         .and_then(|a| a.get("timeoutMs"))
         .and_then(serde_json::Value::as_u64)
@@ -950,6 +1132,7 @@ fn resolve_pending_merge_context(
         merged_commit,
         attempt_id,
         test_files,
+        verifier,
         timeout_ms,
     })
 }
@@ -965,7 +1148,6 @@ fn handle_reverify_merge(
     use axon_cli::git_ops::{
         GitOpError, capture_workspace_identity, merge_receipt_path, rollback_merge_with_identity,
     };
-    use axon_cli::pipeline::run_dir_node_tests;
     use axon_core::{Command, DeliveryStatus, MergeStatus, VerificationStatus};
     use axon_store::{QueueStatus, SqliteStore};
 
@@ -1009,6 +1191,7 @@ fn handle_reverify_merge(
         merged_commit,
         attempt_id,
         test_files,
+        verifier,
         timeout_ms,
     } = resolve_pending_merge_context(&store, run_id, task_id, task, repo_override)?;
     if test_files.is_empty() {
@@ -1032,7 +1215,8 @@ fn handle_reverify_merge(
         concurrency: 1,
         ..BenchConfig::default()
     };
-    let pm = run_dir_node_tests(&repo_dir, &test_files, &bench_cfg)
+    let pm = verifier
+        .run(&repo_dir, &test_files, &bench_cfg)
         .map_err(|e| format!("post-merge re-verification failed to run: {e}"))?;
     let pm_passed = pm.infra_error.is_none()
         && pm.passed
@@ -1057,14 +1241,7 @@ fn handle_reverify_merge(
                     exit_code: pm.exit_code,
                     tests_run: pm.tests_run,
                     tests_failed: pm.tests_failed,
-                    summary: if pm_passed {
-                        "recovered post-merge node --test passed".into()
-                    } else {
-                        format!(
-                            "recovered post-merge node --test failed (infra={:?}, failed={})",
-                            pm.infra_error, pm.tests_failed
-                        )
-                    },
+                    summary: verifier.summary("recovered post-merge", pm_passed, &pm),
                 },
             )
             .map_err(|e| format!("record post-merge verification failed: {e}"))?;

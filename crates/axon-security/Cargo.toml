@@ -1,0 +1,17 @@
+[package]
+name = "axon-security"
+description = "Trusted Axon execution policy and read-only capability diagnostics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+axon-sandbox = { path = "../axon-sandbox" }
+
+[lints]
+workspace = true

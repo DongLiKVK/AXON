@@ -154,7 +154,8 @@ impl BudgetAccount {
     }
 
     pub fn apply_settle(&mut self, held: u64, actual: u64) -> Result<(), CoreError> {
-        if self.reserved < held {
+        // Check the active balance before mutating any of the account fields.
+        if self.reserved < held || self.reserved - held < self.unknown_held {
             return Err(CoreError::ConservationViolated {
                 unit: self.unit.clone(),
                 initial: self.initial,

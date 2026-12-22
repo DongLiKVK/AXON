@@ -2,7 +2,9 @@
 
 Deterministic, multi-process-isolated Rust runtime for AXON (`v0.2.0-rc.1` offline release candidate).
 
-## Workspace Crates (Rust 2024, `#![forbid(unsafe_code)]`)
+[Core · AGPL-3.0-only](LICENSE) · [SDK and examples · MIT](#license) · [Brand](TRADEMARK.md) · [Commercial licensing](COMMERCIAL.md) · [Contributing](CONTRIBUTING.md)
+
+## Workspace Crates (Rust 2024)
 
 | Crate | Purpose |
 |---|---|
@@ -13,7 +15,9 @@ Deterministic, multi-process-isolated Rust runtime for AXON (`v0.2.0-rc.1` offli
 | `crates/axon-router` | Offline strategy comparison engine (`SingleModel` vs `LowCostEscalate`) with `DispatchGuard`, retry caps, budget limits, missing-model unknown preservation, and cost coverage percentages. |
 | `crates/axon-context` | Tree-sitter incremental JS/MJS index, persistent SHA-256 content-addressed cache (`save_cache`/`load_cache`/`load_cache_or_rebuild`), git-aware directory sync (`sync_repo_dir` handling branch switches, renames, deletions, uncommitted edits, path fencing, hidden test/`referenceSolution` exclusions), fence-delimiter escaping, static dependency pruning with automatic dynamic-lookup fallback, sandboxed native repo tools (`list_files`, `read_slice`, `search_symbol`), and multi-file comparison. |
 | `crates/axon-swarm` | Concurrent multi-worker DAG validator (cycle detection, transitive ownership disjointness, diff-within-ownership guard), `run_swarm_wave` and multi-wave `run_swarm_dag` orchestrators, parallel isolated Git worktrees, `v0.1.2` workspace guards (branch switch, late same-file edit, ignored-file preservation), post-wave parent interrupt simulation, combined post-merge verification, and non-destructive targeted rollback preserving user WIP, untracked, and ignored files. |
-| `crates/axon-monty` | Opt-in feature-gated (`--features monty-experimental`, disabled by default) self-spawning Monty subprocess probe testing stateful multi-turn execution, memory limits, timeout/crash kill, worker reclamation, PID rebuild, and clean shutdown. |
+| `crates/axon-security` | Trusted minimum levels, preflight decisions and read-only diagnostics. |
+| `crates/axon-sandbox` | Windows LPAC, Job objects and native OS queries. Windows FFI is confined to this crate. |
+| `crates/axon-monty` | Optional experimental interpreter. All execution modes require L3 and are currently blocked. |
 | `crates/axon-cli` | Unified `axon` CLI binary emitting strictly one JSON document to `stdout` when `--json` is passed and diagnostics to `stderr`. |
 
 ## Prerequisites
@@ -30,6 +34,33 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --workspace --release --locked
 ```
+
+## Execution policy and diagnostics
+
+Run `axon doctor` or `axon doctor --json` for a read-only inventory. The command uses OS queries and does not create a sandbox, run a child, change permissions, or enable services. `launchCheckRequired` means the Windows build meets the preflight threshold. Each launch still has to pass its own checks. Firmware and `vmcompute` signals can disagree on a virtualized host. Neither proves that a VM backend is available.
+
+| Minimum | Entry points | Execution boundary |
+|---|---|---|
+| L0 | `doctor`, `inspect`, `replay`, `route compare`, managed `swarm preview` and `status` | Read-only. Managed controls require Windows. Preview shows the proposed decision even when execution is blocked. |
+| L1 | Recovery without re-verification, managed `scale` and `stop` | Trusted host operations with fixed commands. Host Git, status helpers and the compiler location query use trusted local tools. |
+| L2 | `run`, `route run`, `demo`, `bench self-check`, `context eval`, `compare`, `soak`, Swarm execution and `recover --reverify-merge` | Generated Node code, Cargo tests, build steps and post-merge checks require a Windows LPAC and Job. This includes both bootstrap fixtures. |
+| L3 | Dynamic Monty interpreter or an explicit VM-only minimum | Blocked until Axon has a VM launcher. Hyper-V availability alone grants no permission. |
+
+The host selects the operation. `--min-security L0` cannot lower its minimum. Specify the option only once across all command levels. Use `--min-security L3` or `"minimumSecurity": "L3"` in a task or managed policy to require a VM. Task and policy documents reject unknown fields. Worker plans cannot set the minimum. Read-only commands stay available. An unsupported higher minimum stops execution before dispatch. The serialized preflight decision is available for future coordination across runs. It grants no launch permission on its own.
+
+L2 needs Windows 10 build 14393 or later and successful native checks. It works independently of virtualization. A failed profile, token, capability or Job check blocks the launch. On other platforms, use the read-only commands and policy tests. The execution suites require a supported Windows host. For GNU Rust raw imports, keep the trusted MinGW assembler on the toolchain PATH. Verification copies only the needed helpers into the private environment.
+
+Treat host tool paths, Git configuration, the repository baseline, policy files and operator callbacks as trusted. Provider fixtures are data. Loopback provider services and development scripts run outside the verifier boundary. The fixed `soak` helper only waits for a simulated interruption. Keep external services and credentials separate. Managed resource limits apply per invocation. There is no cross-run quota or VM isolation in this version.
+
+To exercise the policy tests and both isolated bootstraps on a configured checkout, run
+
+```bash
+cargo test --locked -p axon-security
+cargo test --locked -p axon-cli --test security
+cargo test --locked -p axon-cli --test cargo_verifier bootstrap_ -- --ignored --nocapture --test-threads=1
+```
+
+Both bootstraps use predetermined candidates in disposable copies of the checkout. The original binaries and source tree remain outside the candidate.
 
 ## CLI Quickstart (Offline / No External Repo Required)
 
@@ -66,9 +97,46 @@ node scripts/acceptance.mjs
 node scripts/rc-acceptance.mjs --with-legacy-input .local/input
 ```
 
+### Managed Windows Swarm
+
+Build the candidate in its own directory. Run these commands from the repository root in PowerShell. The acceptance script uses a disposable source tree and a separate application-data directory.
+
+```powershell
+cargo build --locked --release -p axon-cli --target-dir target/managed
+$axon = ".\target\managed\release\axon.exe"
+node scripts/managed-swarm-acceptance.mjs --bin $axon
+```
+
+Keep the operator policy and the worker plan outside `sourceRoot` in separate JSON files. The acceptance script includes a working example of both documents. Use absolute paths for `sourceRoot` and slash-separated relative paths for its contents.
+
+```powershell
+& $axon swarm preview --policy policy.json --plan plan.json
+& $axon swarm run --policy policy.json --plan plan.json
+
+# From a second terminal, use the run ID printed on stderr.
+& $axon swarm status --id $runId
+& $axon swarm scale --id $runId --workers 2
+& $axon swarm stop --id $runId
+```
+
+The trusted scheduler admits a fixed plan and materializes a fresh Git candidate under `%LOCALAPPDATA%\Axon\Swarm`. Workers supply file edits as data. They cannot set the verifier, the limits or the per-worker charge. Preview lists the inputs and planned credits without reserving funds. Each run validates its inputs again. Compare both document hashes and review the source snapshot separately.
+
+| Policy field | Effect on candidate files |
+| --- | --- |
+| `experiment` | Granted workers can propose edits within this area. |
+| `controlled` | Each edit requires the exact path in that worker’s `grants.files`. |
+| `reference` | Shared read-only inputs, including the required tests. |
+| `forbidden` | Excluded even inside an allowed subtree. Unlisted paths are excluded by default. |
+
+The verifier sees a read-only copy of the admitted tree and a private writable scratch directory. Windows checks the low-privilege AppContainer token, its capabilities and Job membership before resuming the process. No network capability or inherited model environment is supplied. Cargo validation additionally restricts edits to Rust sources in the tested package. Treat every admitted input as visible to all verifiers. Keep credentials outside these trees.
+
+Windows applies the aggregate CPU, commit and process limits to one managed run, including the scheduler and its children. Live counters are under `live`. The last sample is under `kernel`. Scale-down lets active work drain. Stop confirms the job has no active processes. A stopped or interrupted candidate may contain partial edits. Review a completed candidate separately before promoting it.
+
+This boundary covers `swarm run` on Windows. Other invocations and external provider processes have separate lifetimes and budgets. The trusted host, Git configuration, toolchain and control directory must be protected by the operator. The file policy controls snapshots and edits. It does not change machine-wide ACLs or start a virtual machine.
+
 ### Opt-In Experimental Monty Subprocess Probe
 
-Disabled by default; compile and verify explicitly with:
+The optional build checks that all interpreter entry points reject execution. The two legacy pool and crash probes are deferred until a VM launcher exists. Run the gate tests with
 
 ```bash
 cargo clippy -p axon-monty --all-targets --features monty-experimental --locked -- -D warnings
@@ -104,7 +172,7 @@ node scripts/rc-acceptance.mjs --with-legacy-input .local/input
 
 - `LegacyAxonAdapter` defaults to `enabled: false` and `allow_paid_fallback: false`. Requests targeting any cost tier other than `free_pool` are rejected unless explicitly overridden in code.
 - `axon run` and `axon route run` reject non-loopback provider URLs; stopping execution terminates only local child processes and leaves repository worktrees/recovery patches intact under `<db_parent>/<run_id>-artifacts/` or `.git/axon-recovery/`.
-- `axon-monty` is disabled unless built explicitly with `--features monty-experimental`.
+- `--features monty-experimental` enables compilation only. Execution still requires L3.
 
 ## Scope & Honest Limitations
 
@@ -115,4 +183,34 @@ node scripts/rc-acceptance.mjs --with-legacy-input .local/input
 
 ## License
 
-Dual-licensed under `MIT OR Apache-2.0`. The experimental `axon-monty` worker protocol shell derives from `monty-runtime` (MIT, Pydantic Services Inc.).
+The default license for original AXON Rust code is the [GNU Affero General Public License, version 3 only](LICENSE). The following scopes are relative to the repository root. Third-party notices and explicit file licenses take precedence for the material they cover.
+
+| Component | License and scope |
+| --- | --- |
+| Runtime, CLI and all nine crates under `crates/` | [AGPL-3.0-only](LICENSE), including their internal APIs and tests |
+| `sdk/` | [MIT](sdk/LICENSE) for independent client SDKs, plugin development interfaces and accompanying documentation |
+| `examples/` | [MIT](examples/LICENSE) for standalone examples and their documentation |
+| Name and artwork | [Brand guidance](TRADEMARK.md) and [separately designated artwork](ASSETS.md) |
+
+The MIT directories allow commercial and closed-source reuse with the required copyright and permission notices. They do not change the license of AXON binaries or core code copied, linked or packaged with a client. The SDK directory currently establishes the license for future independent packages.
+
+Try the [MIT example](examples/route-compare.mjs) with Node.js after building the CLI. It runs a separate process against the offline comparison fixture. Pass the path to your executable, or omit it if `axon` is on your `PATH`.
+
+```sh
+node examples/route-compare.mjs ./target/release/axon.exe
+```
+
+### Using the core
+
+The community release comes without warranty to the extent permitted by law.
+
+- **Using AXON at work** — Individuals and businesses may run AXON, including for paid work, without a licensing fee. Running the unmodified program does not by itself require you to publish the code it processes.
+- **Distributing AXON** — Preserve notices and include the license. If you distribute binaries, provide Corresponding Source as required by section 6. For downloads, one option is to offer matching source and build scripts alongside each binary at no extra charge.
+- **Running a modified service** — If your modified version supports remote interaction over a network, prominently offer every user interacting with it remotely free network access to its Corresponding Source under section 13. A link to the exact deployed revision and build materials can serve this purpose.
+- **Alternative terms** — For rights beyond the AGPL, see [commercial licensing](COMMERCIAL.md). For contributions, see the [contributor agreement](CLA.md) and [submission steps](CONTRIBUTING.md).
+
+This change applies to the Rust source tree carrying this notice. Earlier grants under `MIT OR Apache-2.0` remain in effect for the copies they cover. The separate Node.js project retains its own license.
+
+### Third-party code
+
+The experimental [subprocess worker](crates/axon-monty/src/subprocess.rs) adapts code from [Pydantic Monty](https://github.com/pydantic/monty/blob/6a0eef842d317ed6c954008de7e7106ae74bb170/crates/monty-runtime/src/subprocess.rs). The upstream portions retain their MIT license. Keep the [upstream notices](crates/axon-monty/THIRD-PARTY-NOTICES.txt) with copies containing those portions. Dependencies retain their own licenses. See the [release checklist](CONTRIBUTING.md#release-checklist) for handling binary distributions.

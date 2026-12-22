@@ -22,6 +22,69 @@ use crate::worktree::{
     targeted_rollback_with_identity,
 };
 
+/// Only the trusted caller supplies this control plane. Worker data cannot select a verifier.
+pub trait SwarmControl: Sync {
+    fn parallelism(&self) -> Result<usize, SwarmError> {
+        Ok(8)
+    }
+    fn activity(&self, _active: usize, _started: usize) -> Result<(), SwarmError> {
+        Ok(())
+    }
+    fn verify(
+        &self,
+        _stage: &str,
+        repo: &Path,
+        tests: &[String],
+        cfg: &BenchConfig,
+    ) -> Result<RunOutcome, SwarmError> {
+        run_repo_tests(repo, tests, cfg)
+    }
+}
+
+struct DefaultControl;
+impl SwarmControl for DefaultControl {}
+
+// A permit covers the entire worker (Git operations, verification and cleanup).
+// Reductions drain running work. Poll even when every running test is blocked.
+fn bounded<T: Send>(
+    n: usize,
+    control: &dyn SwarmControl,
+    work: impl Fn(usize) -> Result<T, SwarmError> + Sync,
+) -> Result<Vec<T>, SwarmError> {
+    let mut results = Vec::with_capacity(n);
+    let mut next = 0;
+    let f = &work;
+    thread::scope(|scope| {
+        let mut threads = Vec::new();
+        while results.len() < n {
+            let cap = control.parallelism()?;
+            if !(1..=32).contains(&cap) {
+                return Err(SwarmError::Invariant("invalid worker cap".into()));
+            }
+            while next < n && threads.len() < cap {
+                let idx = next;
+                let h = thread::Builder::new().spawn_scoped(scope, move || f(idx))?;
+                threads.push((idx, h));
+                next += 1;
+                control.activity(threads.len(), 1)?;
+            }
+            if let Some(i) = threads.iter().position(|(_, h)| h.is_finished()) {
+                let (idx, h) = threads.swap_remove(i);
+                let result = h
+                    .join()
+                    .map_err(|_| SwarmError::Invariant("worker panicked".into()))?;
+                control.activity(threads.len(), 0)?;
+                results.push((idx, result?));
+            } else {
+                thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+        Ok::<_, SwarmError>(())
+    })?;
+    results.sort_unstable_by_key(|(idx, _)| *idx);
+    Ok(results.into_iter().map(|(_, t)| t).collect())
+}
+
 /// Declarative work item executed by a single isolated worktree worker thread.
 #[derive(Debug, Clone)]
 pub struct WorkerSpec {
@@ -161,10 +224,12 @@ pub fn run_swarm_wave(
     post_merge_tests: &[String],
     inject_before_merge: Option<&dyn Fn(&Path)>,
 ) -> Result<SwarmDemoReport, SwarmError> {
+    axon_security::Operation::Swarm.check(axon_security::Level::L0)?;
     let dag = SwarmDag {
         tasks: workers.iter().map(|w| w.task.clone()).collect(),
     };
     let waves = dag.validate()?;
+    crate::guard::validate_writes(workers, post_merge_tests)?;
     if waves.len() != 1 {
         return Err(SwarmError::Invariant(
             "run_swarm_wave expects a single concurrent wave without cross-task dependencies"
@@ -358,50 +423,34 @@ pub fn run_swarm_wave(
     }
 
     let cfg = BenchConfig::default();
-    let prepared_res: Result<Vec<PreparedWorker>, SwarmError> = thread::scope(|s| {
-        let mut handles = Vec::with_capacity(workers.len());
-        for (idx, w) in workers.iter().enumerate() {
+    let prepared_res: Result<Vec<PreparedWorker>, SwarmError> =
+        bounded(workers.len(), &DefaultControl, |idx| {
+            let w = &workers[idx];
             let wt_dir = &wt_paths[idx].0;
             let branch = &wt_paths[idx].1;
             let base = &pre_swarm_head;
             let cfg_ref = &cfg;
-            handles.push(s.spawn(move || -> Result<PreparedWorker, SwarmError> {
-                for (rel, content) in &w.edits {
-                    let abs = wt_dir.join(rel);
-                    if let Some(parent) = abs.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::write(&abs, content)?;
-                }
-                if is_dirty_tracked(wt_dir)? {
-                    let _ = commit_all(
-                        wt_dir,
-                        &format!("swarm({}): candidate edits", w.task.task_id),
-                    )?;
-                }
-                let changed_files = capture_changed_files(wt_dir, base, "HEAD")?;
-                let ownership_err = verify_diff_within_ownership(
-                    &w.task.task_id,
-                    &changed_files,
-                    &w.task.owned_files,
-                )
-                .err()
-                .map(|e| e.to_string());
-                let verify_outcome = run_repo_tests(wt_dir, &w.unit_tests, cfg_ref)?;
-                Ok(PreparedWorker {
-                    idx,
-                    branch: branch.clone(),
-                    changed_files,
-                    verify_outcome,
-                    ownership_err,
-                })
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("worker thread panicked"))
-            .collect::<Result<Vec<_>, SwarmError>>()
-    });
+            crate::guard::write_edits(wt_dir, w)?;
+            if is_dirty_tracked(wt_dir)? {
+                let _ = commit_all(
+                    wt_dir,
+                    &format!("swarm({}): candidate edits", w.task.task_id),
+                )?;
+            }
+            let changed_files = capture_changed_files(wt_dir, base, "HEAD")?;
+            let ownership_err =
+                verify_diff_within_ownership(&w.task.task_id, &changed_files, &w.task.owned_files)
+                    .err()
+                    .map(|e| e.to_string());
+            let verify_outcome = run_repo_tests(wt_dir, &w.unit_tests, cfg_ref)?;
+            Ok(PreparedWorker {
+                idx,
+                branch: branch.clone(),
+                changed_files,
+                verify_outcome,
+                ownership_err,
+            })
+        });
 
     cleanup_worktrees(repo_dir, &wt_paths);
     let prepared = prepared_res?;
@@ -1118,6 +1167,7 @@ pub fn run_swarm_wave(
 
 /// Self-contained 2-worker concurrent delivery demo with uncommitted tracked & untracked user files.
 pub fn run_concurrent_demo(db_path: &Path) -> Result<SwarmDemoReport, SwarmError> {
+    axon_security::Operation::Swarm.check(axon_security::Level::L0)?;
     let sandbox = TempDir::new()?;
     let repo = sandbox.path().join("repo");
     fs::create_dir_all(repo.join("src"))?;
@@ -1219,8 +1269,7 @@ fn run_repo_tests(
     test_files: &[String],
     cfg: &BenchConfig,
 ) -> Result<RunOutcome, SwarmError> {
-    let mut all_files = std::collections::BTreeMap::new();
-    collect_regular_utf8_files(repo_dir, repo_dir, &mut all_files)?;
+    let all_files = axon_bench::sandbox::node_inputs(repo_dir)?;
     let test_ci: BTreeSet<String> = test_files.iter().map(|t| norm_ci(t)).collect();
     let mut code = std::collections::BTreeMap::new();
     let mut tests = std::collections::BTreeMap::new();
@@ -1233,43 +1282,12 @@ fn run_repo_tests(
     }
     for rel in test_files {
         if !tests.keys().any(|k| norm_ci(k) == norm_ci(rel)) {
-            let abs = repo_dir.join(rel);
-            tests.insert(rel.clone(), fs::read_to_string(&abs)?);
+            return Err(SwarmError::Invariant(format!(
+                "missing protected sandbox test {rel}"
+            )));
         }
     }
     Ok(run_task_variant(&code, &tests, cfg))
-}
-
-fn collect_regular_utf8_files(
-    root: &Path,
-    dir: &Path,
-    out: &mut std::collections::BTreeMap<String, String>,
-) -> Result<(), SwarmError> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name == ".git" || name == "node_modules" {
-            continue;
-        }
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            collect_regular_utf8_files(root, &path, out)?;
-        } else if meta.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .map_err(|e| SwarmError::Invariant(e.to_string()))?
-                .to_string_lossy()
-                .replace('\\', "/");
-            if let Ok(text) = fs::read_to_string(&path) {
-                out.insert(rel, text);
-            }
-        }
-    }
-    Ok(())
 }
 
 /// High-level outcome classification for a worker inside a multi-wave DAG run.
@@ -1353,10 +1371,40 @@ pub fn run_swarm_dag(
     pre_merge_hook: Option<&dyn Fn(&Path)>,
     interrupt_after_wave: Option<usize>,
 ) -> Result<SwarmDagReport, SwarmError> {
+    run_controlled_dag(
+        repo_dir,
+        patch_dir,
+        db_path,
+        initial_budget,
+        budget_unit,
+        workers,
+        post_merge_tests,
+        pre_merge_hook,
+        interrupt_after_wave,
+        &DefaultControl,
+    )
+}
+
+/// Use the supplied host controls for every wave and all post-merge tests.
+#[allow(clippy::too_many_arguments)]
+pub fn run_controlled_dag(
+    repo_dir: &Path,
+    patch_dir: &Path,
+    db_path: &Path,
+    initial_budget: u64,
+    budget_unit: &str,
+    workers: &[WorkerSpec],
+    post_merge_tests: &[String],
+    pre_merge_hook: Option<&dyn Fn(&Path)>,
+    interrupt_after_wave: Option<usize>,
+    control: &dyn SwarmControl,
+) -> Result<SwarmDagReport, SwarmError> {
+    axon_security::Operation::Swarm.check(axon_security::Level::L0)?;
     let dag = SwarmDag {
         tasks: workers.iter().map(|w| w.task.clone()).collect(),
     };
     let wave_plan = dag.validate()?;
+    crate::guard::validate_writes(workers, post_merge_tests)?;
 
     let mut worker_by_id = std::collections::BTreeMap::new();
     let mut all_owned = BTreeSet::new();
@@ -1635,50 +1683,38 @@ pub fn run_swarm_dag(
             }
         }
 
-        let prepared_res: Result<Vec<PreparedWorker>, SwarmError> = thread::scope(|s| {
-            let mut handles = Vec::with_capacity(ready.len());
-            for (idx, w) in ready.iter().enumerate() {
+        let prepared_res: Result<Vec<PreparedWorker>, SwarmError> =
+            bounded(ready.len(), control, |idx| {
+                let w = &ready[idx];
                 let wt_dir = &wt_paths[idx].0;
                 let branch = &wt_paths[idx].1;
                 let base = &wave_start_head;
                 let cfg_ref = &cfg;
-                handles.push(s.spawn(move || -> Result<PreparedWorker, SwarmError> {
-                    for (rel, content) in &w.edits {
-                        let abs = wt_dir.join(rel);
-                        if let Some(parent) = abs.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
-                        fs::write(&abs, content)?;
-                    }
-                    if is_dirty_tracked(wt_dir)? {
-                        let _ = commit_all(
-                            wt_dir,
-                            &format!("dag(w{wave_idx}/{}): edits", w.task.task_id),
-                        )?;
-                    }
-                    let changed_files = capture_changed_files(wt_dir, base, "HEAD")?;
-                    let ownership_err = verify_diff_within_ownership(
-                        &w.task.task_id,
-                        &changed_files,
-                        &w.task.owned_files,
-                    )
-                    .err()
-                    .map(|e| e.to_string());
-                    let verify_outcome = run_repo_tests(wt_dir, &w.unit_tests, cfg_ref)?;
-                    Ok(PreparedWorker {
-                        idx,
-                        branch: branch.clone(),
-                        changed_files,
-                        verify_outcome,
-                        ownership_err,
-                    })
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("dag worker panicked"))
-                .collect::<Result<Vec<_>, SwarmError>>()
-        });
+                crate::guard::write_edits(wt_dir, w)?;
+                if is_dirty_tracked(wt_dir)? {
+                    let _ = commit_all(
+                        wt_dir,
+                        &format!("dag(w{wave_idx}/{}): edits", w.task.task_id),
+                    )?;
+                }
+                let changed_files = capture_changed_files(wt_dir, base, "HEAD")?;
+                let ownership_err = verify_diff_within_ownership(
+                    &w.task.task_id,
+                    &changed_files,
+                    &w.task.owned_files,
+                )
+                .err()
+                .map(|e| e.to_string());
+                let verify_outcome =
+                    control.verify(&w.task.task_id, wt_dir, &w.unit_tests, cfg_ref)?;
+                Ok(PreparedWorker {
+                    idx,
+                    branch: branch.clone(),
+                    changed_files,
+                    verify_outcome,
+                    ownership_err,
+                })
+            });
 
         cleanup_worktrees(repo_dir, &wt_paths);
         let prepared = prepared_res?;
@@ -2162,7 +2198,7 @@ pub fn run_swarm_dag(
         let mut wave_pm_passed = None;
         let mut wave_rolled_back = false;
         if !applied.is_empty() {
-            let pm = run_repo_tests(repo_dir, post_merge_tests, &cfg)?;
+            let pm = control.verify("post-merge", repo_dir, post_merge_tests, &cfg)?;
             let pm_ok = pm.infra_error.is_none() && pm.passed;
             wave_pm_passed = Some(pm_ok);
 

@@ -87,6 +87,7 @@ pub struct DemoReport {
 
 /// Run the full real-Git offline retry/merge/re-verify demo against `db_path`.
 pub fn run_demo(db_path: &Path) -> Result<DemoReport, DemoError> {
+    axon_security::Operation::GeneratedCode.check(axon_security::Level::L0)?;
     let run_id = format!("run_{}", Uuid::new_v4().simple());
     let task_id = "demo-calc-add".to_string();
     let unit = "demo_logical_units".to_string();

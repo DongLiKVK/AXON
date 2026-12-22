@@ -230,6 +230,7 @@ pub fn run_unified_compare(
     budget: u64,
     concurrency: usize,
 ) -> Result<UnifiedCompareReport, SoakError> {
+    axon_security::Operation::Swarm.check(axon_security::Level::L0)?;
     let t0 = Instant::now();
     let dataset = builtin_offline_trace();
     let mut policy = builtin_default_policy();
@@ -1085,6 +1086,7 @@ fn run_seeded_state_machine_replay(
 /// Run `rounds` isolated temp-repo + SQLite WAL soak batches checking for worktree leaks,
 /// stale locks, frozen balances, SQLite integrity, and strict read-only replay.
 pub fn run_soak(rounds: usize, inject_interrupts: bool) -> Result<SoakReport, SoakError> {
+    axon_security::Operation::Swarm.check(axon_security::Level::L0)?;
     if rounds == 0 {
         return Err(SoakError::InvalidParam("rounds must be >= 1".into()));
     }

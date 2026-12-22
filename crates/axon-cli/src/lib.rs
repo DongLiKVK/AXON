@@ -8,3 +8,4 @@ pub mod pipeline;
 pub mod replay;
 pub mod route_cmd;
 pub mod soak;
+pub mod verifier;

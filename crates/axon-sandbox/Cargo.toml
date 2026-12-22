@@ -1,0 +1,26 @@
+[package]
+name = "axon-sandbox"
+description = "Private Windows low-privilege AppContainer launcher for Axon test processes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+tempfile.workspace = true
+uuid.workspace = true
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_Security_Isolation", "Win32_System_JobObjects", "Win32_System_Threading",
+    "Win32_System_WindowsProgramming", "Win32_System_SystemInformation",
+    "Win32_System_Services", "Wdk_System_SystemServices",
+    "Win32_Storage_FileSystem", "Win32_System_SystemServices",
+] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

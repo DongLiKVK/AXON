@@ -1,3 +1,7 @@
+// Adapted from pydantic/monty, crates/monty-runtime/src/subprocess.rs (1.8.0-beta.4).
+// Upstream portions are MIT licensed. Copyright (c) Pydantic Services Inc. 2026 to present
+// See ../THIRD-PARTY-NOTICES.txt for the original license and notices.
+
 //! `monty subprocess`: protocol worker mode.
 //!
 //! A thin stdio shell around [`monty_proto::worker::Worker`] (the transport-agnostic
@@ -41,6 +45,10 @@ const WORKER_STACK_SIZE: usize = 16 * 1024 * 1024;
 ///
 /// `prewarm_type_checker` selects [`Worker::with_prewarmed_type_checker`].
 pub fn run(prewarm_type_checker: bool) -> ExitCode {
+    if let Err(e) = axon_security::Operation::DynamicInterpreter.check(axon_security::Level::L0) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
     thread::Builder::new()
         .name("monty-worker".to_owned())
         .stack_size(WORKER_STACK_SIZE)

@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+axon-security.workspace = true
 axon-bench.workspace = true
 axon-core.workspace = true
 axon-store.workspace = true

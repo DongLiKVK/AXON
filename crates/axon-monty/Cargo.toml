@@ -22,6 +22,7 @@ path = "src/bin/axon_monty_runner.rs"
 required-features = ["monty-experimental"]
 
 [dependencies]
+axon-security.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

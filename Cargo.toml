@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/axon-core",
+    "crates/axon-security",
     "crates/axon-store",
     "crates/axon-bench",
     "crates/axon-provider",
@@ -15,10 +16,11 @@ members = [
 [workspace.package]
 version = "0.2.0-rc.1"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "AGPL-3.0-only"
 rust-version = "1.89"
 
 [workspace.dependencies]
+axon-security = { path = "crates/axon-security" }
 axon-core = { path = "crates/axon-core" }
 axon-store = { path = "crates/axon-store" }
 axon-bench = { path = "crates/axon-bench" }

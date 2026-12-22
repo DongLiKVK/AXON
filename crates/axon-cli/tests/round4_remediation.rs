@@ -592,32 +592,64 @@ fn round4_http_billing_provenance_blocks_candidate_body_fallback() {
     assert_eq!(j["settlement"]["settled"], 7);
 }
 
-fn wait_for_file(path: &Path, child: &mut std::process::Child) {
+// The trusted test driver coordinates through each verifier’s disposable scratch
+// directory. Guest code never needs write access to the repository or the DB.
+fn wait_for_gate(tmp: &Path, mut child: Option<&mut std::process::Child>) -> std::path::PathBuf {
     let stop = Instant::now() + Duration::from_secs(12);
     while Instant::now() < stop {
-        if path.is_file() {
-            return;
+        let mut roots = vec![tmp.to_owned()];
+        for entry in fs::read_dir(tmp).unwrap().flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("axon-lpac-")
+            {
+                roots.push(entry.path().join("scratch"));
+            }
         }
-        if let Some(status) = child.try_wait().unwrap() {
-            panic!(
-                "child exited early ({status}) waiting for {}",
-                path.display()
-            );
+        for root in roots {
+            let Ok(entries) = fs::read_dir(root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with("gate-")
+                    && !entry.path().join("go").exists()
+                {
+                    return entry.path();
+                }
+            }
+        }
+        if let Some(proc) = child.as_deref_mut()
+            && let Some(status) = proc.try_wait().unwrap()
+        {
+            panic!("child exited before reaching verifier gate ({status})");
         }
         thread::sleep(Duration::from_millis(20));
     }
-    panic!("timed out waiting for {}", path.display());
+    panic!("verifier gate timed out");
 }
 
-fn init_gated_repo(dir: &Path, gate_root: &Path) -> String {
+fn init_gated_repo(dir: &Path) -> String {
     fs::create_dir_all(dir).unwrap();
     init_temp_git_repo(dir).unwrap();
     fs::write(dir.join("x.mjs"), "export const value = 0;").unwrap();
     fs::write(dir.join("extra"), "tracked").unwrap();
-    let folder = serde_json::to_string(&gate_root.to_string_lossy().replace('\\', "/")).unwrap();
-    let test_src = format!(
-        "import test from 'node:test'; import assert from 'node:assert/strict'; import fs from 'node:fs'; import {{ value }} from './x.mjs'; test('value',()=>{{ assert.equal(value,12); const folder={folder}; const pass=fs.existsSync(folder+'/first')?'second':'first'; fs.writeFileSync(folder+'/'+pass,'ready'); const start=Date.now(); while(!fs.existsSync(folder+'/go-'+pass) && Date.now()-start<11500) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,30); assert.ok(fs.existsSync(folder+'/go-'+pass)); assert.ok(!fs.existsSync(folder+'/force-fail'),'induced post-merge regression'); }});"
-    );
+    let test_src = r#"
+        import test from 'node:test';
+        import assert from 'node:assert/strict';
+        import fs from 'node:fs';
+        import { value } from './x.mjs';
+        test('value', () => {
+            assert.equal(value, 12);
+            const folder = fs.mkdtempSync(process.env.TMPDIR + '/gate-');
+            const start = Date.now();
+            while (!fs.existsSync(folder + '/go') && Date.now() - start < 11500) {
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+            }
+            assert.ok(fs.existsSync(folder + '/go'));
+            assert.ok(!fs.existsSync(folder + '/force-fail'), 'induced post-merge regression');
+        });
+    "#;
     fs::write(dir.join("test.mjs"), test_src).unwrap();
     commit_all(dir, "controlled verification").unwrap()
 }
@@ -628,7 +660,7 @@ fn round4_rollback_refusal_never_reports_rolled_back_for_run_or_route() {
         for label in ["clean", "edit", "switch"] {
             let tmp = TempDir::new().unwrap();
             let repo = tmp.path().join("work");
-            let base = init_gated_repo(&repo, tmp.path());
+            let base = init_gated_repo(&repo);
             let task = write_pair_task(tmp.path());
             let db = tmp.path().join("db.sqlite");
             let content = json!({ "edits": { "x.mjs": "export const value = 12;" } }).to_string();
@@ -671,9 +703,9 @@ fn round4_rollback_refusal_never_reports_rolled_back_for_run_or_route() {
                 .spawn()
                 .unwrap();
 
-            wait_for_file(&tmp.path().join("first"), &mut child);
-            fs::write(tmp.path().join("go-first"), "").unwrap();
-            wait_for_file(&tmp.path().join("second"), &mut child);
+            let first = wait_for_gate(tmp.path(), Some(&mut child));
+            fs::write(first.join("go"), "").unwrap();
+            let second = wait_for_gate(tmp.path(), Some(&mut child));
             let merged = git(&repo, &["rev-parse", "HEAD"]);
             assert_ne!(merged, base);
             if label == "edit" {
@@ -681,8 +713,8 @@ fn round4_rollback_refusal_never_reports_rolled_back_for_run_or_route() {
             } else if label == "switch" {
                 git(&repo, &["switch", "-q", "-c", "manual"]);
             }
-            fs::write(tmp.path().join("force-fail"), "").unwrap();
-            fs::write(tmp.path().join("go-second"), "").unwrap();
+            fs::write(second.join("force-fail"), "").unwrap();
+            fs::write(second.join("go"), "").unwrap();
             let out = child.wait_with_output().unwrap();
             h.join().unwrap();
             assert!(!out.status.success(), "{mode}/{label}");
@@ -737,7 +769,7 @@ fn spawn_stop_after_merge(
     repo: &Path,
     db: &Path,
 ) -> (String, String, thread::JoinHandle<()>) {
-    let base = init_gated_repo(repo, tmp);
+    let base = init_gated_repo(repo);
     let task = write_pair_task(tmp);
     let content = json!({ "edits": { "x.mjs": "export const value = 12;" } }).to_string();
     let reply = json!({
@@ -779,14 +811,14 @@ fn spawn_stop_after_merge(
         .spawn()
         .unwrap();
 
-    wait_for_file(&tmp.join("first"), &mut child);
-    fs::write(tmp.join("go-first"), "").unwrap();
-    wait_for_file(&tmp.join("second"), &mut child);
+    let first = wait_for_gate(tmp, Some(&mut child));
+    fs::write(first.join("go"), "").unwrap();
+    let second = wait_for_gate(tmp, Some(&mut child));
     let merged = git(repo, &["rev-parse", "HEAD"]);
     assert_ne!(merged, base, "{mode}: merge must apply before kill");
     let _ = child.kill();
     let _ = child.wait();
-    fs::write(tmp.join("go-second"), "").unwrap();
+    fs::write(second.join("go"), "").unwrap();
     let run_id = {
         let out = Command::new("python")
             .args([
@@ -933,6 +965,9 @@ fn round4_stop_after_merge_recovery_is_honest_and_idempotent() {
         );
 
         // Re-verify delivers cleanly.
+        let root = tmp.path().to_owned();
+        let release =
+            thread::spawn(move || fs::write(wait_for_gate(&root, None).join("go"), "").unwrap());
         let (ok_rv, r_rv) = run_json_allow_fail(
             &[
                 "recover",
@@ -946,6 +981,7 @@ fn round4_stop_after_merge_recovery_is_honest_and_idempotent() {
             ],
             tmp.path(),
         );
+        release.join().unwrap();
         assert!(ok_rv, "{mode}: {r_rv}");
         assert_eq!(r_rv["ok"], true);
         assert_eq!(r_rv["postMergeAction"]["status"], "delivered");

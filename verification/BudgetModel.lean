@@ -1,6 +1,4 @@
 -- AXON Rust budget ledger formal model (Lean 4 core, no Mathlib).
--- Status: UNVERIFIED LOCALLY (`lean` / `lake` not installed on authoring host).
--- Zero `sorry`, zero custom axioms.
 
 namespace AxonBudget
 
@@ -20,8 +18,7 @@ def initBudget (initial : Nat) : BudgetAccount :=
   { initial := initial, available := initial, reserved := 0, settled := 0, unknownHeld := 0 }
 
 theorem initBudget_valid (initial : Nat) : ValidBudget (initBudget initial) := by
-  unfold ValidBudget initBudget
-  exact ⟨by omega, by omega⟩
+  simp [ValidBudget, initBudget]
 
 /-- Reserve `amount` (`0 < amount ≤ available`). -/
 def reserve (b : BudgetAccount) (amount : Nat) : Option BudgetAccount :=
@@ -43,7 +40,8 @@ theorem reserve_preserves_valid (b b' : BudgetAccount) (amount : Nat)
     have hle : amount ≤ b.available := by
       have := Bool.and_eq_true _ _ |>.mp hcond
       exact of_decide_eq_true this.2
-    exact ⟨by omega, by omega⟩
+    dsimp only [ValidBudget]
+    omega
   · cases h
 
 /-- Release an undispatched active reservation `held` (`held ≤ reserved - unknownHeld`). -/
@@ -63,7 +61,8 @@ theorem release_preserves_valid (b b' : BudgetAccount) (held : Nat)
     injection h with hb
     subst hb
     rcases hv with ⟨hcons, hhold⟩
-    exact ⟨by omega, by omega⟩
+    dsimp only [ValidBudget]
+    omega
   · cases h
 
 /-- Settle an active reservation `held` with confirmed `actual` cost.
@@ -88,6 +87,11 @@ def settle (b : BudgetAccount) (held actual : Nat) : Option BudgetAccount :=
   else
     none
 
+/-- An ordinary settlement must not consume funds held for an unknown charge. -/
+theorem settle_rejects_unknown_hold (b : BudgetAccount) (held actual : Nat)
+    (h : b.reserved - b.unknownHeld < held) : settle b held actual = none := by
+  simp [settle, Nat.not_le_of_lt h]
+
 theorem settle_preserves_valid (b b' : BudgetAccount) (held actual : Nat)
     (hv : ValidBudget b) (h : settle b held actual = some b') : ValidBudget b' := by
   unfold settle at h
@@ -98,12 +102,15 @@ theorem settle_preserves_valid (b b' : BudgetAccount) (held actual : Nat)
     · rename_i hle
       injection h with hb
       subst hb
-      exact ⟨by omega, by omega⟩
-    · split at h
+      dsimp only [ValidBudget]
+      omega
+    · dsimp only at h
+      split at h
       · rename_i hgt hextra
         injection h with hb
         subst hb
-        exact ⟨by omega, by omega⟩
+        dsimp only [ValidBudget]
+        omega
       · cases h
   · cases h
 
@@ -122,7 +129,8 @@ theorem markUnknown_preserves_valid (b b' : BudgetAccount) (held : Nat)
     injection h with hb
     subst hb
     rcases hv with ⟨hcons, hhold⟩
-    exact ⟨by omega, by omega⟩
+    dsimp only [ValidBudget]
+    omega
   · cases h
 
 /-- Reconcile a previously held unknown reservation `held` once `actual` is confirmed. -/
@@ -158,12 +166,15 @@ theorem reconcileUnknown_preserves_valid (b b' : BudgetAccount) (held actual : N
     · rename_i hle
       injection h with hb
       subst hb
-      exact ⟨by omega, by omega⟩
-    · split at h
+      dsimp only [ValidBudget]
+      omega
+    · dsimp only at h
+      split at h
       · rename_i hgt hextra
         injection h with hb
         subst hb
-        exact ⟨by omega, by omega⟩
+        dsimp only [ValidBudget]
+        omega
       · cases h
   · cases h
 

@@ -350,6 +350,32 @@ fn stretch3_settle_overrun_unknown_and_reconcile_match_lean_model() {
     assert!(matches!(e_rec_over, CoreError::BudgetOverrun { .. }));
 }
 
+/// Only the active part of `reserved` may be consumed by an ordinary settlement.
+#[test]
+fn settlement_does_not_spend_unknown_holds_on_error() {
+    let mut account = init_state(100).budgets[UNIT].clone();
+    account.apply_reserve(80).unwrap();
+    account.apply_mark_unknown(50).unwrap();
+    let before = account.clone();
+
+    // A refund, an exact charge and an overrun must all leave the hold intact.
+    for actual in [0, 31, 32] {
+        assert!(matches!(
+            account.apply_settle(31, actual),
+            Err(CoreError::ConservationViolated { .. })
+        ));
+        assert_eq!(account, before);
+    }
+    account.apply_settle(30, 31).unwrap();
+    assert_eq!((account.reserved, account.unknown_held), (50, 50));
+    account.apply_reconcile_unknown(50, 49).unwrap();
+    assert_eq!(
+        (account.available, account.reserved, account.settled),
+        (20, 0, 80)
+    );
+    account.verify_conservation().unwrap();
+}
+
 #[test]
 fn stretch3_u64_max_boundary_preserves_conservation_without_overflow() {
     let s0 = init_state(u64::MAX);

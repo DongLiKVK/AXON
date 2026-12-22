@@ -167,22 +167,11 @@ fn round4_swarm_owned_worktree_refuses_removing_hijacked_path() {
 #[test]
 fn round4_swarm_wave_handles_rollback_refusal_honestly() {
     let (sandbox, repo, _base) = setup_repo();
-    let shared_path =
-        serde_json::to_string(&repo.join("shared.mjs").to_string_lossy().replace('\\', "/"))
-            .unwrap();
-    let marker = repo.join(".git/FORCE_WAVE_PM_FAIL");
-    fs::write(&marker, "fail").unwrap();
-    let marker_js = serde_json::to_string(&marker.to_string_lossy().replace('\\', "/")).unwrap();
-    let counter = sandbox.path().join("run-count");
-    let counter_js = serde_json::to_string(&counter.to_string_lossy().replace('\\', "/")).unwrap();
     fs::write(repo.join("shared.mjs"), "export const val = 0;\n").unwrap();
-    fs::write(
-        repo.join("wave.test.mjs"),
-        format!(
-            "import test from 'node:test'; import assert from 'node:assert/strict'; import fs from 'node:fs'; import {{ val }} from './shared.mjs'; test('val', () => {{ assert.equal(val, 1); const c = {counter_js}; if (fs.existsSync(c)) {{ fs.writeFileSync({shared_path}, 'user draft during post-merge'); assert.ok(!fs.existsSync({marker_js}), 'post-merge fail'); }} else {{ fs.writeFileSync(c, '1'); }} }});"
-        ),
-    )
-    .unwrap();
+    fs::write(repo.join("unit.test.mjs"),
+        "import test from 'node:test'; import assert from 'node:assert/strict'; import { val } from './shared.mjs'; test('value', () => assert.equal(val, 1));").unwrap();
+    fs::write(repo.join("wave.test.mjs"),
+        "import test from 'node:test'; test('post-merge', async () => { await new Promise(r => setTimeout(r, 700)); throw Error('post-merge fail'); });").unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-m", "update wave fixture"]);
     let base2 = git(&repo, &["rev-parse", "HEAD"]);
@@ -197,10 +186,27 @@ fn round4_swarm_wave_handles_rollback_refusal_honestly() {
             reserve_amount: 20,
         },
         edits: vec![("shared.mjs".into(), "export const val = 1;\n".into())],
-        unit_tests: vec!["wave.test.mjs".into()],
+        unit_tests: vec!["unit.test.mjs".into()],
         actual_cost: 5,
     }];
     let patch_dir = sandbox.path().join("patches");
+    // A real user edit belongs on the host. Wait for the branch update, then edit
+    // during the post-merge test, without granting the guest access to the checkout.
+    let main = repo.join(".git/refs/heads/main");
+    let file = repo.join("shared.mjs");
+    let old = base2.clone();
+    let user = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while start.elapsed().as_secs() < 12 {
+            if fs::read_to_string(&main).is_ok_and(|s| s.trim() != old)
+                && fs::read_to_string(&file).is_ok_and(|s| s.trim() == "export const val = 1;")
+            {
+                return fs::write(file, "user draft during post-merge").unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("worker did not merge");
+    });
     let rep = axon_swarm::run_swarm_wave(
         &repo,
         &patch_dir,
@@ -212,6 +218,7 @@ fn round4_swarm_wave_handles_rollback_refusal_honestly() {
         None,
     )
     .unwrap();
+    user.join().unwrap();
     assert!(!rep.ok);
     assert!(!rep.rolled_back);
     assert_eq!(rep.workers[0].merge_status, axon_core::MergeStatus::Applied);

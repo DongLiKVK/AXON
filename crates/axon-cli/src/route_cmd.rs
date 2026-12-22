@@ -1,7 +1,7 @@
 //! Routed offline execution pipeline (`axon route run`).
 //!
 //! Combines `axon-router` (`DispatchGuard`, `RoutingStrategy`), `axon-provider`
-//! (`GuardedProvider<LegacyAxonAdapter>`), isolated Git worktrees, real `node --test`,
+//! (`GuardedProvider<LegacyAxonAdapter>`), isolated Git worktrees, Node or Cargo verification,
 //! CAS baseline merge/rollback, conservative unknown-cost holds, and read-only replay.
 
 use std::collections::BTreeSet;
@@ -32,8 +32,7 @@ use crate::git_ops::{
 };
 use crate::pipeline::{
     CandidatePayload, CostProvenanceMode, PipelineError, ResolvedCost, TaskSpec,
-    finalize_attempt_budget, resolve_attempt_cost, run_dir_node_tests, safe_write_worktree_edits,
-    wall_now_ms,
+    finalize_attempt_budget, resolve_attempt_cost, safe_write_worktree_edits, wall_now_ms,
 };
 
 #[derive(Debug, Error)]
@@ -143,6 +142,7 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
     let task: TaskSpec = serde_json::from_slice(&task_bytes)?;
     let (test_ci, allow_ci): (BTreeSet<String>, Option<BTreeSet<String>>) = task.validate()?;
 
+    task.verifier.check_security(task.minimum_security)?;
     let tiers: Vec<String> = match &opts.strategy {
         RoutingStrategy::SingleModel { model } => vec![model.clone()],
         RoutingStrategy::LowCostEscalate { tiers } => tiers.clone(),
@@ -656,7 +656,7 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
             continue;
         }
         let _ = commit_all(&wt_dir, &format!("route({model}): candidate {}", idx + 1))?;
-        let ver = run_dir_node_tests(&wt_dir, &task.test_files, &bench_cfg);
+        let ver = task.verifier.run(&wt_dir, &task.test_files, &bench_cfg);
         if let Some(cleanup_rec) = wt_guard.cleanup() {
             let _ = store.merge_queue_payload_json(
                 &run_id,
@@ -701,7 +701,7 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                 exit_code: ver.exit_code,
                 tests_run: ver.tests_run,
                 tests_failed: ver.tests_failed,
-                summary: format!("model={model} worktree node --test"),
+                summary: format!("model={model} worktree {}", task.verifier.label()),
             },
         )?;
 
@@ -941,6 +941,7 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                         "mergeReceiptPath": merge_receipt_path(&baseline_ws.git_dir, &mc).display().to_string(),
                         "attemptId": att_id,
                         "testFiles": task.test_files,
+                        "verifier": task.verifier,
                         "timeoutMs": opts.timeout_ms.max(50),
                     }
                 });
@@ -950,7 +951,9 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                     &applied_merge_meta,
                     wall_now_ms(),
                 );
-                let pm = run_dir_node_tests(&opts.repo_dir, &task.test_files, &bench_cfg)?;
+                let pm = task
+                    .verifier
+                    .run(&opts.repo_dir, &task.test_files, &bench_cfg)?;
                 let pm_ok = pm.infra_error.is_none()
                     && pm.passed
                     && pm.exit_code == Some(0)
@@ -971,7 +974,7 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                         exit_code: pm.exit_code,
                         tests_run: pm.tests_run,
                         tests_failed: pm.tests_failed,
-                        summary: "routed post-merge node --test".into(),
+                        summary: format!("routed post-merge {}", task.verifier.label()),
                     },
                 )?;
                 if !pm_ok {

@@ -1,0 +1,905 @@
+//! Windows FFI is confined to this module. All inputs are owned by the launcher.
+use std::{
+    ffi::{OsStr, c_void},
+    io,
+    mem::size_of,
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::ExitStatusExt,
+    },
+    path::Path,
+    process::ExitStatus,
+    ptr::{null, null_mut},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Security::{
+        Authorization::*,
+        Isolation::{CreateAppContainerProfile, DeleteAppContainerProfile},
+        *,
+    },
+    System::{
+        JobObjects::*,
+        SystemServices::{JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE},
+        Threading::*,
+        WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT,
+    },
+};
+
+fn check(ok: i32) -> io::Result<()> {
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn winerr(status: u32) -> io::Result<()> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(status as i32))
+    }
+}
+
+fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
+    let mut v: Vec<_> = value.encode_wide().collect();
+    if v.contains(&0) {
+        return Err(io::Error::other("NUL in sandbox parameter"));
+    }
+    v.push(0);
+    Ok(v)
+}
+
+// A share-denied file is a kernel lease. If the host is killed mid-run Windows
+// releases it. The next launcher reclaims only profiles it can exclusively claim.
+struct Profile {
+    name: Vec<u16>,
+    path: std::path::PathBuf,
+    lease: Option<std::fs::File>,
+}
+
+impl Profile {
+    fn reserve() -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = std::env::var_os("LOCALAPPDATA")
+            .ok_or_else(|| io::Error::other("missing LocalAppData"))?;
+        let root = Path::new(&base).join("Axon").join("SandboxProfiles");
+        std::fs::create_dir_all(&root)?;
+        for entry in std::fs::read_dir(&root)?.flatten() {
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|n| n.strip_prefix("Axon.")) else {
+                continue;
+            };
+            if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .write(true)
+                .share_mode(0)
+                .open(entry.path())
+            {
+                drop(Self {
+                    name: wide(&name)?,
+                    path: entry.path(),
+                    lease: Some(file),
+                });
+            }
+        }
+        let label = format!("Axon.{}", uuid::Uuid::new_v4().simple());
+        let path = root.join(&label);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&path)?;
+        Ok(Self {
+            name: wide(OsStr::new(&label))?,
+            path,
+            lease: Some(file),
+        })
+    }
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        // SAFETY: the NUL-terminated UUID belongs to a profile whose lease we hold.
+        let hr = unsafe { DeleteAppContainerProfile(self.name.as_ptr()) };
+        drop(self.lease.take());
+        if hr >= 0 || hr as u32 == 0x80070002 {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub(crate) struct Identity(PSID, Profile);
+impl Drop for Identity {
+    fn drop(&mut self) {
+        // SAFETY: CreateAppContainerProfile allocated this SID for the caller.
+        unsafe {
+            FreeSid(self.0);
+        }
+    }
+}
+
+struct Local(*mut c_void);
+impl Drop for Local {
+    fn drop(&mut self) {
+        // SAFETY: Local owns one system-allocated descriptor or ACL.
+        unsafe {
+            LocalFree(self.0);
+        }
+    }
+}
+
+impl Identity {
+    pub(crate) fn temp_subdir(&self) -> String {
+        format!(
+            "Packages/{}/AC/Temp",
+            String::from_utf16_lossy(&self.1.name[..self.1.name.len() - 1])
+        )
+    }
+    pub(crate) fn new() -> io::Result<Self> {
+        // Use one ephemeral profile per verification with no network capabilities.
+        let profile = Profile::reserve()?;
+        let name = &profile.name;
+        let mut sid = null_mut();
+        // SAFETY: name is NUL terminated and sid is a valid out pointer.
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                name.as_ptr(),
+                name.as_ptr(),
+                name.as_ptr(),
+                null(),
+                0,
+                &mut sid,
+            )
+        };
+        if hr < 0 || sid.is_null() {
+            return Err(io::Error::other(format!(
+                "AppContainer SID HRESULT {hr:#x}"
+            )));
+        }
+        Ok(Self(sid, profile))
+    }
+
+    // Only used on new, empty, Axon-owned directories before any guest is started.
+    pub(crate) fn grant(&self, dir: &Path, writable: bool) -> io::Result<()> {
+        let path = wide(dir.as_os_str())?;
+        let mut old = null_mut();
+        let mut sd = null_mut();
+        let mut acl = null_mut();
+        let access = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: if writable { 0x1301bf } else { 0x1200a9 }, // Modify or read + execute
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
+            Trustee: TRUSTEE_W {
+                TrusteeForm: TRUSTEE_IS_SID,
+                ptstrName: self.0.cast(),
+                ..Default::default()
+            },
+        };
+        // SAFETY: path and SID outlive all calls. The original ACL belongs to sd.
+        // The new ACL and both descriptors are released only after applying them.
+        unsafe {
+            winerr(GetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut old,
+                null_mut(),
+                &mut sd,
+            ))?;
+            let _sd = Local(sd);
+            winerr(SetEntriesInAclW(1, &access, old, &mut acl))?;
+            let _acl = Local(acl.cast());
+            winerr(SetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                acl,
+                null(),
+            ))?;
+            if writable {
+                let label = wide(OsStr::new("S:(ML;OICI;NW;;;LW)"))?;
+                let mut desc = null_mut();
+                check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    label.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut desc,
+                    null_mut(),
+                ))
+                .map_err(|e| {
+                    io::Error::other(format!(
+                        "ConvertStringSecurityDescriptorToSecurityDescriptorW: {e}"
+                    ))
+                })?;
+                let _desc = Local(desc);
+                let (mut present, mut defaulted, mut sacl) = (0, 0, null_mut());
+                check(GetSecurityDescriptorSacl(
+                    desc,
+                    &mut present,
+                    &mut sacl,
+                    &mut defaulted,
+                ))
+                .map_err(|e| io::Error::other(format!("GetSecurityDescriptorSacl: {e}")))?;
+                check(present)?;
+                winerr(SetNamedSecurityInfoW(
+                    path.as_ptr(),
+                    SE_FILE_OBJECT,
+                    LABEL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                    sacl,
+                ))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn job(cargo: bool) -> io::Result<OwnedHandle> {
+    create_job(crate::limits(cargo), None)
+}
+
+fn create_job(policy: crate::Limits, name: Option<&[u16]>) -> io::Result<OwnedHandle> {
+    if !(1..=100).contains(&policy.cpu_percent)
+        || policy.active_processes == 0
+        || policy.memory_mib == 0
+    {
+        return Err(io::Error::other("invalid job caps"));
+    }
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    let basic = &mut limits.BasicLimitInformation;
+    basic.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_JOB_MEMORY
+        | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+        | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    basic.ActiveProcessLimit = policy.active_processes;
+    limits.JobMemoryLimit = policy
+        .memory_mib
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| io::Error::other("memory limit overflow"))?;
+    let cpu = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+        ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+        Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 {
+            CpuRate: policy.cpu_percent * 100,
+        },
+    };
+    let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+        UIRestrictionsClass: 0x1ff,
+    };
+    // SAFETY: the optional NUL-terminated name stays live. The handle is not inheritable.
+    // Each information class receives its matching Win32 type and exact size.
+    unsafe {
+        SetLastError(0);
+        let raw = CreateJobObjectW(null(), name.map_or(null(), |v| v.as_ptr()));
+        let existed = GetLastError() == ERROR_ALREADY_EXISTS;
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = OwnedHandle::from_raw_handle(raw);
+        if existed {
+            return Err(io::Error::other("swarm job already exists"));
+        }
+        check(SetInformationJobObject(
+            raw,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of_val(&limits) as u32,
+        ))
+        .map_err(|e| io::Error::other(format!("SetInformationJobObject: {e}")))?;
+        check(SetInformationJobObject(
+            raw,
+            JobObjectCpuRateControlInformation,
+            (&raw const cpu).cast(),
+            size_of_val(&cpu) as u32,
+        ))
+        .map_err(|e| io::Error::other(format!("SetInformationJobObject: {e}")))?;
+        if name.is_none() {
+            check(SetInformationJobObject(
+                raw,
+                JobObjectBasicUIRestrictions,
+                (&raw const ui).cast(),
+                size_of_val(&ui) as u32,
+            ))
+            .map_err(|e| io::Error::other(format!("SetInformationJobObject: {e}")))?;
+        }
+        let mut applied = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
+        check(QueryInformationJobObject(
+            raw,
+            JobObjectExtendedLimitInformation,
+            (&raw mut applied).cast(),
+            size_of_val(&applied) as u32,
+            null_mut(),
+        ))?;
+        check(QueryInformationJobObject(
+            raw,
+            JobObjectCpuRateControlInformation,
+            (&raw mut rate).cast(),
+            size_of_val(&rate) as u32,
+            null_mut(),
+        ))?;
+        let expected = &limits.BasicLimitInformation;
+        let actual = &applied.BasicLimitInformation;
+        if actual.LimitFlags & expected.LimitFlags != expected.LimitFlags
+            || actual.ActiveProcessLimit != expected.ActiveProcessLimit
+            || applied.JobMemoryLimit != limits.JobMemoryLimit
+            || rate.ControlFlags != cpu.ControlFlags
+            || rate.Anonymous.CpuRate != cpu.Anonymous.CpuRate
+        {
+            return Err(io::Error::other("Windows did not apply sandbox job limits"));
+        }
+        Ok(job)
+    }
+}
+
+struct Attributes(Vec<usize>);
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        // SAFETY: this storage belongs to an initialized attribute list.
+        unsafe {
+            DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast());
+        }
+    }
+}
+
+fn inheritable(source: &impl AsRawHandle) -> io::Result<OwnedHandle> {
+    let mut handle = null_mut();
+    // SAFETY: the source stays open. DuplicateHandle creates a distinct handle.
+    unsafe {
+        let host = GetCurrentProcess();
+        check(DuplicateHandle(
+            host,
+            source.as_raw_handle(),
+            host,
+            &mut handle,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        ))
+        .map_err(|e| io::Error::other(format!("DuplicateHandle: {e}")))?;
+        Ok(OwnedHandle::from_raw_handle(handle))
+    }
+}
+
+// Only the dedicated CLI host joins this job. All of its Git helpers and nested
+// validators inherit membership. Closing the last handle also kills descendants.
+static SWARM: std::sync::OnceLock<OwnedHandle> = std::sync::OnceLock::new();
+
+fn swarm_name(id: uuid::Uuid) -> io::Result<Vec<u16>> {
+    wide(OsStr::new(&format!("Global\\Axon.Swarm.{}", id.simple())))
+}
+
+fn member_of(process: HANDLE, job: HANDLE) -> io::Result<()> {
+    let mut member = 0;
+    // SAFETY: callers keep both handles live for the synchronous query.
+    unsafe {
+        check(IsProcessInJob(process, job, &mut member))?;
+    }
+    if member == 0 {
+        return Err(io::Error::other("missing aggregate job membership"));
+    }
+    Ok(())
+}
+
+/// Irreversible for this process. Call only in an Axon command dedicated to a run.
+pub fn bind_swarm(id: uuid::Uuid, limits: crate::Limits) -> io::Result<()> {
+    if SWARM.get().is_some() {
+        return Err(io::Error::other("swarm already bound"));
+    }
+    let name = swarm_name(id)?;
+    let job = create_job(limits, Some(&name))?;
+    // SAFETY: the host owns the handle. Assignment precedes all child creation.
+    unsafe {
+        check(AssignProcessToJobObject(
+            job.as_raw_handle(),
+            GetCurrentProcess(),
+        ))
+        .map_err(|e| io::Error::other(format!("bind swarm job: {e}")))?;
+        member_of(GetCurrentProcess(), job.as_raw_handle())?;
+    }
+    SWARM
+        .set(job)
+        .map_err(|_| io::Error::other("concurrent swarm binding"))
+}
+
+fn open_swarm(id: uuid::Uuid, rights: u32) -> io::Result<OwnedHandle> {
+    open_job(&swarm_name(id)?, rights)
+}
+
+fn open_job(name: &[u16], rights: u32) -> io::Result<OwnedHandle> {
+    // SAFETY: the name is NUL terminated. A successful open transfers ownership.
+    unsafe {
+        let raw = OpenJobObjectW(rights, 0, name.as_ptr());
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedHandle::from_raw_handle(raw))
+    }
+}
+
+pub fn stop_swarm(id: uuid::Uuid) -> io::Result<()> {
+    terminate_and_wait(open_swarm(id, JOB_OBJECT_TERMINATE | JOB_OBJECT_QUERY)?)
+}
+
+fn terminate_and_wait(job: OwnedHandle) -> io::Result<()> {
+    // SAFETY: keep this job handle open until termination is confirmed.
+    unsafe {
+        check(TerminateJobObject(job.as_raw_handle(), 125))?;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: the structure and length match the accounting class.
+        unsafe {
+            check(QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&raw mut info).cast(),
+                size_of_val(&info) as u32,
+                null_mut(),
+            ))?;
+        }
+        if info.ActiveProcesses == 0 {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "swarm stop not confirmed",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[derive(Debug)]
+pub struct Usage {
+    pub active: u32,
+    pub total: u32,
+    pub peak_bytes: usize,
+    pub current_bytes: u64,
+    pub cpu_100ns: i64,
+    pub caps: crate::Limits,
+}
+
+pub fn swarm_usage(id: uuid::Uuid) -> io::Result<Usage> {
+    job_usage(&open_swarm(id, JOB_OBJECT_QUERY)?)
+}
+
+fn job_usage(job: &OwnedHandle) -> io::Result<Usage> {
+    let raw = job.as_raw_handle();
+    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    let mut cpu = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
+    // SAFETY: the job stays open. Buffers and sizes match their information classes.
+    // create_job uses the CpuRate variant with the hard cap flag.
+    unsafe {
+        check(QueryInformationJobObject(
+            raw,
+            JobObjectBasicAccountingInformation,
+            (&raw mut info).cast(),
+            size_of_val(&info) as u32,
+            null_mut(),
+        ))?;
+        check(QueryInformationJobObject(
+            raw,
+            JobObjectExtendedLimitInformation,
+            (&raw mut limits).cast(),
+            size_of_val(&limits) as u32,
+            null_mut(),
+        ))?;
+        check(QueryInformationJobObject(
+            raw,
+            JobObjectCpuRateControlInformation,
+            (&raw mut cpu).cast(),
+            size_of_val(&cpu) as u32,
+            null_mut(),
+        ))?;
+        let required = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+            | JOB_OBJECT_LIMIT_JOB_MEMORY
+            | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+            | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let flags = limits.BasicLimitInformation.LimitFlags;
+        if flags & required != required
+            || flags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) != 0
+            || cpu.ControlFlags
+                != (JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP)
+            || cpu.Anonymous.CpuRate % 100 != 0
+            || limits.JobMemoryLimit % (1024 * 1024) != 0
+        {
+            return Err(io::Error::other("unverified job restrictions"));
+        }
+        let mut usage = JOBOBJECT_LIMIT_VIOLATION_INFORMATION::default();
+        check(QueryInformationJobObject(
+            raw,
+            JobObjectLimitViolationInformation,
+            (&raw mut usage).cast(),
+            size_of_val(&usage) as u32,
+            null_mut(),
+        ))?;
+        Ok(Usage {
+            current_bytes: usage.JobMemory,
+            active: info.ActiveProcesses,
+            total: info.TotalProcesses,
+            peak_bytes: limits.PeakJobMemoryUsed,
+            cpu_100ns: info.TotalKernelTime + info.TotalUserTime,
+            caps: crate::Limits {
+                active_processes: limits.BasicLimitInformation.ActiveProcessLimit,
+                memory_mib: limits.JobMemoryLimit / (1024 * 1024),
+                cpu_percent: cpu.Anonymous.CpuRate / 100,
+            },
+        })
+    }
+}
+
+/// Reject aliases that could expose a file outside a granted input tree.
+pub fn single_link(file: &std::fs::File) -> io::Result<bool> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut meta = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: borrowed file handle and initialized output storage are both live.
+    unsafe {
+        check(GetFileInformationByHandle(file.as_raw_handle(), &mut meta))?;
+    }
+    Ok(meta.nNumberOfLinks == 1 && meta.dwFileAttributes & 0x400 == 0)
+}
+
+pub struct Child {
+    process: OwnedHandle,
+    job: OwnedHandle,
+    pub stdout: Option<io::PipeReader>,
+    pub stderr: Option<io::PipeReader>,
+}
+
+impl Child {
+    pub fn kill(&mut self) -> io::Result<()> {
+        let raw = self.job.as_raw_handle();
+        // SAFETY: the job is live. The accounting query writes only the matching
+        // structure. Wait for descendants before reusing or removing scratch data.
+        unsafe {
+            check(TerminateJobObject(raw, 1))?;
+            let start = std::time::Instant::now();
+            loop {
+                let mut state = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+                check(QueryInformationJobObject(
+                    raw,
+                    JobObjectBasicAccountingInformation,
+                    (&raw mut state).cast(),
+                    size_of_val(&state) as u32,
+                    null_mut(),
+                ))?;
+                if state.ActiveProcesses == 0 {
+                    return Ok(());
+                }
+                if start.elapsed() > std::time::Duration::from_secs(2) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "sandbox job failed to drain",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let process = self.process.as_raw_handle();
+        // SAFETY: the process handle and exit code storage are valid for this call.
+        unsafe {
+            match WaitForSingleObject(process, 0) {
+                WAIT_TIMEOUT => Ok(None),
+                WAIT_OBJECT_0 => {
+                    let mut code = 0;
+                    check(GetExitCodeProcess(process, &mut code))
+                        .map_err(|e| io::Error::other(format!("GetExitCodeProcess: {e}")))?;
+                    // Descendants must die before the host waits for pipe EOF.
+                    self.kill()?;
+                    Ok(Some(ExitStatus::from_raw(code)))
+                }
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+    }
+}
+
+// Check effective rights without creating a file or changing any host ACL.
+fn verify_lpac(token: &OwnedHandle, allowed: &[SID_AND_ATTRIBUTES]) -> io::Result<()> {
+    // SAFETY: both tokens stay live. The descriptor is allocated by Windows and
+    // released with LocalFree. The kernel returns SID pointers into the aligned
+    // token buffer. Check its length and entry count before forming the slice.
+    unsafe {
+        let mut duplicate = null_mut();
+        check(DuplicateToken(
+            token.as_raw_handle(),
+            SecurityIdentification,
+            &mut duplicate,
+        ))?;
+        let identity = OwnedHandle::from_raw_handle(duplicate);
+        // Test the effective opt-out on an in-memory descriptor. Everyone passes
+        // the user check. The package check grants bit 1 to ALL APPLICATION
+        // PACKAGES and bit 2 to ALL RESTRICTED APPLICATION PACKAGES.
+        let sddl = wide(OsStr::new(
+            "O:SYG:SYD:(A;;0x3;;;WD)(A;;0x1;;;S-1-15-2-1)(A;;0x2;;;S-1-15-2-2)",
+        ))?;
+        let mut sd = null_mut();
+        check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        ))?;
+        let _descriptor = Local(sd);
+        for (bit, required) in [(1, false), (2, true)] {
+            let mut privileges = PRIVILEGE_SET::default();
+            let mut bytes = size_of_val(&privileges) as u32;
+            let (mut granted, mut passed) = (0, 0);
+            check(AccessCheck(
+                sd,
+                identity.as_raw_handle(),
+                bit,
+                &GENERIC_MAPPING::default(),
+                &mut privileges,
+                &mut bytes,
+                &mut granted,
+                &mut passed,
+            ))?;
+            if (passed != 0) != required || granted != if required { bit } else { 0 } {
+                return Err(io::Error::other(format!(
+                    "LPAC access check failed for bit {bit}, granted {granted}"
+                )));
+            }
+        }
+        let mut len = 0;
+        let offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+        let entries = std::mem::size_of_val(allowed);
+        let capacity = offset + entries + allowed.len() * SECURITY_MAX_SID_SIZE as usize;
+        let mut groups = vec![0usize; capacity.div_ceil(size_of::<usize>())];
+        check(GetTokenInformation(
+            token.as_raw_handle(),
+            TokenCapabilities,
+            groups.as_mut_ptr().cast(),
+            capacity as u32,
+            &mut len,
+        ))
+        .map_err(|e| io::Error::other(format!("query capabilities: {e}")))?;
+        if (len as usize) < offset + entries
+            || len as usize > capacity
+            || (*groups.as_ptr().cast::<TOKEN_GROUPS>()).GroupCount as usize != allowed.len()
+        {
+            return Err(io::Error::other("unexpected sandbox capability count"));
+        }
+        let actual = std::slice::from_raw_parts(
+            groups
+                .as_ptr()
+                .cast::<u8>()
+                .add(offset)
+                .cast::<SID_AND_ATTRIBUTES>(),
+            allowed.len(),
+        );
+        for cap in actual {
+            if cap.Sid.is_null() || !allowed.iter().any(|a| EqualSid(cap.Sid, a.Sid) != 0) {
+                return Err(io::Error::other("unexpected sandbox capability"));
+            }
+        }
+    }
+    Ok(())
+}
+
+// Validate the actual process token and job membership before guest code runs.
+fn verify_process(
+    process: HANDLE,
+    job: HANDLE,
+    id: &Identity,
+    allowed: &[SID_AND_ATTRIBUTES],
+) -> io::Result<()> {
+    let mut raw = null_mut();
+    let mut member = 0;
+    // SAFETY: handles and SID stay live. The aligned information buffer holds the
+    // returned token structure and SID until comparison. The token handle is owned.
+    unsafe {
+        check(IsProcessInJob(process, job, &mut member))?;
+        if member == 0 {
+            return Err(io::Error::other("sandbox job membership missing"));
+        }
+        if let Some(global) = SWARM.get() {
+            member_of(process, global.as_raw_handle())?;
+        }
+        check(OpenProcessToken(
+            process,
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut raw,
+        ))?;
+        let token = OwnedHandle::from_raw_handle(raw);
+        let mut value = 0u32;
+        let mut len = 0;
+        check(GetTokenInformation(
+            token.as_raw_handle(),
+            TokenIsAppContainer,
+            (&raw mut value).cast(),
+            size_of::<u32>() as u32,
+            &mut len,
+        ))?;
+        if value == 0 || len != size_of::<u32>() as u32 {
+            return Err(io::Error::other("process is outside the AppContainer"));
+        }
+        // A matching package SID alone also accepts a normal AppContainer.
+        // Check the LPAC opt-out and the complete capability allowlist before resume.
+        verify_lpac(&token, allowed)?;
+        let capacity = size_of::<TOKEN_APPCONTAINER_INFORMATION>() + SECURITY_MAX_SID_SIZE as usize;
+        let mut data = vec![0usize; capacity.div_ceil(size_of::<usize>())];
+        check(GetTokenInformation(
+            token.as_raw_handle(),
+            TokenAppContainerSid,
+            data.as_mut_ptr().cast(),
+            capacity as u32,
+            &mut len,
+        ))?;
+        let sid = (*data.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer;
+        if sid.is_null() || EqualSid(sid, id.0) == 0 {
+            return Err(io::Error::other("incorrect sandbox container identity"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn launch(
+    id: &Identity,
+    cargo: bool,
+    exe: &Path,
+    command: &OsStr,
+    cwd: &Path,
+    env: &[u16],
+) -> io::Result<Child> {
+    let exe = wide(exe.as_os_str())?;
+    let mut cmd = wide(command)?;
+    let cwd = wide(cwd.as_os_str())?;
+    let job = job(cargo)?;
+    let (input, eof) = io::pipe()?;
+    drop(eof);
+    let (stdout, out) = io::pipe()?;
+    let (stderr, err) = io::pipe()?;
+    let handles = [inheritable(&input)?, inheritable(&out)?, inheritable(&err)?];
+    let stdio = handles.each_ref().map(AsRawHandle::as_raw_handle);
+    let jobs = [job.as_raw_handle()];
+    // Node initializes Winsock on startup. LPAC needs catalog read access,
+    // granted by registryRead. No InternetClient or private network capability.
+    let name = wide(OsStr::new("registryRead"))?;
+    let (mut groups, mut count, mut ids, mut n) = (null_mut(), 0, null_mut(), 0);
+    // SAFETY: the API returns two system-allocated arrays of allocated SIDs.
+    // All allocations remain owned here until after CreateProcessW.
+    let (_owners, mut permissions) = unsafe {
+        check(DeriveCapabilitySidsFromName(
+            name.as_ptr(),
+            &mut groups,
+            &mut count,
+            &mut ids,
+            &mut n,
+        ))?;
+        let mut owners = vec![Local(groups.cast()), Local(ids.cast())];
+        let mut values = Vec::new();
+        for i in 0..count {
+            owners.push(Local(*groups.add(i as usize)));
+        }
+        for i in 0..n {
+            let sid = *ids.add(i as usize);
+            owners.push(Local(sid));
+            values.push(SID_AND_ATTRIBUTES {
+                Sid: sid,
+                Attributes: 4,
+            });
+        }
+        (owners, values)
+    };
+    let caps = SECURITY_CAPABILITIES {
+        AppContainerSid: id.0,
+        Capabilities: permissions.as_mut_ptr(),
+        CapabilityCount: n,
+        Reserved: 0,
+    };
+    let opt_out = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+    let mut info = PROCESS_INFORMATION::default();
+    let mut si = STARTUPINFOEXW::default();
+    si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    [
+        si.StartupInfo.hStdInput,
+        si.StartupInfo.hStdOutput,
+        si.StartupInfo.hStdError,
+    ] = stdio;
+    let mut bytes = 0;
+    // SAFETY: storage is pointer-aligned. All four values, handles, SID and UTF-16
+    // buffers stay live until CreateProcessW returns. Job membership is atomic with
+    // process creation. Neither the Job handle nor host files are inherited.
+    unsafe {
+        InitializeProcThreadAttributeList(null_mut(), 4, 0, &mut bytes);
+        if bytes == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        let list = buf.as_mut_ptr().cast();
+        check(InitializeProcThreadAttributeList(list, 4, 0, &mut bytes))
+            .map_err(|e| io::Error::other(format!("InitializeProcThreadAttributeList: {e}")))?;
+        let _list = Attributes(buf);
+        for (attr, value, len) in [
+            (
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                (&raw const caps).cast::<c_void>(),
+                size_of_val(&caps),
+            ),
+            (
+                PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+                (&raw const opt_out).cast(),
+                size_of_val(&opt_out),
+            ),
+            (
+                PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                jobs.as_ptr().cast(),
+                size_of_val(&jobs),
+            ),
+            (
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                stdio.as_ptr().cast(),
+                size_of_val(&stdio),
+            ),
+        ] {
+            check(UpdateProcThreadAttribute(
+                list,
+                0,
+                attr as usize,
+                value,
+                len,
+                null_mut(),
+                null_mut(),
+            ))
+            .map_err(|e| io::Error::other(format!("UpdateProcThreadAttribute: {e}")))?;
+        }
+        si.lpAttributeList = list;
+        check(CreateProcessW(
+            exe.as_ptr(),
+            cmd.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            CREATE_SUSPENDED
+                | CREATE_NO_WINDOW
+                | CREATE_UNICODE_ENVIRONMENT
+                | EXTENDED_STARTUPINFO_PRESENT,
+            env.as_ptr().cast(),
+            cwd.as_ptr(),
+            &si.StartupInfo,
+            &mut info,
+        ))
+        .map_err(|e| io::Error::other(format!("CreateProcessW: {e}")))?;
+        let process = OwnedHandle::from_raw_handle(info.hProcess);
+        let main_thread = OwnedHandle::from_raw_handle(info.hThread);
+        if let Err(err) = verify_process(
+            process.as_raw_handle(),
+            job.as_raw_handle(),
+            id,
+            &permissions,
+        ) {
+            TerminateProcess(process.as_raw_handle(), 1);
+            return Err(err);
+        }
+        if ResumeThread(main_thread.as_raw_handle()) != 1 {
+            TerminateProcess(process.as_raw_handle(), 1);
+            return Err(io::Error::other("sandbox thread failed to resume"));
+        }
+        Ok(Child {
+            process,
+            job,
+            stdout: Some(stdout),
+            stderr: Some(stderr),
+        })
+    }
+}

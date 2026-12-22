@@ -2,13 +2,16 @@
 //! parallel Git worktree isolation, baseline-drift protection, and targeted rollback.
 
 pub mod dag;
+mod guard;
+pub use guard::validate_candidate_path;
 pub mod orchestrator;
 pub mod worktree;
 
 pub use dag::{DagTaskSpec, SwarmDag, SwarmError, verify_diff_within_ownership};
 pub use orchestrator::{
-    DagWorkerOutcome, DagWorkerStatus, SwarmDagReport, SwarmDemoReport, WaveReport,
-    WorkerOutcomeSummary, WorkerSpec, run_concurrent_demo, run_swarm_dag, run_swarm_wave,
+    DagWorkerOutcome, DagWorkerStatus, SwarmControl, SwarmDagReport, SwarmDemoReport, WaveReport,
+    WorkerOutcomeSummary, WorkerSpec, run_concurrent_demo, run_controlled_dag, run_swarm_dag,
+    run_swarm_wave,
 };
 pub use worktree::{
     HeadIdentity, SwarmMergeOutcome, SwarmWorktreeOwnership, WorkspaceIdentity,

@@ -11,6 +11,7 @@ name = "axon"
 path = "src/main.rs"
 
 [dependencies]
+axon-security.workspace = true
 axon-core.workspace = true
 axon-store.workspace = true
 axon-bench.workspace = true
@@ -24,6 +25,10 @@ serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+axon-sandbox = { path = "../axon-sandbox" }
+sha2.workspace = true
 
 [lints]
 workspace = true

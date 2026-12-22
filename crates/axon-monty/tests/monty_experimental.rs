@@ -7,6 +7,7 @@ use std::process::Command;
 use axon_monty::MontyExperimentReport;
 
 #[test]
+#[ignore = "requires an implemented L3 VM launcher for dynamic workers"]
 fn monty_subprocess_limits_crash_reclaim_and_rebuild() {
     let exe = env!("CARGO_BIN_EXE_axon-monty-runner");
     let out = Command::new(exe)

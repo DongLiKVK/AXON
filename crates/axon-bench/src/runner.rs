@@ -46,6 +46,8 @@ impl Default for BenchConfig {
 pub enum InfraErrorKind {
     SandboxWriteFailed,
     NodeMissingOrSpawnFailed,
+    CargoMissingOrSpawnFailed,
+    InvalidTestOutput,
     Timeout,
     SkippedRecursiveFiles,
     NoTestsDiscovered,
@@ -56,9 +58,11 @@ pub enum InfraErrorKind {
 }
 
 /// Result of executing one task variant (`files` or `referenceSolution`) in a fresh temp dir.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<crate::sandbox::SandboxEvidence>,
     pub passed: bool,
     pub exit_code: Option<i32>,
     pub tests_run: u32,
@@ -335,6 +339,9 @@ pub fn run_task_variant(
     config: &BenchConfig,
 ) -> RunOutcome {
     let t0 = Instant::now();
+    if let Err(e) = axon_security::Operation::GeneratedCode.check(axon_security::Level::L0) {
+        return infra_outcome(InfraErrorKind::NodeMissingOrSpawnFailed, t0, e.to_string());
+    }
     let dir = match TempDir::new() {
         Ok(d) => d,
         Err(e) => {
@@ -355,8 +362,11 @@ pub fn run_task_variant(
 
     let test_files: Vec<String> = tests.keys().cloned().collect();
     let mut cmd = Command::new(&config.node_bin);
+    #[cfg(windows)]
+    cmd.arg("--test-isolation=none");
     cmd.arg("--test")
         .arg("--test-reporter=tap")
+        .arg("--")
         .args(&test_files)
         .current_dir(dir.path())
         .stdin(Stdio::null())
@@ -370,7 +380,17 @@ pub fn run_task_variant(
         }
     }
 
-    let mut child = match cmd.spawn() {
+    let sandbox = match crate::sandbox::prepare(dir.path(), Some(&config.node_bin)) {
+        Ok(s) => s,
+        Err(e) => {
+            return infra_outcome(
+                InfraErrorKind::NodeMissingOrSpawnFailed,
+                t0,
+                format!("Node sandbox setup failed: {e}"),
+            );
+        }
+    };
+    let mut child = match sandbox.spawn(&mut cmd) {
         Ok(c) => c,
         Err(e) => {
             return infra_outcome(
@@ -396,8 +416,11 @@ pub fn run_task_variant(
             Ok(None) => {
                 if t0.elapsed() >= timeout {
                     timed_out = true;
-                    let _ = child.kill();
-                    break child.wait();
+                    crate::sandbox::stop(&mut child);
+                    break Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Node deadline exceeded",
+                    ));
                 }
                 thread::sleep(Duration::from_millis(10));
             }
@@ -405,6 +428,10 @@ pub fn run_task_variant(
         }
     };
 
+    if status.is_err() && !timed_out {
+        crate::sandbox::stop(&mut child);
+    }
+    drop(child);
     let (stdout_buf, stdout_tail, out_trunc) = out_reader.join().unwrap_or_default();
     let (stderr_buf, stderr_tail, err_trunc) = err_reader.join().unwrap_or_default();
     let truncated = out_trunc || err_trunc;
@@ -422,6 +449,7 @@ pub fn run_task_variant(
 
     if timed_out {
         return RunOutcome {
+            sandbox: crate::sandbox::evidence(false),
             passed: false,
             exit_code: None,
             tests_run: 0,
@@ -457,6 +485,7 @@ pub fn run_task_variant(
             .contains("skipping running files");
     if skipped_recursive {
         return RunOutcome {
+            sandbox: crate::sandbox::evidence(false),
             passed: false,
             exit_code,
             tests_run: 0,
@@ -481,6 +510,7 @@ pub fn run_task_variant(
             || has_module_load_error(&stdout_parse_text, &stderr_text, &stderr_tail_text))
     {
         return RunOutcome {
+            sandbox: crate::sandbox::evidence(false),
             passed: false,
             exit_code,
             tests_run: 0,
@@ -498,6 +528,7 @@ pub fn run_task_variant(
 
     if tap.tests_run == 0 || tap.only_passing_file_placeholders {
         return RunOutcome {
+            sandbox: crate::sandbox::evidence(false),
             passed: false,
             exit_code,
             tests_run: 0,
@@ -515,6 +546,7 @@ pub fn run_task_variant(
 
     if tap.tests_cancelled > 0 {
         return RunOutcome {
+            sandbox: crate::sandbox::evidence(false),
             passed: false,
             exit_code,
             tests_run: tap.tests_run,
@@ -535,6 +567,7 @@ pub fn run_task_variant(
         && (tap.tests_skipped > 0 || tap.tests_todo > 0)
     {
         return RunOutcome {
+            sandbox: crate::sandbox::evidence(false),
             passed: false,
             exit_code,
             tests_run: tap.tests_run,
@@ -550,6 +583,13 @@ pub fn run_task_variant(
         };
     }
 
+    // In-process Node has no parent test runner to report a late exit as a failed file.
+    // Preserve the failed-file verdict when a passing TAP plan is followed by a crash.
+    let mut tap = tap;
+    if exit_code != Some(0) && tap.tests_failed == 0 && tap.tests_passed > 0 {
+        tap.tests_run = tap.tests_run.saturating_add(1);
+        tap.tests_failed = 1;
+    }
     let passed = exit_code == Some(0)
         && tap.tests_run > 0
         && tap.tests_passed > 0
@@ -559,6 +599,7 @@ pub fn run_task_variant(
         && tap.tests_skipped == 0
         && tap.tests_todo == 0;
     RunOutcome {
+        sandbox: crate::sandbox::evidence(false),
         passed,
         exit_code,
         tests_run: tap.tests_run,
@@ -711,7 +752,8 @@ fn parse_tap_summary(stdout: &str, test_files: &[String]) -> TapCounts {
     c
 }
 
-fn read_bounded<R: Read>(pipe: Option<R>, max_bytes: usize) -> (Vec<u8>, Vec<u8>, bool) {
+/// Drain a child stream, retaining a bounded prefix and a diagnostic tail on overflow.
+pub fn read_bounded<R: Read>(pipe: Option<R>, max_bytes: usize) -> (Vec<u8>, Vec<u8>, bool) {
     let Some(mut r) = pipe else {
         return (Vec::new(), Vec::new(), false);
     };
@@ -759,6 +801,7 @@ fn push_tail(tail: &mut std::collections::VecDeque<u8>, bytes: &[u8], cap: usize
 
 fn infra_outcome(kind: InfraErrorKind, t0: Instant, msg: String) -> RunOutcome {
     RunOutcome {
+        sandbox: None,
         passed: false,
         exit_code: None,
         tests_run: 0,

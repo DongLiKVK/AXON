@@ -18,6 +18,10 @@ use monty_types::ResourceLimits;
 static ALLOC: monty_alloc::LimitedAllocator = monty_alloc::LimitedAllocator;
 
 fn main() -> ExitCode {
+    if let Err(e) = axon_security::Operation::DynamicInterpreter.check(axon_security::Level::L0) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
     let args: Vec<String> = env::args().collect();
     if let Some(first) = args.get(1)
         && matches!(first.as_str(), "subprocess" | "__worker")
