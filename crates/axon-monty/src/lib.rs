@@ -50,6 +50,22 @@ pub struct MontyExperimentReport {
     pub limits: MontyLimits,
 }
 
+/// Machine-readable report produced by `axon-monty-runner pool-probe --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MontyPoolExperimentReport {
+    pub ok: bool,
+    pub workers: usize,
+    pub tasks_completed: usize,
+    pub concurrent_tasks_passed: bool,
+    pub memory_limit_rejected: bool,
+    pub timeout_crash_rebuilt: bool,
+    pub rebuilt_pids_distinct: bool,
+    pub residual_workers_cleaned: bool,
+    pub elapsed_ms: u64,
+    pub limits: MontyLimits,
+}
+
 /// Typed errors for the experimental Monty gate and subprocess runner.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum MontyError {
