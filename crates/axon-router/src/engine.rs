@@ -1,6 +1,6 @@
 //! Deterministic routing strategy evaluator with duplicate-dispatch, retry, and budget guards.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::{
     AttemptTrace, ComparisonReport, OfflineTraceDataset, RouterError, RouterPolicy,
@@ -32,27 +32,153 @@ impl DispatchGuard {
     }
 }
 
+/// Why the frozen router starts at a particular tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstChoice {
+    StrongAdvantage,
+    StrongOverBudget,
+    CheapCompetitive,
+    UnseenFamily,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CalibrationError {
+    #[error("expected one family per task, in task order")]
+    FamilyCount,
+    #[error("need two distinct, nonempty model names")]
+    InvalidModels,
+    #[error("missing reservation for {0}")]
+    MissingReserve(String),
+    #[error(transparent)]
+    Router(#[from] RouterError),
+}
+
+/// Frozen family preferences learned from paired first attempts. No task IDs or
+/// outcomes are retained. Supply family labels known before dispatch, in task order.
+#[derive(Debug)]
+pub struct CalibratedRouter {
+    tiers: [String; 2],
+    prefer_strong: BTreeMap<String, bool>,
+}
+
+fn validate_batch(data: &OfflineTraceDataset, families: &[&str]) -> Result<(), CalibrationError> {
+    if data.tasks.len() != families.len() {
+        return Err(CalibrationError::FamilyCount);
+    }
+    // A repeated task could otherwise reset its budget, even with different labels.
+    let mut guard = DispatchGuard::default();
+    for id in &data.tasks {
+        guard.try_register(id, "task")?;
+    }
+    Ok(())
+}
+
+impl CalibratedRouter {
+    /// Prefer strong only for a strictly higher pass rate on complete pairs.
+    /// Ties and families without pairs keep cheap-first escalation.
+    pub fn fit(
+        data: &OfflineTraceDataset,
+        families: &[&str],
+        cheap: &str,
+        strong: &str,
+    ) -> Result<Self, CalibrationError> {
+        if cheap.trim().is_empty() || strong.trim().is_empty() || cheap == strong {
+            return Err(CalibrationError::InvalidModels);
+        }
+        validate_batch(data, families)?;
+        let mut counts = BTreeMap::<&str, (usize, usize)>::new();
+        for (id, &family) in data.tasks.iter().zip(families) {
+            if let (Some(low), Some(high)) = (data.lookup(id, cheap), data.lookup(id, strong)) {
+                let wins = counts.entry(family).or_default();
+                wins.0 += usize::from(low.passed);
+                wins.1 += usize::from(high.passed);
+            }
+        }
+        Ok(Self {
+            tiers: [cheap.into(), strong.into()],
+            prefer_strong: counts
+                .into_iter()
+                .map(|(family, (low, high))| (family.into(), high > low))
+                .collect(),
+        })
+    }
+
+    /// Only the pre-dispatch family and reservation limit can affect the first tier.
+    pub fn first_choice(&self, family: &str, policy: &RouterPolicy) -> FirstChoice {
+        match self.prefer_strong.get(family) {
+            None => FirstChoice::UnseenFamily,
+            Some(false) => FirstChoice::CheapCompetitive,
+            Some(true)
+                if policy
+                    .per_model_reserve
+                    .get(&self.tiers[1])
+                    .is_some_and(|&r| r <= policy.budget_limit) =>
+            {
+                FirstChoice::StrongAdvantage
+            }
+            Some(true) => FirstChoice::StrongOverBudget,
+        }
+    }
+
+    /// Start at the preferred tier. Only a recorded failure can advance to
+    /// the next tier, subject to the same guards as LowCostEscalate.
+    pub fn evaluate(
+        &self,
+        data: &OfflineTraceDataset,
+        families: &[&str],
+        policy: &RouterPolicy,
+    ) -> Result<StrategySummary, CalibrationError> {
+        validate_batch(data, families)?;
+        for model in &self.tiers {
+            if !policy.per_model_reserve.contains_key(model) {
+                return Err(CalibrationError::MissingReserve(model.clone()));
+            }
+        }
+        let label = format!("calibrated:{}", self.tiers.join("->"));
+        Ok(evaluate_plans(data, policy, label, |index| {
+            let first = self.first_choice(families[index], policy);
+            let start = usize::from(first == FirstChoice::StrongAdvantage);
+            Plan::Tiers(&self.tiers[start..])
+        }))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Plan<'a> {
+    Repeat(&'a String),
+    Tiers(&'a [String]),
+}
+
 /// Evaluate a single routing strategy over `dataset` under `policy`.
 pub fn evaluate_strategy(
     dataset: &OfflineTraceDataset,
     strategy: &RoutingStrategy,
     policy: &RouterPolicy,
 ) -> Result<StrategySummary, RouterError> {
-    let model_plan: Vec<String> = match strategy {
+    let plan = match strategy {
         RoutingStrategy::SingleModel { model } => {
             if model.trim().is_empty() {
                 return Err(RouterError::EmptyStrategy);
             }
-            vec![model.clone()]
+            Plan::Repeat(model)
         }
         RoutingStrategy::LowCostEscalate { tiers } => {
             if tiers.is_empty() || tiers.iter().any(|m| m.trim().is_empty()) {
                 return Err(RouterError::EmptyStrategy);
             }
-            tiers.clone()
+            Plan::Tiers(tiers)
         }
     };
 
+    Ok(evaluate_plans(dataset, policy, strategy.label(), |_| plan))
+}
+
+fn evaluate_plans<'a>(
+    dataset: &OfflineTraceDataset,
+    policy: &RouterPolicy,
+    label: String,
+    plan_for: impl Fn(usize) -> Plan<'a>,
+) -> StrategySummary {
     let mut guard = DispatchGuard::default();
     let max_attempts = policy.max_retries.saturating_add(1);
     let mut task_results = Vec::with_capacity(dataset.tasks.len());
@@ -68,7 +194,8 @@ pub fn evaluate_strategy(
     let mut unknown_cost_attempts = 0usize;
     let mut known_cost_total = 0u64;
 
-    for task_id in &dataset.tasks {
+    for (index, task_id) in dataset.tasks.iter().enumerate() {
+        let plan = plan_for(index);
         let mut remaining_budget = policy.budget_limit;
         let mut attempts = Vec::new();
         let mut task_known_cost = 0u64;
@@ -77,11 +204,9 @@ pub fn evaluate_strategy(
         let mut outcome = TaskOutcome::HumanInterventionRetriesExhausted;
 
         for attempt_idx in 0..max_attempts {
-            let model = if let RoutingStrategy::SingleModel { .. } = strategy {
-                &model_plan[0]
-            } else {
-                let tier_idx = (attempt_idx as usize).min(model_plan.len() - 1);
-                &model_plan[tier_idx]
+            let model = match plan {
+                Plan::Repeat(model) => model,
+                Plan::Tiers(tiers) => &tiers[(attempt_idx as usize).min(tiers.len() - 1)],
             };
 
             let reserve = policy.per_model_reserve.get(model).copied().unwrap_or(0);
@@ -155,10 +280,8 @@ pub fn evaluate_strategy(
                 break;
             }
 
-            // On LowCostEscalate, avoid unproductive repeat retry on the final tier if already tried.
-            if matches!(strategy, RoutingStrategy::LowCostEscalate { .. })
-                && (attempt_idx as usize) + 1 >= model_plan.len()
-            {
+            // Escalation never repeats its last tier.
+            if matches!(plan, Plan::Tiers(tiers) if attempt_idx as usize + 1 >= tiers.len()) {
                 outcome = TaskOutcome::HumanInterventionRetriesExhausted;
                 break;
             }
@@ -221,8 +344,8 @@ pub fn evaluate_strategy(
         None
     };
 
-    Ok(StrategySummary {
-        strategy: strategy.label(),
+    StrategySummary {
+        strategy: label,
         data_origin: dataset.origin.clone(),
         total_tasks,
         evaluated_tasks,
@@ -250,7 +373,7 @@ pub fn evaluate_strategy(
         known_cost_total,
         known_cost_per_delivered,
         tasks: task_results,
-    })
+    }
 }
 
 /// Compare baseline strategy against candidate strategy on the exact same offline dataset and policy.
