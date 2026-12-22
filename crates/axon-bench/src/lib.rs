@@ -11,7 +11,9 @@ pub use runner::{
     check_single_task, run_loaded_self_check, run_self_check, run_task_variant,
 };
 pub use schema::{
-    BenchSuite, BenchTask, CorpusFile, CorpusSourceInfo, LoadedSuite, ModelTaskInput, load_suite,
-    load_suite_with_metadata,
+    BASE100_FILE_SHA256, BASE100_HEAD20_IDS_SHA256, BASE100_IDS_SHA256, BUILTIN_IDS_SHA256,
+    BenchSuite, BenchTask, CorpusFile, CorpusSourceInfo, LoadedSuite, MULTI_FILE_SHA256,
+    MULTI_IDS_SHA256, ModelTaskInput, W4_23_IDS_SHA256, expected_suite_ids_sha256,
+    load_custom_suite, load_suite, load_suite_with_metadata, ordered_ids_sha256, sha256_bytes,
 };
 pub use validator::{ValidationError, safe_write_files, validate_relative_path, validate_tasks};

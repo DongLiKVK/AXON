@@ -11,7 +11,10 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
-use crate::schema::{BenchSuite, BenchTask, CorpusSourceInfo, LoadedSuite};
+use crate::schema::{
+    BenchSuite, BenchTask, CorpusSourceInfo, LoadedSuite, expected_suite_ids_sha256,
+    ordered_ids_sha256,
+};
 use crate::validator::safe_write_files;
 
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -107,6 +110,8 @@ pub struct SelfCheckReport {
     pub refs_passed: usize,
     pub infra_errors: usize,
     pub duration_ms: u64,
+    pub ordered_ids_sha256: String,
+    pub suite_identity_verified: bool,
     pub sources: Vec<CorpusSourceInfo>,
     pub results: Vec<TaskCheckResult>,
     pub anomalies: Vec<BenchAnomaly>,
@@ -118,10 +123,15 @@ pub fn run_self_check(
     tasks: &[BenchTask],
     config: &BenchConfig,
 ) -> SelfCheckReport {
+    let ids_sha = ordered_ids_sha256(tasks);
+    let suite_identity_verified =
+        expected_suite_ids_sha256(suite).is_some_and(|exp| exp == ids_sha);
     let loaded = LoadedSuite {
         suite,
         tasks: tasks.to_vec(),
         expected_tasks: suite.expected_task_count(),
+        ordered_ids_sha256: ids_sha,
+        suite_identity_verified,
         sources: Vec::new(),
         source_errors: Vec::new(),
     };
@@ -276,6 +286,8 @@ pub fn run_loaded_self_check(loaded: &LoadedSuite, config: &BenchConfig) -> Self
         refs_passed,
         infra_errors,
         duration_ms: t0.elapsed().as_millis() as u64,
+        ordered_ids_sha256: loaded.ordered_ids_sha256.clone(),
+        suite_identity_verified: loaded.suite_identity_verified,
         sources: loaded.sources.clone(),
         results,
         anomalies,

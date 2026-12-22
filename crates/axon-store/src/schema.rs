@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     run_id TEXT NOT NULL,
     idempotency_key TEXT NOT NULL,
     request_fingerprint TEXT NOT NULL,
+    request_json TEXT,
     result_seq INTEGER NOT NULL CHECK (result_seq >= 1),
     created_at_ms INTEGER NOT NULL,
     PRIMARY KEY (run_id, idempotency_key),
@@ -156,5 +157,27 @@ pub fn configure_read_only(conn: &Connection) -> Result<(), StoreError> {
 
 pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(SCHEMA_SQL)?;
+    migrate_schema(conn)?;
     Ok(())
+}
+
+/// Non-destructive additive schema migration for legacy v0.1.0 / v0.1.1 databases.
+pub fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
+    if !table_has_column(conn, "idempotency_keys", "request_json")? {
+        conn.execute(
+            "ALTER TABLE idempotency_keys ADD COLUMN request_json TEXT",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Check whether a table currently contains a named column (safe in read-only mode).
+pub fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(cols.iter().any(|c| c == column))
 }

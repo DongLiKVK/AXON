@@ -14,7 +14,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionB
 use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
-use crate::schema::{configure_read_only, configure_wal, init_schema};
+use crate::schema::{configure_read_only, configure_wal, init_schema, table_has_column};
 
 const MAX_BUSY_RETRIES: u32 = 80;
 
@@ -297,9 +297,9 @@ impl SqliteStore {
 
             if let Some(key) = idempotency_key {
                 tx.execute(
-                    "INSERT INTO idempotency_keys (run_id, idempotency_key, request_fingerprint, result_seq, created_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![run_id, key, request_fingerprint, final_seq_i64, ts_i64],
+                    "INSERT INTO idempotency_keys (run_id, idempotency_key, request_fingerprint, request_json, result_seq, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![run_id, key, request_fingerprint, cmd_json, final_seq_i64, ts_i64],
                 )?;
             }
 
@@ -1018,40 +1018,67 @@ impl SqliteStore {
         mismatches: &mut Vec<String>,
     ) -> Result<bool, StoreError> {
         let mut ok = true;
-        let keyed: Vec<(u64, &str, u64)> = all_events
-            .iter()
-            .filter_map(|ev| {
-                ev.idempotency_key
-                    .as_deref()
-                    .map(|k| (ev.seq, k, ev.timestamp_ms))
-            })
-            .collect();
-        let mut expected_keys: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
-        for (idx, (seq, key, ts)) in keyed.iter().enumerate() {
-            let max_result_seq = keyed
-                .get(idx + 1)
-                .map(|(next_seq, _, _)| next_seq.saturating_sub(1))
-                .unwrap_or(state.last_seq);
-            if expected_keys
-                .insert((*key).to_string(), (*seq, max_result_seq, *ts))
-                .is_some()
-            {
-                ok = false;
-                mismatches.push(format!(
-                    "duplicate idempotency_key `{key}` found in events stream"
-                ));
+        // Walk the event stream deterministically to capture each keyed command's exact
+        // event slice `[start_idx..end_idx]`, pre-command state, and reconstructed Command.
+        let mut expected_keys: BTreeMap<String, ExpectedIdempotencyEntry> = BTreeMap::new();
+        let mut pre_state = KernelState::new_empty();
+        let mut i = 0usize;
+        while i < all_events.len() {
+            let ev = &all_events[i];
+            if let Some(key) = ev.idempotency_key.as_deref() {
+                let (group_len, reconstructed_cmd) = reconstruct_command_group(&all_events[i..]);
+                let end_idx = i + group_len;
+                let group_events = &all_events[i..end_idx];
+                let expected_result_seq = group_events.last().map(|e| e.seq).unwrap_or(ev.seq);
+                let expected_fp = reconstructed_cmd.as_ref().and_then(|cmd| {
+                    serde_json::to_string(cmd)
+                        .ok()
+                        .map(|j| sha256_hex(j.as_bytes()))
+                });
+                if expected_keys
+                    .insert(
+                        key.to_string(),
+                        ExpectedIdempotencyEntry {
+                            first_seq: ev.seq,
+                            expected_result_seq,
+                            event_ts: ev.timestamp_ms,
+                            expected_fp,
+                            pre_state: pre_state.clone(),
+                            group_events: group_events.to_vec(),
+                        },
+                    )
+                    .is_some()
+                {
+                    ok = false;
+                    mismatches.push(format!(
+                        "duplicate idempotency_key `{key}` found in events stream"
+                    ));
+                }
             }
+            let _ = pre_state.apply_envelope(ev);
+            i += 1;
         }
 
-        let mut stmt = self.conn.prepare(
-            "SELECT idempotency_key, request_fingerprint, result_seq, created_at_ms
-             FROM idempotency_keys WHERE run_id = ?1 ORDER BY idempotency_key ASC",
-        )?;
-        let rows: Vec<(String, String, i64, i64)> = stmt
-            .query_map(params![run_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        let has_request_json = table_has_column(&self.conn, "idempotency_keys", "request_json")?;
+        let rows: Vec<(String, String, Option<String>, i64, i64)> = if has_request_json {
+            let mut stmt = self.conn.prepare(
+                "SELECT idempotency_key, request_fingerprint, request_json, result_seq, created_at_ms
+                 FROM idempotency_keys WHERE run_id = ?1 ORDER BY idempotency_key ASC",
+            )?;
+            stmt.query_map(params![run_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })?
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT idempotency_key, request_fingerprint, result_seq, created_at_ms
+                 FROM idempotency_keys WHERE run_id = ?1 ORDER BY idempotency_key ASC",
+            )?;
+            stmt.query_map(params![run_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, None, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
 
         if rows.len() != expected_keys.len() {
             ok = false;
@@ -1063,9 +1090,9 @@ impl SqliteStore {
         }
 
         let mut seen_db = BTreeMap::new();
-        for (key, fp, result_seq_i64, created_at_i64) in rows {
+        for (key, fp, request_json_opt, result_seq_i64, created_at_i64) in rows {
             seen_db.insert(key.clone(), ());
-            let Some(&(first_seq, max_result_seq, event_ts)) = expected_keys.get(&key) else {
+            let Some(exp) = expected_keys.get(&key) else {
                 ok = false;
                 mismatches.push(format!("idempotency_keys contains unexpected key `{key}`"));
                 continue;
@@ -1078,20 +1105,85 @@ impl SqliteStore {
                 ));
             }
             if result_seq_i64 < 0
-                || (result_seq_i64 as u64) < first_seq
-                || (result_seq_i64 as u64) > max_result_seq
+                || result_seq_i64 as u64 != exp.expected_result_seq
+                || (result_seq_i64 as u64) < exp.first_seq
                 || (result_seq_i64 as u64) > state.last_seq
             {
                 ok = false;
                 mismatches.push(format!(
-                    "idempotency_keys.result_seq out of bounds for key `{key}`: db={result_seq_i64}, expected=[{first_seq}..={max_result_seq}]"
+                    "idempotency_keys.result_seq mismatch for key `{key}`: db={result_seq_i64}, expected={}",
+                    exp.expected_result_seq
                 ));
             }
-            if !i64_eq_u64(created_at_i64, event_ts) {
+            if !i64_eq_u64(created_at_i64, exp.event_ts) {
                 ok = false;
                 mismatches.push(format!(
-                    "idempotency_keys.created_at_ms mismatch for key `{key}`: db={created_at_i64}, expected={event_ts}"
+                    "idempotency_keys.created_at_ms mismatch for key `{key}`: db={created_at_i64}, expected={}",
+                    exp.event_ts
                 ));
+            }
+            match &exp.expected_fp {
+                Some(expected_fp) if expected_fp != &fp => {
+                    ok = false;
+                    mismatches.push(format!(
+                        "idempotency_keys.request_fingerprint mismatch with correlated events for key `{key}`: db={fp}, expected={expected_fp}"
+                    ));
+                }
+                None => {
+                    ok = false;
+                    mismatches.push(format!(
+                        "idempotency_keys could not correlate events for key `{key}`"
+                    ));
+                }
+                _ => {}
+            }
+            if let Some(raw_req) = request_json_opt {
+                let raw_fp = sha256_hex(raw_req.as_bytes());
+                if raw_fp != fp {
+                    ok = false;
+                    mismatches.push(format!(
+                        "idempotency_keys.request_json digest mismatch for key `{key}`: request_sha256={raw_fp}, stored_fp={fp}"
+                    ));
+                }
+                match serde_json::from_str::<Command>(&raw_req) {
+                    Ok(cmd) => {
+                        let event_prefix = format!("{run_id}-ev");
+                        match exp.pre_state.transition(
+                            cmd,
+                            run_id,
+                            &event_prefix,
+                            Some(key.clone()),
+                            exp.event_ts,
+                        ) {
+                            Ok(out) => {
+                                let expected_payloads: Vec<&EventPayload> =
+                                    exp.group_events.iter().map(|e| &e.payload).collect();
+                                let actual_payloads: Vec<&EventPayload> =
+                                    out.events.iter().map(|e| &e.payload).collect();
+                                if actual_payloads != expected_payloads
+                                    || out.state.last_seq != exp.expected_result_seq
+                                {
+                                    ok = false;
+                                    mismatches.push(format!(
+                                        "idempotency_keys.request_json transition mismatch for key `{key}`"
+                                    ));
+                                }
+                            }
+                            Err(err) => {
+                                ok = false;
+                                mismatches.push(format!(
+                                    "idempotency_keys.request_json replay error for key `{key}`: {err}"
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        ok = false;
+                        mismatches.push(format!(
+                            "idempotency_keys.request_json parse error for key `{key}`: {err}"
+                        ));
+                    }
+                }
             }
         }
         for key in expected_keys.keys() {
@@ -1689,6 +1781,305 @@ fn event_kind_label(payload: &EventPayload) -> &'static str {
         EventPayload::BudgetUnknownReconciled { .. } => "budget_unknown_reconciled",
         EventPayload::BudgetReleased { .. } => "budget_released",
         EventPayload::TaskCancelled { .. } => "task_cancelled",
+    }
+}
+
+struct ExpectedIdempotencyEntry {
+    first_seq: u64,
+    expected_result_seq: u64,
+    event_ts: u64,
+    expected_fp: Option<String>,
+    pre_state: KernelState,
+    group_events: Vec<EventEnvelope>,
+}
+
+/// Bijectively reconstruct the originating [`Command`] and event-group length from a slice
+/// starting at the first event emitted by that command (where `idempotency_key` is attached).
+fn reconstruct_command_group(slice: &[EventEnvelope]) -> (usize, Option<Command>) {
+    let Some(first) = slice.first() else {
+        return (0, None);
+    };
+    let next_is_unkeyed =
+        |idx: usize| -> bool { slice.get(idx).is_some_and(|e| e.idempotency_key.is_none()) };
+    match &first.payload {
+        EventPayload::RunInitialized { budgets } => (
+            1,
+            Some(Command::InitializeRun {
+                budgets: budgets.clone(),
+            }),
+        ),
+        EventPayload::TaskCreated { task_id, title } => (
+            1,
+            Some(Command::CreateTask {
+                task_id: task_id.clone(),
+                title: title.clone(),
+            }),
+        ),
+        EventPayload::BudgetReserved {
+            reservation_id,
+            task_id,
+            unit,
+            amount,
+        } => (
+            1,
+            Some(Command::ReserveBudget {
+                reservation_id: reservation_id.clone(),
+                task_id: task_id.clone(),
+                unit: unit.clone(),
+                amount: *amount,
+            }),
+        ),
+        EventPayload::AttemptDispatched {
+            task_id,
+            attempt_id,
+            reservation_id,
+            attempt_number: _,
+            baseline_commit,
+        } => (
+            1,
+            Some(Command::DispatchAttempt {
+                task_id: task_id.clone(),
+                attempt_id: attempt_id.clone(),
+                reservation_id: reservation_id.clone(),
+                baseline_commit: baseline_commit.clone(),
+            }),
+        ),
+        EventPayload::ExecutionFinished {
+            task_id,
+            attempt_id,
+            status,
+            summary,
+        } => {
+            // Check multi-event CancelTask: [ExecutionFinished(Cancelled), TaskCancelled, BudgetMarkedUnknown]
+            if *status == axon_core::ExecutionStatus::Cancelled
+                && next_is_unkeyed(1)
+                && next_is_unkeyed(2)
+                && let EventPayload::TaskCancelled {
+                    task_id: ct_tid,
+                    reason,
+                } = &slice[1].payload
+                && ct_tid == task_id
+                && matches!(slice[2].payload, EventPayload::BudgetMarkedUnknown { .. })
+                && summary == &format!("task cancelled while running: {reason}")
+            {
+                return (
+                    3,
+                    Some(Command::CancelTask {
+                        task_id: task_id.clone(),
+                        reason: reason.clone(),
+                    }),
+                );
+            }
+            // Check multi-event MarkBudgetUnknown: [ExecutionFinished(Failed), BudgetMarkedUnknown]
+            if *status == axon_core::ExecutionStatus::Failed
+                && next_is_unkeyed(1)
+                && let EventPayload::BudgetMarkedUnknown {
+                    reservation_id,
+                    task_id: bu_tid,
+                    reason,
+                    ..
+                } = &slice[1].payload
+                && bu_tid == task_id
+                && summary == &format!("execution stopped with unknown cost: {reason}")
+            {
+                return (
+                    2,
+                    Some(Command::MarkBudgetUnknown {
+                        reservation_id: reservation_id.clone(),
+                        reason: reason.clone(),
+                    }),
+                );
+            }
+            (
+                1,
+                Some(Command::FinishExecution {
+                    task_id: task_id.clone(),
+                    attempt_id: attempt_id.clone(),
+                    status: *status,
+                    summary: summary.clone(),
+                }),
+            )
+        }
+        EventPayload::VerificationRecorded {
+            task_id,
+            attempt_id,
+            status,
+            exit_code,
+            tests_run,
+            tests_failed,
+            summary,
+        } => (
+            1,
+            Some(Command::RecordVerification {
+                task_id: task_id.clone(),
+                attempt_id: attempt_id.clone(),
+                status: *status,
+                exit_code: *exit_code,
+                tests_run: *tests_run,
+                tests_failed: *tests_failed,
+                summary: summary.clone(),
+            }),
+        ),
+        EventPayload::BaselineChecked {
+            task_id,
+            attempt_id,
+            observed_commit,
+            clean,
+            reason,
+        } => (
+            1,
+            Some(Command::RecordBaselineCheck {
+                task_id: task_id.clone(),
+                attempt_id: attempt_id.clone(),
+                observed_commit: observed_commit.clone(),
+                clean: *clean,
+                reason: reason.clone(),
+            }),
+        ),
+        EventPayload::MergeRecorded {
+            task_id,
+            attempt_id,
+            status,
+            merged_commit,
+            patch_path,
+            diagnostic,
+        } => (
+            1,
+            Some(Command::RecordMerge {
+                task_id: task_id.clone(),
+                attempt_id: attempt_id.clone(),
+                status: *status,
+                merged_commit: merged_commit.clone(),
+                patch_path: patch_path.clone(),
+                diagnostic: diagnostic.clone(),
+            }),
+        ),
+        EventPayload::PostMergeVerificationRecorded {
+            task_id,
+            attempt_id,
+            status,
+            exit_code,
+            tests_run,
+            tests_failed,
+            summary,
+        } => (
+            1,
+            Some(Command::RecordPostMergeVerification {
+                task_id: task_id.clone(),
+                attempt_id: attempt_id.clone(),
+                status: *status,
+                exit_code: *exit_code,
+                tests_run: *tests_run,
+                tests_failed: *tests_failed,
+                summary: summary.clone(),
+            }),
+        ),
+        EventPayload::DeliveryRecorded {
+            task_id,
+            attempt_id,
+        } => (
+            1,
+            Some(Command::RecordDelivery {
+                task_id: task_id.clone(),
+                attempt_id: attempt_id.clone(),
+            }),
+        ),
+        EventPayload::BudgetSettled {
+            reservation_id,
+            actual_amount,
+            note,
+            ..
+        } => (
+            1,
+            Some(Command::SettleBudget {
+                reservation_id: reservation_id.clone(),
+                actual_amount: *actual_amount,
+                note: note.clone(),
+            }),
+        ),
+        EventPayload::BudgetUnknownReconciled {
+            reservation_id,
+            actual_amount,
+            note,
+            ..
+        } => (
+            1,
+            Some(Command::ReconcileBudgetUnknown {
+                reservation_id: reservation_id.clone(),
+                actual_amount: *actual_amount,
+                note: note.clone(),
+            }),
+        ),
+        EventPayload::BudgetMarkedUnknown {
+            reservation_id,
+            reason,
+            ..
+        } => (
+            1,
+            Some(Command::MarkBudgetUnknown {
+                reservation_id: reservation_id.clone(),
+                reason: reason.clone(),
+            }),
+        ),
+        EventPayload::BudgetReleased {
+            reservation_id,
+            task_id,
+            reason: rel_reason,
+            ..
+        } => {
+            // Check multi-event CancelTask before dispatch: [BudgetReleased, TaskCancelled]
+            if next_is_unkeyed(1)
+                && let EventPayload::TaskCancelled {
+                    task_id: ct_tid,
+                    reason,
+                } = &slice[1].payload
+                && ct_tid == task_id
+                && rel_reason == &format!("task cancelled before dispatch: {reason}")
+            {
+                return (
+                    2,
+                    Some(Command::CancelTask {
+                        task_id: task_id.clone(),
+                        reason: reason.clone(),
+                    }),
+                );
+            }
+            (
+                1,
+                Some(Command::ReleaseBudget {
+                    reservation_id: reservation_id.clone(),
+                    reason: rel_reason.clone(),
+                }),
+            )
+        }
+        EventPayload::TaskCancelled { task_id, reason } => {
+            // Check multi-event CancelTask after dispatch without running attempt: [TaskCancelled, BudgetMarkedUnknown]
+            if next_is_unkeyed(1)
+                && let EventPayload::BudgetMarkedUnknown {
+                    task_id: bu_tid,
+                    reason: bu_reason,
+                    ..
+                } = &slice[1].payload
+                && bu_tid == task_id
+                && bu_reason
+                    == &format!("task cancelled after dispatch before cost confirmation: {reason}")
+            {
+                return (
+                    2,
+                    Some(Command::CancelTask {
+                        task_id: task_id.clone(),
+                        reason: reason.clone(),
+                    }),
+                );
+            }
+            (
+                1,
+                Some(Command::CancelTask {
+                    task_id: task_id.clone(),
+                    reason: reason.clone(),
+                }),
+            )
+        }
     }
 }
 

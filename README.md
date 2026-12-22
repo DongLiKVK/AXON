@@ -1,6 +1,6 @@
 # AXON Rust (`axon-rs`)
 
-Deterministic, multi-process-isolated Rust runtime for AXON (`v0.1.0` core + Wave 2 modular extensions).
+Deterministic, multi-process-isolated Rust runtime for AXON (`v0.1.2` offline).
 
 ## Workspace Crates (Rust 2024, `#![forbid(unsafe_code)]`)
 

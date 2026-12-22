@@ -55,11 +55,17 @@ function runJson(args, label) {
   return parsed
 }
 
-function verifyBenchReport(report, suite, expectedCount, expectedSources) {
+function verifyBenchReport(report, suite, expectedCount, expectedSources, expectedOrderedIdsSha256) {
   assert.equal(report.ok, true, `${suite} failed: ${JSON.stringify(report.anomalies)}`)
   assert.equal(report.suite, suite, `unexpected suite name: ${report.suite}`)
   assert.equal(report.expectedTasks, expectedCount, `${suite} expectedTasks mismatch`)
   assert.equal(report.totalTasks, expectedCount, `${suite} totalTasks mismatch`)
+  assert.equal(report.suiteIdentityVerified, true, `${suite} suiteIdentityVerified must be true`)
+  assert.equal(
+    report.orderedIdsSha256,
+    expectedOrderedIdsSha256,
+    `${suite} orderedIdsSha256 mismatch: got ${report.orderedIdsSha256}, expected ${expectedOrderedIdsSha256}`,
+  )
   assert.equal(report.infraErrors, 0, `${suite} infraErrors must be 0`)
   assert.ok(Array.isArray(report.anomalies), `${suite} anomalies must be an array`)
   assert.equal(report.anomalies.length, 0, `${suite} anomalies must be empty: ${JSON.stringify(report.anomalies)}`)
@@ -67,6 +73,7 @@ function verifyBenchReport(report, suite, expectedCount, expectedSources) {
   for (const req of expectedSources) {
     const found = report.sources.find((s) => s.file === req.file)
     assert.ok(found, `${suite} missing source ${req.file}`)
+    assert.equal(found.identityVerified, true, `${suite} source ${req.file} identityVerified must be true`)
     if (req.taskCount !== undefined) {
       assert.equal(found.taskCount, req.taskCount, `${suite} source ${req.file} taskCount mismatch`)
     }
@@ -75,6 +82,16 @@ function verifyBenchReport(report, suite, expectedCount, expectedSources) {
         found.selectedCount,
         req.selectedCount,
         `${suite} source ${req.file} selectedCount mismatch`,
+      )
+    }
+    if (req.sha256 !== undefined) {
+      assert.equal(found.sha256, req.sha256, `${suite} source ${req.file} sha256 mismatch`)
+    }
+    if (req.orderedIdsSha256 !== undefined) {
+      assert.equal(
+        found.orderedIdsSha256,
+        req.orderedIdsSha256,
+        `${suite} source ${req.file} orderedIdsSha256 mismatch`,
       )
     }
   }
@@ -189,21 +206,60 @@ try {
     ],
     'bench builtin',
   )
-  verifyBenchReport(builtin, 'builtin', 3, [{ file: 'embedded', taskCount: 3, selectedCount: 3 }])
+  verifyBenchReport(
+    builtin,
+    'builtin',
+    3,
+    [
+      {
+        file: 'embedded',
+        taskCount: 3,
+        selectedCount: 3,
+        orderedIdsSha256: '439f35c0a165a945caf573fbad95157c4977aa771239a02c337274b2126dbc3a',
+      },
+    ],
+    '439f35c0a165a945caf573fbad95157c4977aa771239a02c337274b2126dbc3a',
+  )
   console.log(`[PASS] bench builtin ${builtin.refsPassed}/${builtin.totalTasks}`)
 
   // 4. Optional fixed legacy corpora self-checks when explicitly provided.
   if (legacyInputDir) {
-    for (const [suite, expected, expectedSources] of [
+    for (const [suite, expected, expectedSources, expectedSuiteIdsSha] of [
       [
         'w4_23',
         23,
         [
-          { file: 'base100.json', selectedCount: 20 },
-          { file: 'multi.json', taskCount: 3, selectedCount: 3 },
+          {
+            file: 'base100.json',
+            taskCount: 100,
+            selectedCount: 20,
+            sha256: 'b842b4f95d326cc29bac4072dbd3ab719b731abdbfccde74ef810a1829ad3c57',
+            orderedIdsSha256: '688383206c55da4d316460ffbfdde1aa137558f466dd7b3fe68af54e70cd8a8c',
+          },
+          {
+            file: 'multi.json',
+            taskCount: 3,
+            selectedCount: 3,
+            sha256: '0bbf9db5bddee4e6ed3dbf526ce8eda0965b4fcab3c6a6f27db708b26311f75d',
+            orderedIdsSha256: '2a729100ae3736ad119c5bfdb6319284d1086a2e2602bc16b392e62974104804',
+          },
         ],
+        'eebda801a861256d50ddc9375ee9a3b609df066adb8b7212b6bcd8a4c59d7707',
       ],
-      ['base100', 100, [{ file: 'base100.json', taskCount: 100, selectedCount: 100 }]],
+      [
+        'base100',
+        100,
+        [
+          {
+            file: 'base100.json',
+            taskCount: 100,
+            selectedCount: 100,
+            sha256: 'b842b4f95d326cc29bac4072dbd3ab719b731abdbfccde74ef810a1829ad3c57',
+            orderedIdsSha256: 'b94c2907eae64ab0446e1101506e5eabf13c9493a7f9b65319979e811a2a6227',
+          },
+        ],
+        'b94c2907eae64ab0446e1101506e5eabf13c9493a7f9b65319979e811a2a6227',
+      ],
     ]) {
       const report = runJson(
         [
@@ -223,7 +279,7 @@ try {
         ],
         `bench ${suite}`,
       )
-      verifyBenchReport(report, suite, expected, expectedSources)
+      verifyBenchReport(report, suite, expected, expectedSources, expectedSuiteIdsSha)
       console.log(`[PASS] bench ${suite} ${report.refsPassed}/${report.totalTasks} (${report.durationMs}ms)`)
     }
   } else {

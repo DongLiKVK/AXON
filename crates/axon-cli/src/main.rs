@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "axon",
     version,
-    about = "AXON deterministic Rust runtime (v0.1.0 offline)"
+    about = "AXON deterministic Rust runtime (v0.1.2 offline)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -97,6 +97,8 @@ enum BenchAction {
         suite: SuiteArg,
         #[arg(long = "input-dir")]
         input_dir: Option<PathBuf>,
+        #[arg(long = "file")]
+        file: Option<PathBuf>,
         #[arg(long, default_value_t = 8)]
         concurrency: usize,
         #[arg(long = "timeout-ms", default_value_t = 15_000)]
@@ -114,6 +116,8 @@ enum SuiteArg {
     Base100,
     #[value(name = "builtin")]
     Builtin,
+    #[value(name = "custom")]
+    Custom,
 }
 
 impl From<SuiteArg> for BenchSuite {
@@ -122,6 +126,7 @@ impl From<SuiteArg> for BenchSuite {
             SuiteArg::W4_23 => BenchSuite::W4_23,
             SuiteArg::Base100 => BenchSuite::Base100,
             SuiteArg::Builtin => BenchSuite::Builtin,
+            SuiteArg::Custom => BenchSuite::Custom,
         }
     }
 }
@@ -188,6 +193,7 @@ fn main() -> ExitCode {
             BenchAction::SelfCheck {
                 suite,
                 input_dir,
+                file,
                 concurrency,
                 timeout_ms,
                 json,
@@ -196,6 +202,7 @@ fn main() -> ExitCode {
                 match bench_cmd::run_bench_self_check(
                     suite_kind,
                     input_dir.as_deref(),
+                    file.as_deref(),
                     concurrency,
                     timeout_ms,
                 ) {

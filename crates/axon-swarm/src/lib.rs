@@ -10,5 +10,6 @@ pub use orchestrator::{
     SwarmDemoReport, WorkerOutcomeSummary, WorkerSpec, run_concurrent_demo, run_swarm_wave,
 };
 pub use worktree::{
-    SwarmMergeOutcome, capture_changed_files, capture_tracked_dirty_files, targeted_rollback,
+    SwarmMergeOutcome, capture_changed_files, capture_tracked_dirty_files,
+    merge_branch_safely_with_hook, targeted_rollback,
 };

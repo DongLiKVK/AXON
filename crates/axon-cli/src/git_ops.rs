@@ -135,7 +135,232 @@ fn git_dir_path(repo_dir: &Path) -> Result<PathBuf, GitOpError> {
 fn norm_ci(path: &str) -> String {
     path.replace('\\', "/")
         .trim_start_matches("./")
+        .trim_end_matches('/')
         .to_ascii_lowercase()
+}
+
+/// Captured identity of `HEAD` (symbolic branch ref or detached commit) plus its resolved SHA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeadIdentity {
+    Symbolic { ref_name: String, commit: String },
+    Detached { commit: String },
+}
+
+impl HeadIdentity {
+    fn commit(&self) -> &str {
+        match self {
+            Self::Symbolic { commit, .. } | Self::Detached { commit } => commit,
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Symbolic { ref_name, commit } => format!("{ref_name}@{commit}"),
+            Self::Detached { commit } => format!("DETACHED@{commit}"),
+        }
+    }
+}
+
+fn read_head_identity(repo_dir: &Path) -> Result<HeadIdentity, GitOpError> {
+    let commit = head_commit(repo_dir)?;
+    let sym_out = Command::new("git")
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .current_dir(repo_dir)
+        .output()?;
+    if sym_out.status.success() {
+        let ref_name = String::from_utf8_lossy(&sym_out.stdout).trim().to_string();
+        if !ref_name.is_empty() {
+            return Ok(HeadIdentity::Symbolic { ref_name, commit });
+        }
+    }
+    Ok(HeadIdentity::Detached { commit })
+}
+
+fn parse_porcelain_z_paths(raw: &[u8]) -> Vec<String> {
+    let tokens: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
+    let mut paths = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        i += 1;
+        if tok.is_empty() {
+            continue;
+        }
+        if tok.len() >= 4 {
+            let x = tok[0];
+            let y = tok[1];
+            let path = String::from_utf8_lossy(&tok[3..]).replace('\\', "/");
+            if !path.is_empty() {
+                paths.push(path);
+            }
+            if (x == b'R' || x == b'C' || y == b'R' || y == b'C') && i < tokens.len() {
+                let orig = String::from_utf8_lossy(tokens[i]).replace('\\', "/");
+                if !orig.is_empty() {
+                    paths.push(orig);
+                }
+                i += 1;
+            }
+        }
+    }
+    paths
+}
+
+fn list_dirty_and_ignored_paths(repo_dir: &Path) -> Result<Vec<String>, GitOpError> {
+    let raw = git_bytes(
+        repo_dir,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "-uall",
+            "--ignored=matching",
+        ],
+    )?;
+    Ok(parse_porcelain_z_paths(&raw))
+}
+
+fn parse_single_tree_entry(raw: &[u8]) -> Option<(String, String)> {
+    let text = String::from_utf8_lossy(raw);
+    let entry = text.split('\0').find(|s| !s.is_empty())?;
+    let (meta, _) = entry.split_once('\t')?;
+    let mut parts = meta.split_whitespace();
+    let mode = parts.next()?.to_string();
+    let _kind = parts.next()?;
+    let oid = parts.next()?.to_string();
+    Some((mode, oid))
+}
+
+fn parse_single_index_entry(raw: &[u8]) -> Result<Option<(String, String)>, GitOpError> {
+    let entries: Vec<&[u8]> = raw.split(|&b| b == 0).filter(|s| !s.is_empty()).collect();
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    if entries.len() > 1 {
+        return Err(GitOpError::GitFailed {
+            args: "ls-files --stage".into(),
+            stderr: "multiple index entries (unmerged or ambiguous path)".into(),
+        });
+    }
+    let line = String::from_utf8_lossy(entries[0]);
+    let (meta, _) = line.split_once('\t').ok_or_else(|| GitOpError::GitFailed {
+        args: "ls-files --stage".into(),
+        stderr: format!("malformed stage entry: {line}"),
+    })?;
+    let mut parts = meta.split_whitespace();
+    let mode = parts.next().unwrap_or("").to_string();
+    let oid = parts.next().unwrap_or("").to_string();
+    let stage = parts.next().unwrap_or("");
+    if stage != "0" {
+        return Ok(None);
+    }
+    Ok(Some((mode, oid)))
+}
+
+fn has_non_dir_ancestor(repo_dir: &Path, rel: &str) -> bool {
+    let mut cur = repo_dir.to_path_buf();
+    let comps: Vec<Component<'_>> = Path::new(rel).components().collect();
+    if comps.len() <= 1 {
+        return false;
+    }
+    for comp in &comps[..comps.len() - 1] {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => return true,
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// Verify directly against the index, Git tree objects, and live disk bytes (including ignored
+/// paths) that every path in `changes` matches `commit_sha` cleanly and has no unowned occupant.
+fn verify_target_paths_clean_for_commit(
+    repo_dir: &Path,
+    commit_sha: &str,
+    changes: &[(char, String)],
+    is_rollback: bool,
+) -> Result<Vec<String>, GitOpError> {
+    let dirty = list_dirty_and_ignored_paths(repo_dir)?;
+    let mut conflicts = Vec::new();
+    for (status, path) in changes {
+        let overlap_dirty = dirty.iter().any(|d| paths_overlap(path, d));
+        if overlap_dirty {
+            conflicts.push(path.clone());
+            continue;
+        }
+        let expected_absent = if is_rollback {
+            *status == 'D'
+        } else {
+            *status == 'A'
+        };
+        let abs = repo_dir.join(path);
+        if expected_absent {
+            match fs::symlink_metadata(&abs) {
+                Ok(_) => {
+                    conflicts.push(path.clone());
+                    continue;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(_) => {
+                    conflicts.push(path.clone());
+                    continue;
+                }
+            }
+            if has_non_dir_ancestor(repo_dir, path) {
+                conflicts.push(path.clone());
+                continue;
+            }
+            let idx_raw = git_bytes(repo_dir, &["ls-files", "--stage", "-z", "--", path])?;
+            if !idx_raw.is_empty() {
+                conflicts.push(path.clone());
+            }
+            continue;
+        }
+
+        let tree_raw = git_bytes(repo_dir, &["ls-tree", "-z", commit_sha, "--", path])?;
+        let Some((tree_mode, tree_oid)) = parse_single_tree_entry(&tree_raw) else {
+            conflicts.push(path.clone());
+            continue;
+        };
+        let idx_raw = git_bytes(repo_dir, &["ls-files", "--stage", "-z", "--", path])?;
+        let idx_ok = match parse_single_index_entry(&idx_raw) {
+            Ok(Some((m, oid))) => m == tree_mode && oid == tree_oid,
+            _ => false,
+        };
+        if !idx_ok {
+            conflicts.push(path.clone());
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&abs) else {
+            conflicts.push(path.clone());
+            continue;
+        };
+        if tree_mode == "120000" {
+            if !meta.file_type().is_symlink() {
+                conflicts.push(path.clone());
+                continue;
+            }
+            let target_str = fs::read_link(&abs)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let blob = git_bytes(repo_dir, &["cat-file", "blob", &tree_oid]).unwrap_or_default();
+            if target_str.as_bytes() != blob.as_slice() {
+                conflicts.push(path.clone());
+            }
+        } else {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                conflicts.push(path.clone());
+                continue;
+            }
+            let disk_oid = git(repo_dir, &["hash-object", "--", path]).unwrap_or_default();
+            if disk_oid != tree_oid {
+                conflicts.push(path.clone());
+            }
+        }
+    }
+    Ok(conflicts)
 }
 
 fn paths_overlap(a: &str, b: &str) -> bool {
@@ -164,33 +389,7 @@ fn has_in_progress_git_op(repo_dir: &Path) -> Result<Option<&'static str>, GitOp
 }
 
 fn list_dirty_paths(repo_dir: &Path) -> Result<Vec<String>, GitOpError> {
-    let raw = git_bytes(repo_dir, &["status", "--porcelain=v1", "-z", "-uall"])?;
-    let tokens: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
-    let mut paths = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = tokens[i];
-        i += 1;
-        if tok.is_empty() {
-            continue;
-        }
-        if tok.len() >= 4 {
-            let x = tok[0];
-            let y = tok[1];
-            let path = String::from_utf8_lossy(&tok[3..]).replace('\\', "/");
-            if !path.is_empty() {
-                paths.push(path);
-            }
-            if (x == b'R' || x == b'C' || y == b'R' || y == b'C') && i < tokens.len() {
-                let orig = String::from_utf8_lossy(tokens[i]).replace('\\', "/");
-                if !orig.is_empty() {
-                    paths.push(orig);
-                }
-                i += 1;
-            }
-        }
-    }
-    Ok(paths)
+    list_dirty_and_ignored_paths(repo_dir)
 }
 
 fn list_commit_changes(
@@ -406,16 +605,17 @@ pub fn merge_branch_safely_with_hook(
     let expected_sha = resolve_commit(repo_dir, base_commit)?;
     let branch_sha = resolve_commit(repo_dir, branch)?;
 
-    let current_head = head_commit(repo_dir)?;
-    if current_head != expected_sha {
+    let initial_head = read_head_identity(repo_dir)?;
+    if initial_head.commit() != expected_sha {
         let saved = preserve_patch(repo_dir, &expected_sha, branch, patch_path)?;
         let diagnostic = format!(
-            "baseline drift detected before merge: expected_baseline={expected_sha}, observed_head={current_head}, branch={branch}"
+            "baseline drift detected before merge: expected_baseline={expected_sha}, observed_head={}, branch={branch}",
+            initial_head.describe()
         );
         let _ = write_merge_diagnostic(repo_dir, &saved, "drifted", &diagnostic);
         return Ok(MergeOutcome::Drifted {
             expected_baseline: expected_sha,
-            observed_head: current_head,
+            observed_head: initial_head.commit().to_string(),
             patch_path: saved.display().to_string(),
             diagnostic,
         });
@@ -467,21 +667,12 @@ pub fn merge_branch_safely_with_hook(
     }
 
     let changes = list_commit_changes(repo_dir, &expected_sha, &tree_oid)?;
-    let dirty = list_dirty_paths(repo_dir)?;
-    let overlapping: Vec<String> = changes
-        .iter()
-        .filter_map(|(_, path)| {
-            if dirty.iter().any(|d| paths_overlap(path, d)) {
-                Some(path.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
+    let overlapping =
+        verify_target_paths_clean_for_commit(repo_dir, &expected_sha, &changes, false)?;
     if !overlapping.is_empty() {
         let saved = preserve_patch(repo_dir, &expected_sha, branch, patch_path)?;
         let diagnostic = format!(
-            "refusing merge because local uncommitted files overlap candidate paths: {overlapping:?}"
+            "refusing merge because local uncommitted or ignored files overlap candidate paths: {overlapping:?}"
         );
         let _ = write_merge_diagnostic(repo_dir, &saved, "conflict", &diagnostic);
         return Ok(MergeOutcome::Conflict {
@@ -505,24 +696,54 @@ pub fn merge_branch_safely_with_hook(
         ],
     )?;
 
-    let sym_out = Command::new("git")
-        .args(["symbolic-ref", "-q", "HEAD"])
-        .current_dir(repo_dir)
-        .output()?;
-    let target_ref = if sym_out.status.success() {
-        let r = String::from_utf8_lossy(&sym_out.stdout).trim().to_string();
-        if r.is_empty() { None } else { Some(r) }
-    } else {
-        None
-    };
-
     if let Some(hook) = pre_cas_hook {
         hook(repo_dir);
     }
 
-    // Atomic compare-and-swap ref update guarded by Git's ref lock.
-    let cas_out = if let Some(ref_name) = &target_ref {
-        Command::new("git")
+    // Re-validate HEAD identity (branch ref + commit), in-progress ops, and live disk/index
+    // bytes on every target path immediately before updating the ref or checking out files.
+    let post_hook_head = read_head_identity(repo_dir)?;
+    if post_hook_head != initial_head {
+        let saved = preserve_patch(repo_dir, &expected_sha, branch, patch_path)?;
+        let diagnostic = format!(
+            "HEAD branch or commit changed before merge ref update: initial={}, observed={}, branch={branch}",
+            initial_head.describe(),
+            post_hook_head.describe()
+        );
+        let _ = write_merge_diagnostic(repo_dir, &saved, "drifted", &diagnostic);
+        return Ok(MergeOutcome::Drifted {
+            expected_baseline: expected_sha,
+            observed_head: post_hook_head.commit().to_string(),
+            patch_path: saved.display().to_string(),
+            diagnostic,
+        });
+    }
+    if let Some(op) = has_in_progress_git_op(repo_dir)? {
+        let saved = preserve_patch(repo_dir, &expected_sha, branch, patch_path)?;
+        let diagnostic = format!("refusing merge during late in-progress git operation: {op}");
+        let _ = write_merge_diagnostic(repo_dir, &saved, "conflict", &diagnostic);
+        return Ok(MergeOutcome::Conflict {
+            patch_path: saved.display().to_string(),
+            diagnostic,
+        });
+    }
+    let late_overlapping =
+        verify_target_paths_clean_for_commit(repo_dir, &expected_sha, &changes, false)?;
+    if !late_overlapping.is_empty() {
+        let saved = preserve_patch(repo_dir, &expected_sha, branch, patch_path)?;
+        let diagnostic = format!(
+            "refusing merge because local files or index changed on candidate paths after preflight: {late_overlapping:?}"
+        );
+        let _ = write_merge_diagnostic(repo_dir, &saved, "conflict", &diagnostic);
+        return Ok(MergeOutcome::Conflict {
+            patch_path: saved.display().to_string(),
+            diagnostic,
+        });
+    }
+
+    // Atomic compare-and-swap ref update guarded by Git's ref lock on the verified original target.
+    let cas_out = match &initial_head {
+        HeadIdentity::Symbolic { ref_name, .. } => Command::new("git")
             .args([
                 "update-ref",
                 "-m",
@@ -532,9 +753,8 @@ pub fn merge_branch_safely_with_hook(
                 &expected_sha,
             ])
             .current_dir(repo_dir)
-            .output()?
-    } else {
-        Command::new("git")
+            .output()?,
+        HeadIdentity::Detached { .. } => Command::new("git")
             .args([
                 "update-ref",
                 "--no-deref",
@@ -545,7 +765,7 @@ pub fn merge_branch_safely_with_hook(
                 &expected_sha,
             ])
             .current_dir(repo_dir)
-            .output()?
+            .output()?,
     };
 
     if !cas_out.status.success() {
@@ -732,7 +952,7 @@ pub fn rollback_merge_with_artifacts(
     }
 
     let dirty = list_dirty_paths(repo_dir)?;
-    let conflicting_files: Vec<String> = changes
+    let mut conflicting_files: Vec<String> = changes
         .iter()
         .filter_map(|(_, path)| {
             if dirty.iter().any(|d| paths_overlap(path, d)) {
@@ -742,9 +962,14 @@ pub fn rollback_merge_with_artifacts(
             }
         })
         .collect();
+    for path in verify_target_paths_clean_for_commit(repo_dir, &merged_sha, &changes, true)? {
+        if !conflicting_files.contains(&path) {
+            conflicting_files.push(path);
+        }
+    }
     if !conflicting_files.is_empty() {
         return Err(refuse(
-            "merged files overlap uncommitted or untracked user changes".into(),
+            "merged files overlap uncommitted, untracked, or ignored user changes".into(),
             conflicting_files,
             Some((&baseline_sha, &merged_sha)),
         ));
