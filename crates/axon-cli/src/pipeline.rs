@@ -28,8 +28,8 @@ use uuid::Uuid;
 
 use crate::git_ops::{
     GitOpError, MergeOutcome, WorktreeGuard, capture_workspace_identity, commit_all,
-    create_worktree, merge_branch_safely_with_identity, preserve_patch,
-    rollback_merge_with_identity,
+    compute_repo_fingerprint, create_worktree, is_dirty_tracked, merge_branch_safely_with_identity,
+    preserve_patch, rollback_merge_with_identity,
 };
 
 const DEFAULT_BUDGET_UNIT: &str = "offline_logical_units";
@@ -503,6 +503,7 @@ pub fn run_task_pipeline_with_hook(
 
     let baseline_ws = capture_workspace_identity(&opts.repo_dir)?;
     let baseline_commit = baseline_ws.head.commit().to_string();
+    let repo_fp = compute_repo_fingerprint(&opts.repo_dir, &baseline_ws)?;
     let run_id = match &opts.idempotency_prefix {
         Some(prefix) if !prefix.trim().is_empty() => {
             format!("run_{}", &sha256_hex(prefix.as_bytes())[..24])
@@ -516,9 +517,10 @@ pub fn run_task_pipeline_with_hook(
             .map(|p| format!("{p}:{suffix}"))
     };
     let create_title = format!(
-        "{} [spec:{}]",
+        "{} [spec:{} repo:{}]",
         task.title,
-        &task_spec_hash[..16.min(task_spec_hash.len())]
+        &task_spec_hash[..16.min(task_spec_hash.len())],
+        &repo_fp[..16.min(repo_fp.len())]
     );
 
     let mut store = SqliteStore::open(&opts.db_path)?;
@@ -561,7 +563,9 @@ pub fn run_task_pipeline_with_hook(
         let acct = &st.budgets[&task.budget_unit];
         return Ok(PipelineReport {
             schema_version: 1,
-            ok: replay.ok && t.four_state.delivery_status == DeliveryStatus::Delivered,
+            ok: replay.ok
+                && t.four_state.delivery_status == DeliveryStatus::Delivered
+                && acct.unknown_pending_count == 0,
             replayed_idempotently: true,
             run_id,
             task_id: task.task_id,
@@ -839,20 +843,29 @@ pub fn run_task_pipeline_with_hook(
                         summary: msg.clone(),
                     },
                 )?;
-                let out = store.execute_command(
+                let parse_cost =
+                    resolve_attempt_cost(&task.budget_unit, &resp.usage, None, false, None);
+                let (settled, held_unknown, _) = finalize_attempt_budget(
+                    &mut store,
                     &run_id,
+                    &res_id,
+                    &task.budget_unit,
+                    task.reserve_per_attempt,
+                    &parse_cost,
+                    "invalid candidate payload JSON",
+                    &mut next_ts,
+                    &mut errors,
+                    &mut current_state,
                     idem_key(&format!("settle-parse-err-{attempt_num}")).as_deref(),
-                    next_ts(),
-                    Command::SettleBudget {
-                        reservation_id: res_id.clone(),
-                        actual_amount: 0,
-                        note: Some(msg.clone()),
-                    },
+                    idem_key(&format!("unknown-parse-err-{attempt_num}")).as_deref(),
                 )?;
-                current_state = out.state;
                 let _ = store.complete_leased_task(
                     &lease,
-                    QueueStatus::Failed,
+                    if held_unknown.is_some() {
+                        QueueStatus::ReconciliationPending
+                    } else {
+                        QueueStatus::Failed
+                    },
                     Some(&msg),
                     wall_now_ms(),
                 );
@@ -862,8 +875,8 @@ pub fn run_task_pipeline_with_hook(
                     branch,
                     source_kind: resp.source_kind,
                     reserved: task.reserve_per_attempt,
-                    settled: Some(0),
-                    held_unknown: None,
+                    settled,
+                    held_unknown,
                     edited_files: Vec::new(),
                     execution_status: ExecutionStatus::Failed,
                     verification_status: VerificationStatus::NotRun,
@@ -891,20 +904,34 @@ pub fn run_task_pipeline_with_hook(
                     summary: err_msg.clone(),
                 },
             )?;
-            let out = store.execute_command(
+            let edit_cost = resolve_attempt_cost(
+                &task.budget_unit,
+                &resp.usage,
+                payload.actual_cost,
+                payload.mark_unknown,
+                payload.unknown_reason.as_deref(),
+            );
+            let (settled, held_unknown, _) = finalize_attempt_budget(
+                &mut store,
                 &run_id,
+                &res_id,
+                &task.budget_unit,
+                task.reserve_per_attempt,
+                &edit_cost,
+                "rejected candidate edits",
+                &mut next_ts,
+                &mut errors,
+                &mut current_state,
                 idem_key(&format!("settle-edit-err-{attempt_num}")).as_deref(),
-                next_ts(),
-                Command::SettleBudget {
-                    reservation_id: res_id.clone(),
-                    actual_amount: 0,
-                    note: Some(err_msg.clone()),
-                },
+                idem_key(&format!("unknown-edit-err-{attempt_num}")).as_deref(),
             )?;
-            current_state = out.state;
             let _ = store.complete_leased_task(
                 &lease,
-                QueueStatus::Failed,
+                if held_unknown.is_some() {
+                    QueueStatus::ReconciliationPending
+                } else {
+                    QueueStatus::Failed
+                },
                 Some(&err_msg),
                 wall_now_ms(),
             );
@@ -914,8 +941,8 @@ pub fn run_task_pipeline_with_hook(
                 branch,
                 source_kind: resp.source_kind,
                 reserved: task.reserve_per_attempt,
-                settled: Some(0),
-                held_unknown: None,
+                settled,
+                held_unknown,
                 edited_files,
                 execution_status: ExecutionStatus::Failed,
                 verification_status: VerificationStatus::NotRun,
@@ -923,6 +950,80 @@ pub fn run_task_pipeline_with_hook(
                 error: Some(err_msg),
             });
             break;
+        }
+
+        if !is_dirty_tracked(&wt_dir)? {
+            wt_guard.cleanup();
+            let msg = format!(
+                "candidate edits produced no file changes (empty diff) on attempt {attempt_num}"
+            );
+            errors.push(msg.clone());
+            let _ = store.execute_command(
+                &run_id,
+                idem_key(&format!("finish-{attempt_num}")).as_deref(),
+                next_ts(),
+                Command::FinishExecution {
+                    task_id: task.task_id.clone(),
+                    attempt_id: att_id.clone(),
+                    status: ExecutionStatus::Failed,
+                    summary: msg.clone(),
+                },
+            )?;
+            let noop_cost = resolve_attempt_cost(
+                &task.budget_unit,
+                &resp.usage,
+                payload.actual_cost,
+                payload.mark_unknown,
+                payload.unknown_reason.as_deref(),
+            );
+            let (settled, held_unknown, _) = finalize_attempt_budget(
+                &mut store,
+                &run_id,
+                &res_id,
+                &task.budget_unit,
+                task.reserve_per_attempt,
+                &noop_cost,
+                "no-op candidate edit",
+                &mut next_ts,
+                &mut errors,
+                &mut current_state,
+                idem_key(&format!("settle-noop-{attempt_num}")).as_deref(),
+                idem_key(&format!("unknown-noop-{attempt_num}")).as_deref(),
+            )?;
+            let stop_after = held_unknown.is_some();
+            let _ = store.complete_leased_task(
+                &lease,
+                if stop_after {
+                    QueueStatus::ReconciliationPending
+                } else if attempt_num < task.max_attempts {
+                    QueueStatus::Queued
+                } else {
+                    QueueStatus::Failed
+                },
+                Some(&msg),
+                wall_now_ms(),
+            );
+            attempt_reports.push(PipelineAttemptReport {
+                attempt_id: att_id,
+                attempt_number: attempt_num,
+                branch,
+                source_kind: resp.source_kind,
+                reserved: task.reserve_per_attempt,
+                settled,
+                held_unknown,
+                edited_files,
+                execution_status: ExecutionStatus::Failed,
+                verification_status: VerificationStatus::NotRun,
+                verification: None,
+                error: Some(msg),
+            });
+            if stop_after {
+                break;
+            }
+            if attempt_num < task.max_attempts {
+                let _ = store.save_checkpoint(&run_id, next_ts())?;
+            }
+            continue;
         }
 
         let _ = commit_all(

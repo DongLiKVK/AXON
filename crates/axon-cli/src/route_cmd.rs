@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::git_ops::{
     GitOpError, MergeOutcome, WorktreeGuard, capture_workspace_identity, commit_all,
-    create_worktree, merge_branch_safely_with_identity, preserve_patch,
+    create_worktree, is_dirty_tracked, merge_branch_safely_with_identity, preserve_patch,
     rollback_merge_with_identity,
 };
 use crate::pipeline::{
@@ -427,19 +427,27 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                         summary: msg.clone(),
                     },
                 )?;
-                let out = store.execute_command(
+                let (settled, held_unknown, _) = finalize_attempt_budget(
+                    &mut store,
                     &run_id,
-                    Some(&format!("unk-{}", idx + 1)),
-                    next_ts(),
-                    Command::MarkBudgetUnknown {
-                        reservation_id: res_id,
-                        reason: msg.clone(),
-                    },
+                    &res_id,
+                    &task.budget_unit,
+                    reserve,
+                    &cost_known_val,
+                    "routed invalid candidate JSON",
+                    &mut next_ts,
+                    &mut errors,
+                    &mut current_state,
+                    Some(&format!("set-parse-{}", idx + 1)),
+                    Some(&format!("unk-parse-{}", idx + 1)),
                 )?;
-                current_state = out.state;
                 let _ = store.complete_leased_task(
                     &lease,
-                    QueueStatus::ReconciliationPending,
+                    if held_unknown.is_some() {
+                        QueueStatus::ReconciliationPending
+                    } else {
+                        QueueStatus::Failed
+                    },
                     Some(&msg),
                     wall_now_ms(),
                 );
@@ -449,8 +457,8 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                     dispatch_key,
                     source_kind: resp.source_kind,
                     reserved: reserve,
-                    settled: None,
-                    held_unknown: Some(reserve),
+                    settled,
+                    held_unknown,
                     verification_passed: false,
                     cost_known: cost_known_val.is_known(),
                     error: Some(msg),
@@ -475,32 +483,119 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                     summary: e.clone(),
                 },
             )?;
-            let out = store.execute_command(
+            let edit_cost = resolve_attempt_cost(
+                &task.budget_unit,
+                &resp.usage,
+                payload.actual_cost,
+                payload.mark_unknown,
+                payload.unknown_reason.as_deref(),
+            );
+            let (settled, held_unknown, _) = finalize_attempt_budget(
+                &mut store,
                 &run_id,
-                Some(&format!("set-{}", idx + 1)),
-                next_ts(),
-                Command::SettleBudget {
-                    reservation_id: res_id,
-                    actual_amount: 0,
-                    note: Some(e.clone()),
-                },
+                &res_id,
+                &task.budget_unit,
+                reserve,
+                &edit_cost,
+                "routed rejected candidate edits",
+                &mut next_ts,
+                &mut errors,
+                &mut current_state,
+                Some(&format!("set-edit-{}", idx + 1)),
+                Some(&format!("unk-edit-{}", idx + 1)),
             )?;
-            current_state = out.state;
-            let _ =
-                store.complete_leased_task(&lease, QueueStatus::Failed, Some(&e), wall_now_ms());
+            let _ = store.complete_leased_task(
+                &lease,
+                if held_unknown.is_some() {
+                    QueueStatus::ReconciliationPending
+                } else {
+                    QueueStatus::Failed
+                },
+                Some(&e),
+                wall_now_ms(),
+            );
             attempts.push(RoutedAttemptEntry {
                 attempt_number: idx + 1,
                 model: model.clone(),
                 dispatch_key,
                 source_kind: resp.source_kind,
                 reserved: reserve,
-                settled: Some(0),
-                held_unknown: None,
+                settled,
+                held_unknown,
                 verification_passed: false,
-                cost_known: false,
+                cost_known: edit_cost.is_known(),
                 error: Some(e),
             });
             break;
+        }
+        if !is_dirty_tracked(&wt_dir)? {
+            wt_guard.cleanup();
+            let msg = format!(
+                "candidate edits produced no file changes (empty diff) from `{model}` on attempt {}",
+                idx + 1
+            );
+            errors.push(msg.clone());
+            let _ = store.execute_command(
+                &run_id,
+                Some(&format!("fin-{}", idx + 1)),
+                next_ts(),
+                Command::FinishExecution {
+                    task_id: task.task_id.clone(),
+                    attempt_id: att_id.clone(),
+                    status: ExecutionStatus::Failed,
+                    summary: msg.clone(),
+                },
+            )?;
+            let noop_cost = resolve_attempt_cost(
+                &task.budget_unit,
+                &resp.usage,
+                payload.actual_cost,
+                payload.mark_unknown,
+                payload.unknown_reason.as_deref(),
+            );
+            let (settled, held_unknown, _) = finalize_attempt_budget(
+                &mut store,
+                &run_id,
+                &res_id,
+                &task.budget_unit,
+                reserve,
+                &noop_cost,
+                "routed no-op candidate edit",
+                &mut next_ts,
+                &mut errors,
+                &mut current_state,
+                Some(&format!("set-noop-{}", idx + 1)),
+                Some(&format!("unk-noop-{}", idx + 1)),
+            )?;
+            let stop_after = held_unknown.is_some();
+            let _ = store.complete_leased_task(
+                &lease,
+                if stop_after {
+                    QueueStatus::ReconciliationPending
+                } else if idx + 1 < max_attempts {
+                    QueueStatus::Queued
+                } else {
+                    QueueStatus::Failed
+                },
+                Some(&msg),
+                wall_now_ms(),
+            );
+            attempts.push(RoutedAttemptEntry {
+                attempt_number: idx + 1,
+                model: model.clone(),
+                dispatch_key,
+                source_kind: resp.source_kind,
+                reserved: reserve,
+                settled,
+                held_unknown,
+                verification_passed: false,
+                cost_known: noop_cost.is_known(),
+                error: Some(msg),
+            });
+            if stop_after {
+                break;
+            }
+            continue;
         }
         let _ = commit_all(&wt_dir, &format!("route({model}): candidate {}", idx + 1))?;
         let ver = run_dir_node_tests(&wt_dir, &task.test_files, &bench_cfg);
@@ -678,11 +773,67 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
             },
         )?;
         if !clean {
+            fs::create_dir_all(&artifacts_dir)?;
+            let patch_dest = artifacts_dir.join(format!("{att_id}-drift.patch"));
+            let _ = preserve_patch(&opts.repo_dir, &baseline_commit, &branch, &patch_dest);
+            let diag = format!(
+                "baseline/branch drifted before routed merge: expected=({}), observed=({})",
+                baseline_ws.describe(),
+                observed_ws.describe()
+            );
+            let diag_dest = artifacts_dir.join(format!("{att_id}-drift.diag.txt"));
+            let _ = fs::write(&diag_dest, &diag);
             merge_status = MergeStatus::Drifted;
-            let diag = "baseline drifted before routed merge".to_string();
             errors.push(diag.clone());
-            let _ =
-                store.complete_leased_task(&lease, QueueStatus::Failed, Some(&diag), wall_now_ms());
+            let _ = store.execute_command(
+                &run_id,
+                Some(&format!("merge-{}", idx + 1)),
+                next_ts(),
+                Command::RecordMerge {
+                    task_id: task.task_id.clone(),
+                    attempt_id: att_id.clone(),
+                    status: MergeStatus::Drifted,
+                    merged_commit: None,
+                    patch_path: Some(patch_dest.display().to_string()),
+                    diagnostic: Some(diag.clone()),
+                },
+            )?;
+            let (settled, held_unknown, _) = finalize_attempt_budget(
+                &mut store,
+                &run_id,
+                &res_id,
+                &task.budget_unit,
+                reserve,
+                &resolved_cost,
+                "routed baseline/branch drift",
+                &mut next_ts,
+                &mut errors,
+                &mut current_state,
+                Some(&format!("set-drift-{}", idx + 1)),
+                Some(&format!("unk-drift-{}", idx + 1)),
+            )?;
+            let _ = store.complete_leased_task(
+                &lease,
+                if held_unknown.is_some() {
+                    QueueStatus::ReconciliationPending
+                } else {
+                    QueueStatus::Failed
+                },
+                Some(&diag),
+                wall_now_ms(),
+            );
+            attempts.push(RoutedAttemptEntry {
+                attempt_number: idx + 1,
+                model: model.clone(),
+                dispatch_key,
+                source_kind: resp.source_kind,
+                reserved: reserve,
+                settled,
+                held_unknown,
+                verification_passed: true,
+                cost_known: resolved_cost.is_known(),
+                error: Some(diag),
+            });
             break;
         }
 
@@ -738,13 +889,16 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                 )?;
                 if !pm_ok {
                     let rb_dir = artifacts_dir.join(format!("rollback-{att_id}"));
-                    let _ = rollback_merge_with_identity(
+                    let rb_patch = rollback_merge_with_identity(
                         &opts.repo_dir,
                         &baseline_ws,
                         &mc,
                         Some(&rb_dir),
-                    );
+                    )
+                    .ok()
+                    .and_then(|r| r.patch_path);
                     merge_status = MergeStatus::RolledBack;
+                    let diag = "routed post-merge verification failed; rolled back".to_string();
                     let _ = store.execute_command(
                         &run_id,
                         Some(&format!("rb-{}", idx + 1)),
@@ -754,17 +908,47 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                             attempt_id: att_id.clone(),
                             status: MergeStatus::RolledBack,
                             merged_commit: Some(mc),
-                            patch_path: None,
-                            diagnostic: Some("post-merge test failed".into()),
+                            patch_path: rb_patch,
+                            diagnostic: Some(diag.clone()),
                         },
                     )?;
-                    errors.push("routed post-merge verification failed; rolled back".into());
+                    errors.push(diag.clone());
+                    let (settled, held_unknown, _) = finalize_attempt_budget(
+                        &mut store,
+                        &run_id,
+                        &res_id,
+                        &task.budget_unit,
+                        reserve,
+                        &resolved_cost,
+                        "routed post-merge rollback",
+                        &mut next_ts,
+                        &mut errors,
+                        &mut current_state,
+                        Some(&format!("set-rb-{}", idx + 1)),
+                        Some(&format!("unk-rb-{}", idx + 1)),
+                    )?;
                     let _ = store.complete_leased_task(
                         &lease,
-                        QueueStatus::Failed,
-                        Some("routed post-merge verification failed; rolled back"),
+                        if held_unknown.is_some() {
+                            QueueStatus::ReconciliationPending
+                        } else {
+                            QueueStatus::Failed
+                        },
+                        Some(&diag),
                         wall_now_ms(),
                     );
+                    attempts.push(RoutedAttemptEntry {
+                        attempt_number: idx + 1,
+                        model: model.clone(),
+                        dispatch_key,
+                        source_kind: resp.source_kind,
+                        reserved: reserve,
+                        settled,
+                        held_unknown,
+                        verification_passed: true,
+                        cost_known: resolved_cost.is_known(),
+                        error: Some(diag),
+                    });
                     break;
                 }
                 // Settle budget FIRST; never record delivery if settlement fails.
@@ -864,26 +1048,119 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                 });
                 break;
             }
-            MergeOutcome::Drifted { diagnostic, .. } => {
+            MergeOutcome::Drifted {
+                patch_path: pp,
+                diagnostic,
+                ..
+            } => {
                 merge_status = MergeStatus::Drifted;
                 errors.push(diagnostic.clone());
+                let _ = store.execute_command(
+                    &run_id,
+                    Some(&format!("merge-{}", idx + 1)),
+                    next_ts(),
+                    Command::RecordMerge {
+                        task_id: task.task_id.clone(),
+                        attempt_id: att_id.clone(),
+                        status: MergeStatus::Drifted,
+                        merged_commit: None,
+                        patch_path: Some(pp),
+                        diagnostic: Some(diagnostic.clone()),
+                    },
+                )?;
+                let (settled, held_unknown, _) = finalize_attempt_budget(
+                    &mut store,
+                    &run_id,
+                    &res_id,
+                    &task.budget_unit,
+                    reserve,
+                    &resolved_cost,
+                    "routed merge drift",
+                    &mut next_ts,
+                    &mut errors,
+                    &mut current_state,
+                    Some(&format!("set-mdrift-{}", idx + 1)),
+                    Some(&format!("unk-mdrift-{}", idx + 1)),
+                )?;
                 let _ = store.complete_leased_task(
                     &lease,
-                    QueueStatus::Failed,
+                    if held_unknown.is_some() {
+                        QueueStatus::ReconciliationPending
+                    } else {
+                        QueueStatus::Failed
+                    },
                     Some(&diagnostic),
                     wall_now_ms(),
                 );
+                attempts.push(RoutedAttemptEntry {
+                    attempt_number: idx + 1,
+                    model: model.clone(),
+                    dispatch_key,
+                    source_kind: resp.source_kind,
+                    reserved: reserve,
+                    settled,
+                    held_unknown,
+                    verification_passed: true,
+                    cost_known: resolved_cost.is_known(),
+                    error: Some(diagnostic),
+                });
                 break;
             }
-            MergeOutcome::Conflict { diagnostic, .. } => {
+            MergeOutcome::Conflict {
+                patch_path: pp,
+                diagnostic,
+            } => {
                 merge_status = MergeStatus::Conflict;
                 errors.push(diagnostic.clone());
+                let _ = store.execute_command(
+                    &run_id,
+                    Some(&format!("merge-{}", idx + 1)),
+                    next_ts(),
+                    Command::RecordMerge {
+                        task_id: task.task_id.clone(),
+                        attempt_id: att_id.clone(),
+                        status: MergeStatus::Conflict,
+                        merged_commit: None,
+                        patch_path: Some(pp),
+                        diagnostic: Some(diagnostic.clone()),
+                    },
+                )?;
+                let (settled, held_unknown, _) = finalize_attempt_budget(
+                    &mut store,
+                    &run_id,
+                    &res_id,
+                    &task.budget_unit,
+                    reserve,
+                    &resolved_cost,
+                    "routed merge conflict",
+                    &mut next_ts,
+                    &mut errors,
+                    &mut current_state,
+                    Some(&format!("set-mconf-{}", idx + 1)),
+                    Some(&format!("unk-mconf-{}", idx + 1)),
+                )?;
                 let _ = store.complete_leased_task(
                     &lease,
-                    QueueStatus::Failed,
+                    if held_unknown.is_some() {
+                        QueueStatus::ReconciliationPending
+                    } else {
+                        QueueStatus::Failed
+                    },
                     Some(&diagnostic),
                     wall_now_ms(),
                 );
+                attempts.push(RoutedAttemptEntry {
+                    attempt_number: idx + 1,
+                    model: model.clone(),
+                    dispatch_key,
+                    source_kind: resp.source_kind,
+                    reserved: reserve,
+                    settled,
+                    held_unknown,
+                    verification_passed: true,
+                    cost_known: resolved_cost.is_known(),
+                    error: Some(diagnostic),
+                });
                 break;
             }
         }

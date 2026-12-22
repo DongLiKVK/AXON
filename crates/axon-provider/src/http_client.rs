@@ -611,7 +611,9 @@ fn parse_usage_object(opt: Option<&Value>) -> Option<UsageReport> {
         return None;
     }
     let cost = match (
-        obj.get("cost_unit").and_then(Value::as_str),
+        obj.get("cost_unit")
+            .and_then(Value::as_str)
+            .filter(|u| !u.trim().is_empty()),
         obj.get("cost_amount").and_then(Value::as_u64),
     ) {
         (Some(unit), Some(amount)) => CostVisibility::Known {
