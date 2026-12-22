@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use axon_bench::BenchSuite;
-use axon_cli::{bench_cmd, demo, pipeline, replay, route_cmd, soak};
+use axon_cli::{bench_cmd, demo, inspect, pipeline, replay, route_cmd, soak};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
@@ -20,8 +20,24 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum InspectFormatArg {
+    Json,
+    Text,
+    Html,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Read-only diagnostics, redacted timeline replay, and HTML/text/JSON export.
+    Inspect {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long = "run-id")]
+        run_id: String,
+        #[arg(long, value_enum, default_value_t = InspectFormatArg::Json)]
+        format: InspectFormatArg,
+    },
     /// Run the offline real-Git retry, verify, merge, re-verify, and idempotent budget demo.
     Demo {
         #[arg(long)]
@@ -230,6 +246,19 @@ impl From<SuiteArg> for BenchSuite {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Inspect { db, run_id, format } => {
+            let report = inspect::inspect_run(&db, &run_id);
+            match format {
+                InspectFormatArg::Json => print_json(&report),
+                InspectFormatArg::Text => print!("{}", inspect::render_text(&report)),
+                InspectFormatArg::Html => print!("{}", inspect::render_html(&report)),
+            }
+            if report.replay_ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Commands::Demo { db, json } => match demo::run_demo(&db) {
             Ok(report) => {
                 if json {

@@ -1,0 +1,559 @@
+//! Strictly read-only run diagnostics, timeline reconstruction, secret redaction,
+//! and JSON/text/HTML rendering (`axon inspect`).
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use axon_core::EventPayload;
+use axon_store::{SqliteStore, StoredBudgetRow, StoredTaskRow};
+use serde::Serialize;
+
+/// Output format for `axon inspect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectFormat {
+    Json,
+    Text,
+    Html,
+}
+
+/// Single event timeline row inside [`InspectReport`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineEntry {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub event_kind: String,
+    pub summary: String,
+}
+
+/// Read-only inspection report emitted by `axon inspect`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectReport {
+    pub schema_version: u32,
+    #[serde(rename = "runId")]
+    pub run_id: String,
+    pub replay_ok: bool,
+    pub has_scheduler_tables: bool,
+    pub event_count: usize,
+    pub timeline: Vec<TimelineEntry>,
+    pub budgets: Vec<StoredBudgetRow>,
+    pub tasks: Vec<StoredTaskRow>,
+    pub failure_attributions: Vec<String>,
+    pub recovery_commands: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Open `db_path` strictly read-only (`query_only = ON`) and inspect `run_id` safely.
+/// Tolerates missing scheduler tables and degraded/corrupt event streams without panicking
+/// or writing a single byte to the database.
+pub fn inspect_run(db_path: &Path, run_id: &str) -> InspectReport {
+    let mut report = InspectReport {
+        schema_version: 1,
+        run_id: redact_secrets(run_id),
+        replay_ok: false,
+        has_scheduler_tables: false,
+        event_count: 0,
+        timeline: Vec::new(),
+        budgets: Vec::new(),
+        tasks: Vec::new(),
+        failure_attributions: Vec::new(),
+        recovery_commands: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    let store = match SqliteStore::open_read_only(db_path) {
+        Ok(s) => s,
+        Err(e) => {
+            report
+                .warnings
+                .push(redact_secrets(&format!("failed to open DB read-only: {e}")));
+            return report;
+        }
+    };
+
+    match store.diagnose_recovery(db_path, run_id, 0) {
+        Ok(diag) => {
+            report.has_scheduler_tables = diag.has_scheduler_tables;
+            report.replay_ok = diag.replay.ok;
+            report.budgets = diag.replay.budgets;
+            report.tasks = diag.replay.tasks;
+            for m in diag.replay.mismatches {
+                report.failure_attributions.push(redact_secrets(&m));
+            }
+            for cmd in diag.recommended_commands {
+                report.recovery_commands.push(redact_secrets(&cmd));
+            }
+            for u in diag.unknown_reservations {
+                report.failure_attributions.push(redact_secrets(&format!(
+                    "unknown reservation `{}` on task `{}` holds {} {} ({})",
+                    u.reservation_id, u.task_id, u.held_amount, u.unit, u.reason
+                )));
+            }
+            for q in diag.reconciliation_pending_tasks {
+                report.failure_attributions.push(redact_secrets(&format!(
+                    "queue task `{}` in reconciliation_pending (epoch {}): {}",
+                    q.task_id,
+                    q.fencing_epoch,
+                    q.last_error.unwrap_or_default()
+                )));
+            }
+        }
+        Err(e) => {
+            report
+                .warnings
+                .push(redact_secrets(&format!("diagnose_recovery degraded: {e}")));
+            if let Ok(rv) = store.replay_verify(run_id) {
+                report.replay_ok = rv.ok;
+                report.budgets = rv.budgets;
+                report.tasks = rv.tasks;
+                for m in rv.mismatches {
+                    report.failure_attributions.push(redact_secrets(&m));
+                }
+            } else {
+                report.warnings.push(format!(
+                    "replay_verify unavailable for run `{}`",
+                    redact_secrets(run_id)
+                ));
+            }
+            if let Ok(b) = store.query_budget_rows(run_id) {
+                report.budgets = b;
+            }
+            if let Ok(t) = store.query_task_rows(run_id) {
+                report.tasks = t;
+            }
+        }
+    }
+
+    match store.load_events(run_id, 0) {
+        Ok(events) => {
+            report.event_count = events.len();
+            for env in events {
+                let (kind, raw_summary) = summarize_event(&env.payload);
+                if matches!(
+                    env.payload,
+                    EventPayload::BudgetMarkedUnknown { .. } | EventPayload::TaskCancelled { .. }
+                ) || raw_summary.contains("failed")
+                    || raw_summary.contains("drifted")
+                    || raw_summary.contains("conflict")
+                    || raw_summary.contains("rolled_back")
+                {
+                    report
+                        .failure_attributions
+                        .push(redact_secrets(&format!("seq {}: {}", env.seq, raw_summary)));
+                }
+                report.timeline.push(TimelineEntry {
+                    seq: env.seq,
+                    timestamp_ms: env.timestamp_ms,
+                    event_kind: kind.to_string(),
+                    summary: redact_secrets(&raw_summary),
+                });
+            }
+        }
+        Err(e) => {
+            report
+                .warnings
+                .push(redact_secrets(&format!("load_events degraded: {e}")));
+        }
+    }
+
+    if report.recovery_commands.is_empty() && !report.replay_ok {
+        report.recovery_commands.push(redact_secrets(&format!(
+            "axon recover --db \"{}\" --run-id \"{run_id}\" --json",
+            db_path.display()
+        )));
+    }
+    report
+}
+
+fn summarize_event(payload: &EventPayload) -> (&'static str, String) {
+    match payload {
+        EventPayload::RunInitialized { budgets } => (
+            "run_initialized",
+            format!("initialized {} budget unit(s)", budgets.len()),
+        ),
+        EventPayload::TaskCreated { task_id, title } => {
+            ("task_created", format!("task `{task_id}` created: {title}"))
+        }
+        EventPayload::BudgetReserved {
+            reservation_id,
+            task_id,
+            unit,
+            amount,
+        } => (
+            "budget_reserved",
+            format!("reserved {amount} {unit} ({reservation_id}) for {task_id}"),
+        ),
+        EventPayload::AttemptDispatched {
+            task_id,
+            attempt_id,
+            attempt_number,
+            ..
+        } => (
+            "attempt_dispatched",
+            format!("dispatched {task_id}/{attempt_id} (#{attempt_number})"),
+        ),
+        EventPayload::ExecutionFinished {
+            task_id,
+            attempt_id,
+            status,
+            summary,
+        } => (
+            "execution_finished",
+            format!("{task_id}/{attempt_id} execution={status:?}: {summary}"),
+        ),
+        EventPayload::VerificationRecorded {
+            task_id,
+            attempt_id,
+            status,
+            tests_run,
+            tests_failed,
+            summary,
+            ..
+        } => (
+            "verification_recorded",
+            format!(
+                "{task_id}/{attempt_id} verification={status:?} ({tests_run} run, {tests_failed} failed): {summary}"
+            ),
+        ),
+        EventPayload::BaselineChecked {
+            task_id,
+            attempt_id,
+            clean,
+            reason,
+            ..
+        } => (
+            "baseline_checked",
+            format!(
+                "{task_id}/{attempt_id} baseline_clean={clean} {}",
+                reason.as_deref().unwrap_or("")
+            ),
+        ),
+        EventPayload::MergeRecorded {
+            task_id,
+            attempt_id,
+            status,
+            diagnostic,
+            ..
+        } => (
+            "merge_recorded",
+            format!(
+                "{task_id}/{attempt_id} merge={status:?} {}",
+                diagnostic.as_deref().unwrap_or("")
+            ),
+        ),
+        EventPayload::PostMergeVerificationRecorded {
+            task_id,
+            attempt_id,
+            status,
+            summary,
+            ..
+        } => (
+            "post_merge_verification_recorded",
+            format!("{task_id}/{attempt_id} post_merge={status:?}: {summary}"),
+        ),
+        EventPayload::DeliveryRecorded {
+            task_id,
+            attempt_id,
+        } => (
+            "delivery_recorded",
+            format!("{task_id}/{attempt_id} delivered"),
+        ),
+        EventPayload::BudgetSettled {
+            reservation_id,
+            unit,
+            actual_amount,
+            note,
+            ..
+        } => (
+            "budget_settled",
+            format!(
+                "settled {actual_amount} {unit} ({reservation_id}) {}",
+                note.as_deref().unwrap_or("")
+            ),
+        ),
+        EventPayload::BudgetMarkedUnknown {
+            reservation_id,
+            unit,
+            held_amount,
+            reason,
+            ..
+        } => (
+            "budget_marked_unknown",
+            format!("marked unknown {held_amount} {unit} ({reservation_id}): {reason}"),
+        ),
+        EventPayload::BudgetUnknownReconciled {
+            reservation_id,
+            unit,
+            actual_amount,
+            note,
+            ..
+        } => (
+            "budget_unknown_reconciled",
+            format!(
+                "reconciled {actual_amount} {unit} ({reservation_id}) {}",
+                note.as_deref().unwrap_or("")
+            ),
+        ),
+        EventPayload::BudgetReleased {
+            reservation_id,
+            unit,
+            released_amount,
+            reason,
+            ..
+        } => (
+            "budget_released",
+            format!("released {released_amount} {unit} ({reservation_id}): {reason}"),
+        ),
+        EventPayload::TaskCancelled { task_id, reason } => (
+            "task_cancelled",
+            format!("cancelled task `{task_id}`: {reason}"),
+        ),
+    }
+}
+
+/// Deterministically redact common credential/token patterns (case-insensitive).
+pub fn redact_secrets(input: &str) -> String {
+    let mut s = input.to_string();
+    // Key-value headers/params that consume the next token value (possibly preceded by `Bearer `).
+    for prefix in [
+        "authorization:",
+        "authorization=",
+        "api_key=",
+        "api_key:",
+        "apikey=",
+        "apikey:",
+        "bearer ",
+    ] {
+        s = redact_after_prefix_ci(&s, prefix, "<REDACTED>");
+    }
+    // Self-identifying secret prefixes (`sk-...`, `tk_...`, `mdcg1....`).
+    for token_prefix in ["sk-", "tk_", "mdcg1."] {
+        s = redact_token_prefix_ci(&s, token_prefix);
+    }
+    s
+}
+
+fn redact_after_prefix_ci(text: &str, prefix_lower: &str, replacement: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let plen = prefix_lower.len();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(prefix_lower) {
+        let start = cursor + rel;
+        let val_start_raw = start + plen;
+        out.push_str(&text[cursor..val_start_raw]);
+        let mut i = val_start_raw;
+        while i < text.len() && matches!(text.as_bytes()[i], b' ' | b'\t') {
+            out.push(text.as_bytes()[i] as char);
+            i += 1;
+        }
+        // Preserve leading quote if present.
+        let quote = text
+            .as_bytes()
+            .get(i)
+            .copied()
+            .filter(|&b| b == b'"' || b == b'\'');
+        if let Some(q) = quote {
+            out.push(q as char);
+            i += 1;
+        }
+        // If `authorization:` value begins with `Bearer `, keep scheme word and redact token.
+        if prefix_lower.starts_with("authorization") && lower[i..].starts_with("bearer ") {
+            out.push_str(&text[i..i + 7]);
+            i += 7;
+        }
+        let end = text[i..]
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+            })
+            .map_or(text.len(), |off| i + off);
+        if end > i {
+            out.push_str(replacement);
+            cursor = end;
+        } else {
+            cursor = i;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn redact_token_prefix_ci(text: &str, prefix_lower: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let plen = prefix_lower.len();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(prefix_lower) {
+        let start = cursor + rel;
+        let prev_is_alnum = text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+        if prev_is_alnum {
+            out.push_str(&text[cursor..start + plen]);
+            cursor = start + plen;
+            continue;
+        }
+        let body_start = start + plen;
+        let body_end = text[body_start..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+            .map_or(text.len(), |off| body_start + off);
+        if body_end.saturating_sub(body_start) >= 6 {
+            out.push_str(&text[cursor..body_start]);
+            out.push_str("<REDACTED>");
+            cursor = body_end;
+        } else {
+            out.push_str(&text[cursor..body_start]);
+            cursor = body_start;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// Render [`InspectReport`] as concise human-readable text.
+pub fn render_text(report: &InspectReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "AXON inspect run_id={} replay_ok={} events={} scheduler_tables={}",
+        report.run_id, report.replay_ok, report.event_count, report.has_scheduler_tables
+    );
+    if !report.budgets.is_empty() {
+        let _ = writeln!(out, "Budgets:");
+        for b in &report.budgets {
+            let _ = writeln!(
+                out,
+                "  - {}: initial={} available={} reserved={} settled={} unknown_held={}",
+                b.unit, b.initial, b.available, b.reserved, b.settled, b.unknown_held
+            );
+        }
+    }
+    if !report.tasks.is_empty() {
+        let _ = writeln!(out, "Tasks:");
+        for t in &report.tasks {
+            let _ = writeln!(
+                out,
+                "  - {}: phase={} exec={} verify={} merge={} delivery={}",
+                t.task_id,
+                t.phase,
+                t.execution_status,
+                t.verification_status,
+                t.merge_status,
+                t.delivery_status
+            );
+        }
+    }
+    if !report.timeline.is_empty() {
+        let _ = writeln!(out, "Timeline:");
+        for e in &report.timeline {
+            let _ = writeln!(
+                out,
+                "  [{}] t={} {} | {}",
+                e.seq, e.timestamp_ms, e.event_kind, e.summary
+            );
+        }
+    }
+    if !report.failure_attributions.is_empty() {
+        let _ = writeln!(out, "Failures / Attributions:");
+        for f in &report.failure_attributions {
+            let _ = writeln!(out, "  - {f}");
+        }
+    }
+    if !report.recovery_commands.is_empty() {
+        let _ = writeln!(out, "Recovery Commands:");
+        for c in &report.recovery_commands {
+            let _ = writeln!(out, "  $ {c}");
+        }
+    }
+    if !report.warnings.is_empty() {
+        let _ = writeln!(out, "Warnings:");
+        for w in &report.warnings {
+            let _ = writeln!(out, "  ! {w}");
+        }
+    }
+    out
+}
+
+/// Render [`InspectReport`] as a self-contained, HTML-escaped read-only replay report.
+pub fn render_html(report: &InspectReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>AXON Inspect {}</title>\
+         <style>body{{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;background:#111;color:#eee}}table{{width:100%;border-collapse:collapse;margin:1rem 0}}th,td{{border:1px solid #333;padding:.4rem .6rem;text-align:left;font-size:.9rem}}th{{background:#222}}code,pre{{background:#1c1c1c;padding:.15rem .35rem;border-radius:3px}}.bad{{color:#ff8080}}.ok{{color:#80ffaa}}</style></head><body>",
+        escape_html(&report.run_id)
+    );
+    let status_cls = if report.replay_ok { "ok" } else { "bad" };
+    let _ = writeln!(
+        out,
+        "<h1>AXON Run Inspect: <code>{}</code></h1><p>replay_ok=<strong class=\"{status_cls}\">{}</strong> | events={} | scheduler_tables={}</p>",
+        escape_html(&report.run_id),
+        report.replay_ok,
+        report.event_count,
+        report.has_scheduler_tables
+    );
+    let _ = writeln!(
+        out,
+        "<h2>Budgets</h2><table><tr><th>Unit</th><th>Initial</th><th>Available</th><th>Reserved</th><th>Settled</th><th>Unknown Held</th></tr>"
+    );
+    for b in &report.budgets {
+        let _ = writeln!(
+            out,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            escape_html(&b.unit),
+            b.initial,
+            b.available,
+            b.reserved,
+            b.settled,
+            b.unknown_held
+        );
+    }
+    let _ = writeln!(
+        out,
+        "</table><h2>Timeline</h2><table><tr><th>Seq</th><th>Timestamp</th><th>Event</th><th>Summary</th></tr>"
+    );
+    for e in &report.timeline {
+        let _ = writeln!(
+            out,
+            "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td></tr>",
+            e.seq,
+            e.timestamp_ms,
+            escape_html(&e.event_kind),
+            escape_html(&e.summary)
+        );
+    }
+    let _ = writeln!(out, "</table>");
+    if !report.failure_attributions.is_empty() {
+        let _ = writeln!(out, "<h2>Failures / Attributions</h2><ul>");
+        for f in &report.failure_attributions {
+            let _ = writeln!(out, "<li>{}</li>", escape_html(f));
+        }
+        let _ = writeln!(out, "</ul>");
+    }
+    if !report.recovery_commands.is_empty() {
+        let _ = writeln!(out, "<h2>Recovery Commands</h2><pre>");
+        for c in &report.recovery_commands {
+            let _ = writeln!(out, "{}", escape_html(c));
+        }
+        let _ = writeln!(out, "</pre>");
+    }
+    if !report.warnings.is_empty() {
+        let _ = writeln!(out, "<h2>Warnings</h2><ul>");
+        for w in &report.warnings {
+            let _ = writeln!(out, "<li>{}</li>", escape_html(w));
+        }
+        let _ = writeln!(out, "</ul>");
+    }
+    let _ = writeln!(out, "</body></html>");
+    out
+}
