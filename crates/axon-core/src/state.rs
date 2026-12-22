@@ -1664,7 +1664,11 @@ impl KernelState {
                     }
                     MergeStatus::RolledBack => {
                         task.four_state.delivery_status = DeliveryStatus::RolledBack;
-                        task.phase = TaskPhase::Failed;
+                        task.phase = if task.unknown_pending_reservations > 0 {
+                            TaskPhase::ReconciliationPending
+                        } else {
+                            TaskPhase::Failed
+                        };
                     }
                     MergeStatus::Pending | MergeStatus::NotApplicable => {}
                 }
@@ -1838,6 +1842,10 @@ impl KernelState {
                         || task.four_state.execution_status == ExecutionStatus::Cancelled
                     {
                         TaskPhase::Cancelled
+                    } else if task.four_state.merge_status == MergeStatus::Applied
+                        && task.post_merge_verified.is_none()
+                    {
+                        TaskPhase::Reverifying
                     } else {
                         TaskPhase::Failed
                     };

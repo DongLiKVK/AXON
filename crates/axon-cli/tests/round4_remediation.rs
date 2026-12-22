@@ -730,3 +730,368 @@ fn round4_rollback_refusal_never_reports_rolled_back_for_run_or_route() {
         }
     }
 }
+
+fn spawn_stop_after_merge(
+    mode: &str,
+    tmp: &Path,
+    repo: &Path,
+    db: &Path,
+) -> (String, String, thread::JoinHandle<()>) {
+    let base = init_gated_repo(repo, tmp);
+    let task = write_pair_task(tmp);
+    let content = json!({ "edits": { "x.mjs": "export const value = 12;" } }).to_string();
+    let reply = json!({
+        "id": "qa-stop-pm",
+        "model": "mock",
+        "choices": [{ "message": { "role": "assistant", "content": content }, "finish_reason": "stop" }],
+        "usage": {
+            "prompt_tokens": 7,
+            "completion_tokens": 5,
+            "total_tokens": 12,
+            "cost_unit": "offline_logical_units",
+            "cost_amount": 8
+        }
+    });
+    let (url, h) = spawn_reply_server(reply);
+    let mut cmd = Command::new(axon_bin());
+    if mode == "run" {
+        cmd.args(["run", "--idempotency-prefix", "r4-stop-pm"]);
+    } else {
+        cmd.args(["route", "run", "--strategy", "single", "--budget", "60"]);
+    }
+    let mut child = cmd
+        .args([
+            "--task",
+            task.to_str().unwrap(),
+            "--repo",
+            repo.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--json",
+            "--provider-url",
+            &url,
+        ])
+        .env("TMP", tmp)
+        .env("TEMP", tmp)
+        .env("TMPDIR", tmp)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    wait_for_file(&tmp.join("first"), &mut child);
+    fs::write(tmp.join("go-first"), "").unwrap();
+    wait_for_file(&tmp.join("second"), &mut child);
+    let merged = git(repo, &["rev-parse", "HEAD"]);
+    assert_ne!(merged, base, "{mode}: merge must apply before kill");
+    let _ = child.kill();
+    let _ = child.wait();
+    fs::write(tmp.join("go-second"), "").unwrap();
+    let run_id = {
+        let out = Command::new("python")
+            .args([
+                "-c",
+                "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); r = c.execute('SELECT run_id FROM runs').fetchall(); assert len(r) == 1, r; print(r[0][0])",
+                db.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{mode}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    (base, run_id, h)
+}
+
+#[test]
+fn round4_stop_after_merge_recovery_is_honest_and_idempotent() {
+    // Branch A: --reverify-merge path for both `run` and `route`.
+    for mode in ["run", "route"] {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("work");
+        let db = tmp.path().join("db.sqlite");
+        let (_base, run_id, h) = spawn_stop_after_merge(mode, tmp.path(), &repo, &db);
+        h.join().unwrap();
+
+        let (ok_rc1, r_rc1) = run_json_allow_fail(
+            &[
+                "recover",
+                "--db",
+                db.to_str().unwrap(),
+                "--run-id",
+                &run_id,
+                "--reclaim-now-ms",
+                "9000000000000",
+                "--json",
+            ],
+            tmp.path(),
+        );
+        assert!(!ok_rc1, "{mode}: reclaim must not report ok: {r_rc1}");
+        assert_eq!(
+            r_rc1["diagnosis"]["replay"]["budgets"][0]["unknownHeld"],
+            30
+        );
+        assert_eq!(
+            r_rc1["diagnosis"]["pendingPostMergeTasks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "{mode}: {r_rc1}"
+        );
+
+        let (ok_rec, r_rec) = run_json_allow_fail(
+            &[
+                "recover",
+                "--db",
+                db.to_str().unwrap(),
+                "--run-id",
+                &run_id,
+                "--reconcile",
+                "res-1",
+                "--actual",
+                "8",
+                "--json",
+            ],
+            tmp.path(),
+        );
+        assert!(!ok_rec, "{mode}: reconcile must stay pending: {r_rec}");
+        assert_eq!(r_rec["diagnosis"]["ok"], false);
+        let recs = r_rec["diagnosis"]["recommendedCommands"]
+            .as_array()
+            .unwrap();
+        assert!(!recs.is_empty(), "{mode}: expected advice commands");
+        let recs_str = serde_json::to_string(recs).unwrap();
+        assert!(recs_str.contains("--reverify-merge"), "{mode}: {recs_str}");
+        assert!(recs_str.contains("--rollback-merge"), "{mode}: {recs_str}");
+        assert_eq!(
+            r_rec["diagnosis"]["pendingPostMergeTasks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(r_rec["diagnosis"]["replay"]["budgets"][0]["settled"], 8);
+        assert_eq!(r_rec["diagnosis"]["replay"]["budgets"][0]["unknownHeld"], 0);
+        assert_eq!(
+            r_rec["diagnosis"]["replay"]["tasks"][0]["mergeStatus"],
+            "applied"
+        );
+        assert_eq!(
+            r_rec["diagnosis"]["replay"]["tasks"][0]["deliveryStatus"],
+            "pending"
+        );
+        let rows = SqliteStore::open_read_only(&db)
+            .unwrap()
+            .list_queue_payloads(&run_id)
+            .unwrap();
+        assert_eq!(rows[0].1, "reconciliation_pending", "{mode}: {rows:?}");
+
+        // Repeated reconcile must be idempotent.
+        let (ok_rec2, r_rec2) = run_json_allow_fail(
+            &[
+                "recover",
+                "--db",
+                db.to_str().unwrap(),
+                "--run-id",
+                &run_id,
+                "--reconcile",
+                "res-1",
+                "--actual",
+                "8",
+                "--json",
+            ],
+            tmp.path(),
+        );
+        assert!(!ok_rec2, "{mode}: {r_rec2}");
+        assert_eq!(r_rec2["diagnosis"]["replay"]["budgets"][0]["settled"], 8);
+        assert_eq!(
+            r_rec2["diagnosis"]["pendingPostMergeTasks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // `axon inspect` must surface the pending post-merge task.
+        let (ok_insp, r_insp) = run_json_allow_fail(
+            &[
+                "inspect",
+                "--db",
+                db.to_str().unwrap(),
+                "--run-id",
+                &run_id,
+                "--format",
+                "json",
+            ],
+            tmp.path(),
+        );
+        let _ = ok_insp;
+        let attrs = serde_json::to_string(&r_insp["failureAttributions"]).unwrap();
+        assert!(
+            attrs.contains("pending post-merge task `pair`"),
+            "{mode}: {attrs}"
+        );
+
+        // Re-verify delivers cleanly.
+        let (ok_rv, r_rv) = run_json_allow_fail(
+            &[
+                "recover",
+                "--db",
+                db.to_str().unwrap(),
+                "--run-id",
+                &run_id,
+                "--reverify-merge",
+                "pair",
+                "--json",
+            ],
+            tmp.path(),
+        );
+        assert!(ok_rv, "{mode}: {r_rv}");
+        assert_eq!(r_rv["ok"], true);
+        assert_eq!(r_rv["postMergeAction"]["status"], "delivered");
+        assert!(
+            r_rv["diagnosis"]["pendingPostMergeTasks"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            r_rv["diagnosis"]["replay"]["tasks"][0]["deliveryStatus"],
+            "delivered"
+        );
+        let rows_done = SqliteStore::open_read_only(&db)
+            .unwrap()
+            .list_queue_payloads(&run_id)
+            .unwrap();
+        assert_eq!(rows_done[0].1, "completed", "{mode}: {rows_done:?}");
+
+        // Second --reverify-merge is idempotent.
+        let (ok_rv2, r_rv2) = run_json_allow_fail(
+            &[
+                "recover",
+                "--db",
+                db.to_str().unwrap(),
+                "--run-id",
+                &run_id,
+                "--reverify-merge",
+                "pair",
+                "--json",
+            ],
+            tmp.path(),
+        );
+        assert!(ok_rv2, "{mode}: {r_rv2}");
+        assert_eq!(r_rv2["ok"], true);
+        assert_eq!(r_rv2["postMergeAction"]["status"], "already_delivered");
+    }
+
+    // Branch B: --rollback-merge path (refuse on user edit -> clean rollback -> idempotent repeat).
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("work");
+    let db = tmp.path().join("db.sqlite");
+    let (base, run_id, h) = spawn_stop_after_merge("run", tmp.path(), &repo, &db);
+    h.join().unwrap();
+    let _ = run_json_allow_fail(
+        &[
+            "recover",
+            "--db",
+            db.to_str().unwrap(),
+            "--run-id",
+            &run_id,
+            "--reclaim-now-ms",
+            "9000000000000",
+            "--json",
+        ],
+        tmp.path(),
+    );
+    let _ = run_json_allow_fail(
+        &[
+            "recover",
+            "--db",
+            db.to_str().unwrap(),
+            "--run-id",
+            &run_id,
+            "--reconcile",
+            "res-1",
+            "--actual",
+            "8",
+            "--json",
+        ],
+        tmp.path(),
+    );
+
+    fs::write(repo.join("x.mjs"), "user draft").unwrap();
+    let (ok_ref, r_ref) = run_json_allow_fail(
+        &[
+            "recover",
+            "--db",
+            db.to_str().unwrap(),
+            "--run-id",
+            &run_id,
+            "--rollback-merge",
+            "pair",
+            "--json",
+        ],
+        tmp.path(),
+    );
+    assert!(!ok_ref, "{r_ref}");
+    assert_eq!(r_ref["postMergeAction"]["status"], "rollback_refused");
+    assert_eq!(
+        r_ref["diagnosis"]["replay"]["tasks"][0]["mergeStatus"],
+        "applied"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("x.mjs")).unwrap(),
+        "user draft"
+    );
+    assert!(
+        r_ref["postMergeAction"]["patchPath"].is_string()
+            || r_ref["postMergeAction"]["diagnosticPath"].is_string(),
+        "{r_ref}"
+    );
+
+    // Restore merged file contents so clean protected rollback succeeds.
+    fs::write(repo.join("x.mjs"), "export const value = 12;").unwrap();
+    let (ok_rb, r_rb) = run_json_allow_fail(
+        &[
+            "recover",
+            "--db",
+            db.to_str().unwrap(),
+            "--run-id",
+            &run_id,
+            "--rollback-merge",
+            "pair",
+            "--json",
+        ],
+        tmp.path(),
+    );
+    assert!(ok_rb, "{r_rb}");
+    assert_eq!(r_rb["ok"], true);
+    assert_eq!(r_rb["postMergeAction"]["status"], "rolled_back");
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), base);
+    assert_eq!(
+        r_rb["diagnosis"]["replay"]["tasks"][0]["mergeStatus"],
+        "rolled_back"
+    );
+    assert_eq!(
+        r_rb["diagnosis"]["replay"]["tasks"][0]["deliveryStatus"],
+        "rolled_back"
+    );
+
+    // Third --rollback-merge is idempotent.
+    let (ok_rb2, r_rb2) = run_json_allow_fail(
+        &[
+            "recover",
+            "--db",
+            db.to_str().unwrap(),
+            "--run-id",
+            &run_id,
+            "--rollback-merge",
+            "pair",
+            "--json",
+        ],
+        tmp.path(),
+    );
+    assert!(ok_rb2, "{r_rb2}");
+    assert_eq!(r_rb2["ok"], true);
+    assert_eq!(r_rb2["postMergeAction"]["status"], "already_rolled_back");
+}

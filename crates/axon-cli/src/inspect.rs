@@ -104,6 +104,18 @@ pub fn inspect_run(db_path: &Path, run_id: &str) -> InspectReport {
                     q.last_error.unwrap_or_default()
                 )));
             }
+            for pm in diag.pending_post_merge_tasks {
+                report.failure_attributions.push(redact_secrets(&format!(
+                    "pending post-merge task `{}` (merged={}, receipt_present={}): {}",
+                    pm.task_id,
+                    pm.merged_commit.unwrap_or_else(|| "<unknown>".into()),
+                    pm.merge_receipt_present,
+                    pm.reason
+                )));
+            }
+            for wd in diag.worktree_diagnostics {
+                report.failure_attributions.push(redact_secrets(&wd));
+            }
         }
         Err(e) => {
             report

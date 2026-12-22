@@ -29,7 +29,8 @@ use uuid::Uuid;
 use crate::git_ops::{
     GitOpError, MergeOutcome, WorktreeGuard, capture_workspace_identity, commit_all,
     compute_repo_fingerprint, create_owned_worktree, is_dirty_tracked,
-    merge_branch_safely_with_identity, preserve_patch, rollback_merge_with_identity,
+    merge_branch_safely_with_identity, merge_receipt_path, preserve_patch,
+    rollback_merge_with_identity,
 };
 
 const DEFAULT_BUDGET_UNIT: &str = "offline_logical_units";
@@ -1411,6 +1412,27 @@ pub fn run_task_pipeline_with_hook(
                 )?;
                 merge_report.status = MergeStatus::Applied;
                 merge_report.merged_commit = Some(merged_commit.clone());
+                let applied_merge_meta = serde_json::json!({
+                    "appliedMerge": {
+                        "repoDir": opts.repo_dir.display().to_string(),
+                        "repoCommonDir": baseline_ws.repo_common_dir.display().to_string(),
+                        "worktreeRoot": baseline_ws.worktree_root.display().to_string(),
+                        "gitDir": baseline_ws.git_dir.display().to_string(),
+                        "baselineCommit": baseline_commit,
+                        "mergedCommit": merged_commit,
+                        "targetHead": baseline_ws.head,
+                        "mergeReceiptPath": merge_receipt_path(&baseline_ws.git_dir, &merged_commit).display().to_string(),
+                        "attemptId": att_id,
+                        "testFiles": task.test_files,
+                        "timeoutMs": opts.timeout_ms.max(50),
+                    }
+                });
+                let _ = store.merge_queue_payload_json(
+                    &run_id,
+                    &task.task_id,
+                    &applied_merge_meta,
+                    wall_now_ms(),
+                );
 
                 let pm = run_dir_node_tests(&opts.repo_dir, &task.test_files, &bench_cfg)?;
                 post_merge_verify = Some(pm.clone());

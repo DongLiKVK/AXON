@@ -86,6 +86,7 @@ struct RefTask {
     cancel_requested: bool,
     last_exec_status: ExecutionStatus,
     baseline_clean: Option<bool>,
+    merge_status: MergeStatus,
     post_merge_verified: Option<bool>,
     delivered: bool,
 }
@@ -235,6 +236,7 @@ impl RefModel {
                         cancel_requested: false,
                         last_exec_status: ExecutionStatus::NotStarted,
                         baseline_clean: None,
+                        merge_status: MergeStatus::Pending,
                         post_merge_verified: None,
                         delivered: false,
                     },
@@ -352,8 +354,11 @@ impl RefModel {
             } => {
                 self.attempts.get_mut(attempt_id).unwrap().merge = *status;
                 let t = self.tasks.get_mut(task_id).unwrap();
+                t.merge_status = *status;
                 t.phase = if *status == MergeStatus::Applied {
                     TaskPhase::Reverifying
+                } else if *status == MergeStatus::RolledBack && t.unknown_count > 0 {
+                    TaskPhase::ReconciliationPending
                 } else {
                     TaskPhase::Failed
                 };
@@ -465,6 +470,10 @@ impl RefModel {
                     } else if t.cancel_requested || t.last_exec_status == ExecutionStatus::Cancelled
                     {
                         TaskPhase::Cancelled
+                    } else if t.merge_status == MergeStatus::Applied
+                        && t.post_merge_verified.is_none()
+                    {
+                        TaskPhase::Reverifying
                     } else {
                         TaskPhase::Failed
                     };

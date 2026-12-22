@@ -27,8 +27,8 @@ use uuid::Uuid;
 
 use crate::git_ops::{
     GitOpError, MergeOutcome, WorktreeGuard, capture_workspace_identity, commit_all,
-    create_owned_worktree, is_dirty_tracked, merge_branch_safely_with_identity, preserve_patch,
-    rollback_merge_with_identity,
+    create_owned_worktree, is_dirty_tracked, merge_branch_safely_with_identity, merge_receipt_path,
+    preserve_patch, rollback_merge_with_identity,
 };
 use crate::pipeline::{
     CandidatePayload, CostProvenanceMode, PipelineError, ResolvedCost, TaskSpec,
@@ -929,6 +929,27 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                         diagnostic: None,
                     },
                 )?;
+                let applied_merge_meta = serde_json::json!({
+                    "appliedMerge": {
+                        "repoDir": opts.repo_dir.display().to_string(),
+                        "repoCommonDir": baseline_ws.repo_common_dir.display().to_string(),
+                        "worktreeRoot": baseline_ws.worktree_root.display().to_string(),
+                        "gitDir": baseline_ws.git_dir.display().to_string(),
+                        "baselineCommit": baseline_commit,
+                        "mergedCommit": mc,
+                        "targetHead": baseline_ws.head,
+                        "mergeReceiptPath": merge_receipt_path(&baseline_ws.git_dir, &mc).display().to_string(),
+                        "attemptId": att_id,
+                        "testFiles": task.test_files,
+                        "timeoutMs": opts.timeout_ms.max(50),
+                    }
+                });
+                let _ = store.merge_queue_payload_json(
+                    &run_id,
+                    &task.task_id,
+                    &applied_merge_meta,
+                    wall_now_ms(),
+                );
                 let pm = run_dir_node_tests(&opts.repo_dir, &task.test_files, &bench_cfg)?;
                 let pm_ok = pm.infra_error.is_none()
                     && pm.passed

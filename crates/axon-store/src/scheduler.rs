@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axon_core::{Command, ReservationStatus, sha256_hex};
+use axon_core::{Command, DeliveryStatus, MergeStatus, ReservationStatus, sha256_hex};
 use rusqlite::{ErrorCode, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -107,9 +107,29 @@ pub struct RecoveryDiagnosis {
     #[serde(default)]
     pub orphaned_active_reservations: Vec<UnknownReservationInfo>,
     #[serde(default)]
+    pub pending_post_merge_tasks: Vec<PendingMergeRecoveryInfo>,
+    #[serde(default)]
     pub worktree_diagnostics: Vec<String>,
     pub recommended_commands: Vec<String>,
     pub replay: ReplayVerification,
+}
+
+/// Details of an applied merge whose post-merge verification, delivery, or rollback is unfinished.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingMergeRecoveryInfo {
+    pub task_id: String,
+    pub attempt_id: Option<String>,
+    pub baseline_commit: Option<String>,
+    pub merged_commit: Option<String>,
+    pub post_merge_verified: Option<bool>,
+    pub delivery_status: String,
+    pub repo_dir: Option<String>,
+    pub merge_receipt_path: Option<String>,
+    pub merge_receipt_present: bool,
+    pub rollback_patch_path: Option<String>,
+    pub rollback_diagnostic_path: Option<String>,
+    pub reason: String,
 }
 
 /// Details of an `UnknownPending` reservation awaiting operator/caller reconciliation.
@@ -463,6 +483,28 @@ impl SqliteStore {
             tx.commit()?;
             return Ok(());
         }
+    }
+
+    /// Update a task queue row's status and last_error without modifying unrelated payload metadata.
+    pub fn set_queue_status(
+        &mut self,
+        run_id: &str,
+        task_id: &str,
+        status: QueueStatus,
+        last_error: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        if !table_exists(&self.conn, "task_queue")? {
+            return Ok(());
+        }
+        let now_i = to_i64(now_ms, "set_queue_status.now_ms")?;
+        self.conn.execute(
+            "UPDATE task_queue SET status = ?1, last_error = ?2, updated_at_ms = ?3
+             WHERE run_id = ?4 AND task_id = ?5",
+            params![status.as_str(), last_error, now_i, run_id, task_id],
+        )?;
+        Ok(())
     }
 
     /// Return `(task_id, status, payload_json)` rows for `run_id`, or empty if scheduler tables are absent.
@@ -1086,10 +1128,113 @@ impl SqliteStore {
                 }
             }
         }
+        let mut pending_post_merge_tasks = Vec::new();
+        let payloads_by_task: std::collections::BTreeMap<String, serde_json::Value> =
+            if has_scheduler_tables && let Ok(rows) = self.list_queue_payloads(run_id) {
+                rows.into_iter()
+                    .filter_map(|(tid, _, pj)| {
+                        pj.and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                            .map(|v| (tid, v))
+                    })
+                    .collect()
+            } else {
+                std::collections::BTreeMap::new()
+            };
+        for task in state.tasks.values() {
+            if task.four_state.merge_status == MergeStatus::Applied
+                && task.four_state.delivery_status != DeliveryStatus::Delivered
+            {
+                let payload_val = payloads_by_task.get(&task.task_id);
+                let applied = payload_val.and_then(|v| v.get("appliedMerge"));
+                let refusal = payload_val.and_then(|v| v.get("rollbackRefusal"));
+                let receipt_path = applied
+                    .and_then(|a| a.get("mergeReceiptPath"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned);
+                let merge_receipt_present = receipt_path
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p).is_file());
+                let repo_dir = applied
+                    .and_then(|a| a.get("repoDir"))
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| {
+                        payload_val
+                            .and_then(|v| v.get("repoDir"))
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .map(ToOwned::to_owned);
+                let reason = match task.post_merge_verified {
+                    None => "merge applied but post-merge verification has not completed".to_string(),
+                    Some(false) => {
+                        "merge applied and post-merge verification failed; rollback refused or pending"
+                            .to_string()
+                    }
+                    Some(true) => {
+                        "merge applied and post-merge verification passed, but delivery was not finalized"
+                            .to_string()
+                    }
+                };
+                pending_post_merge_tasks.push(PendingMergeRecoveryInfo {
+                    task_id: task.task_id.clone(),
+                    attempt_id: task.active_attempt_id.clone().or_else(|| {
+                        applied
+                            .and_then(|a| a.get("attemptId"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned)
+                    }),
+                    baseline_commit: task.baseline_commit.clone().or_else(|| {
+                        applied
+                            .and_then(|a| a.get("baselineCommit"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned)
+                    }),
+                    merged_commit: task.merged_commit.clone().or_else(|| {
+                        applied
+                            .and_then(|a| a.get("mergedCommit"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned)
+                    }),
+                    post_merge_verified: task.post_merge_verified,
+                    delivery_status: serde_json::to_value(task.four_state.delivery_status)
+                        .ok()
+                        .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                        .unwrap_or_else(|| "pending".into()),
+                    repo_dir,
+                    merge_receipt_path: receipt_path,
+                    merge_receipt_present,
+                    rollback_patch_path: refusal
+                        .and_then(|r| r.get("patchPath"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or_else(|| task.patch_path.clone()),
+                    rollback_diagnostic_path: refusal
+                        .and_then(|r| r.get("diagnosticPath"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToOwned::to_owned),
+                    reason,
+                });
+            }
+        }
+
         for u in &unknown_reservations {
             recommended_commands.push(format!(
                 "axon recover --db \"{db_str}\" --run-id \"{run_id}\" --reconcile \"{}\" --actual <CONFIRMED_AMOUNT> --json",
                 u.reservation_id
+            ));
+        }
+        for pm in &pending_post_merge_tasks {
+            if pm.post_merge_verified != Some(false) {
+                recommended_commands.push(format!(
+                    "axon recover --db \"{db_str}\" --run-id \"{run_id}\" --reverify-merge \"{}\" --json",
+                    pm.task_id
+                ));
+            }
+            recommended_commands.push(format!(
+                "axon recover --db \"{db_str}\" --run-id \"{run_id}\" --rollback-merge \"{}\" --json",
+                pm.task_id
+            ));
+            recommended_commands.push(format!(
+                "axon inspect --db \"{db_str}\" --run-id \"{run_id}\" --format text"
             ));
         }
         if recommended_commands.is_empty() && !replay.ok {
@@ -1102,7 +1247,8 @@ impl SqliteStore {
             && expired_leases.is_empty()
             && reconciliation_pending_tasks.is_empty()
             && unknown_reservations.is_empty()
-            && orphaned_active_reservations.is_empty();
+            && orphaned_active_reservations.is_empty()
+            && pending_post_merge_tasks.is_empty();
 
         Ok(RecoveryDiagnosis {
             ok,
@@ -1114,6 +1260,7 @@ impl SqliteStore {
             reconciliation_pending_tasks,
             unknown_reservations,
             orphaned_active_reservations,
+            pending_post_merge_tasks,
             worktree_diagnostics,
             recommended_commands,
             replay,
@@ -1121,7 +1268,7 @@ impl SqliteStore {
     }
 
     /// Reconcile an `UnknownPending` reservation after manual/provider confirmation and clear
-    /// its `reconciliation_pending` queue row when scheduler tables exist.
+    /// its `reconciliation_pending` queue row ONLY when no applied merge awaits verification or rollback.
     pub fn reconcile_unknown_and_close_queue(
         &mut self,
         run_id: &str,
@@ -1132,7 +1279,7 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         self.ensure_writable()?;
         let idem = format!("recover-reconcile-{run_id}-{reservation_id}-{actual_amount}");
-        self.execute_command(
+        let out = self.execute_command(
             run_id,
             Some(&idem),
             now_ms,
@@ -1144,11 +1291,36 @@ impl SqliteStore {
         )?;
         if table_exists(&self.conn, "task_queue")? {
             let now_i = to_i64(now_ms, "reconcile.now_ms")?;
-            let _ = self.conn.execute(
-                "UPDATE task_queue SET status = 'failed', last_error = 'reconciled unknown cost', updated_at_ms = ?1
-                 WHERE run_id = ?2 AND reservation_id = ?3 AND status = 'reconciliation_pending'",
-                params![now_i, run_id, reservation_id],
-            )?;
+            let task_ids: Vec<String> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT task_id FROM task_queue WHERE run_id = ?1 AND reservation_id = ?2 AND status = 'reconciliation_pending'",
+                )?;
+                stmt.query_map(params![run_id, reservation_id], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for tid in task_ids {
+                let merge_still_pending = out.state.tasks.get(&tid).is_some_and(|t| {
+                    t.four_state.merge_status == MergeStatus::Applied
+                        && t.four_state.delivery_status != DeliveryStatus::Delivered
+                });
+                if merge_still_pending {
+                    let _ = self.conn.execute(
+                        "UPDATE task_queue SET status = 'reconciliation_pending',
+                                last_error = 'reconciled unknown cost; post-merge verification or rollback still pending',
+                                updated_at_ms = ?1
+                         WHERE run_id = ?2 AND task_id = ?3",
+                        params![now_i, run_id, tid],
+                    )?;
+                } else {
+                    let _ = self.conn.execute(
+                        "UPDATE task_queue SET status = 'failed',
+                                last_error = 'reconciled unknown cost',
+                                updated_at_ms = ?1
+                         WHERE run_id = ?2 AND task_id = ?3 AND status = 'reconciliation_pending'",
+                        params![now_i, run_id, tid],
+                    )?;
+                }
+            }
         }
         Ok(())
     }

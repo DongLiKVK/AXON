@@ -227,13 +227,13 @@ impl WorkspaceIdentity {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct MergeReceipt {
-    repo_common_dir: PathBuf,
-    worktree_root: PathBuf,
-    git_dir: PathBuf,
-    baseline_commit: String,
-    merged_commit: String,
-    target_head: HeadIdentity,
+pub struct MergeReceipt {
+    pub repo_common_dir: PathBuf,
+    pub worktree_root: PathBuf,
+    pub git_dir: PathBuf,
+    pub baseline_commit: String,
+    pub merged_commit: String,
+    pub target_head: HeadIdentity,
 }
 
 /// Durable ownership metadata tying a task attempt to the exact Git worktree instance it created.
@@ -431,7 +431,7 @@ pub fn compute_repo_fingerprint(
     Ok(axon_core::sha256_hex(payload.as_bytes()))
 }
 
-fn merge_receipt_path(git_dir: &Path, merged_commit: &str) -> PathBuf {
+pub fn merge_receipt_path(git_dir: &Path, merged_commit: &str) -> PathBuf {
     git_dir
         .join("axon-recovery")
         .join("merge-receipts")
@@ -451,7 +451,10 @@ fn write_merge_receipt(receipt: &MergeReceipt) -> Result<(), GitOpError> {
     Ok(())
 }
 
-fn load_merge_receipt(git_dir: &Path, merged_commit: &str) -> Result<Option<MergeReceipt>, String> {
+pub fn load_merge_receipt(
+    git_dir: &Path,
+    merged_commit: &str,
+) -> Result<Option<MergeReceipt>, String> {
     let path = merge_receipt_path(git_dir, merged_commit);
     if !path.exists() {
         return Ok(None);

@@ -78,6 +78,12 @@ enum Commands {
         actual: Option<u64>,
         #[arg(long = "note")]
         note: Option<String>,
+        #[arg(long = "reverify-merge", conflicts_with = "rollback_merge")]
+        reverify_merge: Option<String>,
+        #[arg(long = "rollback-merge", conflicts_with = "reverify_merge")]
+        rollback_merge: Option<String>,
+        #[arg(long = "repo")]
+        repo: Option<PathBuf>,
         #[arg(long = "now-ms")]
         now_ms: Option<u64>,
         #[arg(long)]
@@ -349,6 +355,9 @@ fn main() -> ExitCode {
             reconcile,
             actual,
             note,
+            reverify_merge,
+            rollback_merge,
+            repo,
             now_ms,
             json,
         } => {
@@ -401,23 +410,67 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+            let mut post_merge_action: Option<serde_json::Value> = None;
+            let mut action_failed = false;
+            if let Some(ref task_id) = reverify_merge {
+                match handle_reverify_merge(&db, &run_id, task_id, repo.as_deref(), eff_now) {
+                    Ok(val) => {
+                        if val.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+                            action_failed = true;
+                        }
+                        post_merge_action = Some(val);
+                    }
+                    Err(err) => {
+                        action_failed = true;
+                        post_merge_action = Some(serde_json::json!({
+                            "action": "reverify_merge",
+                            "taskId": task_id,
+                            "ok": false,
+                            "error": err,
+                        }));
+                    }
+                }
+            }
+            if let Some(ref task_id) = rollback_merge {
+                match handle_rollback_merge(&db, &run_id, task_id, repo.as_deref(), eff_now) {
+                    Ok(val) => {
+                        if val.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+                            action_failed = true;
+                        }
+                        post_merge_action = Some(val);
+                    }
+                    Err(err) => {
+                        action_failed = true;
+                        post_merge_action = Some(serde_json::json!({
+                            "action": "rollback_merge",
+                            "taskId": task_id,
+                            "ok": false,
+                            "error": err,
+                        }));
+                    }
+                }
+            }
             match axon_store::SqliteStore::open_read_only(&db)
                 .and_then(|s| s.diagnose_recovery(&db, &run_id, eff_now))
             {
                 Ok(diag) => {
+                    let overall_ok = diag.ok && !action_failed;
                     if json {
-                        let out = serde_json::json!({
-                            "ok": diag.ok,
+                        let mut out = serde_json::json!({
+                            "ok": overall_ok,
                             "reclaim": reclaim_report,
                             "cleanedWorktrees": cleaned_worktrees,
                             "worktreeDiagnostics": worktree_diagnostics,
                             "diagnosis": diag,
                         });
+                        if let Some(ref act) = post_merge_action {
+                            out["postMergeAction"] = act.clone();
+                        }
                         print_json(&out);
                     } else {
                         println!(
-                            "recover ok={} run_id={} queued={} active_leases={} expired_leases={} reconciliation_pending={} unknown_reservations={} orphaned_reservations={} cleaned_worktrees={}",
-                            diag.ok,
+                            "recover ok={} run_id={} queued={} active_leases={} expired_leases={} reconciliation_pending={} unknown_reservations={} orphaned_reservations={} pending_post_merge={} cleaned_worktrees={}",
+                            overall_ok,
                             diag.run_id,
                             diag.queued_tasks.len(),
                             diag.active_leases.len(),
@@ -425,13 +478,14 @@ fn main() -> ExitCode {
                             diag.reconciliation_pending_tasks.len(),
                             diag.unknown_reservations.len(),
                             diag.orphaned_active_reservations.len(),
+                            diag.pending_post_merge_tasks.len(),
                             cleaned_worktrees.len()
                         );
                         for cmd in &diag.recommended_commands {
                             eprintln!("RECOMMEND: {cmd}");
                         }
                     }
-                    if diag.ok {
+                    if overall_ok {
                         ExitCode::SUCCESS
                     } else {
                         ExitCode::FAILURE
@@ -740,6 +794,517 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+    }
+}
+
+fn load_kernel_state_for_run(
+    store: &axon_store::SqliteStore,
+    run_id: &str,
+) -> Result<axon_core::KernelState, String> {
+    let cp = store
+        .load_latest_checkpoint(run_id)
+        .map_err(|e| format!("failed to load checkpoint: {e}"))?;
+    let after = cp.as_ref().map_or(0, |c| c.last_seq);
+    let evs = store
+        .load_events(run_id, after)
+        .map_err(|e| format!("failed to load events: {e}"))?;
+    axon_core::replay_events(cp.as_ref(), &evs).map_err(|e| format!("failed to replay events: {e}"))
+}
+
+struct PendingMergeContext {
+    repo_dir: PathBuf,
+    baseline_ws: axon_cli::git_ops::WorkspaceIdentity,
+    merged_commit: String,
+    attempt_id: String,
+    test_files: Vec<String>,
+    timeout_ms: u64,
+}
+
+fn resolve_pending_merge_context(
+    store: &axon_store::SqliteStore,
+    run_id: &str,
+    task_id: &str,
+    task: &axon_core::TaskRecord,
+    repo_override: Option<&std::path::Path>,
+) -> Result<PendingMergeContext, String> {
+    use axon_cli::git_ops::{
+        HeadIdentity, WorkspaceIdentity, capture_workspace_identity, load_merge_receipt,
+    };
+
+    let payloads = store
+        .list_queue_payloads(run_id)
+        .map_err(|e| format!("failed to read queue payloads: {e}"))?;
+    let val = payloads
+        .into_iter()
+        .find(|(tid, _, _)| tid == task_id)
+        .and_then(|(_, _, raw)| raw)
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    let applied = val.as_ref().and_then(|v| v.get("appliedMerge"));
+
+    let repo_dir = repo_override
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| {
+            applied
+                .and_then(|a| a.get("repoDir"))
+                .and_then(serde_json::Value::as_str)
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            val.as_ref()
+                .and_then(|v| v.get("repoDir"))
+                .and_then(serde_json::Value::as_str)
+                .map(PathBuf::from)
+        })
+        .ok_or_else(|| {
+            format!("repository path unavailable for task `{task_id}`; pass --repo <path>")
+        })?;
+    let merged_commit = task
+        .merged_commit
+        .clone()
+        .or_else(|| {
+            applied
+                .and_then(|a| a.get("mergedCommit"))
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .ok_or_else(|| format!("task `{task_id}` has no recorded merged_commit"))?;
+    let baseline_commit = task
+        .baseline_commit
+        .clone()
+        .or_else(|| {
+            applied
+                .and_then(|a| a.get("baselineCommit"))
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .ok_or_else(|| format!("task `{task_id}` has no recorded baseline_commit"))?;
+    let attempt_id = task
+        .active_attempt_id
+        .clone()
+        .or_else(|| {
+            applied
+                .and_then(|a| a.get("attemptId"))
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .ok_or_else(|| format!("task `{task_id}` has no recorded attempt_id"))?;
+
+    let test_files: Vec<String> = applied
+        .and_then(|a| a.get("testFiles"))
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let timeout_ms = applied
+        .and_then(|a| a.get("timeoutMs"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(15_000);
+
+    let baseline_ws = if let Some(a) = applied
+        && let (Some(common), Some(root), Some(gdir), Some(head_val)) = (
+            a.get("repoCommonDir").and_then(serde_json::Value::as_str),
+            a.get("worktreeRoot").and_then(serde_json::Value::as_str),
+            a.get("gitDir").and_then(serde_json::Value::as_str),
+            a.get("targetHead"),
+        )
+        && let Ok(head) = serde_json::from_value::<HeadIdentity>(head_val.clone())
+    {
+        WorkspaceIdentity {
+            repo_common_dir: PathBuf::from(common),
+            worktree_root: PathBuf::from(root),
+            git_dir: PathBuf::from(gdir),
+            head,
+        }
+    } else {
+        let cur = capture_workspace_identity(&repo_dir)
+            .map_err(|e| format!("failed to inspect repository identity: {e}"))?;
+        if let Some(receipt) = load_merge_receipt(&cur.git_dir, &merged_commit)? {
+            WorkspaceIdentity {
+                repo_common_dir: receipt.repo_common_dir,
+                worktree_root: receipt.worktree_root,
+                git_dir: receipt.git_dir,
+                head: receipt.target_head.with_commit(receipt.baseline_commit),
+            }
+        } else {
+            cur.with_commit(baseline_commit.clone())
+        }
+    };
+
+    if let Some(receipt) = load_merge_receipt(&baseline_ws.git_dir, &merged_commit)?
+        && (receipt.merged_commit != merged_commit
+            || receipt.baseline_commit != baseline_commit
+            || !receipt.target_head.matches_target_ref(&baseline_ws.head))
+    {
+        return Err(format!(
+            "merge receipt mismatch for commit `{merged_commit}` on task `{task_id}`"
+        ));
+    }
+
+    Ok(PendingMergeContext {
+        repo_dir,
+        baseline_ws,
+        merged_commit,
+        attempt_id,
+        test_files,
+        timeout_ms,
+    })
+}
+
+fn handle_reverify_merge(
+    db: &std::path::Path,
+    run_id: &str,
+    task_id: &str,
+    repo_override: Option<&std::path::Path>,
+    now_ms: u64,
+) -> Result<serde_json::Value, String> {
+    use axon_bench::BenchConfig;
+    use axon_cli::git_ops::{
+        GitOpError, capture_workspace_identity, merge_receipt_path, rollback_merge_with_identity,
+    };
+    use axon_cli::pipeline::run_dir_node_tests;
+    use axon_core::{Command, DeliveryStatus, MergeStatus, VerificationStatus};
+    use axon_store::{QueueStatus, SqliteStore};
+
+    let mut store = SqliteStore::open(db).map_err(|e| format!("open db failed: {e}"))?;
+    let state = load_kernel_state_for_run(&store, run_id)?;
+    let task = state
+        .tasks
+        .get(task_id)
+        .ok_or_else(|| format!("task `{task_id}` not found in run `{run_id}`"))?;
+
+    if task.four_state.delivery_status == DeliveryStatus::Delivered {
+        return Ok(serde_json::json!({
+            "action": "reverify_merge",
+            "taskId": task_id,
+            "ok": true,
+            "status": "already_delivered",
+        }));
+    }
+    if task.four_state.merge_status != MergeStatus::Applied {
+        return Err(format!(
+            "task `{task_id}` merge_status is {:?}, expected Applied",
+            task.four_state.merge_status
+        ));
+    }
+    if task.post_merge_verified == Some(false) {
+        return Err(format!(
+            "task `{task_id}` already failed post-merge verification; run `axon recover --db \"{}\" --run-id \"{run_id}\" --rollback-merge \"{task_id}\" --json` instead",
+            db.display()
+        ));
+    }
+    if task.unknown_pending_reservations > 0 {
+        return Err(format!(
+            "task `{task_id}` still has {} unknown reservation(s); reconcile budget before finalizing delivery",
+            task.unknown_pending_reservations
+        ));
+    }
+
+    let PendingMergeContext {
+        repo_dir,
+        baseline_ws,
+        merged_commit,
+        attempt_id,
+        test_files,
+        timeout_ms,
+    } = resolve_pending_merge_context(&store, run_id, task_id, task, repo_override)?;
+    if test_files.is_empty() {
+        return Err(format!(
+            "no testFiles recorded for task `{task_id}`; cannot safely re-verify"
+        ));
+    }
+    let current_ws = capture_workspace_identity(&repo_dir)
+        .map_err(|e| format!("failed to inspect repository before re-verification: {e}"))?;
+    let expected_ws = baseline_ws.with_commit(merged_commit.clone());
+    if current_ws != expected_ws {
+        return Err(format!(
+            "workspace or branch identity changed before re-verification: expected=({}), observed=({})",
+            expected_ws.describe(),
+            current_ws.describe()
+        ));
+    }
+
+    let bench_cfg = BenchConfig {
+        timeout_ms: timeout_ms.max(50),
+        concurrency: 1,
+        ..BenchConfig::default()
+    };
+    let pm = run_dir_node_tests(&repo_dir, &test_files, &bench_cfg)
+        .map_err(|e| format!("post-merge re-verification failed to run: {e}"))?;
+    let pm_passed = pm.infra_error.is_none()
+        && pm.passed
+        && pm.exit_code == Some(0)
+        && pm.tests_run > 0
+        && pm.tests_failed == 0;
+
+    if task.post_merge_verified.is_none() {
+        store
+            .execute_command(
+                run_id,
+                Some(&format!("recover-pm-{run_id}-{task_id}-{attempt_id}")),
+                now_ms,
+                Command::RecordPostMergeVerification {
+                    task_id: task_id.to_string(),
+                    attempt_id: attempt_id.clone(),
+                    status: if pm_passed {
+                        VerificationStatus::Passed
+                    } else {
+                        VerificationStatus::Failed
+                    },
+                    exit_code: pm.exit_code,
+                    tests_run: pm.tests_run,
+                    tests_failed: pm.tests_failed,
+                    summary: if pm_passed {
+                        "recovered post-merge node --test passed".into()
+                    } else {
+                        format!(
+                            "recovered post-merge node --test failed (infra={:?}, failed={})",
+                            pm.infra_error, pm.tests_failed
+                        )
+                    },
+                },
+            )
+            .map_err(|e| format!("record post-merge verification failed: {e}"))?;
+    }
+
+    if pm_passed {
+        store
+            .execute_command(
+                run_id,
+                Some(&format!("recover-del-{run_id}-{task_id}-{attempt_id}")),
+                now_ms.saturating_add(1),
+                Command::RecordDelivery {
+                    task_id: task_id.to_string(),
+                    attempt_id: attempt_id.clone(),
+                },
+            )
+            .map_err(|e| format!("record delivery failed: {e}"))?;
+        let _ = std::fs::remove_file(merge_receipt_path(&baseline_ws.git_dir, &merged_commit));
+        let _ = store.set_queue_status(
+            run_id,
+            task_id,
+            QueueStatus::Completed,
+            None,
+            now_ms.saturating_add(2),
+        );
+        let _ = store.checkpoint_wal();
+        return Ok(serde_json::json!({
+            "action": "reverify_merge",
+            "taskId": task_id,
+            "ok": true,
+            "status": "delivered",
+            "mergedCommit": merged_commit,
+        }));
+    }
+
+    let artifacts_dir = db
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(format!("{run_id}-artifacts"));
+    let rb_dir = artifacts_dir.join(format!("recover-rollback-{attempt_id}"));
+    match rollback_merge_with_identity(&repo_dir, &baseline_ws, &merged_commit, Some(&rb_dir)) {
+        Ok(rb) => {
+            store
+                .execute_command(
+                    run_id,
+                    Some(&format!("recover-rb-{run_id}-{task_id}-{attempt_id}")),
+                    now_ms.saturating_add(1),
+                    Command::RecordMerge {
+                        task_id: task_id.to_string(),
+                        attempt_id,
+                        status: MergeStatus::RolledBack,
+                        merged_commit: Some(merged_commit.clone()),
+                        patch_path: rb.patch_path.clone(),
+                        diagnostic: Some(
+                            "recovered post-merge verification failed; rolled back cleanly".into(),
+                        ),
+                    },
+                )
+                .map_err(|e| format!("record rollback failed: {e}"))?;
+            let _ = store.set_queue_status(
+                run_id,
+                task_id,
+                QueueStatus::Failed,
+                Some("recovered post-merge verification failed; rolled back cleanly"),
+                now_ms.saturating_add(2),
+            );
+            let _ = store.checkpoint_wal();
+            Ok(serde_json::json!({
+                "action": "reverify_merge",
+                "taskId": task_id,
+                "ok": false,
+                "status": "rolled_back",
+                "patchPath": rb.patch_path,
+                "diagnosticPath": rb.diagnostic_path,
+            }))
+        }
+        Err(rb_err) => {
+            let (refusal_patch, refusal_diag) = match &rb_err {
+                GitOpError::RollbackRefused {
+                    patch_path,
+                    diagnostic_path,
+                    ..
+                } => (patch_path.clone(), diagnostic_path.clone()),
+                _ => (None, None),
+            };
+            let msg =
+                format!("recovered post-merge verification failed and rollback refused: {rb_err}");
+            let _ = store.merge_queue_payload_json(
+                run_id,
+                task_id,
+                &serde_json::json!({
+                    "rollbackRefusal": {
+                        "reason": msg,
+                        "mergedCommit": merged_commit,
+                        "baselineCommit": baseline_ws.head.commit(),
+                        "patchPath": refusal_patch,
+                        "diagnosticPath": refusal_diag,
+                    }
+                }),
+                now_ms.saturating_add(1),
+            );
+            let _ = store.checkpoint_wal();
+            Ok(serde_json::json!({
+                "action": "reverify_merge",
+                "taskId": task_id,
+                "ok": false,
+                "status": "rollback_refused",
+                "error": msg,
+                "patchPath": refusal_patch,
+                "diagnosticPath": refusal_diag,
+            }))
+        }
+    }
+}
+
+fn handle_rollback_merge(
+    db: &std::path::Path,
+    run_id: &str,
+    task_id: &str,
+    repo_override: Option<&std::path::Path>,
+    now_ms: u64,
+) -> Result<serde_json::Value, String> {
+    use axon_cli::git_ops::{GitOpError, rollback_merge_with_identity};
+    use axon_core::{Command, DeliveryStatus, MergeStatus};
+    use axon_store::{QueueStatus, SqliteStore};
+
+    let mut store = SqliteStore::open(db).map_err(|e| format!("open db failed: {e}"))?;
+    let state = load_kernel_state_for_run(&store, run_id)?;
+    let task = state
+        .tasks
+        .get(task_id)
+        .ok_or_else(|| format!("task `{task_id}` not found in run `{run_id}`"))?;
+
+    if task.four_state.merge_status == MergeStatus::RolledBack {
+        return Ok(serde_json::json!({
+            "action": "rollback_merge",
+            "taskId": task_id,
+            "ok": true,
+            "status": "already_rolled_back",
+        }));
+    }
+    if task.four_state.merge_status != MergeStatus::Applied
+        || task.four_state.delivery_status == DeliveryStatus::Delivered
+    {
+        return Err(format!(
+            "task `{task_id}` is not in an applied undelivered merge state (merge={:?}, delivery={:?})",
+            task.four_state.merge_status, task.four_state.delivery_status
+        ));
+    }
+
+    let PendingMergeContext {
+        repo_dir,
+        baseline_ws,
+        merged_commit,
+        attempt_id,
+        ..
+    } = resolve_pending_merge_context(&store, run_id, task_id, task, repo_override)?;
+    let artifacts_dir = db
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(format!("{run_id}-artifacts"));
+    let rb_dir = artifacts_dir.join(format!("recover-rollback-{attempt_id}"));
+    match rollback_merge_with_identity(&repo_dir, &baseline_ws, &merged_commit, Some(&rb_dir)) {
+        Ok(rb) => {
+            store
+                .execute_command(
+                    run_id,
+                    Some(&format!("recover-rb-{run_id}-{task_id}-{attempt_id}")),
+                    now_ms,
+                    Command::RecordMerge {
+                        task_id: task_id.to_string(),
+                        attempt_id,
+                        status: MergeStatus::RolledBack,
+                        merged_commit: Some(merged_commit.clone()),
+                        patch_path: rb.patch_path.clone(),
+                        diagnostic: Some("protected recovery rollback completed cleanly".into()),
+                    },
+                )
+                .map_err(|e| format!("record rollback failed: {e}"))?;
+            let next_q = if task.unknown_pending_reservations == 0 {
+                QueueStatus::Failed
+            } else {
+                QueueStatus::ReconciliationPending
+            };
+            let _ = store.set_queue_status(
+                run_id,
+                task_id,
+                next_q,
+                Some("protected recovery rollback completed cleanly"),
+                now_ms.saturating_add(1),
+            );
+            let _ = store.checkpoint_wal();
+            Ok(serde_json::json!({
+                "action": "rollback_merge",
+                "taskId": task_id,
+                "ok": true,
+                "status": "rolled_back",
+                "baselineCommit": rb.baseline_commit,
+                "rolledBackCommit": rb.rolled_back_commit,
+                "patchPath": rb.patch_path,
+                "diagnosticPath": rb.diagnostic_path,
+            }))
+        }
+        Err(rb_err) => {
+            let (refusal_patch, refusal_diag) = match &rb_err {
+                GitOpError::RollbackRefused {
+                    patch_path,
+                    diagnostic_path,
+                    ..
+                } => (patch_path.clone(), diagnostic_path.clone()),
+                _ => (None, None),
+            };
+            let msg = format!("protected recovery rollback refused: {rb_err}");
+            let _ = store.merge_queue_payload_json(
+                run_id,
+                task_id,
+                &serde_json::json!({
+                    "rollbackRefusal": {
+                        "reason": msg,
+                        "mergedCommit": merged_commit,
+                        "baselineCommit": baseline_ws.head.commit(),
+                        "patchPath": refusal_patch,
+                        "diagnosticPath": refusal_diag,
+                    }
+                }),
+                now_ms,
+            );
+            let _ = store.checkpoint_wal();
+            Ok(serde_json::json!({
+                "action": "rollback_merge",
+                "taskId": task_id,
+                "ok": false,
+                "status": "rollback_refused",
+                "error": msg,
+                "patchPath": refusal_patch,
+                "diagnosticPath": refusal_diag,
+            }))
+        }
     }
 }
 
