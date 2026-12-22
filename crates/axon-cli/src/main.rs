@@ -173,6 +173,9 @@ fn main() -> ExitCode {
                 if report.ok {
                     ExitCode::SUCCESS
                 } else {
+                    for m in &report.mismatches {
+                        eprintln!("REPLAY MISMATCH: {m}");
+                    }
                     ExitCode::FAILURE
                 }
             }

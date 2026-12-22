@@ -1,5 +1,6 @@
 //! Atomic SQLite WAL store supporting idempotent command execution, crash hooks, and read-only replay.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::thread;
@@ -74,6 +75,20 @@ pub struct StoredTaskRow {
     pub attempt_count: u32,
 }
 
+/// Per-table reconciliation verdicts produced by [`SqliteStore::replay_verify`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayTableChecks {
+    pub runs_match: bool,
+    pub events_match: bool,
+    pub checkpoints_match: bool,
+    pub budget_accounts_match: bool,
+    pub budget_ledger_match: bool,
+    pub tasks_match: bool,
+    pub attempts_match: bool,
+    pub idempotency_keys_match: bool,
+}
+
 /// Result of read-only replay verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,6 +103,8 @@ pub struct ReplayVerification {
     pub states_match: bool,
     pub db_tables_match: bool,
     pub conservation_ok: bool,
+    pub table_checks: ReplayTableChecks,
+    pub mismatches: Vec<String>,
     pub state_sha256: String,
     pub tasks: Vec<StoredTaskRow>,
     pub budgets: Vec<StoredBudgetRow>,
@@ -380,50 +397,204 @@ impl SqliteStore {
         Ok(events)
     }
 
-    /// Perform full read-only replay verification:
-    /// 1. Full event stream replay from seq 1.
-    /// 2. Latest checkpoint + tail event replay (when a checkpoint exists).
-    /// 3. Equality & SHA-256 hash match between (1) and (2).
-    /// 4. Consistency with materialized `tasks` and `budget_accounts` tables.
-    /// 5. Ledger conservation check for every budget unit.
+    /// Perform full strictly read-only replay verification across all run tables:
+    /// 1. `runs` metadata (`schema_version`, `last_seq`).
+    /// 2. `events` row columns vs parsed `EventEnvelope` stream (seq 1..=N).
+    /// 3. All `checkpoints` integrity, prefix replay match, and latest checkpoint+tail match.
+    /// 4. `budget_accounts` full column equality + conservation invariants.
+    /// 5. `budget_ledger` exact row-by-row reconstruction & per-unit net delta sums.
+    /// 6. `tasks` full 19-column equality.
+    /// 7. `attempts` full 23-column equality.
+    /// 8. `idempotency_keys` presence, key set, fingerprint format, sequence bounds, timestamps.
     pub fn replay_verify(&self, run_id: &str) -> Result<ReplayVerification, StoreError> {
-        let run_exists: Option<String> = self
+        let run_row: Option<(u32, i64)> = self
             .conn
             .query_row(
-                "SELECT run_id FROM runs WHERE run_id = ?1",
+                "SELECT schema_version, last_seq FROM runs WHERE run_id = ?1",
                 params![run_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if run_exists.is_none() {
+        let Some((run_schema_version, run_last_seq_i64)) = run_row else {
             return Err(StoreError::RunNotFound {
                 run_id: run_id.to_string(),
             });
-        }
-
-        let all_events = self.load_events(run_id, 0)?;
-        let full_state = replay_events(None, &all_events)?;
-
-        let checkpoint = self.load_latest_checkpoint(run_id)?;
-        let (checkpoint_seq, tail_count, cp_state) = match &checkpoint {
-            Some(cp) => {
-                let tail = self.load_events(run_id, cp.last_seq)?;
-                let n = tail.len();
-                let st = replay_events(Some(cp), &tail)?;
-                (Some(cp.last_seq), n, st)
-            }
-            None => (None, all_events.len(), full_state.clone()),
         };
 
-        let states_match =
-            full_state == cp_state && full_state.state_hash()? == cp_state.state_hash()?;
-        let conservation_ok = full_state.verify_invariants().is_ok();
+        let mut mismatches = Vec::new();
 
+        // 1 & 2. Load event rows and reconcile columns against parsed envelope_json.
+        let (event_rows, all_events) = self.load_event_rows_for_verify(run_id)?;
+        let full_state = replay_events(None, &all_events)?;
+
+        let mut runs_match = true;
+        if run_schema_version != SCHEMA_VERSION {
+            runs_match = false;
+            mismatches.push(format!(
+                "runs.schema_version mismatch: db={run_schema_version}, expected={SCHEMA_VERSION}"
+            ));
+        }
+        if run_last_seq_i64 < 0 || run_last_seq_i64 as u64 != full_state.last_seq {
+            runs_match = false;
+            mismatches.push(format!(
+                "runs.last_seq mismatch: db={run_last_seq_i64}, replayed={}",
+                full_state.last_seq
+            ));
+        }
+
+        let mut events_match = true;
+        if all_events.is_empty() || !full_state.initialized {
+            events_match = false;
+            mismatches.push(format!(
+                "events stream is empty or run `{run_id}` is uninitialized"
+            ));
+        }
+        for (row, env) in event_rows.iter().zip(all_events.iter()) {
+            let expected_type = event_kind_label(&env.payload);
+            let payload_parsed = serde_json::from_str::<EventPayload>(&row.payload_json).ok();
+            if row.seq < 0 || row.seq as u64 != env.seq {
+                events_match = false;
+                mismatches.push(format!(
+                    "events.seq mismatch at seq={}: db={}",
+                    env.seq, row.seq
+                ));
+            }
+            if row.event_id != env.event_id {
+                events_match = false;
+                mismatches.push(format!(
+                    "events.event_id mismatch at seq={}: db={}, envelope={}",
+                    env.seq, row.event_id, env.event_id
+                ));
+            }
+            if row.idempotency_key != env.idempotency_key {
+                events_match = false;
+                mismatches.push(format!(
+                    "events.idempotency_key mismatch at seq={}: db={:?}, envelope={:?}",
+                    env.seq, row.idempotency_key, env.idempotency_key
+                ));
+            }
+            if row.timestamp_ms < 0 || row.timestamp_ms as u64 != env.timestamp_ms {
+                events_match = false;
+                mismatches.push(format!(
+                    "events.timestamp_ms mismatch at seq={}: db={}, envelope={}",
+                    env.seq, row.timestamp_ms, env.timestamp_ms
+                ));
+            }
+            if row.event_type != expected_type {
+                events_match = false;
+                mismatches.push(format!(
+                    "events.event_type mismatch at seq={}: db={}, expected={expected_type}",
+                    env.seq, row.event_type
+                ));
+            }
+            if payload_parsed.as_ref() != Some(&env.payload) {
+                events_match = false;
+                mismatches.push(format!(
+                    "events.payload_json mismatch with envelope_json at seq={}",
+                    env.seq
+                ));
+            }
+        }
+
+        // 3. Reconcile ALL checkpoints against event prefixes and latest checkpoint+tail vs full replay.
+        let checkpoints = self.load_all_checkpoints(run_id)?;
+        let mut checkpoints_match = true;
+        let full_hash = full_state.state_hash()?;
+        let (checkpoint_seq, tail_count, states_match) = if let Some(latest_cp) = checkpoints.last()
+        {
+            for cp in &checkpoints {
+                let restored = KernelState::restore_checkpoint(cp)?;
+                if cp.last_seq > full_state.last_seq {
+                    checkpoints_match = false;
+                    mismatches.push(format!(
+                        "checkpoint last_seq={} exceeds replayed last_seq={}",
+                        cp.last_seq, full_state.last_seq
+                    ));
+                    continue;
+                }
+                let prefix: Vec<EventEnvelope> = all_events
+                    .iter()
+                    .filter(|ev| ev.seq <= cp.last_seq)
+                    .cloned()
+                    .collect();
+                let prefix_state = replay_events(None, &prefix)?;
+                if prefix_state != restored
+                    || prefix_state.state_hash()? != restored.state_hash()?
+                {
+                    checkpoints_match = false;
+                    mismatches.push(format!(
+                        "checkpoint at last_seq={} does not match event prefix replay",
+                        cp.last_seq
+                    ));
+                }
+            }
+            let tail: Vec<EventEnvelope> = all_events
+                .iter()
+                .filter(|ev| ev.seq > latest_cp.last_seq)
+                .cloned()
+                .collect();
+            let n = tail.len();
+            let cp_state = replay_events(Some(latest_cp), &tail)?;
+            let matched = full_state == cp_state && full_hash == cp_state.state_hash()?;
+            if !matched {
+                checkpoints_match = false;
+                mismatches.push(format!(
+                    "latest checkpoint (last_seq={}) + tail replay differs from full event replay",
+                    latest_cp.last_seq
+                ));
+            }
+            (Some(latest_cp.last_seq), n, matched)
+        } else {
+            (None, all_events.len(), true)
+        };
+
+        let conservation_ok = match full_state.verify_invariants() {
+            Ok(()) => true,
+            Err(err) => {
+                mismatches.push(format!("kernel invariant violation: {err}"));
+                false
+            }
+        };
+
+        // 4. budget_accounts
         let budgets = self.query_budget_rows(run_id)?;
-        let tasks = self.query_task_rows(run_id)?;
+        let budget_accounts_match =
+            self.verify_budget_accounts_table(run_id, &full_state, &mut mismatches)?;
 
-        let db_tables_match = compare_tables_with_state(&full_state, &budgets, &tasks);
-        let ok = states_match && conservation_ok && db_tables_match;
+        // 5. budget_ledger
+        let budget_ledger_match =
+            self.verify_budget_ledger_table(run_id, &full_state, &all_events, &mut mismatches)?;
+
+        // 6. tasks (all columns)
+        let tasks = self.query_task_rows(run_id)?;
+        let tasks_match = self.verify_tasks_table(run_id, &full_state, &mut mismatches)?;
+
+        // 7. attempts (all columns)
+        let attempts_match = self.verify_attempts_table(run_id, &full_state, &mut mismatches)?;
+
+        // 8. idempotency_keys
+        let idempotency_keys_match =
+            self.verify_idempotency_keys_table(run_id, &full_state, &all_events, &mut mismatches)?;
+
+        let table_checks = ReplayTableChecks {
+            runs_match,
+            events_match,
+            checkpoints_match,
+            budget_accounts_match,
+            budget_ledger_match,
+            tasks_match,
+            attempts_match,
+            idempotency_keys_match,
+        };
+        let db_tables_match = table_checks.runs_match
+            && table_checks.events_match
+            && table_checks.checkpoints_match
+            && table_checks.budget_accounts_match
+            && table_checks.budget_ledger_match
+            && table_checks.tasks_match
+            && table_checks.attempts_match
+            && table_checks.idempotency_keys_match;
+        let ok = states_match && conservation_ok && db_tables_match && mismatches.is_empty();
 
         Ok(ReplayVerification {
             ok,
@@ -435,10 +606,501 @@ impl SqliteStore {
             states_match,
             db_tables_match,
             conservation_ok,
-            state_sha256: full_state.state_hash()?,
+            table_checks,
+            mismatches,
+            state_sha256: full_hash,
             tasks,
             budgets,
         })
+    }
+
+    fn load_all_checkpoints(&self, run_id: &str) -> Result<Vec<CheckpointData>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT schema_version, run_id, last_seq, state_json, state_sha256, created_at_ms
+             FROM checkpoints WHERE run_id = ?1 ORDER BY last_seq ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![run_id], |r| {
+                Ok(CheckpointData {
+                    schema_version: r.get(0)?,
+                    run_id: r.get(1)?,
+                    last_seq: r.get::<_, i64>(2)?.max(0) as u64,
+                    state_json: r.get(3)?,
+                    state_sha256: r.get(4)?,
+                    created_at_ms: r.get::<_, i64>(5)?.max(0) as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    fn load_event_rows_for_verify(
+        &self,
+        run_id: &str,
+    ) -> Result<(Vec<StoredEventRow>, Vec<EventEnvelope>), StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, event_id, idempotency_key, timestamp_ms, event_type, payload_json, envelope_json
+             FROM events WHERE run_id = ?1 ORDER BY seq ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![run_id], |r| {
+                Ok(StoredEventRow {
+                    seq: r.get(0)?,
+                    event_id: r.get(1)?,
+                    idempotency_key: r.get(2)?,
+                    timestamp_ms: r.get(3)?,
+                    event_type: r.get(4)?,
+                    payload_json: r.get(5)?,
+                    envelope_json: r.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut envelopes = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let env: EventEnvelope = serde_json::from_str(&row.envelope_json)
+                .map_err(|e| StoreError::Serialization(e.to_string()))?;
+            envelopes.push(env);
+        }
+        Ok((rows, envelopes))
+    }
+
+    fn verify_budget_accounts_table(
+        &self,
+        run_id: &str,
+        state: &KernelState,
+        mismatches: &mut Vec<String>,
+    ) -> Result<bool, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT unit, is_real_currency, initial_amount, available_amount, reserved_amount,
+                    settled_amount, unknown_pending_count, unknown_held_amount
+             FROM budget_accounts WHERE run_id = ?1 ORDER BY unit ASC",
+        )?;
+        let rows: Vec<FullBudgetDbRow> = stmt
+            .query_map(params![run_id], |r| {
+                Ok(FullBudgetDbRow {
+                    unit: r.get(0)?,
+                    is_real_currency: r.get(1)?,
+                    initial: r.get(2)?,
+                    available: r.get(3)?,
+                    reserved: r.get(4)?,
+                    settled: r.get(5)?,
+                    unknown_pending_count: r.get(6)?,
+                    unknown_held: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut ok = true;
+        if rows.len() != state.budgets.len() {
+            ok = false;
+            mismatches.push(format!(
+                "budget_accounts row count mismatch: db={}, replayed={}",
+                rows.len(),
+                state.budgets.len()
+            ));
+        }
+        for row in rows {
+            let Some(acct) = state.budgets.get(&row.unit) else {
+                ok = false;
+                mismatches.push(format!(
+                    "budget_accounts contains unexpected unit `{}`",
+                    row.unit
+                ));
+                continue;
+            };
+            let matches_vals = (row.is_real_currency == 0 || row.is_real_currency == 1)
+                && (row.is_real_currency != 0) == acct.is_real_currency
+                && i64_eq_u64(row.initial, acct.initial)
+                && i64_eq_u64(row.available, acct.available)
+                && i64_eq_u64(row.reserved, acct.reserved)
+                && i64_eq_u64(row.settled, acct.settled)
+                && i64_eq_u64(row.unknown_pending_count, acct.unknown_pending_count)
+                && i64_eq_u64(row.unknown_held, acct.unknown_held);
+            if !matches_vals {
+                ok = false;
+                mismatches.push(format!("budget_accounts mismatch for unit `{}`", row.unit));
+            }
+        }
+        Ok(ok)
+    }
+
+    fn verify_budget_ledger_table(
+        &self,
+        run_id: &str,
+        state: &KernelState,
+        all_events: &[EventEnvelope],
+        mismatches: &mut Vec<String>,
+    ) -> Result<bool, StoreError> {
+        let mut expected = Vec::new();
+        for env in all_events {
+            if let Some(row) = expected_ledger_row(env)? {
+                expected.push(row);
+            }
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, unit, reservation_id, task_id, entry_kind,
+                    delta_available, delta_reserved, delta_settled, amount, note, created_at_ms
+             FROM budget_ledger WHERE run_id = ?1 ORDER BY seq ASC, id ASC",
+        )?;
+        let actual: Vec<ExpectedLedgerRow> = stmt
+            .query_map(params![run_id], |r| {
+                Ok(ExpectedLedgerRow {
+                    seq: r.get(0)?,
+                    unit: r.get(1)?,
+                    reservation_id: r.get(2)?,
+                    task_id: r.get(3)?,
+                    entry_kind: r.get(4)?,
+                    delta_available: r.get(5)?,
+                    delta_reserved: r.get(6)?,
+                    delta_settled: r.get(7)?,
+                    amount: r.get(8)?,
+                    note: r.get(9)?,
+                    created_at_ms: r.get(10)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut ok = true;
+        if actual.len() != expected.len() {
+            ok = false;
+            mismatches.push(format!(
+                "budget_ledger row count mismatch: db={}, expected_from_events={}",
+                actual.len(),
+                expected.len()
+            ));
+        }
+        for (idx, (db_row, exp_row)) in actual.iter().zip(expected.iter()).enumerate() {
+            if db_row != exp_row {
+                ok = false;
+                mismatches.push(format!(
+                    "budget_ledger row mismatch at index={idx} (db seq={}, kind={}; expected seq={}, kind={})",
+                    db_row.seq, db_row.entry_kind, exp_row.seq, exp_row.entry_kind
+                ));
+            }
+        }
+
+        // Verify per-unit net ledger sums match budget_accounts balances.
+        let mut sums: BTreeMap<String, (i128, i128, i128)> = BTreeMap::new();
+        for row in &actual {
+            let entry = sums.entry(row.unit.clone()).or_insert((0, 0, 0));
+            entry.0 += i128::from(row.delta_available);
+            entry.1 += i128::from(row.delta_reserved);
+            entry.2 += i128::from(row.delta_settled);
+        }
+        for (unit, acct) in &state.budgets {
+            let (da, dr, ds) = sums.get(unit).copied().unwrap_or((0, 0, 0));
+            let exp_da = i128::from(acct.available) - i128::from(acct.initial);
+            let exp_dr = i128::from(acct.reserved);
+            let exp_ds = i128::from(acct.settled);
+            if (da, dr, ds) != (exp_da, exp_dr, exp_ds) {
+                ok = false;
+                mismatches.push(format!(
+                    "budget_ledger delta sum mismatch for unit `{unit}`: db=({da},{dr},{ds}), expected=({exp_da},{exp_dr},{exp_ds})"
+                ));
+            }
+        }
+        Ok(ok)
+    }
+
+    fn verify_tasks_table(
+        &self,
+        run_id: &str,
+        state: &KernelState,
+        mismatches: &mut Vec<String>,
+    ) -> Result<bool, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT task_id, title, phase, execution_status, verification_status, merge_status,
+                    delivery_status, attempt_count, active_attempt_id, active_reservation_id,
+                    baseline_commit, baseline_clean, merged_commit, post_merge_verified,
+                    patch_path, last_diagnostic, unknown_pending_reservations,
+                    created_at_ms, updated_at_ms
+             FROM tasks WHERE run_id = ?1 ORDER BY task_id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![run_id], |r| {
+                Ok(FullTaskDbRow {
+                    task_id: r.get(0)?,
+                    title: r.get(1)?,
+                    phase: r.get(2)?,
+                    execution_status: r.get(3)?,
+                    verification_status: r.get(4)?,
+                    merge_status: r.get(5)?,
+                    delivery_status: r.get(6)?,
+                    attempt_count: r.get(7)?,
+                    active_attempt_id: r.get(8)?,
+                    active_reservation_id: r.get(9)?,
+                    baseline_commit: r.get(10)?,
+                    baseline_clean: r.get(11)?,
+                    merged_commit: r.get(12)?,
+                    post_merge_verified: r.get(13)?,
+                    patch_path: r.get(14)?,
+                    last_diagnostic: r.get(15)?,
+                    unknown_pending_reservations: r.get(16)?,
+                    created_at_ms: r.get(17)?,
+                    updated_at_ms: r.get(18)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut ok = true;
+        if rows.len() != state.tasks.len() {
+            ok = false;
+            mismatches.push(format!(
+                "tasks row count mismatch: db={}, replayed={}",
+                rows.len(),
+                state.tasks.len()
+            ));
+        }
+        for row in rows {
+            let Some(task) = state.tasks.get(&row.task_id) else {
+                ok = false;
+                mismatches.push(format!(
+                    "tasks contains unexpected task_id `{}`",
+                    row.task_id
+                ));
+                continue;
+            };
+            let phase = enum_label(&task.phase)?;
+            let exec = enum_label(&task.four_state.execution_status)?;
+            let ver = enum_label(&task.four_state.verification_status)?;
+            let merge = enum_label(&task.four_state.merge_status)?;
+            let deliv = enum_label(&task.four_state.delivery_status)?;
+            if row.title != task.title
+                || row.phase != phase
+                || row.execution_status != exec
+                || row.verification_status != ver
+                || row.merge_status != merge
+                || row.delivery_status != deliv
+                || !i64_eq_u64(row.attempt_count, u64::from(task.attempt_count))
+                || row.active_attempt_id != task.active_attempt_id
+                || row.active_reservation_id != task.active_reservation_id
+                || row.baseline_commit != task.baseline_commit
+                || !opt_i64_eq_bool(row.baseline_clean, task.baseline_clean)
+                || row.merged_commit != task.merged_commit
+                || !opt_i64_eq_bool(row.post_merge_verified, task.post_merge_verified)
+                || row.patch_path != task.patch_path
+                || row.last_diagnostic != task.last_diagnostic
+                || !i64_eq_u64(
+                    row.unknown_pending_reservations,
+                    task.unknown_pending_reservations,
+                )
+                || !i64_eq_u64(row.created_at_ms, task.created_at_ms)
+                || !i64_eq_u64(row.updated_at_ms, task.updated_at_ms)
+            {
+                ok = false;
+                mismatches.push(format!(
+                    "tasks column mismatch for task_id `{}`",
+                    row.task_id
+                ));
+            }
+        }
+        Ok(ok)
+    }
+
+    fn verify_attempts_table(
+        &self,
+        run_id: &str,
+        state: &KernelState,
+        mismatches: &mut Vec<String>,
+    ) -> Result<bool, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT attempt_id, task_id, attempt_number, reservation_id, baseline_commit,
+                    observed_baseline_commit, baseline_clean, merged_commit, patch_path,
+                    execution_status, verification_status, verification_exit_code,
+                    verification_tests_run, verification_tests_failed, merge_status,
+                    post_merge_verification_status, post_merge_exit_code,
+                    post_merge_tests_run, post_merge_tests_failed, delivery_status,
+                    diagnostic, started_at_ms, updated_at_ms
+             FROM attempts WHERE run_id = ?1 ORDER BY attempt_id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![run_id], |r| {
+                Ok(FullAttemptDbRow {
+                    attempt_id: r.get(0)?,
+                    task_id: r.get(1)?,
+                    attempt_number: r.get(2)?,
+                    reservation_id: r.get(3)?,
+                    baseline_commit: r.get(4)?,
+                    observed_baseline_commit: r.get(5)?,
+                    baseline_clean: r.get(6)?,
+                    merged_commit: r.get(7)?,
+                    patch_path: r.get(8)?,
+                    execution_status: r.get(9)?,
+                    verification_status: r.get(10)?,
+                    verification_exit_code: r.get(11)?,
+                    verification_tests_run: r.get(12)?,
+                    verification_tests_failed: r.get(13)?,
+                    merge_status: r.get(14)?,
+                    post_merge_verification_status: r.get(15)?,
+                    post_merge_exit_code: r.get(16)?,
+                    post_merge_tests_run: r.get(17)?,
+                    post_merge_tests_failed: r.get(18)?,
+                    delivery_status: r.get(19)?,
+                    diagnostic: r.get(20)?,
+                    started_at_ms: r.get(21)?,
+                    updated_at_ms: r.get(22)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut ok = true;
+        if rows.len() != state.attempts.len() {
+            ok = false;
+            mismatches.push(format!(
+                "attempts row count mismatch: db={}, replayed={}",
+                rows.len(),
+                state.attempts.len()
+            ));
+        }
+        for row in rows {
+            let Some(att) = state.attempts.get(&row.attempt_id) else {
+                ok = false;
+                mismatches.push(format!(
+                    "attempts contains unexpected attempt_id `{}`",
+                    row.attempt_id
+                ));
+                continue;
+            };
+            let exec = enum_label(&att.execution_status)?;
+            let ver = enum_label(&att.verification_status)?;
+            let merge = enum_label(&att.merge_status)?;
+            let pm_ver = enum_label(&att.post_merge_verification_status)?;
+            let deliv = enum_label(&att.delivery_status)?;
+            if row.task_id != att.task_id
+                || !i64_eq_u64(row.attempt_number, u64::from(att.attempt_number))
+                || row.reservation_id != att.reservation_id
+                || row.baseline_commit != att.baseline_commit
+                || row.observed_baseline_commit != att.observed_baseline_commit
+                || !opt_i64_eq_bool(row.baseline_clean, att.baseline_clean)
+                || row.merged_commit != att.merged_commit
+                || row.patch_path != att.patch_path
+                || row.execution_status != exec
+                || row.verification_status != ver
+                || row.verification_exit_code != att.verification_exit_code
+                || !i64_eq_u64(
+                    row.verification_tests_run,
+                    u64::from(att.verification_tests_run),
+                )
+                || !i64_eq_u64(
+                    row.verification_tests_failed,
+                    u64::from(att.verification_tests_failed),
+                )
+                || row.merge_status != merge
+                || row.post_merge_verification_status != pm_ver
+                || row.post_merge_exit_code != att.post_merge_exit_code
+                || !i64_eq_u64(
+                    row.post_merge_tests_run,
+                    u64::from(att.post_merge_tests_run),
+                )
+                || !i64_eq_u64(
+                    row.post_merge_tests_failed,
+                    u64::from(att.post_merge_tests_failed),
+                )
+                || row.delivery_status != deliv
+                || row.diagnostic != att.diagnostic
+                || !i64_eq_u64(row.started_at_ms, att.started_at_ms)
+                || !i64_eq_u64(row.updated_at_ms, att.updated_at_ms)
+            {
+                ok = false;
+                mismatches.push(format!(
+                    "attempts column mismatch for attempt_id `{}`",
+                    row.attempt_id
+                ));
+            }
+        }
+        Ok(ok)
+    }
+
+    fn verify_idempotency_keys_table(
+        &self,
+        run_id: &str,
+        state: &KernelState,
+        all_events: &[EventEnvelope],
+        mismatches: &mut Vec<String>,
+    ) -> Result<bool, StoreError> {
+        let mut ok = true;
+        let keyed: Vec<(u64, &str, u64)> = all_events
+            .iter()
+            .filter_map(|ev| {
+                ev.idempotency_key
+                    .as_deref()
+                    .map(|k| (ev.seq, k, ev.timestamp_ms))
+            })
+            .collect();
+        let mut expected_keys: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
+        for (idx, (seq, key, ts)) in keyed.iter().enumerate() {
+            let max_result_seq = keyed
+                .get(idx + 1)
+                .map(|(next_seq, _, _)| next_seq.saturating_sub(1))
+                .unwrap_or(state.last_seq);
+            if expected_keys
+                .insert((*key).to_string(), (*seq, max_result_seq, *ts))
+                .is_some()
+            {
+                ok = false;
+                mismatches.push(format!(
+                    "duplicate idempotency_key `{key}` found in events stream"
+                ));
+            }
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT idempotency_key, request_fingerprint, result_seq, created_at_ms
+             FROM idempotency_keys WHERE run_id = ?1 ORDER BY idempotency_key ASC",
+        )?;
+        let rows: Vec<(String, String, i64, i64)> = stmt
+            .query_map(params![run_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        if rows.len() != expected_keys.len() {
+            ok = false;
+            mismatches.push(format!(
+                "idempotency_keys row count mismatch: db={}, expected_from_events={}",
+                rows.len(),
+                expected_keys.len()
+            ));
+        }
+
+        let mut seen_db = BTreeMap::new();
+        for (key, fp, result_seq_i64, created_at_i64) in rows {
+            seen_db.insert(key.clone(), ());
+            let Some(&(first_seq, max_result_seq, event_ts)) = expected_keys.get(&key) else {
+                ok = false;
+                mismatches.push(format!("idempotency_keys contains unexpected key `{key}`"));
+                continue;
+            };
+            let valid_fp = fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_hexdigit());
+            if !valid_fp {
+                ok = false;
+                mismatches.push(format!(
+                    "idempotency_keys invalid request_fingerprint for key `{key}`"
+                ));
+            }
+            if result_seq_i64 < 0
+                || (result_seq_i64 as u64) < first_seq
+                || (result_seq_i64 as u64) > max_result_seq
+                || (result_seq_i64 as u64) > state.last_seq
+            {
+                ok = false;
+                mismatches.push(format!(
+                    "idempotency_keys.result_seq out of bounds for key `{key}`: db={result_seq_i64}, expected=[{first_seq}..={max_result_seq}]"
+                ));
+            }
+            if !i64_eq_u64(created_at_i64, event_ts) {
+                ok = false;
+                mismatches.push(format!(
+                    "idempotency_keys.created_at_ms mismatch for key `{key}`: db={created_at_i64}, expected={event_ts}"
+                ));
+            }
+        }
+        for key in expected_keys.keys() {
+            if !seen_db.contains_key(key) {
+                ok = false;
+                mismatches.push(format!("idempotency_keys missing expected key `{key}`"));
+            }
+        }
+        Ok(ok)
     }
 
     pub fn query_budget_rows(&self, run_id: &str) -> Result<Vec<StoredBudgetRow>, StoreError> {
@@ -785,59 +1447,214 @@ fn append_ledger_row(
     Ok(())
 }
 
-fn compare_tables_with_state(
-    state: &KernelState,
-    budgets: &[StoredBudgetRow],
-    tasks: &[StoredTaskRow],
-) -> bool {
-    if budgets.len() != state.budgets.len() || tasks.len() != state.tasks.len() {
-        return false;
-    }
-    for row in budgets {
-        let Some(acct) = state.budgets.get(&row.unit) else {
-            return false;
-        };
-        if row.is_real_currency != acct.is_real_currency
-            || row.initial != acct.initial
-            || row.available != acct.available
-            || row.reserved != acct.reserved
-            || row.settled != acct.settled
-            || row.unknown_pending_count != acct.unknown_pending_count
-            || row.unknown_held != acct.unknown_held
-        {
-            return false;
+#[derive(Debug, PartialEq, Eq)]
+struct ExpectedLedgerRow {
+    seq: i64,
+    unit: String,
+    reservation_id: String,
+    task_id: String,
+    entry_kind: String,
+    delta_available: i64,
+    delta_reserved: i64,
+    delta_settled: i64,
+    amount: i64,
+    note: Option<String>,
+    created_at_ms: i64,
+}
+
+#[derive(Debug)]
+struct StoredEventRow {
+    seq: i64,
+    event_id: String,
+    idempotency_key: Option<String>,
+    timestamp_ms: i64,
+    event_type: String,
+    payload_json: String,
+    envelope_json: String,
+}
+
+#[derive(Debug)]
+struct FullBudgetDbRow {
+    unit: String,
+    is_real_currency: i64,
+    initial: i64,
+    available: i64,
+    reserved: i64,
+    settled: i64,
+    unknown_pending_count: i64,
+    unknown_held: i64,
+}
+
+#[derive(Debug)]
+struct FullTaskDbRow {
+    task_id: String,
+    title: String,
+    phase: String,
+    execution_status: String,
+    verification_status: String,
+    merge_status: String,
+    delivery_status: String,
+    attempt_count: i64,
+    active_attempt_id: Option<String>,
+    active_reservation_id: Option<String>,
+    baseline_commit: Option<String>,
+    baseline_clean: Option<i64>,
+    merged_commit: Option<String>,
+    post_merge_verified: Option<i64>,
+    patch_path: Option<String>,
+    last_diagnostic: Option<String>,
+    unknown_pending_reservations: i64,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+#[derive(Debug)]
+struct FullAttemptDbRow {
+    attempt_id: String,
+    task_id: String,
+    attempt_number: i64,
+    reservation_id: String,
+    baseline_commit: String,
+    observed_baseline_commit: Option<String>,
+    baseline_clean: Option<i64>,
+    merged_commit: Option<String>,
+    patch_path: Option<String>,
+    execution_status: String,
+    verification_status: String,
+    verification_exit_code: Option<i32>,
+    verification_tests_run: i64,
+    verification_tests_failed: i64,
+    merge_status: String,
+    post_merge_verification_status: String,
+    post_merge_exit_code: Option<i32>,
+    post_merge_tests_run: i64,
+    post_merge_tests_failed: i64,
+    delivery_status: String,
+    diagnostic: Option<String>,
+    started_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+fn i64_eq_u64(db_val: i64, expected: u64) -> bool {
+    db_val >= 0 && db_val as u64 == expected
+}
+
+fn opt_i64_eq_bool(db_val: Option<i64>, expected: Option<bool>) -> bool {
+    matches!(
+        (db_val, expected),
+        (None, None) | (Some(0), Some(false)) | (Some(1), Some(true))
+    )
+}
+
+fn expected_ledger_row(env: &EventEnvelope) -> Result<Option<ExpectedLedgerRow>, StoreError> {
+    let seq = to_i64("seq", env.seq)?;
+    let ts = to_i64("timestamp_ms", env.timestamp_ms)?;
+    let row = match &env.payload {
+        EventPayload::BudgetReserved {
+            reservation_id,
+            task_id,
+            unit,
+            amount,
+        } => {
+            let amt = to_i64("reserve_amount", *amount)?;
+            Some(ExpectedLedgerRow {
+                seq,
+                unit: unit.clone(),
+                reservation_id: reservation_id.clone(),
+                task_id: task_id.clone(),
+                entry_kind: "reserve".into(),
+                delta_available: -amt,
+                delta_reserved: amt,
+                delta_settled: 0,
+                amount: amt,
+                note: None,
+                created_at_ms: ts,
+            })
         }
-    }
-    for row in tasks {
-        let Some(task) = state.tasks.get(&row.task_id) else {
-            return false;
-        };
-        let Ok(phase) = enum_label(&task.phase) else {
-            return false;
-        };
-        let Ok(exec) = enum_label(&task.four_state.execution_status) else {
-            return false;
-        };
-        let Ok(ver) = enum_label(&task.four_state.verification_status) else {
-            return false;
-        };
-        let Ok(merge) = enum_label(&task.four_state.merge_status) else {
-            return false;
-        };
-        let Ok(deliv) = enum_label(&task.four_state.delivery_status) else {
-            return false;
-        };
-        if row.phase != phase
-            || row.execution_status != exec
-            || row.verification_status != ver
-            || row.merge_status != merge
-            || row.delivery_status != deliv
-            || row.attempt_count != task.attempt_count
-        {
-            return false;
+        EventPayload::BudgetSettled {
+            reservation_id,
+            task_id,
+            unit,
+            reserved_amount,
+            actual_amount,
+            note,
         }
-    }
-    true
+        | EventPayload::BudgetUnknownReconciled {
+            reservation_id,
+            task_id,
+            unit,
+            held_amount: reserved_amount,
+            actual_amount,
+            note,
+        } => {
+            let held = to_i64("reserved_amount", *reserved_amount)?;
+            let actual = to_i64("actual_amount", *actual_amount)?;
+            let entry_kind = if matches!(env.payload, EventPayload::BudgetSettled { .. }) {
+                "settle"
+            } else {
+                "reconcile_unknown"
+            };
+            Some(ExpectedLedgerRow {
+                seq,
+                unit: unit.clone(),
+                reservation_id: reservation_id.clone(),
+                task_id: task_id.clone(),
+                entry_kind: entry_kind.into(),
+                delta_available: held - actual,
+                delta_reserved: -held,
+                delta_settled: actual,
+                amount: actual,
+                note: note.clone(),
+                created_at_ms: ts,
+            })
+        }
+        EventPayload::BudgetMarkedUnknown {
+            reservation_id,
+            task_id,
+            unit,
+            held_amount,
+            reason,
+        } => {
+            let held = to_i64("held_amount", *held_amount)?;
+            Some(ExpectedLedgerRow {
+                seq,
+                unit: unit.clone(),
+                reservation_id: reservation_id.clone(),
+                task_id: task_id.clone(),
+                entry_kind: "mark_unknown".into(),
+                delta_available: 0,
+                delta_reserved: 0,
+                delta_settled: 0,
+                amount: held,
+                note: Some(reason.clone()),
+                created_at_ms: ts,
+            })
+        }
+        EventPayload::BudgetReleased {
+            reservation_id,
+            task_id,
+            unit,
+            released_amount,
+            reason,
+        } => {
+            let rel = to_i64("released_amount", *released_amount)?;
+            Some(ExpectedLedgerRow {
+                seq,
+                unit: unit.clone(),
+                reservation_id: reservation_id.clone(),
+                task_id: task_id.clone(),
+                entry_kind: "release".into(),
+                delta_available: rel,
+                delta_reserved: -rel,
+                delta_settled: 0,
+                amount: rel,
+                note: Some(reason.clone()),
+                created_at_ms: ts,
+            })
+        }
+        _ => None,
+    };
+    Ok(row)
 }
 
 fn to_i64(context: &str, value: u64) -> Result<i64, StoreError> {

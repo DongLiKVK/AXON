@@ -6,6 +6,6 @@ pub mod store;
 
 pub use error::StoreError;
 pub use store::{
-    CommandOutcome, CrashHook, CrashStage, NoopHook, ReplayVerification, SqliteStore,
-    StoredBudgetRow, StoredTaskRow,
+    CommandOutcome, CrashHook, CrashStage, NoopHook, ReplayTableChecks, ReplayVerification,
+    SqliteStore, StoredBudgetRow, StoredTaskRow,
 };

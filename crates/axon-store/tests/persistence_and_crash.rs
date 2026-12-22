@@ -931,3 +931,232 @@ fn p0_2_p0_3_restart_recovery_idempotency_and_concurrent_single_dispatch() {
     assert!(v.ok);
     assert_eq!((v.budgets[0].available, v.budgets[0].reserved), (150, 50));
 }
+
+#[test]
+fn p1_6_replay_reconciles_all_tables_and_detects_fault_injections_readonly() {
+    let dir = TempDir::new().unwrap();
+    let base_db = dir.path().join("base.db");
+    let run_id = "run_p16";
+    {
+        let mut store = SqliteStore::open(&base_db).unwrap();
+        setup_run(&mut store, run_id, 100);
+        store
+            .execute_command(
+                run_id,
+                Some("k-res1"),
+                3,
+                Command::ReserveBudget {
+                    reservation_id: "r1".into(),
+                    task_id: "t1".into(),
+                    unit: "demo_logical_units".into(),
+                    amount: 40,
+                },
+            )
+            .unwrap();
+        store
+            .execute_command(
+                run_id,
+                Some("k-disp1"),
+                4,
+                Command::DispatchAttempt {
+                    task_id: "t1".into(),
+                    attempt_id: "a1".into(),
+                    reservation_id: "r1".into(),
+                    baseline_commit: "b0".into(),
+                },
+            )
+            .unwrap();
+        store
+            .execute_command(
+                run_id,
+                Some("k-fin1"),
+                5,
+                Command::FinishExecution {
+                    task_id: "t1".into(),
+                    attempt_id: "a1".into(),
+                    status: ExecutionStatus::Failed,
+                    summary: "failed once".into(),
+                },
+            )
+            .unwrap();
+        store
+            .execute_command(
+                run_id,
+                Some("k-set1"),
+                6,
+                Command::SettleBudget {
+                    reservation_id: "r1".into(),
+                    actual_amount: 12,
+                    note: Some("attempt 1 cost".into()),
+                },
+            )
+            .unwrap();
+        store.save_checkpoint(run_id, 6).unwrap();
+        store
+            .execute_command(
+                run_id,
+                Some("k-t2"),
+                7,
+                Command::CreateTask {
+                    task_id: "t2".into(),
+                    title: "Cancel after dispatch".into(),
+                },
+            )
+            .unwrap();
+        store
+            .execute_command(
+                run_id,
+                Some("k-res2"),
+                8,
+                Command::ReserveBudget {
+                    reservation_id: "r2".into(),
+                    task_id: "t2".into(),
+                    unit: "demo_logical_units".into(),
+                    amount: 30,
+                },
+            )
+            .unwrap();
+        store
+            .execute_command(
+                run_id,
+                Some("k-disp2"),
+                9,
+                Command::DispatchAttempt {
+                    task_id: "t2".into(),
+                    attempt_id: "a2".into(),
+                    reservation_id: "r2".into(),
+                    baseline_commit: "b0".into(),
+                },
+            )
+            .unwrap();
+        // Multi-event keyed command (CancelTask emits ExecutionFinished + TaskCancelled + BudgetMarkedUnknown)
+        store
+            .execute_command(
+                run_id,
+                Some("k-cancel2"),
+                10,
+                Command::CancelTask {
+                    task_id: "t2".into(),
+                    reason: "operator cancel".into(),
+                },
+            )
+            .unwrap();
+        store
+            .execute_command(
+                run_id,
+                Some("k-rec2"),
+                11,
+                Command::ReconcileBudgetUnknown {
+                    reservation_id: "r2".into(),
+                    actual_amount: 8,
+                    note: Some("reconciled".into()),
+                },
+            )
+            .unwrap();
+        store.checkpoint_wal().unwrap();
+    }
+
+    let cases: Vec<(&str, Option<&str>, &str)> = vec![
+        ("pristine", None, ""),
+        (
+            "ledger_missing",
+            Some("DELETE FROM budget_ledger WHERE run_id = 'run_p16';"),
+            "budget_ledger",
+        ),
+        (
+            "ledger_tampered",
+            Some(
+                "UPDATE budget_ledger SET amount = amount + 1 WHERE run_id = 'run_p16' AND entry_kind = 'settle';",
+            ),
+            "budget_ledger",
+        ),
+        (
+            "attempts_missing",
+            Some("DELETE FROM attempts WHERE run_id = 'run_p16';"),
+            "attempts",
+        ),
+        (
+            "attempts_tampered",
+            Some(
+                "UPDATE attempts SET execution_status = 'succeeded' WHERE run_id = 'run_p16' AND attempt_id = 'a1';",
+            ),
+            "attempts",
+        ),
+        (
+            "idempotency_missing",
+            Some("DELETE FROM idempotency_keys WHERE run_id = 'run_p16';"),
+            "idempotency_keys",
+        ),
+        (
+            "idempotency_seq_tampered",
+            Some(
+                "UPDATE idempotency_keys SET result_seq = 1 WHERE run_id = 'run_p16' AND idempotency_key = 'k-rec2';",
+            ),
+            "idempotency_keys",
+        ),
+        (
+            "last_seq_mismatch",
+            Some("UPDATE runs SET last_seq = 90 WHERE run_id = 'run_p16';"),
+            "runs.last_seq",
+        ),
+        (
+            "event_type_tampered",
+            Some(
+                "UPDATE events SET event_type = 'wrong_type' WHERE run_id = 'run_p16' AND seq = 1;",
+            ),
+            "events.event_type",
+        ),
+        (
+            "task_diag_tampered",
+            Some(
+                "UPDATE tasks SET last_diagnostic = 'tampered' WHERE run_id = 'run_p16' AND task_id = 't1';",
+            ),
+            "tasks column mismatch",
+        ),
+    ];
+
+    for (name, sql_opt, expected_needle) in cases {
+        let copy_path = dir.path().join(format!("{name}.db"));
+        std::fs::copy(&base_db, &copy_path).unwrap();
+        if let Some(sql) = sql_opt {
+            let rw = SqliteStore::open(&copy_path).unwrap();
+            rw.execute_raw_sql_for_test(sql).unwrap();
+            rw.checkpoint_wal().unwrap();
+        }
+        let bytes_before = std::fs::read(&copy_path).unwrap();
+        let ro = SqliteStore::open_read_only(&copy_path).unwrap();
+        let report = ro.replay_verify(run_id).unwrap();
+        drop(ro);
+        let bytes_after = std::fs::read(&copy_path).unwrap();
+        assert_eq!(
+            bytes_before, bytes_after,
+            "case `{name}`: read-only replay must not modify database bytes"
+        );
+        if name == "pristine" {
+            assert!(report.ok, "pristine replay failed: {report:?}");
+            assert!(report.mismatches.is_empty());
+            assert!(report.table_checks.runs_match);
+            assert!(report.table_checks.events_match);
+            assert!(report.table_checks.checkpoints_match);
+            assert!(report.table_checks.budget_accounts_match);
+            assert!(report.table_checks.budget_ledger_match);
+            assert!(report.table_checks.tasks_match);
+            assert!(report.table_checks.attempts_match);
+            assert!(report.table_checks.idempotency_keys_match);
+        } else {
+            assert!(
+                !report.ok,
+                "case `{name}` must fail replay reconciliation, got ok=true"
+            );
+            assert!(!report.db_tables_match, "case `{name}` db_tables_match");
+            assert!(
+                report
+                    .mismatches
+                    .iter()
+                    .any(|m| m.contains(expected_needle)),
+                "case `{name}` mismatches {:?} missing `{expected_needle}`",
+                report.mismatches
+            );
+        }
+    }
+}
