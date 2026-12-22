@@ -55,6 +55,73 @@ function runJson(args, label) {
   return parsed
 }
 
+function verifyBenchReport(report, suite, expectedCount, expectedSources) {
+  assert.equal(report.ok, true, `${suite} failed: ${JSON.stringify(report.anomalies)}`)
+  assert.equal(report.suite, suite, `unexpected suite name: ${report.suite}`)
+  assert.equal(report.expectedTasks, expectedCount, `${suite} expectedTasks mismatch`)
+  assert.equal(report.totalTasks, expectedCount, `${suite} totalTasks mismatch`)
+  assert.equal(report.infraErrors, 0, `${suite} infraErrors must be 0`)
+  assert.ok(Array.isArray(report.anomalies), `${suite} anomalies must be an array`)
+  assert.equal(report.anomalies.length, 0, `${suite} anomalies must be empty: ${JSON.stringify(report.anomalies)}`)
+  assert.ok(Array.isArray(report.sources) && report.sources.length > 0, `${suite} sources must be non-empty`)
+  for (const req of expectedSources) {
+    const found = report.sources.find((s) => s.file === req.file)
+    assert.ok(found, `${suite} missing source ${req.file}`)
+    if (req.taskCount !== undefined) {
+      assert.equal(found.taskCount, req.taskCount, `${suite} source ${req.file} taskCount mismatch`)
+    }
+    if (req.selectedCount !== undefined) {
+      assert.equal(
+        found.selectedCount,
+        req.selectedCount,
+        `${suite} source ${req.file} selectedCount mismatch`,
+      )
+    }
+  }
+
+  assert.ok(Array.isArray(report.results), `${suite} results must be an array`)
+  assert.equal(report.results.length, expectedCount, `${suite} results length mismatch`)
+  const seenIds = new Set()
+  let starterFailedCount = 0
+  let refPassedCount = 0
+  for (const row of report.results) {
+    assert.equal(typeof row.id, 'string', `${suite} row.id must be string`)
+    assert.ok(row.id.length > 0, `${suite} row.id must be non-empty`)
+    assert.ok(!seenIds.has(row.id), `${suite} duplicate task id: ${row.id}`)
+    seenIds.add(row.id)
+    assert.equal(row.ok, true, `${suite} task ${row.id} row.ok must be true`)
+    assert.equal(row.starterFailedAsExpected, true, `${suite} task ${row.id} starter flag`)
+    assert.equal(row.refPassed, true, `${suite} task ${row.id} ref flag`)
+
+    const st = row.starter
+    assert.equal(st.infraError, null, `${suite} task ${row.id} starter infraError`)
+    assert.equal(st.passed, false, `${suite} task ${row.id} starter must fail`)
+    assert.ok(Number.isInteger(st.exitCode) && st.exitCode !== 0, `${suite} task ${row.id} starter exitCode`)
+    assert.ok(st.testsRun > 0, `${suite} task ${row.id} starter testsRun > 0`)
+    assert.ok(st.testsFailed > 0, `${suite} task ${row.id} starter testsFailed > 0`)
+    assert.equal(st.testsCancelled, 0, `${suite} task ${row.id} starter testsCancelled == 0`)
+    starterFailedCount++
+
+    const rf = row.reference
+    assert.equal(rf.infraError, null, `${suite} task ${row.id} ref infraError`)
+    assert.equal(rf.passed, true, `${suite} task ${row.id} ref must pass`)
+    assert.equal(rf.exitCode, 0, `${suite} task ${row.id} ref exitCode == 0`)
+    assert.ok(rf.testsRun > 0, `${suite} task ${row.id} ref testsRun > 0`)
+    assert.ok(rf.testsPassed > 0, `${suite} task ${row.id} ref testsPassed > 0`)
+    assert.equal(rf.testsPassed, rf.testsRun, `${suite} task ${row.id} ref testsPassed == testsRun`)
+    assert.equal(rf.testsFailed, 0, `${suite} task ${row.id} ref testsFailed == 0`)
+    assert.equal(rf.testsSkipped, 0, `${suite} task ${row.id} ref testsSkipped == 0`)
+    assert.equal(rf.testsTodo, 0, `${suite} task ${row.id} ref testsTodo == 0`)
+    assert.equal(rf.testsCancelled, 0, `${suite} task ${row.id} ref testsCancelled == 0`)
+    refPassedCount++
+  }
+
+  assert.equal(starterFailedCount, expectedCount)
+  assert.equal(refPassedCount, expectedCount)
+  assert.equal(report.startersFailedAsExpected, starterFailedCount)
+  assert.equal(report.refsPassed, refPassedCount)
+}
+
 const { legacyInputDir } = parseArgs(process.argv.slice(2))
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'axon-acceptance-'))
 const dbPath = path.join(tmpDir, 'acceptance.db')
@@ -98,6 +165,8 @@ try {
   assert.equal(replay.statesMatch, true, 'full replay must match checkpoint+tail replay')
   assert.equal(replay.dbTablesMatch, true, 'SQLite tables must match replayed state')
   assert.equal(replay.conservationOk, true, 'budget conservation must hold')
+  assert.ok(Array.isArray(replay.mismatches), 'replay.mismatches must be an array')
+  assert.equal(replay.mismatches.length, 0, `replay mismatches: ${JSON.stringify(replay.mismatches)}`)
   assert.equal(replay.budgets[0].available, 63)
   assert.equal(replay.budgets[0].settled, 37)
   assert.equal(replay.budgets[0].reserved, 0)
@@ -120,17 +189,21 @@ try {
     ],
     'bench builtin',
   )
-  assert.equal(builtin.ok, true)
-  assert.equal(builtin.startersFailedAsExpected, 3)
-  assert.equal(builtin.refsPassed, 3)
-  assert.equal(builtin.infraErrors, 0)
+  verifyBenchReport(builtin, 'builtin', 3, [{ file: 'embedded', taskCount: 3, selectedCount: 3 }])
   console.log(`[PASS] bench builtin ${builtin.refsPassed}/${builtin.totalTasks}`)
 
   // 4. Optional fixed legacy corpora self-checks when explicitly provided.
   if (legacyInputDir) {
-    for (const [suite, expected] of [
-      ['w4_23', 23],
-      ['base100', 100],
+    for (const [suite, expected, expectedSources] of [
+      [
+        'w4_23',
+        23,
+        [
+          { file: 'base100.json', selectedCount: 20 },
+          { file: 'multi.json', taskCount: 3, selectedCount: 3 },
+        ],
+      ],
+      ['base100', 100, [{ file: 'base100.json', taskCount: 100, selectedCount: 100 }]],
     ]) {
       const report = runJson(
         [
@@ -150,11 +223,7 @@ try {
         ],
         `bench ${suite}`,
       )
-      assert.equal(report.ok, true, `${suite} failed: ${JSON.stringify(report.anomalies)}`)
-      assert.equal(report.totalTasks, expected)
-      assert.equal(report.startersFailedAsExpected, expected)
-      assert.equal(report.refsPassed, expected)
-      assert.equal(report.infraErrors, 0)
+      verifyBenchReport(report, suite, expected, expectedSources)
       console.log(`[PASS] bench ${suite} ${report.refsPassed}/${report.totalTasks} (${report.durationMs}ms)`)
     }
   } else {

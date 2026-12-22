@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use axon_bench::{BenchConfig, BenchSuite, SelfCheckReport, load_suite, run_self_check};
+use axon_bench::{
+    BenchConfig, BenchSuite, SelfCheckReport, load_suite_with_metadata, run_loaded_self_check,
+};
 
 pub fn run_bench_self_check(
     suite: BenchSuite,
@@ -10,11 +12,11 @@ pub fn run_bench_self_check(
     concurrency: usize,
     timeout_ms: u64,
 ) -> Result<SelfCheckReport, axon_bench::schema::LoadError> {
-    let tasks = load_suite(suite, input_dir)?;
+    let loaded = load_suite_with_metadata(suite, input_dir)?;
     let cfg = BenchConfig {
         concurrency,
         timeout_ms,
         ..BenchConfig::default()
     };
-    Ok(run_self_check(suite, &tasks, &cfg))
+    Ok(run_loaded_self_check(&loaded, &cfg))
 }

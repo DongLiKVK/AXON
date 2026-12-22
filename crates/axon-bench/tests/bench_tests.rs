@@ -162,3 +162,186 @@ fn builtin_suite_passes_3_of_3() {
     assert_eq!(report.refs_passed, 3);
     assert_eq!(report.infra_errors, 0);
 }
+
+#[test]
+fn p0_5_synthetic_fixtures_reject_skipped_todo_cancelled_and_module_load_failures() {
+    use axon_bench::{check_single_task, run_self_check};
+
+    let cfg = BenchConfig {
+        timeout_ms: 5_000,
+        ..BenchConfig::default()
+    };
+
+    let make_task = |id: &str, starter: &str, reference: &str, test: &str| BenchTask {
+        id: id.into(),
+        category: Some("unit".into()),
+        difficulty: "easy".into(),
+        title: id.into(),
+        prompt: "set x to 1".into(),
+        files: BTreeMap::from([("calc.mjs".into(), starter.into())]),
+        tests: BTreeMap::from([("calc.test.mjs".into(), test.into())]),
+        reference_solution: BTreeMap::from([("calc.mjs".into(), reference.into())]),
+    };
+
+    let base_test = "import test from 'node:test';import assert from 'node:assert/strict';import {x} from './calc.mjs';test('value',()=>assert.equal(x,1));";
+
+    // Positive control on BenchSuite::Custom (proves no count/hash trick).
+    let ok_task = make_task(
+        "ordinary",
+        "export const x=0;",
+        "export const x=1;",
+        base_test,
+    );
+    let ok_report = run_self_check(BenchSuite::Custom, &[ok_task], &cfg);
+    assert!(
+        ok_report.ok,
+        "ordinary custom task must pass: {ok_report:?}"
+    );
+
+    // 1. All reference tests skipped -> InfraErrorKind::AllTestsSkipped.
+    let all_skip = make_task(
+        "all-skip",
+        "export const x=0;",
+        "export const x=1;",
+        "import test from 'node:test';import assert from 'node:assert/strict';import {x} from './calc.mjs';test('value',{skip:x===1},()=>assert.equal(x,1));",
+    );
+    let r = check_single_task(&all_skip, &cfg);
+    assert!(!r.ok && !r.ref_passed);
+    assert_eq!(
+        r.reference.infra_error,
+        Some(InfraErrorKind::AllTestsSkipped)
+    );
+    assert_eq!(r.reference.tests_skipped, 1);
+    assert_eq!(r.reference.tests_passed, 0);
+
+    // 2. Partial reference skip (1 pass + 1 skip) -> rejected.
+    let partial_skip = make_task(
+        "partial-skip",
+        "export const x=0;",
+        "export const x=1;",
+        "import test from 'node:test';import assert from 'node:assert/strict';import {x} from './calc.mjs';test('p',()=>assert.equal(x,1));test('s',{skip:x===1},()=>assert.equal(x,2));",
+    );
+    let r = check_single_task(&partial_skip, &cfg);
+    assert!(!r.ok && !r.ref_passed);
+    assert!(!r.reference.passed);
+    assert_eq!(r.reference.tests_skipped, 1);
+
+    // 3. Todo-only reference -> InfraErrorKind::AllTestsSkipped.
+    let todo_only = make_task(
+        "todo-only",
+        "export const x=0;",
+        "export const x=1;",
+        "import test from 'node:test';import assert from 'node:assert/strict';import {x} from './calc.mjs';test('value',{todo:x===1},()=>assert.equal(x,2));",
+    );
+    let r = check_single_task(&todo_only, &cfg);
+    assert!(!r.ok && !r.ref_passed);
+    assert_eq!(
+        r.reference.infra_error,
+        Some(InfraErrorKind::AllTestsSkipped)
+    );
+    assert_eq!(r.reference.tests_todo, 1);
+
+    // 4. Missing module import before test runs -> InfraErrorKind::ModuleLoadFailed.
+    let missing_mod = make_task(
+        "load-err",
+        "import './fixture_missing.mjs';export const x=0;",
+        "export const x=1;",
+        base_test,
+    );
+    let r = check_single_task(&missing_mod, &cfg);
+    assert!(!r.ok && !r.starter_failed_as_expected);
+    assert_eq!(
+        r.starter.infra_error,
+        Some(InfraErrorKind::ModuleLoadFailed)
+    );
+    assert!(r.starter.output_excerpt.contains("ERR_MODULE_NOT_FOUND"));
+
+    // 5. Syntax error before test runs -> InfraErrorKind::ModuleLoadFailed.
+    let syntax_err = make_task(
+        "syntax-err",
+        "export const x = (((;",
+        "export const x=1;",
+        base_test,
+    );
+    let r = check_single_task(&syntax_err, &cfg);
+    assert!(!r.ok && !r.starter_failed_as_expected);
+    assert_eq!(
+        r.starter.infra_error,
+        Some(InfraErrorKind::ModuleLoadFailed)
+    );
+
+    // 6. Real Node 26 cancelled test ({ timeout: 20 }) -> InfraErrorKind::TestsCancelled.
+    let cancelled = make_task(
+        "cancelled",
+        "export const x=0;",
+        "export const x=1;",
+        "import test from 'node:test';import assert from 'node:assert/strict';import {x} from './calc.mjs';test('hang',{timeout:20},async()=>{await new Promise(r=>setTimeout(r,200));assert.equal(x,1);});",
+    );
+    let r = check_single_task(&cancelled, &cfg);
+    assert!(!r.ok && !r.starter_failed_as_expected && !r.ref_passed);
+    assert_eq!(r.starter.infra_error, Some(InfraErrorKind::TestsCancelled));
+    assert_eq!(
+        r.reference.infra_error,
+        Some(InfraErrorKind::TestsCancelled)
+    );
+    assert!(r.starter.tests_cancelled >= 1);
+}
+
+#[test]
+fn p0_5_fixed_suites_enforce_task_count_and_sources() {
+    use axon_bench::{load_suite_with_metadata, run_loaded_self_check};
+
+    let tmp = TempDir::new().unwrap();
+    let sample_base = serde_json::json!({
+        "tasks": [{
+            "id": "fixture-base",
+            "category": "unit",
+            "difficulty": "easy",
+            "title": "fixture",
+            "prompt": "set x to 1",
+            "files": {"calc.mjs": "export const x = 0;"},
+            "tests": {"calc.test.mjs": "import test from 'node:test';import assert from 'node:assert/strict';import {x} from './calc.mjs';test('value',()=>assert.equal(x,1));"},
+            "referenceSolution": {"calc.mjs": "export const x = 1;"}
+        }]
+    });
+    let sample_multi = serde_json::json!({
+        "tasks": [{
+            "id": "fixture-multi",
+            "category": "multi",
+            "difficulty": "easy",
+            "title": "fixture multi",
+            "prompt": "set x to 1",
+            "files": {"calc.mjs": "export const x = 0;"},
+            "tests": {"calc.test.mjs": "import test from 'node:test';import assert from 'node:assert/strict';import {x} from './calc.mjs';test('value',()=>assert.equal(x,1));"},
+            "referenceSolution": {"calc.mjs": "export const x = 1;"}
+        }]
+    });
+    std::fs::write(
+        tmp.path().join("base100.json"),
+        serde_json::to_string(&sample_base).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("multi.json"),
+        serde_json::to_string(&sample_multi).unwrap(),
+    )
+    .unwrap();
+
+    // base100 with only 1 valid task must fail suite count validation.
+    let loaded_b = load_suite_with_metadata(BenchSuite::Base100, Some(tmp.path())).unwrap();
+    let rep_b = run_loaded_self_check(&loaded_b, &BenchConfig::default());
+    assert!(!rep_b.ok);
+    assert!(
+        rep_b
+            .anomalies
+            .iter()
+            .any(|a| a.reason.contains("100") && a.reason.contains('1'))
+    );
+
+    // w4_23 with short sources must fail source & count validation.
+    let loaded_w = load_suite_with_metadata(BenchSuite::W4_23, Some(tmp.path())).unwrap();
+    let rep_w = run_loaded_self_check(&loaded_w, &BenchConfig::default());
+    assert!(!rep_w.ok);
+    assert!(rep_w.anomalies.iter().any(|a| a.stage == "source"));
+    assert!(rep_w.anomalies.iter().any(|a| a.stage == "suite"));
+}

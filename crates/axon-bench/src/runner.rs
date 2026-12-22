@@ -1,5 +1,5 @@
 //! Real `node --test --test-reporter=tap` runner with timeouts, bounded output, and strict
-//! separation between expected test failures and infrastructure errors.
+//! separation between expected test failures, skipped/cancelled/load errors, and infrastructure failures.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
-use crate::schema::{BenchSuite, BenchTask};
+use crate::schema::{BenchSuite, BenchTask, CorpusSourceInfo, LoadedSuite};
 use crate::validator::safe_write_files;
 
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -36,7 +36,8 @@ impl Default for BenchConfig {
     }
 }
 
-/// Specific infrastructure failure modes that MUST NEVER count as expected starter failures.
+/// Specific infrastructure and non-assertion failure modes that MUST NEVER count as
+/// expected starter failures or passing reference solutions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InfraErrorKind {
@@ -45,6 +46,9 @@ pub enum InfraErrorKind {
     Timeout,
     SkippedRecursiveFiles,
     NoTestsDiscovered,
+    ModuleLoadFailed,
+    TestsCancelled,
+    AllTestsSkipped,
     WaitFailed,
 }
 
@@ -57,6 +61,8 @@ pub struct RunOutcome {
     pub tests_run: u32,
     pub tests_passed: u32,
     pub tests_failed: u32,
+    pub tests_skipped: u32,
+    pub tests_todo: u32,
     pub tests_cancelled: u32,
     pub infra_error: Option<InfraErrorKind>,
     pub duration_ms: u64,
@@ -78,7 +84,7 @@ pub struct TaskCheckResult {
     pub ok: bool,
 }
 
-/// Diagnostic record for any task anomaly found during self-check.
+/// Diagnostic record for any task or suite anomaly found during self-check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BenchAnomaly {
@@ -95,11 +101,13 @@ pub struct BenchAnomaly {
 pub struct SelfCheckReport {
     pub ok: bool,
     pub suite: String,
+    pub expected_tasks: Option<usize>,
     pub total_tasks: usize,
     pub starters_failed_as_expected: usize,
     pub refs_passed: usize,
     pub infra_errors: usize,
     pub duration_ms: u64,
+    pub sources: Vec<CorpusSourceInfo>,
     pub results: Vec<TaskCheckResult>,
     pub anomalies: Vec<BenchAnomaly>,
 }
@@ -110,7 +118,20 @@ pub fn run_self_check(
     tasks: &[BenchTask],
     config: &BenchConfig,
 ) -> SelfCheckReport {
+    let loaded = LoadedSuite {
+        suite,
+        tasks: tasks.to_vec(),
+        expected_tasks: suite.expected_task_count(),
+        sources: Vec::new(),
+        source_errors: Vec::new(),
+    };
+    run_loaded_self_check(&loaded, config)
+}
+
+/// Run real `node --test` self-check with fixed-suite count and source verification.
+pub fn run_loaded_self_check(loaded: &LoadedSuite, config: &BenchConfig) -> SelfCheckReport {
     let t0 = Instant::now();
+    let tasks = &loaded.tasks;
     let workers = config.concurrency.max(1).min(tasks.len().max(1));
 
     let pool = rayon::ThreadPoolBuilder::new()
@@ -135,6 +156,36 @@ pub fn run_self_check(
     let mut refs_passed = 0usize;
     let mut infra_errors = 0usize;
     let mut anomalies = Vec::new();
+
+    for err in &loaded.source_errors {
+        anomalies.push(BenchAnomaly {
+            id: loaded.suite.as_str().to_string(),
+            stage: "source".into(),
+            reason: err.clone(),
+            repro_hint: format!("verify input files for suite `{}`", loaded.suite.as_str()),
+            output_excerpt: String::new(),
+        });
+    }
+
+    if let Some(expected) = loaded.expected_tasks
+        && results.len() != expected
+    {
+        anomalies.push(BenchAnomaly {
+            id: loaded.suite.as_str().to_string(),
+            stage: "suite".into(),
+            reason: format!(
+                "suite {} requires exactly {} tasks, got {}",
+                loaded.suite.as_str(),
+                expected,
+                results.len()
+            ),
+            repro_hint: format!(
+                "supply the complete fixed `{}` corpus",
+                loaded.suite.as_str()
+            ),
+            output_excerpt: String::new(),
+        });
+    }
 
     for r in &results {
         if r.starter_failed_as_expected {
@@ -163,8 +214,13 @@ pub fn run_self_check(
                     "starter unexpectedly passed acceptance tests".into()
                 } else {
                     format!(
-                        "starter exited {:?} without failing test assertions (tests_run={}, tests_failed={})",
-                        r.starter.exit_code, r.starter.tests_run, r.starter.tests_failed
+                        "starter exited {:?} without failing test assertions (tests_run={}, tests_failed={}, tests_skipped={}, tests_todo={}, tests_cancelled={})",
+                        r.starter.exit_code,
+                        r.starter.tests_run,
+                        r.starter.tests_failed,
+                        r.starter.tests_skipped,
+                        r.starter.tests_todo,
+                        r.starter.tests_cancelled
                     )
                 },
                 repro_hint: format!("inspect starter files and tests for task `{}`", r.id),
@@ -189,8 +245,14 @@ pub fn run_self_check(
                 id: r.id.clone(),
                 stage: "reference".into(),
                 reason: format!(
-                    "reference solution failed (exit={:?}, tests_run={}, tests_failed={})",
-                    r.reference.exit_code, r.reference.tests_run, r.reference.tests_failed
+                    "reference solution did not cleanly pass all tests (exit={:?}, tests_run={}, tests_passed={}, tests_failed={}, tests_skipped={}, tests_todo={}, tests_cancelled={})",
+                    r.reference.exit_code,
+                    r.reference.tests_run,
+                    r.reference.tests_passed,
+                    r.reference.tests_failed,
+                    r.reference.tests_skipped,
+                    r.reference.tests_todo,
+                    r.reference.tests_cancelled
                 ),
                 repro_hint: format!("inspect referenceSolution and tests for task `{}`", r.id),
                 output_excerpt: r.reference.output_excerpt.clone(),
@@ -199,24 +261,29 @@ pub fn run_self_check(
     }
 
     let ok = !results.is_empty()
+        && loaded.expected_tasks.is_none_or(|e| results.len() == e)
         && starters_failed_as_expected == results.len()
         && refs_passed == results.len()
-        && infra_errors == 0;
+        && infra_errors == 0
+        && anomalies.is_empty();
 
     SelfCheckReport {
         ok,
-        suite: suite.as_str().to_string(),
+        suite: loaded.suite.as_str().to_string(),
+        expected_tasks: loaded.expected_tasks,
         total_tasks: results.len(),
         starters_failed_as_expected,
         refs_passed,
         infra_errors,
         duration_ms: t0.elapsed().as_millis() as u64,
+        sources: loaded.sources.clone(),
         results,
         anomalies,
     }
 }
 
-fn check_single_task(task: &BenchTask, config: &BenchConfig) -> TaskCheckResult {
+/// Evaluate a single benchmark task's starter and reference variants strictly.
+pub fn check_single_task(task: &BenchTask, config: &BenchConfig) -> TaskCheckResult {
     let starter = run_task_variant(&task.files, &task.tests, config);
     let reference = run_task_variant(&task.reference_solution, &task.tests, config);
 
@@ -224,12 +291,18 @@ fn check_single_task(task: &BenchTask, config: &BenchConfig) -> TaskCheckResult 
         && !starter.passed
         && starter.exit_code.is_some_and(|code| code != 0)
         && starter.tests_run > 0
-        && starter.tests_failed > 0;
+        && starter.tests_failed > 0
+        && starter.tests_cancelled == 0;
     let ref_passed = reference.infra_error.is_none()
         && reference.passed
         && reference.exit_code == Some(0)
         && reference.tests_run > 0
-        && reference.tests_failed == 0;
+        && reference.tests_passed > 0
+        && reference.tests_passed == reference.tests_run
+        && reference.tests_failed == 0
+        && reference.tests_skipped == 0
+        && reference.tests_todo == 0
+        && reference.tests_cancelled == 0;
 
     TaskCheckResult {
         id: task.id.clone(),
@@ -342,6 +415,8 @@ pub fn run_task_variant(
             tests_run: 0,
             tests_passed: 0,
             tests_failed: 0,
+            tests_skipped: 0,
+            tests_todo: 0,
             tests_cancelled: 0,
             infra_error: Some(InfraErrorKind::Timeout),
             duration_ms: t0.elapsed().as_millis() as u64,
@@ -375,6 +450,8 @@ pub fn run_task_variant(
             tests_run: 0,
             tests_passed: 0,
             tests_failed: 0,
+            tests_skipped: 0,
+            tests_todo: 0,
             tests_cancelled: 0,
             infra_error: Some(InfraErrorKind::SkippedRecursiveFiles),
             duration_ms: t0.elapsed().as_millis() as u64,
@@ -384,13 +461,38 @@ pub fn run_task_variant(
     }
 
     let tap = parse_tap_summary(&stdout_parse_text, &test_files);
-    if tap.tests_run == 0 || tap.only_file_placeholders {
+
+    // Module/dependency load failures and top-level parse/import crashes before any test runs
+    // must NEVER be counted as expected starter assertion failures.
+    if exit_code != Some(0)
+        && (tap.only_failing_file_placeholders
+            || has_module_load_error(&stdout_parse_text, &stderr_text, &stderr_tail_text))
+    {
         return RunOutcome {
             passed: false,
             exit_code,
             tests_run: 0,
             tests_passed: 0,
             tests_failed: 0,
+            tests_skipped: 0,
+            tests_todo: 0,
+            tests_cancelled: 0,
+            infra_error: Some(InfraErrorKind::ModuleLoadFailed),
+            duration_ms: t0.elapsed().as_millis() as u64,
+            output_truncated: truncated,
+            output_excerpt: excerpt,
+        };
+    }
+
+    if tap.tests_run == 0 || tap.only_passing_file_placeholders {
+        return RunOutcome {
+            passed: false,
+            exit_code,
+            tests_run: 0,
+            tests_passed: 0,
+            tests_failed: 0,
+            tests_skipped: 0,
+            tests_todo: 0,
             tests_cancelled: 0,
             infra_error: Some(InfraErrorKind::NoTestsDiscovered),
             duration_ms: t0.elapsed().as_millis() as u64,
@@ -399,13 +501,59 @@ pub fn run_task_variant(
         };
     }
 
-    let passed = exit_code == Some(0) && tap.tests_failed == 0 && tap.tests_cancelled == 0;
+    if tap.tests_cancelled > 0 {
+        return RunOutcome {
+            passed: false,
+            exit_code,
+            tests_run: tap.tests_run,
+            tests_passed: tap.tests_passed,
+            tests_failed: tap.tests_failed,
+            tests_skipped: tap.tests_skipped,
+            tests_todo: tap.tests_todo,
+            tests_cancelled: tap.tests_cancelled,
+            infra_error: Some(InfraErrorKind::TestsCancelled),
+            duration_ms: t0.elapsed().as_millis() as u64,
+            output_truncated: truncated,
+            output_excerpt: excerpt,
+        };
+    }
+
+    if tap.tests_passed == 0
+        && tap.tests_failed == 0
+        && (tap.tests_skipped > 0 || tap.tests_todo > 0)
+    {
+        return RunOutcome {
+            passed: false,
+            exit_code,
+            tests_run: tap.tests_run,
+            tests_passed: tap.tests_passed,
+            tests_failed: tap.tests_failed,
+            tests_skipped: tap.tests_skipped,
+            tests_todo: tap.tests_todo,
+            tests_cancelled: tap.tests_cancelled,
+            infra_error: Some(InfraErrorKind::AllTestsSkipped),
+            duration_ms: t0.elapsed().as_millis() as u64,
+            output_truncated: truncated,
+            output_excerpt: excerpt,
+        };
+    }
+
+    let passed = exit_code == Some(0)
+        && tap.tests_run > 0
+        && tap.tests_passed > 0
+        && tap.tests_passed == tap.tests_run
+        && tap.tests_failed == 0
+        && tap.tests_cancelled == 0
+        && tap.tests_skipped == 0
+        && tap.tests_todo == 0;
     RunOutcome {
         passed,
         exit_code,
         tests_run: tap.tests_run,
         tests_passed: tap.tests_passed,
         tests_failed: tap.tests_failed,
+        tests_skipped: tap.tests_skipped,
+        tests_todo: tap.tests_todo,
         tests_cancelled: tap.tests_cancelled,
         infra_error: None,
         duration_ms: t0.elapsed().as_millis() as u64,
@@ -414,13 +562,53 @@ pub fn run_task_variant(
     }
 }
 
+fn has_module_load_error(stdout: &str, stderr: &str, stderr_tail: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "ERR_MODULE_NOT_FOUND",
+        "MODULE_NOT_FOUND",
+        "ERR_PACKAGE_PATH_NOT_EXPORTED",
+        "ERR_INVALID_MODULE_SPECIFIER",
+        "ERR_UNSUPPORTED_DIR_IMPORT",
+        "ERR_UNKNOWN_FILE_EXTENSION",
+        "ERR_REQUIRE_ESM",
+        "ERR_UNSUPPORTED_ESM_URL_SCHEME",
+        "Cannot find module ",
+        "Cannot find package ",
+    ];
+    PATTERNS
+        .iter()
+        .any(|p| stdout.contains(p) || stderr.contains(p) || stderr_tail.contains(p))
+}
+
 #[derive(Default)]
 struct TapCounts {
     tests_run: u32,
     tests_passed: u32,
     tests_failed: u32,
+    tests_skipped: u32,
+    tests_todo: u32,
     tests_cancelled: u32,
-    only_file_placeholders: bool,
+    only_passing_file_placeholders: bool,
+    only_failing_file_placeholders: bool,
+}
+
+fn matches_test_file(name: &str, norm_files: &[String]) -> bool {
+    norm_files
+        .iter()
+        .any(|f| f == name || f.ends_with(&format!("/{name}")) || name.ends_with(&format!("/{f}")))
+}
+
+fn strip_tap_directive(name: &str) -> (&str, Option<&str>) {
+    if let Some((base, dir)) = name.split_once(" # ") {
+        let upper = dir.trim().to_ascii_uppercase();
+        if upper.starts_with("SKIP") {
+            return (base.trim(), Some("SKIP"));
+        }
+        if upper.starts_with("TODO") {
+            return (base.trim(), Some("TODO"));
+        }
+    }
+    (name.trim(), None)
 }
 
 fn parse_tap_summary(stdout: &str, test_files: &[String]) -> TapCounts {
@@ -428,6 +616,8 @@ fn parse_tap_summary(stdout: &str, test_files: &[String]) -> TapCounts {
     let mut saw_summary_tests = false;
     let mut fallback_ok = 0u32;
     let mut fallback_not_ok = 0u32;
+    let mut fallback_skipped = 0u32;
+    let mut fallback_todo = 0u32;
     let mut top_level_names: Vec<(bool, String)> = Vec::new();
 
     let norm_files: Vec<String> = test_files.iter().map(|f| f.replace('\\', "/")).collect();
@@ -448,39 +638,63 @@ fn parse_tap_summary(stdout: &str, test_files: &[String]) -> TapCounts {
             if let Ok(n) = rest.trim().parse::<u32>() {
                 c.tests_failed = n;
             }
+        } else if let Some(rest) = t.strip_prefix("# skipped ") {
+            if let Ok(n) = rest.trim().parse::<u32>() {
+                c.tests_skipped = n;
+            }
+        } else if let Some(rest) = t.strip_prefix("# todo ") {
+            if let Ok(n) = rest.trim().parse::<u32>() {
+                c.tests_todo = n;
+            }
         } else if let Some(rest) = t.strip_prefix("# cancelled ") {
             if let Ok(n) = rest.trim().parse::<u32>() {
                 c.tests_cancelled = n;
             }
         } else if let Some(rest) = t.strip_prefix("ok ") {
-            fallback_ok += 1;
-            if is_top_level && let Some((_, name)) = rest.split_once(" - ") {
-                top_level_names.push((true, name.trim().replace('\\', "/")));
+            if let Some((_, raw_name)) = rest.split_once(" - ") {
+                let (clean_name, dir) = strip_tap_directive(raw_name);
+                match dir {
+                    Some("SKIP") => fallback_skipped += 1,
+                    Some("TODO") => fallback_todo += 1,
+                    _ => fallback_ok += 1,
+                }
+                if is_top_level {
+                    top_level_names.push((true, clean_name.replace('\\', "/")));
+                }
+            } else {
+                fallback_ok += 1;
             }
         } else if let Some(rest) = t.strip_prefix("not ok ") {
             fallback_not_ok += 1;
-            if is_top_level && let Some((_, name)) = rest.split_once(" - ") {
-                top_level_names.push((false, name.trim().replace('\\', "/")));
+            if is_top_level && let Some((_, raw_name)) = rest.split_once(" - ") {
+                let (clean_name, _) = strip_tap_directive(raw_name);
+                top_level_names.push((false, clean_name.replace('\\', "/")));
             }
         }
     }
 
-    if !saw_summary_tests && (fallback_ok > 0 || fallback_not_ok > 0) {
-        c.tests_run = fallback_ok + fallback_not_ok;
+    if !saw_summary_tests
+        && (fallback_ok > 0 || fallback_not_ok > 0 || fallback_skipped > 0 || fallback_todo > 0)
+    {
+        c.tests_run = fallback_ok + fallback_not_ok + fallback_skipped + fallback_todo;
         c.tests_passed = fallback_ok;
         c.tests_failed = fallback_not_ok;
+        c.tests_skipped = fallback_skipped;
+        c.tests_todo = fallback_todo;
     }
 
-    // Node 26 reports a passing top-level `ok 1 - <filename>` entry when a test file defines zero tests.
-    // Only treat it as NoTestsDiscovered when ALL top-level entries are passing filename placeholders.
-    if !top_level_names.is_empty()
-        && top_level_names.iter().all(|(ok, name)| {
-            *ok && norm_files.iter().any(|f| {
-                f == name || f.ends_with(&format!("/{name}")) || name.ends_with(&format!("/{f}"))
-            })
-        })
-    {
-        c.only_file_placeholders = true;
+    // Node 26 emits top-level filename entries when a file either defines zero tests (`ok`)
+    // or fails to load/parse before any test executes (`not ok`).
+    let all_top_level_are_test_files = !top_level_names.is_empty()
+        && top_level_names
+            .iter()
+            .all(|(_, name)| matches_test_file(name, &norm_files));
+    if all_top_level_are_test_files {
+        if top_level_names.iter().all(|(ok, _)| *ok) {
+            c.only_passing_file_placeholders = true;
+        } else {
+            c.only_failing_file_placeholders = true;
+        }
     }
     c
 }
@@ -538,6 +752,8 @@ fn infra_outcome(kind: InfraErrorKind, t0: Instant, msg: String) -> RunOutcome {
         tests_run: 0,
         tests_passed: 0,
         tests_failed: 0,
+        tests_skipped: 0,
+        tests_todo: 0,
         tests_cancelled: 0,
         infra_error: Some(kind),
         duration_ms: t0.elapsed().as_millis() as u64,
@@ -571,14 +787,33 @@ mod tests {
     fn detects_passing_file_placeholder_as_no_tests() {
         let tap = "TAP version 13\nok 1 - t.test.mjs\n1..1\n# tests 1\n# pass 1\n# fail 0\n";
         let c = parse_tap_summary(tap, &["t.test.mjs".into()]);
-        assert!(c.only_file_placeholders);
+        assert!(c.only_passing_file_placeholders);
+        assert!(!c.only_failing_file_placeholders);
+    }
+
+    #[test]
+    fn detects_failing_file_placeholder_as_load_failure() {
+        let tap = "TAP version 13\nnot ok 1 - calc.test.mjs\n1..1\n# tests 1\n# pass 0\n# fail 1\n";
+        let c = parse_tap_summary(tap, &["calc.test.mjs".into()]);
+        assert!(c.only_failing_file_placeholders);
+        assert!(!c.only_passing_file_placeholders);
+    }
+
+    #[test]
+    fn parses_skip_todo_and_cancelled_counts() {
+        let tap = "TAP version 13\nok 1 - v1 # SKIP\nok 2 - v2 # TODO\n1..2\n# tests 2\n# pass 0\n# fail 0\n# cancelled 1\n# skipped 1\n# todo 1\n";
+        let c = parse_tap_summary(tap, &["calc.test.mjs".into()]);
+        assert_eq!(c.tests_skipped, 1);
+        assert_eq!(c.tests_todo, 1);
+        assert_eq!(c.tests_cancelled, 1);
     }
 
     #[test]
     fn parses_passing_tap_without_treating_real_test_as_placeholder() {
         let tap = "TAP version 13\nok 1 - check\n1..1\n# tests 1\n# pass 1\n# fail 0\n";
         let c = parse_tap_summary(tap, &["check.test.mjs".into()]);
-        assert!(!c.only_file_placeholders);
+        assert!(!c.only_passing_file_placeholders);
+        assert!(!c.only_failing_file_placeholders);
         assert_eq!((c.tests_run, c.tests_passed, c.tests_failed), (1, 1, 0));
     }
 }
