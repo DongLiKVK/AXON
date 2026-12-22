@@ -8,6 +8,9 @@ use axon_cli::verifier::Verifier;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[path = "cargo_verifier/recovery.rs"]
+mod recovery;
+
 fn task() -> Value {
     json!({"taskId":"check-rust", "title":"Rust regression", "prompt":"Fix the boundary",
            "testFiles":["tests/check.rs"], "allowFiles":["src/lib.rs"],

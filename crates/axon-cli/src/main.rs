@@ -991,9 +991,39 @@ struct PendingMergeContext {
     baseline_ws: axon_cli::git_ops::WorkspaceIdentity,
     merged_commit: String,
     attempt_id: String,
+    // A malformed test plan blocks re-verification, but not protected rollback.
+    verification: Result<RecordedVerification, String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordedVerification {
     test_files: Vec<String>,
     verifier: axon_cli::verifier::Verifier,
     timeout_ms: u64,
+}
+
+impl RecordedVerification {
+    fn parse(applied: Option<&serde_json::Value>) -> Result<Self, String> {
+        let record = applied
+            .filter(|v| v.is_object())
+            .ok_or("missing appliedMerge")?;
+        let plan = <Self as serde::Deserialize>::deserialize(record).map_err(|e| e.to_string())?;
+        if plan.test_files.is_empty() || plan.timeout_ms < 50 {
+            return Err("empty testFiles or invalid timeoutMs".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for path in &plan.test_files {
+            axon_bench::validate_relative_path(path).map_err(|e| e.to_string())?;
+            if !seen.insert(path.replace('\\', "/").to_ascii_lowercase()) {
+                return Err("duplicate test file".into());
+            }
+        }
+        plan.verifier
+            .validate(&plan.test_files, Some(&[]))
+            .map_err(|e| e.to_string())?;
+        Ok(plan)
+    }
 }
 
 fn resolve_pending_merge_context(
@@ -1065,26 +1095,8 @@ fn resolve_pending_merge_context(
         })
         .ok_or_else(|| format!("task `{task_id}` has no recorded attempt_id"))?;
 
-    let test_files: Vec<String> = applied
-        .and_then(|a| a.get("testFiles"))
-        .and_then(serde_json::Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let verifier = applied
-        .and_then(|a| a.get("verifier"))
-        .map(|v| serde_json::from_value(v.clone()))
-        .transpose()
-        .map_err(|e| format!("invalid recorded verifier: {e}"))?
-        .unwrap_or_default();
-    let timeout_ms = applied
-        .and_then(|a| a.get("timeoutMs"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(15_000);
+    let verification = RecordedVerification::parse(applied)
+        .map_err(|e| format!("invalid verification record for task `{task_id}`: {e}"));
 
     let baseline_ws = if let Some(a) = applied
         && let (Some(common), Some(root), Some(gdir), Some(head_val)) = (
@@ -1131,9 +1143,7 @@ fn resolve_pending_merge_context(
         baseline_ws,
         merged_commit,
         attempt_id,
-        test_files,
-        verifier,
-        timeout_ms,
+        verification,
     })
 }
 
@@ -1190,15 +1200,13 @@ fn handle_reverify_merge(
         baseline_ws,
         merged_commit,
         attempt_id,
+        verification,
+    } = resolve_pending_merge_context(&store, run_id, task_id, task, repo_override)?;
+    let RecordedVerification {
         test_files,
         verifier,
         timeout_ms,
-    } = resolve_pending_merge_context(&store, run_id, task_id, task, repo_override)?;
-    if test_files.is_empty() {
-        return Err(format!(
-            "no testFiles recorded for task `{task_id}`; cannot safely re-verify"
-        ));
-    }
+    } = verification?;
     let current_ws = capture_workspace_identity(&repo_dir)
         .map_err(|e| format!("failed to inspect repository before re-verification: {e}"))?;
     let expected_ws = baseline_ws.with_commit(merged_commit.clone());
@@ -1211,7 +1219,7 @@ fn handle_reverify_merge(
     }
 
     let bench_cfg = BenchConfig {
-        timeout_ms: timeout_ms.max(50),
+        timeout_ms,
         concurrency: 1,
         ..BenchConfig::default()
     };
@@ -1637,5 +1645,60 @@ fn print_json<T: serde::Serialize>(value: &T) {
     match serde_json::to_string_pretty(value) {
         Ok(s) => println!("{s}"),
         Err(e) => eprintln!("failed to serialize json output: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::RecordedVerification;
+    use axon_cli::verifier::Verifier;
+    use serde_json::json;
+
+    #[test]
+    fn reverify_requires_the_complete_recorded_plan() {
+        let record = json!({
+            "testFiles":["tests/floor.rs"], "verifier":"cargoStrict", "timeoutMs":120000
+        });
+        assert!(RecordedVerification::parse(None).is_err());
+        for field in ["testFiles", "verifier", "timeoutMs"] {
+            let mut missing = record.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(
+                RecordedVerification::parse(Some(&missing)).is_err(),
+                "{field}"
+            );
+        }
+        for (key, value) in [
+            ("testFiles", json!([])),
+            ("testFiles", json!(["tests/floor.rs", null])),
+            ("testFiles", json!(["tests/floor.rs", "tests/Floor.rs"])),
+            ("testFiles", json!(["../tests/floor.rs"])),
+            ("testFiles", json!(["src/lib.rs"])),
+            ("verifier", json!("unsupported")),
+            ("timeoutMs", json!(0)),
+        ] {
+            let mut invalid = record.clone();
+            invalid[key] = value;
+            assert!(
+                RecordedVerification::parse(Some(&invalid)).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn reverify_keeps_the_explicit_backend_and_all_targets() {
+        for verifier in [Verifier::CargoStrict, Verifier::Cargo, Verifier::Node] {
+            let tests = if verifier == Verifier::Node {
+                ["test/a.mjs", "test/b.mjs"]
+            } else {
+                ["tests/a.rs", "tests/b.rs"]
+            };
+            let record = json!({"verifier":verifier, "testFiles":tests, "timeoutMs":5000});
+            let plan = RecordedVerification::parse(Some(&record)).unwrap();
+            assert_eq!(plan.verifier, verifier);
+            assert_eq!(plan.test_files, tests);
+            assert_eq!(plan.timeout_ms, 5000);
+        }
     }
 }
