@@ -14,6 +14,7 @@ path = "src/main.rs"
 axon-core.workspace = true
 axon-store.workspace = true
 axon-bench.workspace = true
+axon-provider.workspace = true
 axon-router.workspace = true
 axon-context.workspace = true
 axon-swarm.workspace = true

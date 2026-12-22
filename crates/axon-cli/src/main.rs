@@ -6,14 +6,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use axon_bench::BenchSuite;
-use axon_cli::{bench_cmd, demo, replay};
+use axon_cli::{bench_cmd, demo, pipeline, replay};
 use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "axon",
     version,
-    about = "AXON deterministic Rust runtime (v0.1.3 offline)"
+    about = "AXON deterministic Rust runtime (v0.1.4 offline)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -26,6 +26,25 @@ enum Commands {
     Demo {
         #[arg(long)]
         db: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the complete offline task execution pipeline against a local Git repository.
+    Run {
+        #[arg(long)]
+        task: PathBuf,
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long = "provider-script", conflicts_with = "provider_url")]
+        provider_script: Option<PathBuf>,
+        #[arg(long = "provider-url", conflicts_with = "provider_script")]
+        provider_url: Option<String>,
+        #[arg(long = "idempotency-prefix")]
+        idempotency_prefix: Option<String>,
+        #[arg(long = "timeout-ms", default_value_t = 15_000)]
+        timeout_ms: u64,
         #[arg(long)]
         json: bool,
     },
@@ -159,6 +178,64 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Commands::Run {
+            task,
+            repo,
+            db,
+            provider_script,
+            provider_url,
+            idempotency_prefix,
+            timeout_ms,
+            json,
+        } => {
+            let source = match (provider_script, provider_url) {
+                (Some(path), None) => pipeline::PipelineProviderSource::ScriptPath(path),
+                (None, Some(url)) => pipeline::PipelineProviderSource::LoopbackUrl(url),
+                _ => {
+                    eprintln!("axon run error: specify either --provider-script or --provider-url");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let opts = pipeline::PipelineOptions {
+                task_path: task,
+                repo_dir: repo,
+                db_path: db,
+                provider: source,
+                idempotency_prefix,
+                timeout_ms,
+            };
+            match pipeline::run_task_pipeline(&opts) {
+                Ok(report) => {
+                    if json {
+                        print_json(&report);
+                    } else {
+                        println!(
+                            "run ok={} run_id={} task={} delivery={:?} merge={:?} settled={}/{} (avail={})",
+                            report.ok,
+                            report.run_id,
+                            report.task_id,
+                            report.delivery_status,
+                            report.merge.status,
+                            report.settlement.settled,
+                            report.settlement.initial,
+                            report.settlement.available
+                        );
+                        for err in &report.errors {
+                            eprintln!("RUN ERROR: {err}");
+                        }
+                    }
+                    if report.ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(err) => {
+                    eprintln!("axon run error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::Replay { db, run_id, json } => match replay::run_replay(&db, &run_id) {
             Ok(report) => {
                 if json {
