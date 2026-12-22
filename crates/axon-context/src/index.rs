@@ -20,6 +20,12 @@ pub enum ContextError {
 
     #[error("symbol `{symbol}` not found in `{file}`")]
     SymbolNotFound { file: String, symbol: String },
+
+    #[error("corrupt or incompatible context cache: {0}")]
+    CorruptCache(String),
+
+    #[error("path fence violation: {0}")]
+    FenceViolation(String),
 }
 
 /// Extracted relative or package import edge.
@@ -295,7 +301,7 @@ fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
     std::str::from_utf8(&src[node.start_byte()..node.end_byte()]).unwrap_or("")
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     let digest = hasher.finalize();

@@ -212,3 +212,92 @@ fn eval_target(
         modes: results,
     })
 }
+
+/// Specification for one target in a multi-file context comparison run.
+#[derive(Debug, Clone)]
+pub struct MultiFileTargetSpec {
+    pub name: String,
+    pub file: String,
+    pub symbol: String,
+    pub tests: BTreeMap<String, String>,
+}
+
+/// Summary comparing `FullContext`, `StaticDepsPruned`, and `StaticWithDynamicFallback` across
+/// multiple targets with regressions, bytes, elapsed ms, and honest unknown token/quota labels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiFileComparisonReport {
+    pub ok: bool,
+    pub targets: Vec<TargetEvalResult>,
+    pub regressions: Vec<String>,
+    pub total_full_bytes: usize,
+    pub total_pruned_bytes: usize,
+    pub total_fallback_bytes: usize,
+    pub reported_tokens: Option<u64>,
+    pub visible_plan_quota: String,
+    pub quota_savings_claim_allowed: bool,
+    pub elapsed_ms: u64,
+}
+
+/// Compare context modes across multiple targets against a live or cached [`RepoIndex`].
+pub fn run_multi_file_comparison(
+    index: &RepoIndex,
+    specs: &[MultiFileTargetSpec],
+    cfg: &BenchConfig,
+) -> Result<MultiFileComparisonReport, ContextError> {
+    let t0 = std::time::Instant::now();
+    let mut targets = Vec::with_capacity(specs.len());
+    let mut regressions = Vec::new();
+    let mut total_full_bytes = 0usize;
+    let mut total_pruned_bytes = 0usize;
+    let mut total_fallback_bytes = 0usize;
+
+    for spec in specs {
+        let res = eval_target(
+            index,
+            &spec.name,
+            &spec.file,
+            &spec.symbol,
+            &spec.tests,
+            &[
+                ContextMode::FullContext,
+                ContextMode::StaticDepsPruned,
+                ContextMode::StaticWithDynamicFallback,
+            ],
+            cfg,
+        )?;
+        let full_ok = res
+            .modes
+            .iter()
+            .find(|m| m.mode == "full_context")
+            .is_some_and(|m| m.tests_passed);
+        let pruned = res.modes.iter().find(|m| m.mode == "static_deps_pruned");
+        let fallback = res
+            .modes
+            .iter()
+            .find(|m| m.mode == "static_with_dynamic_fallback");
+        total_full_bytes += res.full_context_bytes;
+        total_pruned_bytes += pruned.map_or(0, |m| m.input_bytes);
+        total_fallback_bytes += fallback.map_or(0, |m| m.input_bytes);
+        if full_ok && fallback.is_some_and(|m| !m.tests_passed) {
+            regressions.push(format!(
+                "target `{}` passed full_context but failed static_with_dynamic_fallback",
+                spec.name
+            ));
+        }
+        targets.push(res);
+    }
+
+    Ok(MultiFileComparisonReport {
+        ok: regressions.is_empty() && !targets.is_empty(),
+        targets,
+        regressions,
+        total_full_bytes,
+        total_pruned_bytes,
+        total_fallback_bytes,
+        reported_tokens: None,
+        visible_plan_quota: "unknown_offline".into(),
+        quota_savings_claim_allowed: false,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    })
+}
