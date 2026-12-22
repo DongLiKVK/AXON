@@ -6,14 +6,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use axon_bench::BenchSuite;
-use axon_cli::{bench_cmd, demo, pipeline, replay, route_cmd};
+use axon_cli::{bench_cmd, demo, pipeline, replay, route_cmd, soak};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "axon",
     version,
-    about = "AXON deterministic Rust runtime (v0.1.8 offline)"
+    about = "AXON deterministic Rust runtime (v0.1.9 offline)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -95,6 +95,26 @@ enum Commands {
     Swarm {
         #[command(subcommand)]
         action: SwarmAction,
+    },
+    /// Run unified offline comparison across routing, context pruning, and seeded replay.
+    Compare {
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, default_value_t = 100)]
+        budget: u64,
+        #[arg(long, default_value_t = 4)]
+        concurrency: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute multi-batch offline soak tests checking worktrees, locks, balances, and SQLite replay.
+    Soak {
+        #[arg(long, default_value_t = 12)]
+        rounds: usize,
+        #[arg(long = "inject-interrupts")]
+        inject_interrupts: bool,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -608,6 +628,71 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             },
+        },
+        Commands::Compare {
+            seed,
+            budget,
+            concurrency,
+            json,
+        } => match soak::run_unified_compare(seed, budget, concurrency) {
+            Ok(report) => {
+                if json {
+                    print_json(&report);
+                } else {
+                    println!(
+                        "compare ok={} seed={} budget={} concurrency={} replay_ok={} conservation_ok={}",
+                        report.ok,
+                        report.seed,
+                        report.budget,
+                        report.concurrency,
+                        report.state_machine_replay.replay_matches,
+                        report.state_machine_replay.conservation_ok
+                    );
+                }
+                if report.ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("axon compare error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Commands::Soak {
+            rounds,
+            inject_interrupts,
+            json,
+        } => match soak::run_soak(rounds, inject_interrupts) {
+            Ok(report) => {
+                if json {
+                    print_json(&report);
+                } else {
+                    println!(
+                        "soak ok={} rounds={}/{} clean={} faulted={} recovered={} rolled_back={} leaks={}/{}/{}",
+                        report.ok,
+                        report.rounds_completed,
+                        report.rounds_requested,
+                        report.clean_delivered,
+                        report.injected_fault_rounds,
+                        report.recovered_rounds,
+                        report.rolled_back_rounds,
+                        report.dangling_worktree_violations,
+                        report.stale_lock_violations,
+                        report.frozen_balance_violations
+                    );
+                }
+                if report.ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("axon soak error: {err}");
+                ExitCode::FAILURE
+            }
         },
     }
 }
