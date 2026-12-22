@@ -7,8 +7,9 @@ use std::process::Command as ProcCommand;
 use axon_bench::BenchConfig;
 use axon_cli::demo::run_repo_node_test;
 use axon_cli::git_ops::{
-    MergeOutcome, commit_all, create_worktree, head_commit, init_temp_git_repo,
-    merge_branch_safely, preserve_patch, remove_worktree, rollback_merge_to_baseline,
+    GitOpError, MergeOutcome, commit_all, create_worktree, git, head_commit, init_temp_git_repo,
+    merge_branch_safely, merge_branch_safely_with_hook, preserve_patch, remove_worktree,
+    rollback_merge_to_baseline, rollback_merge_with_artifacts,
 };
 use axon_core::{
     BudgetUnitSpec, Command, DeliveryStatus, ExecutionStatus, MergeStatus, VerificationStatus,
@@ -228,11 +229,32 @@ fn real_git_baseline_drift_conflict_preservation_and_user_edits_intact() {
         "keep me intact!\n"
     );
 
-    // Also prove real Git merge conflict aborts cleanly, exports patch, and keeps user file.
+    // Stale baseline passed directly to merge_branch_safely MUST be rejected as Drifted.
+    let drift_patch = sandbox.path().join("drift-rejected.patch");
+    let drift_outcome = merge_branch_safely(
+        &repo,
+        &baseline,
+        "axon/cand-drift",
+        &drift_patch,
+        "try merge stale baseline",
+    )
+    .unwrap();
+    assert!(
+        matches!(drift_outcome, MergeOutcome::Drifted { .. }),
+        "expected Drifted for stale baseline, got {drift_outcome:?}"
+    );
+    assert!(drift_patch.exists());
+    assert_eq!(head_commit(&repo).unwrap(), moved_head);
+    assert_eq!(
+        fs::read_to_string(&user_note_path).unwrap(),
+        "keep me intact!\n"
+    );
+
+    // Passing current HEAD with a conflicting candidate MUST return Conflict cleanly and keep user file.
     let conflict_patch = sandbox.path().join("conflict.patch");
     let outcome = merge_branch_safely(
         &repo,
-        &baseline,
+        &moved_head,
         "axon/cand-drift",
         &conflict_patch,
         "try merge",
@@ -426,4 +448,265 @@ fn real_post_merge_regression_rolls_back_to_clean_baseline() {
         out.state.tasks["t1"].four_state.delivery_status,
         DeliveryStatus::RolledBack
     );
+}
+
+#[test]
+fn p0_1_rollback_preserves_staged_unstaged_and_untracked_user_files() {
+    let sandbox = TempDir::new().unwrap();
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("nested")).unwrap();
+    init_temp_git_repo(&repo).unwrap();
+    fs::write(repo.join("src/calc.mjs"), "export const v = 0\n").unwrap();
+    fs::write(repo.join("old.txt"), "old content\n").unwrap();
+    fs::write(repo.join("user_unstaged.txt"), "base-unstaged\n").unwrap();
+    fs::write(repo.join("user_staged.txt"), "base-staged\n").unwrap();
+    fs::write(repo.join("user_both.txt"), "base-both\n").unwrap();
+    let base = commit_all(&repo, "baseline").unwrap();
+
+    // Candidate modifies src/calc.mjs, deletes old.txt, adds nested/added.txt.
+    git(&repo, &["checkout", "-b", "candidate"]).unwrap();
+    fs::write(repo.join("src/calc.mjs"), "export const v = 42\n").unwrap();
+    fs::remove_file(repo.join("old.txt")).unwrap();
+    fs::write(repo.join("nested/added.txt"), "from-merge\n").unwrap();
+    commit_all(&repo, "candidate edits").unwrap();
+    git(&repo, &["checkout", "main"]).unwrap();
+
+    // Set up unrelated user changes across all states: unstaged, staged, new staged, staged+unstaged, untracked.
+    fs::write(repo.join("user_unstaged.txt"), "work pending\n").unwrap();
+    fs::write(repo.join("user_staged.txt"), "staged edit\n").unwrap();
+    git(&repo, &["add", "user_staged.txt"]).unwrap();
+    fs::write(repo.join("user_new_staged.txt"), "new staged file\n").unwrap();
+    git(&repo, &["add", "user_new_staged.txt"]).unwrap();
+    fs::write(repo.join("user_both.txt"), "both-index\n").unwrap();
+    git(&repo, &["add", "user_both.txt"]).unwrap();
+    fs::write(repo.join("user_both.txt"), "both-worktree\n").unwrap();
+    fs::write(repo.join("user_untracked.txt"), "untracked note\n").unwrap();
+    fs::create_dir_all(repo.join("nested")).unwrap();
+    fs::write(repo.join("nested/keep.txt"), "keep inside nested\n").unwrap();
+
+    let patch_path = sandbox.path().join("merge.patch");
+    let MergeOutcome::Applied { merged_commit } =
+        merge_branch_safely(&repo, &base, "candidate", &patch_path, "merge candidate").unwrap()
+    else {
+        panic!("expected clean merge");
+    };
+    assert_eq!(
+        fs::read_to_string(repo.join("src/calc.mjs")).unwrap(),
+        "export const v = 42\n"
+    );
+    assert!(!repo.join("old.txt").exists());
+    assert!(repo.join("nested/added.txt").exists());
+
+    let rec_dir = sandbox.path().join("rollback-recovery");
+    let report =
+        rollback_merge_with_artifacts(&repo, &base, &merged_commit, Some(&rec_dir)).unwrap();
+    assert_eq!(head_commit(&repo).unwrap(), base);
+    assert_eq!(report.reverted_files.len(), 3);
+    assert!(rec_dir.join("merged.patch").exists());
+    assert!(rec_dir.join("diagnostic.txt").exists());
+
+    // Merged changes reverted cleanly.
+    assert_eq!(
+        fs::read_to_string(repo.join("src/calc.mjs")).unwrap(),
+        "export const v = 0\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("old.txt")).unwrap(),
+        "old content\n"
+    );
+    assert!(!repo.join("nested/added.txt").exists());
+
+    // ALL user files preserved byte-for-byte in BOTH worktree and staging index.
+    assert_eq!(
+        fs::read_to_string(repo.join("user_unstaged.txt")).unwrap(),
+        "work pending\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("user_staged.txt")).unwrap(),
+        "staged edit\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("user_new_staged.txt")).unwrap(),
+        "new staged file\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("user_both.txt")).unwrap(),
+        "both-worktree\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("user_untracked.txt")).unwrap(),
+        "untracked note\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("nested/keep.txt")).unwrap(),
+        "keep inside nested\n"
+    );
+    assert_eq!(
+        git(&repo, &["show", ":user_staged.txt"]).unwrap(),
+        "staged edit"
+    );
+    assert_eq!(
+        git(&repo, &["show", ":user_new_staged.txt"]).unwrap(),
+        "new staged file"
+    );
+    assert_eq!(
+        git(&repo, &["show", ":user_both.txt"]).unwrap(),
+        "both-index"
+    );
+}
+
+#[test]
+fn p0_1_rollback_refuses_same_file_conflict_or_ambiguous_ownership_and_saves_recovery() {
+    let sandbox = TempDir::new().unwrap();
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_temp_git_repo(&repo).unwrap();
+    fs::write(repo.join("code.txt"), "base\n").unwrap();
+    let base = commit_all(&repo, "base").unwrap();
+
+    git(&repo, &["checkout", "-b", "candidate"]).unwrap();
+    fs::write(repo.join("code.txt"), "merged\n").unwrap();
+    commit_all(&repo, "cand").unwrap();
+    git(&repo, &["checkout", "main"]).unwrap();
+
+    let patch_path = sandbox.path().join("cand.patch");
+    let MergeOutcome::Applied { merged_commit } =
+        merge_branch_safely(&repo, &base, "candidate", &patch_path, "merge").unwrap()
+    else {
+        panic!("expected Applied");
+    };
+
+    // Case A: User edits same file changed by merge (unstaged) -> refuse + keep HEAD + save recovery.
+    fs::write(repo.join("code.txt"), "user post-merge edit\n").unwrap();
+    let rec_a = sandbox.path().join("rec-a");
+    let err_a =
+        rollback_merge_with_artifacts(&repo, &base, &merged_commit, Some(&rec_a)).unwrap_err();
+    assert!(matches!(err_a, GitOpError::RollbackRefused { .. }));
+    assert_eq!(head_commit(&repo).unwrap(), merged_commit);
+    assert_eq!(
+        fs::read_to_string(repo.join("code.txt")).unwrap(),
+        "user post-merge edit\n"
+    );
+    assert!(fs::metadata(rec_a.join("merged.patch")).unwrap().len() > 0);
+    assert!(fs::metadata(rec_a.join("diagnostic.txt")).unwrap().len() > 0);
+
+    // Case A2: Staged edit on same file -> still refuse.
+    git(&repo, &["add", "code.txt"]).unwrap();
+    let rec_a2 = sandbox.path().join("rec-a2");
+    let err_a2 =
+        rollback_merge_with_artifacts(&repo, &base, &merged_commit, Some(&rec_a2)).unwrap_err();
+    assert!(matches!(err_a2, GitOpError::RollbackRefused { .. }));
+    assert_eq!(head_commit(&repo).unwrap(), merged_commit);
+
+    // Restore code.txt cleanly, then test Case C: wrong expected_baseline (ambiguous ownership).
+    git(&repo, &["reset", "HEAD", "--", "code.txt"]).unwrap();
+    git(&repo, &["checkout", &merged_commit, "--", "code.txt"]).unwrap();
+    let rec_c = sandbox.path().join("rec-c");
+    let err_c = rollback_merge_with_artifacts(&repo, &merged_commit, &merged_commit, Some(&rec_c))
+        .unwrap_err();
+    assert!(matches!(err_c, GitOpError::RollbackRefused { .. }));
+    assert_eq!(head_commit(&repo).unwrap(), merged_commit);
+    assert!(rec_c.join("diagnostic.txt").exists());
+
+    // Case B: HEAD moved after merge -> refuse + keep HEAD + save recovery.
+    fs::write(repo.join("after.txt"), "later commit\n").unwrap();
+    let moved = commit_all(&repo, "after merge").unwrap();
+    let rec_b = sandbox.path().join("rec-b");
+    let err_b =
+        rollback_merge_with_artifacts(&repo, &base, &merged_commit, Some(&rec_b)).unwrap_err();
+    assert!(matches!(err_b, GitOpError::RollbackRefused { .. }));
+    assert_eq!(head_commit(&repo).unwrap(), moved);
+    assert!(rec_b.join("merged.patch").exists());
+    assert!(rec_b.join("diagnostic.txt").exists());
+}
+
+#[test]
+fn p0_4_reject_non_conflicting_drift_and_toctou_concurrent_commit() {
+    use std::thread;
+
+    let sandbox = TempDir::new().unwrap();
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_temp_git_repo(&repo).unwrap();
+    fs::write(repo.join("user.txt"), "base\n").unwrap();
+    let base = commit_all(&repo, "base").unwrap();
+
+    git(&repo, &["checkout", "-b", "candidate"]).unwrap();
+    fs::write(repo.join("candidate.txt"), "from candidate\n").unwrap();
+    commit_all(&repo, "cand").unwrap();
+    git(&repo, &["checkout", "main"]).unwrap();
+
+    // 1. Deterministic TOCTOU race: concurrent commit lands AFTER pre-check & merge-tree,
+    //    immediately BEFORE atomic `git update-ref` CAS.
+    let patch_toctou = sandbox.path().join("toctou.patch");
+    let hook = |r: &std::path::Path| {
+        fs::write(r.join("concurrent.txt"), "from concurrent writer\n").unwrap();
+        let _ = commit_all(r, "concurrent advance before CAS").unwrap();
+    };
+    let outcome = merge_branch_safely_with_hook(
+        &repo,
+        &base,
+        "candidate",
+        &patch_toctou,
+        "merge candidate",
+        Some(&hook),
+    )
+    .unwrap();
+    let concurrent_head = head_commit(&repo).unwrap();
+    assert_ne!(concurrent_head, base);
+    match outcome {
+        MergeOutcome::Drifted {
+            expected_baseline,
+            observed_head,
+            patch_path,
+            ..
+        } => {
+            assert_eq!(expected_baseline, base);
+            assert_eq!(observed_head, concurrent_head);
+            assert!(std::path::Path::new(&patch_path).exists());
+        }
+        other => panic!("expected Drifted from CAS race, got {other:?}"),
+    }
+    assert!(repo.join("concurrent.txt").exists());
+    assert!(!repo.join("candidate.txt").exists());
+    assert!(std::path::PathBuf::from(format!("{}.diag.txt", patch_toctou.display())).exists());
+
+    // 2. Non-conflicting baseline drift rejected directly.
+    let patch_drift = sandbox.path().join("drift.patch");
+    let drift = merge_branch_safely(&repo, &base, "candidate", &patch_drift, "stale").unwrap();
+    assert!(matches!(drift, MergeOutcome::Drifted { .. }));
+    assert_eq!(head_commit(&repo).unwrap(), concurrent_head);
+    assert!(patch_drift.exists());
+
+    // 3. Real multi-threaded race: background commit races with merge against initial base.
+    let repo2 = sandbox.path().join("repo-race");
+    fs::create_dir_all(&repo2).unwrap();
+    init_temp_git_repo(&repo2).unwrap();
+    fs::write(repo2.join("a.txt"), "base\n").unwrap();
+    let base2 = commit_all(&repo2, "base2").unwrap();
+    git(&repo2, &["checkout", "-b", "cand2"]).unwrap();
+    fs::write(repo2.join("cand2.txt"), "cand2\n").unwrap();
+    commit_all(&repo2, "cand2").unwrap();
+    git(&repo2, &["checkout", "main"]).unwrap();
+
+    let repo2_bg = repo2.clone();
+    let bg = thread::spawn(move || {
+        fs::write(repo2_bg.join("bg.txt"), "bg\n").unwrap();
+        let _ = commit_all(&repo2_bg, "bg commit");
+    });
+    let race_patch = sandbox.path().join("race.patch");
+    let race_res = merge_branch_safely(&repo2, &base2, "cand2", &race_patch, "race merge").unwrap();
+    bg.join().unwrap();
+
+    match race_res {
+        MergeOutcome::Applied { merged_commit } => {
+            let p1 = git(&repo2, &["rev-parse", &format!("{merged_commit}^1")]).unwrap();
+            assert_eq!(p1, base2, "CAS merge must only apply on expected baseline");
+        }
+        MergeOutcome::Drifted { patch_path, .. } => {
+            assert!(std::path::Path::new(&patch_path).exists());
+        }
+        other => panic!("unexpected race outcome: {other:?}"),
+    }
 }

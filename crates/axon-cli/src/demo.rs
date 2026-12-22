@@ -275,7 +275,7 @@ pub fn run_demo(db_path: &Path) -> Result<DemoReport, DemoError> {
         Command::RecordBaselineCheck {
             task_id: task_id.clone(),
             attempt_id: "att-2".into(),
-            observed_commit: observed_head,
+            observed_commit: observed_head.clone(),
             clean: baseline_clean,
             reason: if baseline_clean {
                 None
@@ -284,10 +284,31 @@ pub fn run_demo(db_path: &Path) -> Result<DemoReport, DemoError> {
             },
         },
     )?;
+    let persist_failure_artifacts = |src_patch: Option<&str>, diagnostic: &str| -> String {
+        let base_dir = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dir = base_dir.join(format!("{run_id}-artifacts"));
+        if fs::create_dir_all(&dir).is_ok() {
+            if let Some(src) = src_patch {
+                let _ = fs::copy(src, dir.join("att-2.patch"));
+            }
+            let _ = fs::write(dir.join("diagnostic.txt"), diagnostic);
+        }
+        dir.display().to_string()
+    };
     if !baseline_clean {
-        return Err(DemoError::Invariant(
-            "unexpected baseline drift in demo".into(),
-        ));
+        let tmp_patch = sandbox.path().join("att-2-drift.patch");
+        let _ =
+            crate::git_ops::preserve_patch(&main_repo, &baseline_commit, "axon/att-2", &tmp_patch);
+        let diag = format!(
+            "unexpected baseline drift in demo: expected={baseline_commit}, observed={observed_head}"
+        );
+        let saved_dir = persist_failure_artifacts(tmp_patch.to_str(), &diag);
+        return Err(DemoError::Invariant(format!(
+            "{diag} (artifacts={saved_dir})"
+        )));
     }
 
     let patch_path = sandbox.path().join("att-2.patch");
@@ -300,9 +321,23 @@ pub fn run_demo(db_path: &Path) -> Result<DemoReport, DemoError> {
     )?;
     let merged_commit = match merge_outcome {
         MergeOutcome::Applied { merged_commit } => merged_commit,
-        MergeOutcome::Conflict { diagnostic, .. } => {
+        MergeOutcome::Drifted {
+            patch_path: pp,
+            diagnostic,
+            ..
+        } => {
+            let saved_dir = persist_failure_artifacts(Some(&pp), &diagnostic);
             return Err(DemoError::Invariant(format!(
-                "unexpected merge conflict in demo: {diagnostic}"
+                "unexpected baseline drift during demo merge: {diagnostic} (artifacts={saved_dir})"
+            )));
+        }
+        MergeOutcome::Conflict {
+            patch_path: pp,
+            diagnostic,
+        } => {
+            let saved_dir = persist_failure_artifacts(Some(&pp), &diagnostic);
+            return Err(DemoError::Invariant(format!(
+                "unexpected merge conflict in demo: {diagnostic} (artifacts={saved_dir})"
             )));
         }
     };

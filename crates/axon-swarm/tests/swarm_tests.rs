@@ -250,8 +250,18 @@ fn post_merge_integration_regression_triggers_targeted_rollback_preserving_user_
         "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { alpha } from '../src/alpha.mjs'\nimport { beta } from '../src/beta.mjs'\ntest('strict integration contract', () => assert.equal(alpha(4) + beta(4), 999))\n",
     );
     let wip_content = "export const wip = 'precious-uncommitted-user-edit'\n";
+    let staged_content = "staged user file must survive rollback\n";
     let note_content = "do not delete untracked notes\n";
     fs::write(repo.join("src/user_wip.mjs"), wip_content).unwrap();
+    fs::write(repo.join("USER_STAGED.txt"), staged_content).unwrap();
+    assert!(
+        ProcCommand::new("git")
+            .args(["add", "USER_STAGED.txt"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
     fs::write(repo.join("USER_NOTES.txt"), note_content).unwrap();
 
     let workers = vec![
@@ -314,11 +324,22 @@ fn post_merge_integration_regression_triggers_targeted_rollback_preserving_user_
         fs::read_to_string(repo.join("src/beta.mjs")).unwrap(),
         "export function beta(x) { return x + 1 }\n"
     );
-    // Uncommitted tracked user edit AND untracked user file survived byte-for-byte intact!
+    // Uncommitted tracked user edit, staged user file, AND untracked user file survived byte-for-byte intact!
     assert_eq!(
         fs::read_to_string(repo.join("src/user_wip.mjs")).unwrap(),
         wip_content
     );
+    assert_eq!(
+        fs::read_to_string(repo.join("USER_STAGED.txt")).unwrap(),
+        staged_content
+    );
+    let staged_blob = ProcCommand::new("git")
+        .args(["show", ":USER_STAGED.txt"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(staged_blob.status.success());
+    assert_eq!(String::from_utf8_lossy(&staged_blob.stdout), staged_content);
     assert_eq!(
         fs::read_to_string(repo.join("USER_NOTES.txt")).unwrap(),
         note_content

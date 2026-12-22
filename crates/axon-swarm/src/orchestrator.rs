@@ -392,6 +392,7 @@ pub fn run_swarm_wave(
         match merge_branch_safely(
             repo_dir,
             &pre_swarm_head,
+            &last_merged_commit,
             &p.branch,
             &patch_path,
             &format!("merge(swarm): {tid}"),
@@ -413,6 +414,46 @@ pub fn run_swarm_wave(
                 last_merged_commit = merged_commit.clone();
                 applied_owned_files.extend(w.task.owned_files.iter().cloned());
                 applied_workers.push((p.idx, p.branch.clone(), merged_commit));
+            }
+            SwarmMergeOutcome::Drifted {
+                patch_path: pp,
+                diagnostic,
+                ..
+            } => {
+                any_failed_or_blocked = true;
+                store.execute_command(
+                    &run_id,
+                    Some(&format!("merge-{tid}")),
+                    next_ts(),
+                    Command::RecordMerge {
+                        task_id: tid.clone(),
+                        attempt_id: aid.clone(),
+                        status: MergeStatus::Drifted,
+                        merged_commit: None,
+                        patch_path: Some(pp.clone()),
+                        diagnostic: Some(diagnostic),
+                    },
+                )?;
+                store.execute_command(
+                    &run_id,
+                    Some(&format!("settle-{tid}")),
+                    next_ts(),
+                    Command::SettleBudget {
+                        reservation_id: res_id,
+                        actual_amount: w.actual_cost,
+                        note: Some("baseline drifted during CAS merge".into()),
+                    },
+                )?;
+                summaries.push(WorkerOutcomeSummary {
+                    task_id: tid.clone(),
+                    owned_files: w.task.owned_files.iter().cloned().collect(),
+                    execution_status: ExecutionStatus::Succeeded,
+                    verification_status: VerificationStatus::Passed,
+                    merge_status: MergeStatus::Drifted,
+                    delivery_status: DeliveryStatus::Blocked,
+                    patch_path: Some(pp),
+                    settled: w.actual_cost,
+                });
             }
             SwarmMergeOutcome::Conflict {
                 patch_path: pp,
