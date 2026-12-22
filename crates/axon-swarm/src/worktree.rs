@@ -486,6 +486,11 @@ pub(crate) fn head_commit(repo_dir: &Path) -> Result<String, SwarmError> {
     git(repo_dir, &["rev-parse", "HEAD"])
 }
 
+pub(crate) fn is_dirty_tracked(repo_dir: &Path) -> Result<bool, SwarmError> {
+    let out = git(repo_dir, &["status", "--porcelain"])?;
+    Ok(!out.is_empty())
+}
+
 pub(crate) fn init_temp_git_repo(repo_dir: &Path) -> Result<(), SwarmError> {
     git(repo_dir, &["init", "-b", "main"])?;
     git(repo_dir, &["config", "user.name", "AXON Swarm Test"])?;

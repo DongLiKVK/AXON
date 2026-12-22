@@ -15,8 +15,8 @@ use axon_core::{
     BudgetUnitSpec, Command, DeliveryStatus, ExecutionStatus, MergeStatus, VerificationStatus,
 };
 use axon_provider::{
-    BackpressureLimiter, CircuitBreaker, CostVisibility, GuardedProvider, LegacyAxonAdapter,
-    Provider, ProviderError, ProviderRequest, ProviderSourceKind,
+    BackpressureLimiter, CircuitBreaker, GuardedProvider, LegacyAxonAdapter, Provider,
+    ProviderError, ProviderRequest, ProviderSourceKind,
 };
 use axon_router::{DispatchGuard, RoutingStrategy};
 use axon_store::{ReplayVerification, SqliteStore};
@@ -27,10 +27,12 @@ use uuid::Uuid;
 
 use crate::git_ops::{
     GitOpError, MergeOutcome, capture_workspace_identity, commit_all, create_worktree,
-    merge_branch_safely_with_identity, remove_worktree, rollback_merge_with_identity,
+    merge_branch_safely_with_identity, preserve_patch, remove_worktree,
+    rollback_merge_with_identity,
 };
 use crate::pipeline::{
-    CandidatePayload, PipelineError, TaskSpec, run_dir_node_tests, safe_write_worktree_edits,
+    CandidatePayload, PipelineError, ResolvedCost, TaskSpec, finalize_attempt_budget,
+    resolve_attempt_cost, run_dir_node_tests, safe_write_worktree_edits,
 };
 
 #[derive(Debug, Error)]
@@ -343,10 +345,8 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
             }
         };
 
-        let cost_known_val = match &resp.usage.cost {
-            CostVisibility::Known { amount, .. } => Some(*amount),
-            CostVisibility::Unknown { .. } => None,
-        };
+        let cost_known_val =
+            resolve_attempt_cost(&task.budget_unit, &resp.usage, None, false, None);
         let payload: CandidatePayload = match serde_json::from_str(&resp.text) {
             Ok(p) => p,
             Err(e) => {
@@ -382,7 +382,7 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                     settled: None,
                     held_unknown: Some(reserve),
                     verification_passed: false,
-                    cost_known: cost_known_val.is_some(),
+                    cost_known: cost_known_val.is_known(),
                     error: Some(msg),
                 });
                 break;
@@ -471,43 +471,43 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
             },
         )?;
 
-        // Never coerce unknown cost to zero! If neither usage.cost nor payload.actual_cost is
-        // provided and payload.mark_unknown is true, hold as UnknownPending.
-        let confirmed_cost = payload.actual_cost.or(cost_known_val);
-        let is_unknown = payload.mark_unknown || confirmed_cost.is_none();
+        let resolved_cost = resolve_attempt_cost(
+            &task.budget_unit,
+            &resp.usage,
+            payload.actual_cost,
+            payload.mark_unknown,
+            payload.unknown_reason.as_deref(),
+        );
+        let settleable_cap = current_state
+            .budgets
+            .get(&task.budget_unit)
+            .map_or(0, |b| b.available.saturating_add(reserve));
+        let overrun_reason = match &resolved_cost {
+            ResolvedCost::Confirmed { amount, .. } if *amount > settleable_cap => Some(format!(
+                "budget overrun in unit {}: reserved={reserve}, actual={amount}, capacity={settleable_cap}",
+                task.budget_unit
+            )),
+            _ => None,
+        };
+        let is_unknown =
+            matches!(resolved_cost, ResolvedCost::Unknown { .. }) || overrun_reason.is_some();
 
         if !ver_passed {
-            let (settled, held_unknown) = if is_unknown {
-                let reason = payload
-                    .unknown_reason
-                    .clone()
-                    .unwrap_or_else(|| "provider omitted cost; holding reservation".into());
-                let out = store.execute_command(
-                    &run_id,
-                    Some(&format!("unk-{}", idx + 1)),
-                    next_ts(),
-                    Command::MarkBudgetUnknown {
-                        reservation_id: res_id,
-                        reason,
-                    },
-                )?;
-                current_state = out.state;
-                (None, Some(reserve))
-            } else {
-                let amt = confirmed_cost.unwrap_or(0);
-                let out = store.execute_command(
-                    &run_id,
-                    Some(&format!("set-{}", idx + 1)),
-                    next_ts(),
-                    Command::SettleBudget {
-                        reservation_id: res_id,
-                        actual_amount: amt,
-                        note: Some(format!("routed attempt {model}")),
-                    },
-                )?;
-                current_state = out.state;
-                (Some(amt), None)
-            };
+            let (settled, held_unknown, err_opt) = finalize_attempt_budget(
+                &mut store,
+                &run_id,
+                &res_id,
+                &task.budget_unit,
+                reserve,
+                &resolved_cost,
+                &format!("routed attempt {model}"),
+                &mut next_ts,
+                &mut errors,
+                &mut current_state,
+                Some(&format!("set-{}", idx + 1)),
+                Some(&format!("unk-{}", idx + 1)),
+            )?;
+            let stop_after = held_unknown.is_some();
             attempts.push(RoutedAttemptEntry {
                 attempt_number: idx + 1,
                 model: model.clone(),
@@ -517,16 +517,53 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                 settled,
                 held_unknown,
                 verification_passed: false,
-                cost_known: confirmed_cost.is_some() && !payload.mark_unknown,
-                error: None,
+                cost_known: resolved_cost.is_known(),
+                error: err_opt,
             });
-            if is_unknown {
-                errors.push(
-                    "unknown cost held reservation; escalation stopped conservatively".into(),
-                );
+            if stop_after {
                 break;
             }
             continue;
+        }
+
+        // Pre-merge budget gate: NEVER merge when cost is unknown, conflicting, wrong-unit, or over total budget.
+        if is_unknown {
+            let reason = overrun_reason
+                .clone()
+                .or_else(|| match &resolved_cost {
+                    ResolvedCost::Unknown { reason } => Some(reason.clone()),
+                    ResolvedCost::Confirmed { .. } => None,
+                })
+                .unwrap_or_else(|| "provider omitted cost; holding reservation".into());
+            fs::create_dir_all(&artifacts_dir)?;
+            let patch_dest = artifacts_dir.join(format!("{att_id}-settlement-blocked.patch"));
+            let _ = preserve_patch(&opts.repo_dir, &baseline_commit, &branch, &patch_dest);
+            let diag_dest = artifacts_dir.join(format!("{att_id}-settlement-blocked.diag.txt"));
+            let _ = fs::write(&diag_dest, &reason);
+            let out = store.execute_command(
+                &run_id,
+                Some(&format!("unk-{}", idx + 1)),
+                next_ts(),
+                Command::MarkBudgetUnknown {
+                    reservation_id: res_id,
+                    reason: reason.clone(),
+                },
+            )?;
+            current_state = out.state;
+            errors.push(reason.clone());
+            attempts.push(RoutedAttemptEntry {
+                attempt_number: idx + 1,
+                model: model.clone(),
+                dispatch_key,
+                source_kind: resp.source_kind,
+                reserved: reserve,
+                settled: None,
+                held_unknown: Some(reserve),
+                verification_passed: true,
+                cost_known: resolved_cost.is_known(),
+                error: Some(reason),
+            });
+            break;
         }
 
         let observed_ws = capture_workspace_identity(&opts.repo_dir)?;
@@ -633,37 +670,72 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                     errors.push("routed post-merge verification failed; rolled back".into());
                     break;
                 }
-                if is_unknown {
-                    let reason = payload
-                        .unknown_reason
-                        .clone()
-                        .unwrap_or_else(|| "provider omitted cost; holding reservation".into());
-                    let out = store.execute_command(
-                        &run_id,
-                        Some(&format!("unk-{}", idx + 1)),
-                        next_ts(),
-                        Command::MarkBudgetUnknown {
-                            reservation_id: res_id,
-                            reason: reason.clone(),
-                        },
-                    )?;
-                    current_state = out.state;
-                    errors.push(reason.clone());
-                    attempts.push(RoutedAttemptEntry {
-                        attempt_number: idx + 1,
-                        model: model.clone(),
-                        dispatch_key,
-                        source_kind: resp.source_kind,
-                        reserved: reserve,
-                        settled: None,
-                        held_unknown: Some(reserve),
-                        verification_passed: true,
-                        cost_known: false,
-                        error: Some(reason),
-                    });
-                    break;
+                // Settle budget FIRST; never record delivery if settlement fails.
+                let amt = resolved_cost.confirmed_amount().unwrap_or(0);
+                match store.execute_command(
+                    &run_id,
+                    Some(&format!("set-{}", idx + 1)),
+                    next_ts(),
+                    Command::SettleBudget {
+                        reservation_id: res_id.clone(),
+                        actual_amount: amt,
+                        note: Some(format!("routed delivery via {model}")),
+                    },
+                ) {
+                    Ok(_) => {}
+                    Err(err) => {
+                        let reason = format!("routed settlement failed after post-merge: {err}");
+                        errors.push(reason.clone());
+                        let rb_dir = artifacts_dir.join(format!("rollback-settle-{att_id}"));
+                        if rollback_merge_with_identity(
+                            &opts.repo_dir,
+                            &baseline_ws,
+                            &mc,
+                            Some(&rb_dir),
+                        )
+                        .is_ok()
+                        {
+                            merge_status = MergeStatus::RolledBack;
+                            let _ = store.execute_command(
+                                &run_id,
+                                Some(&format!("rb-settle-{}", idx + 1)),
+                                next_ts(),
+                                Command::RecordMerge {
+                                    task_id: task.task_id.clone(),
+                                    attempt_id: att_id.clone(),
+                                    status: MergeStatus::RolledBack,
+                                    merged_commit: Some(mc),
+                                    patch_path: None,
+                                    diagnostic: Some(reason.clone()),
+                                },
+                            )?;
+                        }
+                        let unk = store.execute_command(
+                            &run_id,
+                            Some(&format!("unk-{}", idx + 1)),
+                            next_ts(),
+                            Command::MarkBudgetUnknown {
+                                reservation_id: res_id,
+                                reason: reason.clone(),
+                            },
+                        )?;
+                        current_state = unk.state;
+                        attempts.push(RoutedAttemptEntry {
+                            attempt_number: idx + 1,
+                            model: model.clone(),
+                            dispatch_key,
+                            source_kind: resp.source_kind,
+                            reserved: reserve,
+                            settled: None,
+                            held_unknown: Some(reserve),
+                            verification_passed: true,
+                            cost_known: resolved_cost.is_known(),
+                            error: Some(reason),
+                        });
+                        break;
+                    }
                 }
-                let _ = store.execute_command(
+                let del = store.execute_command(
                     &run_id,
                     Some(&format!("del-{}", idx + 1)),
                     next_ts(),
@@ -672,18 +744,7 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                         attempt_id: att_id,
                     },
                 )?;
-                let amt = confirmed_cost.unwrap_or(0);
-                let out = store.execute_command(
-                    &run_id,
-                    Some(&format!("set-{}", idx + 1)),
-                    next_ts(),
-                    Command::SettleBudget {
-                        reservation_id: res_id,
-                        actual_amount: amt,
-                        note: Some(format!("routed delivery via {model}")),
-                    },
-                )?;
-                current_state = out.state;
+                current_state = del.state;
                 attempts.push(RoutedAttemptEntry {
                     attempt_number: idx + 1,
                     model: model.clone(),

@@ -861,12 +861,33 @@ pub fn run_task_pipeline_with_hook(
         let outcome = verify_res?;
         last_verification = Some(outcome.clone());
 
-        let cost_amount = match (&resp.usage.cost, payload.actual_cost) {
-            (_, Some(v)) => v,
-            (CostVisibility::Known { amount, .. }, None) => *amount,
-            (CostVisibility::Unknown { .. }, None) => task.reserve_per_attempt,
+        let resolved_cost = resolve_attempt_cost(
+            &task.budget_unit,
+            &resp.usage,
+            payload.actual_cost,
+            payload.mark_unknown,
+            payload.unknown_reason.as_deref(),
+        );
+        let cost_amount = resolved_cost.confirmed_amount().unwrap_or(0);
+        let settleable_cap = current_state
+            .budgets
+            .get(&task.budget_unit)
+            .map_or(0, |b| b.available.saturating_add(task.reserve_per_attempt));
+        let budget_overrun_reason = match &resolved_cost {
+            ResolvedCost::Confirmed { amount, .. } if *amount > settleable_cap => Some(format!(
+                "budget overrun before merge: unit={}, reserved={}, actual={amount}, capacity={settleable_cap}",
+                task.budget_unit, task.reserve_per_attempt
+            )),
+            _ => None,
         };
-        let settlement_invalid = payload.mark_unknown || cost_amount > task.reserve_per_attempt;
+        let settlement_invalid = matches!(resolved_cost, ResolvedCost::Unknown { .. })
+            || budget_overrun_reason.is_some();
+        let invalid_reason = budget_overrun_reason
+            .clone()
+            .or_else(|| match &resolved_cost {
+                ResolvedCost::Unknown { reason } => Some(reason.clone()),
+                ResolvedCost::Confirmed { .. } => None,
+            });
 
         let _ = store.execute_command(
             &run_id,
@@ -916,39 +937,21 @@ pub fn run_task_pipeline_with_hook(
         )?;
 
         if !passed_clean {
-            let (settled, held_unknown, err_opt) = if settlement_invalid {
-                let reason = payload.unknown_reason.clone().unwrap_or_else(|| {
-                    format!(
-                        "ambiguous or excess settlement: cost={cost_amount}, reserved={}",
-                        task.reserve_per_attempt
-                    )
-                });
-                errors.push(reason.clone());
-                let out = store.execute_command(
-                    &run_id,
-                    idem_key(&format!("unknown-{attempt_num}")).as_deref(),
-                    next_ts(),
-                    Command::MarkBudgetUnknown {
-                        reservation_id: res_id.clone(),
-                        reason: reason.clone(),
-                    },
-                )?;
-                current_state = out.state;
-                (None, Some(task.reserve_per_attempt), Some(reason))
-            } else {
-                let out = store.execute_command(
-                    &run_id,
-                    idem_key(&format!("settle-{attempt_num}")).as_deref(),
-                    next_ts(),
-                    Command::SettleBudget {
-                        reservation_id: res_id.clone(),
-                        actual_amount: cost_amount,
-                        note: Some(format!("attempt {attempt_num} logical units")),
-                    },
-                )?;
-                current_state = out.state;
-                (Some(cost_amount), None, None)
-            };
+            let (settled, held_unknown, err_opt) = finalize_attempt_budget(
+                &mut store,
+                &run_id,
+                &res_id,
+                &task.budget_unit,
+                task.reserve_per_attempt,
+                &resolved_cost,
+                "attempt logical units",
+                &mut next_ts,
+                &mut errors,
+                &mut current_state,
+                idem_key(&format!("settle-{attempt_num}")).as_deref(),
+                idem_key(&format!("unknown-{attempt_num}")).as_deref(),
+            )?;
+            let stop_after = held_unknown.is_some();
             attempt_reports.push(PipelineAttemptReport {
                 attempt_id: att_id,
                 attempt_number: attempt_num,
@@ -963,13 +966,59 @@ pub fn run_task_pipeline_with_hook(
                 verification: Some(outcome),
                 error: err_opt,
             });
-            if settlement_invalid {
+            if stop_after {
                 break;
             }
             if attempt_num < task.max_attempts {
                 let _ = store.save_checkpoint(&run_id, next_ts())?;
             }
             continue;
+        }
+
+        // Pre-merge budget gate: NEVER merge into the user repository when cost is unknown or exceeds available+reserved.
+        if settlement_invalid {
+            let reason = invalid_reason.clone().unwrap_or_else(|| {
+                format!(
+                    "settlement ambiguous or exceeds budget: cost={cost_amount}, reserved={}",
+                    task.reserve_per_attempt
+                )
+            });
+            fs::create_dir_all(&artifacts_dir)?;
+            let patch_dest = artifacts_dir.join(format!("{att_id}-settlement-blocked.patch"));
+            let _ = preserve_patch(&opts.repo_dir, &baseline_commit, &branch, &patch_dest);
+            let diag_dest =
+                artifacts_dir.join(format!("{att_id}-settlement-blocked.diagnostic.txt"));
+            let _ = fs::write(&diag_dest, &reason);
+            artifacts.push(patch_dest.display().to_string());
+            artifacts.push(diag_dest.display().to_string());
+            merge_report.patch_path = Some(patch_dest.display().to_string());
+            merge_report.diagnostic = Some(reason.clone());
+            errors.push(reason.clone());
+            let out = store.execute_command(
+                &run_id,
+                idem_key(&format!("unknown-{attempt_num}")).as_deref(),
+                next_ts(),
+                Command::MarkBudgetUnknown {
+                    reservation_id: res_id.clone(),
+                    reason: reason.clone(),
+                },
+            )?;
+            current_state = out.state;
+            attempt_reports.push(PipelineAttemptReport {
+                attempt_id: att_id,
+                attempt_number: attempt_num,
+                branch,
+                source_kind: resp.source_kind,
+                reserved: task.reserve_per_attempt,
+                settled: None,
+                held_unknown: Some(task.reserve_per_attempt),
+                edited_files,
+                execution_status: ExecutionStatus::Succeeded,
+                verification_status: VerificationStatus::Passed,
+                verification: Some(outcome),
+                error: Some(reason),
+            });
+            break;
         }
 
         // Verification passed -> optional pre-merge hook -> baseline check -> CAS merge.
@@ -1197,52 +1246,8 @@ pub fn run_task_pipeline_with_hook(
                     break;
                 }
 
-                // Refuse delivery if settlement is ambiguous or exceeds reservation!
-                if settlement_invalid {
-                    let reason = payload.unknown_reason.clone().unwrap_or_else(|| {
-                        format!(
-                            "settlement ambiguous or exceeds reservation: cost={cost_amount}, reserved={}",
-                            task.reserve_per_attempt
-                        )
-                    });
-                    errors.push(reason.clone());
-                    let out = store.execute_command(
-                        &run_id,
-                        idem_key(&format!("unknown-{attempt_num}")).as_deref(),
-                        next_ts(),
-                        Command::MarkBudgetUnknown {
-                            reservation_id: res_id.clone(),
-                            reason: reason.clone(),
-                        },
-                    )?;
-                    current_state = out.state;
-                    attempt_reports.push(PipelineAttemptReport {
-                        attempt_id: att_id,
-                        attempt_number: attempt_num,
-                        branch,
-                        source_kind: resp.source_kind,
-                        reserved: task.reserve_per_attempt,
-                        settled: None,
-                        held_unknown: Some(task.reserve_per_attempt),
-                        edited_files,
-                        execution_status: ExecutionStatus::Succeeded,
-                        verification_status: VerificationStatus::Passed,
-                        verification: Some(outcome),
-                        error: Some(reason),
-                    });
-                    break;
-                }
-
-                let _ = store.execute_command(
-                    &run_id,
-                    idem_key(&format!("deliver-{attempt_num}")).as_deref(),
-                    next_ts(),
-                    Command::RecordDelivery {
-                        task_id: task.task_id.clone(),
-                        attempt_id: att_id.clone(),
-                    },
-                )?;
-                let settle_out = store.execute_command(
+                // Settle budget FIRST; never record delivery if settlement fails or becomes unknown.
+                match store.execute_command(
                     &run_id,
                     idem_key(&format!("settle-{attempt_num}")).as_deref(),
                     next_ts(),
@@ -1251,8 +1256,79 @@ pub fn run_task_pipeline_with_hook(
                         actual_amount: cost_amount,
                         note: Some(format!("attempt {attempt_num} logical units")),
                     },
+                ) {
+                    Ok(_) => {}
+                    Err(err) => {
+                        let reason = format!("settlement failed after post-merge verify: {err}");
+                        errors.push(reason.clone());
+                        let rb_dir = artifacts_dir.join(format!("rollback-settle-{att_id}"));
+                        if let Ok(rb) = rollback_merge_with_identity(
+                            &opts.repo_dir,
+                            &baseline_ws,
+                            &merged_commit,
+                            Some(&rb_dir),
+                        ) {
+                            if let Some(p) = rb.patch_path.clone() {
+                                artifacts.push(p.clone());
+                                merge_report.patch_path = Some(p);
+                            }
+                            if let Some(d) = rb.diagnostic_path.clone() {
+                                artifacts.push(d);
+                            }
+                            merge_report.status = MergeStatus::RolledBack;
+                            merge_report.rolled_back = true;
+                            merge_report.diagnostic = Some(reason.clone());
+                            let _ = store.execute_command(
+                                &run_id,
+                                idem_key(&format!("rollback-settle-{attempt_num}")).as_deref(),
+                                next_ts(),
+                                Command::RecordMerge {
+                                    task_id: task.task_id.clone(),
+                                    attempt_id: att_id.clone(),
+                                    status: MergeStatus::RolledBack,
+                                    merged_commit: Some(merged_commit.clone()),
+                                    patch_path: merge_report.patch_path.clone(),
+                                    diagnostic: Some(reason.clone()),
+                                },
+                            )?;
+                        }
+                        let unk = store.execute_command(
+                            &run_id,
+                            idem_key(&format!("unknown-{attempt_num}")).as_deref(),
+                            next_ts(),
+                            Command::MarkBudgetUnknown {
+                                reservation_id: res_id.clone(),
+                                reason: reason.clone(),
+                            },
+                        )?;
+                        current_state = unk.state;
+                        attempt_reports.push(PipelineAttemptReport {
+                            attempt_id: att_id,
+                            attempt_number: attempt_num,
+                            branch,
+                            source_kind: resp.source_kind,
+                            reserved: task.reserve_per_attempt,
+                            settled: None,
+                            held_unknown: Some(task.reserve_per_attempt),
+                            edited_files,
+                            execution_status: ExecutionStatus::Succeeded,
+                            verification_status: VerificationStatus::Passed,
+                            verification: Some(outcome),
+                            error: Some(reason),
+                        });
+                        break;
+                    }
+                }
+                let del_out = store.execute_command(
+                    &run_id,
+                    idem_key(&format!("deliver-{attempt_num}")).as_deref(),
+                    next_ts(),
+                    Command::RecordDelivery {
+                        task_id: task.task_id.clone(),
+                        attempt_id: att_id.clone(),
+                    },
                 )?;
-                current_state = settle_out.state;
+                current_state = del_out.state;
                 attempt_reports.push(PipelineAttemptReport {
                     attempt_id: att_id,
                     attempt_number: attempt_num,
@@ -1430,6 +1506,177 @@ pub fn run_task_pipeline_with_hook(
         errors,
         artifacts,
     })
+}
+
+/// Verified provenance result for one attempt's billing cost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedCost {
+    Confirmed { amount: u64, source: &'static str },
+    Unknown { reason: String },
+}
+
+impl ResolvedCost {
+    pub fn confirmed_amount(&self) -> Option<u64> {
+        match self {
+            Self::Confirmed { amount, .. } => Some(*amount),
+            Self::Unknown { .. } => None,
+        }
+    }
+
+    pub fn is_known(&self) -> bool {
+        matches!(self, Self::Confirmed { .. })
+    }
+}
+
+/// Resolve an attempt's billing cost without letting candidate payload text override upstream
+/// usage reports or ignoring unit mismatches / missing costs.
+pub fn resolve_attempt_cost(
+    expected_unit: &str,
+    usage: &UsageReport,
+    payload_actual_cost: Option<u64>,
+    payload_mark_unknown: bool,
+    payload_unknown_reason: Option<&str>,
+) -> ResolvedCost {
+    if payload_mark_unknown {
+        return ResolvedCost::Unknown {
+            reason: payload_unknown_reason
+                .unwrap_or("attempt explicitly marked unknown")
+                .to_string(),
+        };
+    }
+    match &usage.cost {
+        CostVisibility::Known { unit, amount } => {
+            if unit != expected_unit {
+                return ResolvedCost::Unknown {
+                    reason: format!(
+                        "cost unit mismatch: expected `{expected_unit}`, provider reported `{unit}`"
+                    ),
+                };
+            }
+            if let Some(body_amt) = payload_actual_cost
+                && body_amt != *amount
+            {
+                return ResolvedCost::Unknown {
+                    reason: format!(
+                        "conflicting cost reports: provider usage reported {amount} {unit}, candidate body reported {body_amt}"
+                    ),
+                };
+            }
+            ResolvedCost::Confirmed {
+                amount: *amount,
+                source: "provider_usage",
+            }
+        }
+        CostVisibility::Unknown { reason } => {
+            if let Some(body_amt) = payload_actual_cost {
+                ResolvedCost::Confirmed {
+                    amount: body_amt,
+                    source: "candidate_mock_fallback",
+                }
+            } else {
+                ResolvedCost::Unknown {
+                    reason: reason.clone(),
+                }
+            }
+        }
+    }
+}
+
+/// Tuple `(settled_amount, held_unknown_amount, error_message)` returned by [`finalize_attempt_budget`].
+pub type BudgetSettlementOutcome = (Option<u64>, Option<u64>, Option<String>);
+
+/// Settle a confirmed cost when within `reserved + available`, or hold the reservation as
+/// `UnknownPending` if cost is unknown or would overrun the account balance.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_attempt_budget(
+    store: &mut SqliteStore,
+    run_id: &str,
+    res_id: &str,
+    budget_unit: &str,
+    reserved: u64,
+    cost: &ResolvedCost,
+    note: &str,
+    next_ts: &mut impl FnMut() -> u64,
+    errors: &mut Vec<String>,
+    current_state: &mut axon_core::KernelState,
+    settle_key: Option<&str>,
+    unknown_key: Option<&str>,
+) -> Result<BudgetSettlementOutcome, PipelineError> {
+    let available = current_state
+        .budgets
+        .get(budget_unit)
+        .map_or(0, |b| b.available);
+    let cap = reserved.saturating_add(available);
+
+    match cost {
+        ResolvedCost::Confirmed { amount, source } if *amount <= cap => {
+            match store.execute_command(
+                run_id,
+                settle_key,
+                next_ts(),
+                Command::SettleBudget {
+                    reservation_id: res_id.to_string(),
+                    actual_amount: *amount,
+                    note: Some(format!("{note} ({source})")),
+                },
+            ) {
+                Ok(out) => {
+                    *current_state = out.state;
+                    Ok((Some(*amount), None, None))
+                }
+                Err(axon_store::StoreError::Core(
+                    err @ axon_core::CoreError::BudgetOverrun { .. },
+                )) => {
+                    let reason = err.to_string();
+                    errors.push(reason.clone());
+                    let out = store.execute_command(
+                        run_id,
+                        unknown_key,
+                        next_ts(),
+                        Command::MarkBudgetUnknown {
+                            reservation_id: res_id.to_string(),
+                            reason: reason.clone(),
+                        },
+                    )?;
+                    *current_state = out.state;
+                    Ok((None, Some(reserved), Some(reason)))
+                }
+                Err(e) => Err(PipelineError::Store(e)),
+            }
+        }
+        ResolvedCost::Confirmed { amount, .. } => {
+            let reason = format!(
+                "budget overrun in unit {budget_unit}: reserved {reserved}, actual {amount}, available {available}"
+            );
+            errors.push(reason.clone());
+            let out = store.execute_command(
+                run_id,
+                unknown_key,
+                next_ts(),
+                Command::MarkBudgetUnknown {
+                    reservation_id: res_id.to_string(),
+                    reason: reason.clone(),
+                },
+            )?;
+            *current_state = out.state;
+            Ok((None, Some(reserved), Some(reason)))
+        }
+        ResolvedCost::Unknown { reason } => {
+            let msg = reason.clone();
+            errors.push(msg.clone());
+            let out = store.execute_command(
+                run_id,
+                unknown_key,
+                next_ts(),
+                Command::MarkBudgetUnknown {
+                    reservation_id: res_id.to_string(),
+                    reason: msg.clone(),
+                },
+            )?;
+            *current_state = out.state;
+            Ok((None, Some(reserved), Some(msg)))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
