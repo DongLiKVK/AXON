@@ -14,11 +14,12 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use uuid::Uuid;
 
-use crate::dag::{DagTaskSpec, SwarmDag, SwarmError, verify_diff_within_ownership};
+use crate::dag::{DagTaskSpec, SwarmDag, SwarmError, norm_ci, verify_diff_within_ownership};
 use crate::worktree::{
-    SwarmMergeOutcome, capture_changed_files, check_no_user_edit_overlap, commit_all,
-    create_worktree, head_commit, init_temp_git_repo, merge_branch_safely,
-    merge_branch_safely_with_hook, preserve_patch, remove_worktree, targeted_rollback,
+    SwarmMergeOutcome, capture_changed_files, capture_workspace_identity,
+    check_no_user_edit_overlap, commit_all, create_worktree, head_commit, init_temp_git_repo,
+    merge_branch_safely_with_identity, preserve_patch, remove_worktree,
+    targeted_rollback_with_identity,
 };
 
 /// Declarative work item executed by a single isolated worktree worker thread.
@@ -106,7 +107,8 @@ pub fn run_swarm_wave(
     }
     check_no_user_edit_overlap(repo_dir, &all_owned)?;
 
-    let pre_swarm_head = head_commit(repo_dir)?;
+    let baseline_ws = capture_workspace_identity(repo_dir)?;
+    let pre_swarm_head = baseline_ws.head.commit().to_string();
     let run_id = format!("swarm_{}", Uuid::new_v4().simple());
     let mut store = SqliteStore::open(db_path)?;
     let mut ts = 1_000u64;
@@ -232,6 +234,7 @@ pub fn run_swarm_wave(
     let mut applied_owned_files: BTreeSet<String> = BTreeSet::new();
     let mut summaries = Vec::with_capacity(workers.len());
     let mut last_merged_commit = pre_swarm_head.clone();
+    let mut expected_ws = baseline_ws.clone();
     let mut any_failed_or_blocked = false;
 
     for p in &prepared {
@@ -334,9 +337,10 @@ pub fn run_swarm_wave(
             continue;
         }
 
-        // Check baseline matches either pre_swarm_head (first merge) or our own previous merge commit.
-        let observed = head_commit(repo_dir)?;
-        let baseline_ok = observed == last_merged_commit;
+        // Check full workspace/branch identity matches either pre_swarm baseline or our own previous merge commit on the same branch/worktree.
+        let observed_ws = capture_workspace_identity(repo_dir)?;
+        let observed = observed_ws.head.commit().to_string();
+        let baseline_ok = observed_ws == expected_ws;
         let patch_path = patch_dir.join(format!("{tid}.patch"));
         if !baseline_ok {
             any_failed_or_blocked = true;
@@ -350,7 +354,11 @@ pub fn run_swarm_wave(
                     attempt_id: aid.clone(),
                     observed_commit: observed,
                     clean: false,
-                    reason: Some("main HEAD drifted before swarm merge".into()),
+                    reason: Some(format!(
+                        "main workspace/branch drifted before swarm merge: expected=({}), observed=({})",
+                        expected_ws.describe(),
+                        observed_ws.describe()
+                    )),
                 },
             )?;
             store.execute_command(
@@ -389,13 +397,14 @@ pub fn run_swarm_wave(
             },
         )?;
 
-        match merge_branch_safely(
+        match merge_branch_safely_with_identity(
             repo_dir,
             &pre_swarm_head,
-            &last_merged_commit,
+            &expected_ws,
             &p.branch,
             &patch_path,
             &format!("merge(swarm): {tid}"),
+            None,
         )? {
             SwarmMergeOutcome::Applied { merged_commit } => {
                 store.execute_command(
@@ -412,6 +421,7 @@ pub fn run_swarm_wave(
                     },
                 )?;
                 last_merged_commit = merged_commit.clone();
+                expected_ws = baseline_ws.with_commit(merged_commit.clone());
                 applied_owned_files.extend(w.task.owned_files.iter().cloned());
                 applied_workers.push((p.idx, p.branch.clone(), merged_commit));
             }
@@ -565,9 +575,9 @@ pub fn run_swarm_wave(
                     &patch_dir.join(format!("{tid}.rollback.patch")),
                 )?;
             }
-            targeted_rollback(
+            targeted_rollback_with_identity(
                 repo_dir,
-                &pre_swarm_head,
+                &baseline_ws,
                 &last_merged_commit,
                 &applied_owned_files,
             )?;
@@ -763,24 +773,57 @@ fn run_repo_tests(
     test_files: &[String],
     cfg: &BenchConfig,
 ) -> Result<RunOutcome, SwarmError> {
+    let mut all_files = std::collections::BTreeMap::new();
+    collect_regular_utf8_files(repo_dir, repo_dir, &mut all_files)?;
+    let test_ci: BTreeSet<String> = test_files.iter().map(|t| norm_ci(t)).collect();
     let mut code = std::collections::BTreeMap::new();
-    let src_dir = repo_dir.join("src");
-    if src_dir.is_dir() {
-        for entry in fs::read_dir(&src_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_file() {
-                let rel = format!("src/{}", entry.file_name().to_string_lossy());
-                code.insert(rel, fs::read_to_string(&path)?);
+    let mut tests = std::collections::BTreeMap::new();
+    for (rel, content) in all_files {
+        if test_ci.contains(&norm_ci(&rel)) {
+            tests.insert(rel, content);
+        } else {
+            code.insert(rel, content);
+        }
+    }
+    for rel in test_files {
+        if !tests.keys().any(|k| norm_ci(k) == norm_ci(rel)) {
+            let abs = repo_dir.join(rel);
+            tests.insert(rel.clone(), fs::read_to_string(&abs)?);
+        }
+    }
+    Ok(run_task_variant(&code, &tests, cfg))
+}
+
+fn collect_regular_utf8_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut std::collections::BTreeMap<String, String>,
+) -> Result<(), SwarmError> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".git" || name == "node_modules" {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_regular_utf8_files(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| SwarmError::Invariant(e.to_string()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if let Ok(text) = fs::read_to_string(&path) {
+                out.insert(rel, text);
             }
         }
     }
-    let mut tests = std::collections::BTreeMap::new();
-    for rel in test_files {
-        let abs = repo_dir.join(rel);
-        tests.insert(rel.clone(), fs::read_to_string(&abs)?);
-    }
-    Ok(run_task_variant(&code, &tests, cfg))
+    Ok(())
 }
 
 /// High-level outcome classification for a worker inside a multi-wave DAG run.
@@ -878,7 +921,8 @@ pub fn run_swarm_dag(
     check_no_user_edit_overlap(repo_dir, &all_owned)?;
     fs::create_dir_all(patch_dir)?;
 
-    let pre_swarm_head = head_commit(repo_dir)?;
+    let baseline_ws = capture_workspace_identity(repo_dir)?;
+    let pre_swarm_head = baseline_ws.head.commit().to_string();
     let run_id = format!("swarmdag_{}", Uuid::new_v4().simple());
     let mut store = SqliteStore::open(db_path)?;
     let mut ts = 1_000u64;
@@ -917,6 +961,7 @@ pub fn run_swarm_dag(
     let mut artifacts = Vec::new();
     let mut recovery_commands = Vec::new();
     let mut current_head = pre_swarm_head.clone();
+    let mut current_ws = baseline_ws.clone();
     let mut any_rolled_back = false;
     let mut any_problem = false;
     let mut interrupted_wave_out = None;
@@ -924,6 +969,7 @@ pub fn run_swarm_dag(
 
     for (wave_idx, task_ids) in wave_plan.iter().enumerate() {
         let wave_start_head = current_head.clone();
+        let wave_start_ws = current_ws.clone();
         let mut ready: Vec<&WorkerSpec> = Vec::new();
         let mut wave_outcomes: Vec<DagWorkerOutcome> = Vec::new();
 
@@ -1057,6 +1103,7 @@ pub fn run_swarm_dag(
         let mut applied: Vec<(usize, String, String)> = Vec::new();
         let mut applied_owned: BTreeSet<String> = BTreeSet::new();
         let mut last_wave_commit = wave_start_head.clone();
+        let mut expected_wave_ws = wave_start_ws.clone();
         let mut wave_had_failure = false;
 
         for p in &prepared {
@@ -1168,8 +1215,9 @@ pub fn run_swarm_dag(
                 continue;
             }
 
-            let observed = head_commit(repo_dir)?;
-            let clean = observed == last_wave_commit;
+            let observed_ws = capture_workspace_identity(repo_dir)?;
+            let observed = observed_ws.head.commit().to_string();
+            let clean = observed_ws == expected_wave_ws;
             let patch_path = patch_dir.join(format!("w{wave_idx}-{tid}.patch"));
             if !clean {
                 wave_had_failure = true;
@@ -1177,7 +1225,9 @@ pub fn run_swarm_dag(
                 failed_or_blocked_ids.insert(tid.clone());
                 let _ = preserve_patch(repo_dir, &wave_start_head, &p.branch, &patch_path);
                 let diag = format!(
-                    "baseline drifted before merge of `{tid}`: expected={last_wave_commit}, observed={observed}"
+                    "baseline/branch drifted before merge of `{tid}`: expected=({}), observed=({})",
+                    expected_wave_ws.describe(),
+                    observed_ws.describe()
                 );
                 let diag_path = patch_dir.join(format!("w{wave_idx}-{tid}-drift.diag.txt"));
                 let _ = fs::write(&diag_path, &diag);
@@ -1232,10 +1282,10 @@ pub fn run_swarm_dag(
                 },
             )?;
 
-            match merge_branch_safely_with_hook(
+            match merge_branch_safely_with_identity(
                 repo_dir,
                 &wave_start_head,
-                &last_wave_commit,
+                &expected_wave_ws,
                 &p.branch,
                 &patch_path,
                 &format!("merge(dag/w{wave_idx}): {tid}"),
@@ -1256,6 +1306,7 @@ pub fn run_swarm_dag(
                         },
                     )?;
                     last_wave_commit = merged_commit.clone();
+                    expected_wave_ws = wave_start_ws.with_commit(merged_commit.clone());
                     applied_owned.extend(w.task.owned_files.iter().cloned());
                     applied.push((p.idx, p.branch.clone(), merged_commit));
                 }
@@ -1414,6 +1465,7 @@ pub fn run_swarm_dag(
                     });
                 }
                 current_head = last_wave_commit;
+                current_ws = expected_wave_ws;
             } else {
                 any_problem = true;
                 for (idx, branch, _) in &applied {
@@ -1423,9 +1475,9 @@ pub fn run_swarm_dag(
                     artifacts.push(rp.display().to_string());
                 }
                 let diag_file = patch_dir.join(format!("w{wave_idx}-rollback.diag.txt"));
-                let rb_res = targeted_rollback(
+                let rb_res = targeted_rollback_with_identity(
                     repo_dir,
-                    &wave_start_head,
+                    &wave_start_ws,
                     &last_wave_commit,
                     &applied_owned,
                 );
@@ -1530,6 +1582,7 @@ pub fn run_swarm_dag(
                     });
                 }
                 current_head = head_commit(repo_dir)?;
+                current_ws = capture_workspace_identity(repo_dir)?;
             }
         }
 

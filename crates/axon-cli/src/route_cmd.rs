@@ -26,8 +26,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::git_ops::{
-    GitOpError, MergeOutcome, commit_all, create_worktree, head_commit, merge_branch_safely,
-    remove_worktree, rollback_merge_with_artifacts,
+    GitOpError, MergeOutcome, capture_workspace_identity, commit_all, create_worktree,
+    merge_branch_safely_with_identity, remove_worktree, rollback_merge_with_identity,
 };
 use crate::pipeline::{
     CandidatePayload, PipelineError, TaskSpec, run_dir_node_tests, safe_write_worktree_edits,
@@ -153,7 +153,8 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
         breaker,
     );
 
-    let baseline_commit = head_commit(&opts.repo_dir)?;
+    let baseline_ws = capture_workspace_identity(&opts.repo_dir)?;
+    let baseline_commit = baseline_ws.head.commit().to_string();
     let run_id = format!("rroute_{}", Uuid::new_v4().simple());
     let mut store = SqliteStore::open(&opts.db_path)?;
     let mut ts = 1_000u64;
@@ -528,8 +529,9 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
             continue;
         }
 
-        let observed_head = head_commit(&opts.repo_dir)?;
-        let clean = observed_head == baseline_commit;
+        let observed_ws = capture_workspace_identity(&opts.repo_dir)?;
+        let observed_head = observed_ws.head.commit().to_string();
+        let clean = observed_ws == baseline_ws;
         let _ = store.execute_command(
             &run_id,
             Some(&format!("base-{}", idx + 1)),
@@ -542,7 +544,11 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                 reason: if clean {
                     None
                 } else {
-                    Some("baseline drifted".into())
+                    Some(format!(
+                        "baseline/branch drifted: expected=({}), observed=({})",
+                        baseline_ws.describe(),
+                        observed_ws.describe()
+                    ))
                 },
             },
         )?;
@@ -554,12 +560,13 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
 
         fs::create_dir_all(&artifacts_dir)?;
         let patch_path = artifacts_dir.join(format!("{att_id}.patch"));
-        match merge_branch_safely(
+        match merge_branch_safely_with_identity(
             &opts.repo_dir,
-            &baseline_commit,
+            &baseline_ws,
             &branch,
             &patch_path,
             &format!("merge(route): {}/{att_id}", task.task_id),
+            None,
         )? {
             MergeOutcome::Applied { merged_commit: mc } => {
                 merge_status = MergeStatus::Applied;
@@ -603,9 +610,9 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
                 )?;
                 if !pm_ok {
                     let rb_dir = artifacts_dir.join(format!("rollback-{att_id}"));
-                    let _ = rollback_merge_with_artifacts(
+                    let _ = rollback_merge_with_identity(
                         &opts.repo_dir,
-                        &baseline_commit,
+                        &baseline_ws,
                         &mc,
                         Some(&rb_dir),
                     );

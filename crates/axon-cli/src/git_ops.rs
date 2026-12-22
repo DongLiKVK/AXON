@@ -8,6 +8,7 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -140,25 +141,210 @@ fn norm_ci(path: &str) -> String {
 }
 
 /// Captured identity of `HEAD` (symbolic branch ref or detached commit) plus its resolved SHA.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum HeadIdentity {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HeadIdentity {
     Symbolic { ref_name: String, commit: String },
     Detached { commit: String },
 }
 
 impl HeadIdentity {
-    fn commit(&self) -> &str {
+    pub fn commit(&self) -> &str {
         match self {
             Self::Symbolic { commit, .. } | Self::Detached { commit } => commit,
         }
     }
 
-    fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         match self {
             Self::Symbolic { ref_name, commit } => format!("{ref_name}@{commit}"),
             Self::Detached { commit } => format!("DETACHED@{commit}"),
         }
     }
+
+    /// Return true when both identities target the same symbolic branch ref or are both detached.
+    pub fn matches_target_ref(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Symbolic { ref_name: a, .. }, Self::Symbolic { ref_name: b, .. }) => a == b,
+            (Self::Detached { .. }, Self::Detached { .. }) => true,
+            _ => false,
+        }
+    }
+
+    /// Return a clone with the commit SHA replaced while preserving branch/detached kind.
+    pub fn with_commit(&self, commit: String) -> Self {
+        match self {
+            Self::Symbolic { ref_name, .. } => Self::Symbolic {
+                ref_name: ref_name.clone(),
+                commit,
+            },
+            Self::Detached { .. } => Self::Detached { commit },
+        }
+    }
+}
+
+/// Complete identity of a repository worktree and its checked-out ref/commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceIdentity {
+    pub repo_common_dir: PathBuf,
+    pub worktree_root: PathBuf,
+    pub git_dir: PathBuf,
+    pub head: HeadIdentity,
+}
+
+impl WorkspaceIdentity {
+    /// Return true when repository location, worktree root, git dir, and branch/detached target match.
+    pub fn matches_location_and_ref(&self, other: &Self) -> bool {
+        self.repo_common_dir == other.repo_common_dir
+            && self.worktree_root == other.worktree_root
+            && self.git_dir == other.git_dir
+            && self.head.matches_target_ref(&other.head)
+    }
+
+    /// Return a clone with the commit SHA updated while preserving location and ref identity.
+    pub fn with_commit(&self, commit: String) -> Self {
+        Self {
+            repo_common_dir: self.repo_common_dir.clone(),
+            worktree_root: self.worktree_root.clone(),
+            git_dir: self.git_dir.clone(),
+            head: self.head.with_commit(commit),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        format!(
+            "worktree={} common={} head={}",
+            self.worktree_root.display(),
+            self.repo_common_dir.display(),
+            self.head.describe()
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MergeReceipt {
+    repo_common_dir: PathBuf,
+    worktree_root: PathBuf,
+    git_dir: PathBuf,
+    baseline_commit: String,
+    merged_commit: String,
+    target_head: HeadIdentity,
+}
+
+/// RAII guard that removes and prunes an isolated secondary Git worktree on drop unless disarmed.
+#[derive(Debug)]
+pub struct WorktreeGuard<'a> {
+    repo_dir: &'a Path,
+    wt_dir: PathBuf,
+    armed: bool,
+}
+
+impl<'a> WorktreeGuard<'a> {
+    pub fn new(repo_dir: &'a Path, wt_dir: PathBuf) -> Self {
+        Self {
+            repo_dir,
+            wt_dir,
+            armed: true,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.wt_dir
+    }
+
+    pub fn cleanup(mut self) {
+        self.remove_now();
+    }
+
+    fn remove_now(&mut self) {
+        if self.armed {
+            self.armed = false;
+            remove_worktree(self.repo_dir, &self.wt_dir);
+            prune_worktrees(self.repo_dir);
+        }
+    }
+}
+
+impl Drop for WorktreeGuard<'_> {
+    fn drop(&mut self) {
+        self.remove_now();
+    }
+}
+
+fn canonicalize_git_path(repo_dir: &Path, raw: &str) -> Result<PathBuf, GitOpError> {
+    let p = PathBuf::from(raw);
+    let abs = if p.is_absolute() { p } else { repo_dir.join(p) };
+    Ok(fs::canonicalize(abs)?)
+}
+
+/// Capture canonical repository, worktree, git-dir, branch/detached, and commit identity.
+pub fn capture_workspace_identity(repo_dir: &Path) -> Result<WorkspaceIdentity, GitOpError> {
+    let common_raw = git(repo_dir, &["rev-parse", "--git-common-dir"])?;
+    let toplevel_raw = git(repo_dir, &["rev-parse", "--show-toplevel"])?;
+    let git_dir_raw = git(repo_dir, &["rev-parse", "--git-dir"])?;
+    let head = read_head_identity(repo_dir)?;
+    Ok(WorkspaceIdentity {
+        repo_common_dir: canonicalize_git_path(repo_dir, &common_raw)?,
+        worktree_root: canonicalize_git_path(repo_dir, &toplevel_raw)?,
+        git_dir: canonicalize_git_path(repo_dir, &git_dir_raw)?,
+        head,
+    })
+}
+
+/// Compute a commit-advance-invariant fingerprint tying an idempotency key to one repository.
+pub fn compute_repo_fingerprint(
+    repo_dir: &Path,
+    ws: &WorkspaceIdentity,
+) -> Result<String, GitOpError> {
+    let roots_raw = git(repo_dir, &["rev-list", "--max-parents=0", "HEAD"])?;
+    let mut roots: Vec<&str> = roots_raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    roots.sort_unstable();
+    let payload = format!(
+        "{}\0{}\0{}\0{}",
+        ws.repo_common_dir.display(),
+        ws.worktree_root.display(),
+        ws.git_dir.display(),
+        roots.join(",")
+    );
+    Ok(axon_core::sha256_hex(payload.as_bytes()))
+}
+
+fn merge_receipt_path(git_dir: &Path, merged_commit: &str) -> PathBuf {
+    git_dir
+        .join("axon-recovery")
+        .join("merge-receipts")
+        .join(format!("{merged_commit}.json"))
+}
+
+fn write_merge_receipt(receipt: &MergeReceipt) -> Result<(), GitOpError> {
+    let path = merge_receipt_path(&receipt.git_dir, &receipt.merged_commit);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(receipt).map_err(|e| GitOpError::GitFailed {
+        args: "write merge receipt".into(),
+        stderr: e.to_string(),
+    })?;
+    fs::write(&path, json)?;
+    Ok(())
+}
+
+fn load_merge_receipt(git_dir: &Path, merged_commit: &str) -> Result<Option<MergeReceipt>, String> {
+    let path = merge_receipt_path(git_dir, merged_commit);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read merge receipt {}: {e}", path.display()))?;
+    let receipt: MergeReceipt = serde_json::from_str(&raw)
+        .map_err(|e| format!("corrupt merge receipt {}: {e}", path.display()))?;
+    Ok(Some(receipt))
 }
 
 fn read_head_identity(repo_dir: &Path) -> Result<HeadIdentity, GitOpError> {
@@ -626,6 +812,47 @@ pub fn merge_branch_safely_with_hook(
     commit_msg: &str,
     pre_cas_hook: Option<&dyn Fn(&Path)>,
 ) -> Result<MergeOutcome, GitOpError> {
+    merge_branch_safely_inner(
+        repo_dir,
+        base_commit,
+        None,
+        branch,
+        patch_path,
+        commit_msg,
+        pre_cas_hook,
+    )
+}
+
+/// Attempt an atomic CAS merge requiring exact match against a previously captured
+/// [`WorkspaceIdentity`] (repo, worktree, git-dir, branch/detached state, and baseline commit).
+pub fn merge_branch_safely_with_identity(
+    repo_dir: &Path,
+    expected: &WorkspaceIdentity,
+    branch: &str,
+    patch_path: &Path,
+    commit_msg: &str,
+    pre_cas_hook: Option<&dyn Fn(&Path)>,
+) -> Result<MergeOutcome, GitOpError> {
+    merge_branch_safely_inner(
+        repo_dir,
+        expected.head.commit(),
+        Some(expected),
+        branch,
+        patch_path,
+        commit_msg,
+        pre_cas_hook,
+    )
+}
+
+fn merge_branch_safely_inner(
+    repo_dir: &Path,
+    base_commit: &str,
+    expected_identity: Option<&WorkspaceIdentity>,
+    branch: &str,
+    patch_path: &Path,
+    commit_msg: &str,
+    pre_cas_hook: Option<&dyn Fn(&Path)>,
+) -> Result<MergeOutcome, GitOpError> {
     let _lock = RepoMergeLock::acquire(repo_dir)?;
     let expected_sha = resolve_commit(repo_dir, base_commit)?;
     let branch_sha = resolve_commit(repo_dir, branch)?;
@@ -635,7 +862,28 @@ pub fn merge_branch_safely_with_hook(
         preserve_patch(repo_dir, b, br, &dest)
     };
 
-    let initial_head = read_head_identity(repo_dir)?;
+    let initial_ws = capture_workspace_identity(repo_dir)?;
+    let initial_head = initial_ws.head.clone();
+    if let Some(expected_ws) = expected_identity
+        && (initial_ws.repo_common_dir != expected_ws.repo_common_dir
+            || initial_ws.worktree_root != expected_ws.worktree_root
+            || initial_ws.git_dir != expected_ws.git_dir
+            || initial_ws.head != expected_ws.head)
+    {
+        let saved = save_refusal_patch(&expected_sha, branch)?;
+        let diagnostic = format!(
+            "workspace/branch identity changed before merge: expected=({}), observed=({}), branch={branch}",
+            expected_ws.describe(),
+            initial_ws.describe()
+        );
+        let _ = write_merge_diagnostic(repo_dir, &saved, "drifted", &diagnostic);
+        return Ok(MergeOutcome::Drifted {
+            expected_baseline: expected_sha,
+            observed_head: initial_head.commit().to_string(),
+            patch_path: saved.display().to_string(),
+            diagnostic,
+        });
+    }
     if initial_head.commit() != expected_sha {
         let saved = save_refusal_patch(&expected_sha, branch)?;
         let diagnostic = format!(
@@ -730,20 +978,20 @@ pub fn merge_branch_safely_with_hook(
         hook(repo_dir);
     }
 
-    // Re-validate HEAD identity (branch ref + commit), in-progress ops, and live disk/index
-    // bytes on every target path immediately before updating the ref or checking out files.
-    let post_hook_head = read_head_identity(repo_dir)?;
-    if post_hook_head != initial_head {
+    // Re-validate full workspace/HEAD identity (repo + worktree + branch ref + commit),
+    // in-progress ops, and live disk/index bytes on every target path immediately before CAS.
+    let post_hook_ws = capture_workspace_identity(repo_dir)?;
+    if post_hook_ws != initial_ws {
         let saved = save_refusal_patch(&expected_sha, branch)?;
         let diagnostic = format!(
-            "HEAD branch or commit changed before merge ref update: initial={}, observed={}, branch={branch}",
-            initial_head.describe(),
-            post_hook_head.describe()
+            "HEAD branch, worktree, or commit changed before merge ref update: initial=({}), observed=({}), branch={branch}",
+            initial_ws.describe(),
+            post_hook_ws.describe()
         );
         let _ = write_merge_diagnostic(repo_dir, &saved, "drifted", &diagnostic);
         return Ok(MergeOutcome::Drifted {
             expected_baseline: expected_sha,
-            observed_head: post_hook_head.commit().to_string(),
+            observed_head: post_hook_ws.head.commit().to_string(),
             patch_path: saved.display().to_string(),
             diagnostic,
         });
@@ -814,6 +1062,18 @@ pub fn merge_branch_safely_with_hook(
         });
     }
 
+    // Persist applied-merge receipt inside <git-dir>/axon-recovery/merge-receipts so later
+    // rollback can verify exact repository, worktree, and branch/detached ownership.
+    let receipt = MergeReceipt {
+        repo_common_dir: initial_ws.repo_common_dir.clone(),
+        worktree_root: initial_ws.worktree_root.clone(),
+        git_dir: initial_ws.git_dir.clone(),
+        baseline_commit: expected_sha.clone(),
+        merged_commit: merged_commit.clone(),
+        target_head: initial_head.clone(),
+    };
+    let _ = write_merge_receipt(&receipt);
+
     // Materialize ONLY the paths changed by the merge, leaving all unrelated user files untouched.
     for (status, path) in &changes {
         let res = match status {
@@ -864,6 +1124,39 @@ pub fn rollback_merge_with_artifacts(
     merged_commit: &str,
     recovery_dir: Option<&Path>,
 ) -> Result<RollbackReport, GitOpError> {
+    rollback_merge_inner(
+        repo_dir,
+        expected_baseline,
+        None,
+        merged_commit,
+        recovery_dir,
+    )
+}
+
+/// Non-destructive rollback verifying repository, worktree, git-dir, branch/detached identity,
+/// and any persisted merge receipt before moving the target ref with atomic CAS.
+pub fn rollback_merge_with_identity(
+    repo_dir: &Path,
+    expected_baseline_identity: &WorkspaceIdentity,
+    merged_commit: &str,
+    recovery_dir: Option<&Path>,
+) -> Result<RollbackReport, GitOpError> {
+    rollback_merge_inner(
+        repo_dir,
+        expected_baseline_identity.head.commit(),
+        Some(expected_baseline_identity),
+        merged_commit,
+        recovery_dir,
+    )
+}
+
+fn rollback_merge_inner(
+    repo_dir: &Path,
+    expected_baseline: &str,
+    expected_identity: Option<&WorkspaceIdentity>,
+    merged_commit: &str,
+    recovery_dir: Option<&Path>,
+) -> Result<RollbackReport, GitOpError> {
     let _lock = RepoMergeLock::acquire(repo_dir)?;
     let short_merged: String = merged_commit.chars().take(12).collect();
     let default_dir = git_dir_path(repo_dir)?
@@ -891,7 +1184,9 @@ pub fn rollback_merge_with_artifacts(
                 }
             }
             let status_txt = git(repo_dir, &["status", "--porcelain=v1"]).unwrap_or_default();
-            let current_txt = head_commit(repo_dir).unwrap_or_else(|_| "<unknown>".into());
+            let current_txt = read_head_identity(repo_dir)
+                .map(|h| h.describe())
+                .unwrap_or_else(|_| "<unknown>".into());
             let diag = format!(
                 "AXON rollback refused\nreason: {reason}\nexpected_baseline: {expected_baseline}\nmerged_commit: {merged_commit}\ncurrent_head: {current_txt}\nconflicting_files: {conflicting_files:?}\npatch_path: {saved_patch:?}\ngit_status:\n{status_txt}\nrecovery: inspect merged.patch and resolve overlapping edits manually before resetting.\n"
             );
@@ -929,13 +1224,57 @@ pub fn rollback_merge_with_artifacts(
         }
     };
 
-    let current = head_commit(repo_dir)?;
+    let current_ws = capture_workspace_identity(repo_dir)?;
+    let current = current_ws.head.commit().to_string();
     if current != merged_sha {
         return Err(refuse(
             format!("HEAD moved from {merged_sha} to {current}; refusing rollback"),
             vec![],
             Some((&baseline_sha, &merged_sha)),
         ));
+    }
+
+    if let Some(expected_ws) = expected_identity
+        && !current_ws.matches_location_and_ref(expected_ws)
+    {
+        return Err(refuse(
+            format!(
+                "workspace or branch identity changed before rollback: expected=({}), observed=({})",
+                expected_ws.describe(),
+                current_ws.describe()
+            ),
+            vec![],
+            Some((&baseline_sha, &merged_sha)),
+        ));
+    }
+
+    let mut receipt_to_remove: Option<PathBuf> = None;
+    match load_merge_receipt(&current_ws.git_dir, &merged_sha) {
+        Ok(Some(receipt)) => {
+            let valid = receipt.merged_commit == merged_sha
+                && receipt.baseline_commit == baseline_sha
+                && receipt.repo_common_dir == current_ws.repo_common_dir
+                && receipt.worktree_root == current_ws.worktree_root
+                && receipt.git_dir == current_ws.git_dir
+                && receipt.target_head.matches_target_ref(&current_ws.head);
+            if !valid {
+                return Err(refuse(
+                    format!(
+                        "merge receipt mismatch before rollback: receipt_target={}, receipt_baseline={}, observed=({})",
+                        receipt.target_head.describe(),
+                        receipt.baseline_commit,
+                        current_ws.describe()
+                    ),
+                    vec![],
+                    Some((&baseline_sha, &merged_sha)),
+                ));
+            }
+            receipt_to_remove = Some(merge_receipt_path(&current_ws.git_dir, &merged_sha));
+        }
+        Ok(None) => {}
+        Err(reason) => {
+            return Err(refuse(reason, vec![], Some((&baseline_sha, &merged_sha))));
+        }
     }
 
     if baseline_sha == merged_sha {
@@ -1030,8 +1369,55 @@ pub fn rollback_merge_with_artifacts(
         saved_diag = Some(d.display().to_string());
     }
 
-    // Move HEAD only; keep the entire staging area (index) and working tree untouched.
-    git(repo_dir, &["reset", "--soft", &baseline_sha])?;
+    // Re-verify full workspace/branch identity immediately before moving the target ref with CAS.
+    let pre_cas_ws = capture_workspace_identity(repo_dir)?;
+    if pre_cas_ws != current_ws {
+        return Err(refuse(
+            format!(
+                "workspace or branch identity changed immediately before rollback ref update: expected=({}), observed=({})",
+                current_ws.describe(),
+                pre_cas_ws.describe()
+            ),
+            vec![],
+            Some((&baseline_sha, &merged_sha)),
+        ));
+    }
+
+    // Move only the verified branch ref (or detached HEAD) via atomic compare-and-swap;
+    // keep the entire staging area (index) and unrelated working-tree files untouched.
+    let cas_out = match &current_ws.head {
+        HeadIdentity::Symbolic { ref_name, .. } => Command::new("git")
+            .args([
+                "update-ref",
+                "-m",
+                "axon rollback",
+                ref_name,
+                &baseline_sha,
+                &merged_sha,
+            ])
+            .current_dir(repo_dir)
+            .output()?,
+        HeadIdentity::Detached { .. } => Command::new("git")
+            .args([
+                "update-ref",
+                "--no-deref",
+                "-m",
+                "axon rollback",
+                "HEAD",
+                &baseline_sha,
+                &merged_sha,
+            ])
+            .current_dir(repo_dir)
+            .output()?,
+    };
+    if !cas_out.status.success() {
+        let stderr = String::from_utf8_lossy(&cas_out.stderr).trim().to_string();
+        return Err(refuse(
+            format!("atomic CAS rollback ref update failed: {stderr}"),
+            vec![],
+            Some((&baseline_sha, &merged_sha)),
+        ));
+    }
 
     let mut reverted_files = Vec::with_capacity(changes.len());
     for (status, path) in &changes {
@@ -1055,6 +1441,9 @@ pub fn rollback_merge_with_artifacts(
             stderr: format!("expected HEAD {baseline_sha} after rollback, got {after_head}"),
         });
     }
+    if let Some(rp) = receipt_to_remove {
+        let _ = fs::remove_file(rp);
+    }
 
     Ok(RollbackReport {
         baseline_commit: baseline_sha,
@@ -1070,6 +1459,14 @@ pub fn remove_worktree(repo_dir: &Path, wt_dir: &Path) {
     let wt = wt_dir.to_string_lossy();
     let _ = Command::new("git")
         .args(["worktree", "remove", "--force", wt.as_ref()])
+        .current_dir(repo_dir)
+        .output();
+}
+
+/// Best-effort pruning of stale Git worktree metadata entries.
+pub fn prune_worktrees(repo_dir: &Path) {
+    let _ = Command::new("git")
+        .args(["worktree", "prune"])
         .current_dir(repo_dir)
         .output();
 }

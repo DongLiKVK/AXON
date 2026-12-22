@@ -9,6 +9,8 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::dag::{SwarmError, norm_ci};
 
 /// Outcome of merging a verified worker branch back into the repository.
@@ -114,25 +116,143 @@ fn paths_overlap(a: &str, b: &str) -> bool {
     ac == bc || ac.starts_with(&format!("{bc}/")) || bc.starts_with(&format!("{ac}/"))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum HeadIdentity {
+/// Captured identity of `HEAD` (symbolic branch ref or detached commit) plus its resolved SHA.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HeadIdentity {
     Symbolic { ref_name: String, commit: String },
     Detached { commit: String },
 }
 
 impl HeadIdentity {
-    fn commit(&self) -> &str {
+    pub fn commit(&self) -> &str {
         match self {
             Self::Symbolic { commit, .. } | Self::Detached { commit } => commit,
         }
     }
 
-    fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         match self {
             Self::Symbolic { ref_name, commit } => format!("{ref_name}@{commit}"),
             Self::Detached { commit } => format!("DETACHED@{commit}"),
         }
     }
+
+    pub fn matches_target_ref(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Symbolic { ref_name: a, .. }, Self::Symbolic { ref_name: b, .. }) => a == b,
+            (Self::Detached { .. }, Self::Detached { .. }) => true,
+            _ => false,
+        }
+    }
+
+    pub fn with_commit(&self, commit: String) -> Self {
+        match self {
+            Self::Symbolic { ref_name, .. } => Self::Symbolic {
+                ref_name: ref_name.clone(),
+                commit,
+            },
+            Self::Detached { .. } => Self::Detached { commit },
+        }
+    }
+}
+
+/// Complete identity of a repository worktree and its checked-out ref/commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceIdentity {
+    pub repo_common_dir: PathBuf,
+    pub worktree_root: PathBuf,
+    pub git_dir: PathBuf,
+    pub head: HeadIdentity,
+}
+
+impl WorkspaceIdentity {
+    pub fn matches_location_and_ref(&self, other: &Self) -> bool {
+        self.repo_common_dir == other.repo_common_dir
+            && self.worktree_root == other.worktree_root
+            && self.git_dir == other.git_dir
+            && self.head.matches_target_ref(&other.head)
+    }
+
+    pub fn with_commit(&self, commit: String) -> Self {
+        Self {
+            repo_common_dir: self.repo_common_dir.clone(),
+            worktree_root: self.worktree_root.clone(),
+            git_dir: self.git_dir.clone(),
+            head: self.head.with_commit(commit),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        format!(
+            "worktree={} common={} head={}",
+            self.worktree_root.display(),
+            self.repo_common_dir.display(),
+            self.head.describe()
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MergeReceipt {
+    repo_common_dir: PathBuf,
+    worktree_root: PathBuf,
+    git_dir: PathBuf,
+    baseline_commit: String,
+    merged_commit: String,
+    target_head: HeadIdentity,
+}
+
+fn canonicalize_git_path(repo_dir: &Path, raw: &str) -> Result<PathBuf, SwarmError> {
+    let p = PathBuf::from(raw);
+    let abs = if p.is_absolute() { p } else { repo_dir.join(p) };
+    Ok(fs::canonicalize(abs)?)
+}
+
+/// Capture canonical repository, worktree, git-dir, branch/detached, and commit identity.
+pub fn capture_workspace_identity(repo_dir: &Path) -> Result<WorkspaceIdentity, SwarmError> {
+    let common_raw = git(repo_dir, &["rev-parse", "--git-common-dir"])?;
+    let toplevel_raw = git(repo_dir, &["rev-parse", "--show-toplevel"])?;
+    let git_dir_raw = git(repo_dir, &["rev-parse", "--git-dir"])?;
+    let head = read_head_identity(repo_dir)?;
+    Ok(WorkspaceIdentity {
+        repo_common_dir: canonicalize_git_path(repo_dir, &common_raw)?,
+        worktree_root: canonicalize_git_path(repo_dir, &toplevel_raw)?,
+        git_dir: canonicalize_git_path(repo_dir, &git_dir_raw)?,
+        head,
+    })
+}
+
+fn merge_receipt_path(git_dir: &Path, merged_commit: &str) -> PathBuf {
+    git_dir
+        .join("axon-recovery")
+        .join("merge-receipts")
+        .join(format!("{merged_commit}.json"))
+}
+
+fn write_merge_receipt(receipt: &MergeReceipt) -> Result<(), SwarmError> {
+    let path = merge_receipt_path(&receipt.git_dir, &receipt.merged_commit);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(receipt)
+        .map_err(|e| SwarmError::Invariant(format!("serialize merge receipt: {e}")))?;
+    fs::write(&path, json)?;
+    Ok(())
+}
+
+fn load_merge_receipt(git_dir: &Path, merged_commit: &str) -> Result<Option<MergeReceipt>, String> {
+    let path = merge_receipt_path(git_dir, merged_commit);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read merge receipt {}: {e}", path.display()))?;
+    let receipt: MergeReceipt = serde_json::from_str(&raw)
+        .map_err(|e| format!("corrupt merge receipt {}: {e}", path.display()))?;
+    Ok(Some(receipt))
 }
 
 fn read_head_identity(repo_dir: &Path) -> Result<HeadIdentity, SwarmError> {
@@ -403,6 +523,10 @@ pub(crate) fn remove_worktree(repo_dir: &Path, wt_dir: &Path) {
         .args(["worktree", "remove", "--force", wt.as_ref()])
         .current_dir(repo_dir)
         .output();
+    let _ = Command::new("git")
+        .args(["worktree", "prune"])
+        .current_dir(repo_dir)
+        .output();
 }
 
 /// Capture all files changed between `base_commit` and `branch` using `--name-only`.
@@ -531,33 +655,59 @@ pub(crate) fn preserve_patch(
     Ok(())
 }
 
-/// Attempt atomic CAS merge of `branch` onto `expected_head` without disturbing unrelated
-/// staged, unstaged, untracked, or ignored user files.
-pub(crate) fn merge_branch_safely(
+/// Same as `merge_branch_safely_inner`, with an optional hook invoked immediately before the
+/// ref update and final path re-verification (used by deterministic TOCTOU safety tests).
+pub fn merge_branch_safely_with_hook(
     repo_dir: &Path,
     patch_base: &str,
     expected_head: &str,
     branch: &str,
     patch_path: &Path,
     commit_msg: &str,
+    pre_cas_hook: Option<&dyn Fn(&Path)>,
 ) -> Result<SwarmMergeOutcome, SwarmError> {
-    merge_branch_safely_with_hook(
+    merge_branch_safely_inner(
         repo_dir,
         patch_base,
         expected_head,
+        None,
         branch,
         patch_path,
         commit_msg,
-        None,
+        pre_cas_hook,
     )
 }
 
-/// Same as [`merge_branch_safely`], with an optional hook invoked immediately before the
-/// ref update and final path re-verification (used by deterministic TOCTOU safety tests).
-pub fn merge_branch_safely_with_hook(
+/// Same as [`merge_branch_safely_with_hook`], requiring an exact match against a previously
+/// captured [`WorkspaceIdentity`] (repo, worktree, git-dir, branch/detached state, and commit).
+#[allow(clippy::too_many_arguments)]
+pub fn merge_branch_safely_with_identity(
+    repo_dir: &Path,
+    patch_base: &str,
+    expected: &WorkspaceIdentity,
+    branch: &str,
+    patch_path: &Path,
+    commit_msg: &str,
+    pre_cas_hook: Option<&dyn Fn(&Path)>,
+) -> Result<SwarmMergeOutcome, SwarmError> {
+    merge_branch_safely_inner(
+        repo_dir,
+        patch_base,
+        expected.head.commit(),
+        Some(expected),
+        branch,
+        patch_path,
+        commit_msg,
+        pre_cas_hook,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_branch_safely_inner(
     repo_dir: &Path,
     patch_base: &str,
     expected_head: &str,
+    expected_identity: Option<&WorkspaceIdentity>,
     branch: &str,
     patch_path: &Path,
     commit_msg: &str,
@@ -573,7 +723,23 @@ pub fn merge_branch_safely_with_hook(
         Ok(dest)
     };
 
-    let initial_head = read_head_identity(repo_dir)?;
+    let initial_ws = capture_workspace_identity(repo_dir)?;
+    let initial_head = initial_ws.head.clone();
+    if let Some(expected_ws) = expected_identity
+        && &initial_ws != expected_ws
+    {
+        let saved = save_refusal_patch()?;
+        return Ok(SwarmMergeOutcome::Drifted {
+            expected_head: expected_sha,
+            observed_head: initial_head.commit().to_string(),
+            patch_path: saved.display().to_string(),
+            diagnostic: format!(
+                "workspace or branch identity changed before swarm merge: expected=({}), observed=({}), branch={branch}",
+                expected_ws.describe(),
+                initial_ws.describe()
+            ),
+        });
+    }
     if initial_head.commit() != expected_sha {
         let saved = save_refusal_patch()?;
         return Ok(SwarmMergeOutcome::Drifted {
@@ -647,17 +813,17 @@ pub fn merge_branch_safely_with_hook(
         hook(repo_dir);
     }
 
-    let post_hook_head = read_head_identity(repo_dir)?;
-    if post_hook_head != initial_head {
+    let post_hook_ws = capture_workspace_identity(repo_dir)?;
+    if post_hook_ws != initial_ws {
         let saved = save_refusal_patch()?;
         return Ok(SwarmMergeOutcome::Drifted {
             expected_head: expected_sha,
-            observed_head: post_hook_head.commit().to_string(),
+            observed_head: post_hook_ws.head.commit().to_string(),
             patch_path: saved.display().to_string(),
             diagnostic: format!(
-                "HEAD branch or commit changed before swarm CAS merge: initial={}, observed={}",
-                initial_head.describe(),
-                post_hook_head.describe()
+                "HEAD branch, worktree, or commit changed before swarm CAS merge: initial=({}), observed=({})",
+                initial_ws.describe(),
+                post_hook_ws.describe()
             ),
         });
     }
@@ -718,6 +884,16 @@ pub fn merge_branch_safely_with_hook(
         });
     }
 
+    let receipt = MergeReceipt {
+        repo_common_dir: initial_ws.repo_common_dir.clone(),
+        worktree_root: initial_ws.worktree_root.clone(),
+        git_dir: initial_ws.git_dir.clone(),
+        baseline_commit: expected_sha.clone(),
+        merged_commit: merged_commit.clone(),
+        target_head: initial_head.clone(),
+    };
+    let _ = write_merge_receipt(&receipt);
+
     for (status, path) in &changes {
         match status {
             'D' => {
@@ -751,15 +927,99 @@ pub fn targeted_rollback(
     expected_merged_head: &str,
     applied_owned_files: &BTreeSet<String>,
 ) -> Result<(), SwarmError> {
+    targeted_rollback_inner(
+        repo_dir,
+        pre_swarm_head,
+        None,
+        expected_merged_head,
+        applied_owned_files,
+    )
+}
+
+/// Non-destructive targeted rollback verifying repository, worktree, git-dir, branch/detached
+/// identity, and persisted merge-receipt chain before atomically moving the ref via CAS.
+pub fn targeted_rollback_with_identity(
+    repo_dir: &Path,
+    expected_baseline_identity: &WorkspaceIdentity,
+    expected_merged_head: &str,
+    applied_owned_files: &BTreeSet<String>,
+) -> Result<(), SwarmError> {
+    targeted_rollback_inner(
+        repo_dir,
+        expected_baseline_identity.head.commit(),
+        Some(expected_baseline_identity),
+        expected_merged_head,
+        applied_owned_files,
+    )
+}
+
+fn verify_receipt_chain(
+    current_ws: &WorkspaceIdentity,
+    baseline_sha: &str,
+    merged_sha: &str,
+) -> Result<Vec<PathBuf>, SwarmError> {
+    let mut consumed = Vec::new();
+    let mut cursor = merged_sha.to_string();
+    let mut seen = BTreeSet::new();
+    while cursor != baseline_sha {
+        if !seen.insert(cursor.clone()) {
+            return Err(SwarmError::Invariant(format!(
+                "cycle detected in merge receipt chain while rolling back {merged_sha} to {baseline_sha}"
+            )));
+        }
+        let receipt = match load_merge_receipt(&current_ws.git_dir, &cursor) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                // If no receipt exists for this commit, stop chain walk for legacy/synthetic merges.
+                break;
+            }
+            Err(reason) => return Err(SwarmError::Invariant(reason)),
+        };
+        let valid = receipt.merged_commit == cursor
+            && receipt.repo_common_dir == current_ws.repo_common_dir
+            && receipt.worktree_root == current_ws.worktree_root
+            && receipt.git_dir == current_ws.git_dir
+            && receipt.target_head.matches_target_ref(&current_ws.head);
+        if !valid {
+            return Err(SwarmError::Invariant(format!(
+                "refusing targeted rollback: merge receipt mismatch at {cursor} (receipt_target={}, observed={})",
+                receipt.target_head.describe(),
+                current_ws.describe()
+            )));
+        }
+        consumed.push(merge_receipt_path(&current_ws.git_dir, &cursor));
+        cursor = receipt.baseline_commit;
+    }
+    Ok(consumed)
+}
+
+fn targeted_rollback_inner(
+    repo_dir: &Path,
+    pre_swarm_head: &str,
+    expected_identity: Option<&WorkspaceIdentity>,
+    expected_merged_head: &str,
+    applied_owned_files: &BTreeSet<String>,
+) -> Result<(), SwarmError> {
     let _lock = SwarmMergeLock::acquire(repo_dir)?;
     let baseline_sha = resolve_commit(repo_dir, pre_swarm_head)?;
     let merged_sha = resolve_commit(repo_dir, expected_merged_head)?;
-    let current = head_commit(repo_dir)?;
+    let current_ws = capture_workspace_identity(repo_dir)?;
+    let current = current_ws.head.commit().to_string();
     if current != merged_sha {
         return Err(SwarmError::Invariant(format!(
             "refusing targeted rollback: HEAD moved from {merged_sha} to {current}"
         )));
     }
+    if let Some(expected_ws) = expected_identity
+        && !current_ws.matches_location_and_ref(expected_ws)
+    {
+        return Err(SwarmError::Invariant(format!(
+            "refusing targeted rollback: workspace/branch identity changed (expected={}, observed={})",
+            expected_ws.describe(),
+            current_ws.describe()
+        )));
+    }
+    let consumed_receipts = verify_receipt_chain(&current_ws, &baseline_sha, &merged_sha)?;
     if let Some(op) = has_in_progress_git_op(repo_dir)? {
         return Err(SwarmError::Invariant(format!(
             "refusing targeted rollback during in-progress git operation: {op}"
@@ -793,8 +1053,47 @@ pub fn targeted_rollback(
         return Err(SwarmError::UserEditOverlap { overlapping });
     }
 
-    // Move HEAD only, preserving all unrelated staged, unstaged, and untracked user work.
-    git(repo_dir, &["reset", "--soft", &baseline_sha])?;
+    let pre_cas_ws = capture_workspace_identity(repo_dir)?;
+    if pre_cas_ws != current_ws {
+        return Err(SwarmError::Invariant(format!(
+            "refusing targeted rollback: workspace/branch identity changed before ref update (expected={}, observed={})",
+            current_ws.describe(),
+            pre_cas_ws.describe()
+        )));
+    }
+
+    // Move only the verified branch ref (or detached HEAD) via atomic CAS.
+    let cas_out = match &current_ws.head {
+        HeadIdentity::Symbolic { ref_name, .. } => Command::new("git")
+            .args([
+                "update-ref",
+                "-m",
+                "axon swarm rollback",
+                ref_name,
+                &baseline_sha,
+                &merged_sha,
+            ])
+            .current_dir(repo_dir)
+            .output()?,
+        HeadIdentity::Detached { .. } => Command::new("git")
+            .args([
+                "update-ref",
+                "--no-deref",
+                "-m",
+                "axon swarm rollback",
+                "HEAD",
+                &baseline_sha,
+                &merged_sha,
+            ])
+            .current_dir(repo_dir)
+            .output()?,
+    };
+    if !cas_out.status.success() {
+        let stderr = String::from_utf8_lossy(&cas_out.stderr).trim().to_string();
+        return Err(SwarmError::Invariant(format!(
+            "atomic CAS targeted rollback failed: {stderr}"
+        )));
+    }
 
     for (status, rel) in &changes {
         match status {
@@ -807,6 +1106,9 @@ pub fn targeted_rollback(
             }
             _ => unreachable!("status validated above"),
         }
+    }
+    for rp in consumed_receipts {
+        let _ = fs::remove_file(rp);
     }
     Ok(())
 }

@@ -27,8 +27,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::git_ops::{
-    GitOpError, MergeOutcome, commit_all, create_worktree, head_commit, merge_branch_safely,
-    preserve_patch, remove_worktree, rollback_merge_with_artifacts,
+    GitOpError, MergeOutcome, capture_workspace_identity, commit_all, create_worktree,
+    merge_branch_safely_with_identity, preserve_patch, remove_worktree,
+    rollback_merge_with_identity,
 };
 
 const DEFAULT_BUDGET_UNIT: &str = "offline_logical_units";
@@ -493,7 +494,8 @@ pub fn run_task_pipeline_with_hook(
         }
     };
 
-    let baseline_commit = head_commit(&opts.repo_dir)?;
+    let baseline_ws = capture_workspace_identity(&opts.repo_dir)?;
+    let baseline_commit = baseline_ws.head.commit().to_string();
     let run_id = match &opts.idempotency_prefix {
         Some(prefix) if !prefix.trim().is_empty() => {
             format!("run_{}", &sha256_hex(prefix.as_bytes())[..24])
@@ -974,8 +976,9 @@ pub fn run_task_pipeline_with_hook(
         if let Some(hook) = pre_merge_hook {
             hook(&opts.repo_dir);
         }
-        let observed_head = head_commit(&opts.repo_dir)?;
-        let baseline_clean = observed_head == baseline_commit;
+        let observed_ws = capture_workspace_identity(&opts.repo_dir)?;
+        let observed_head = observed_ws.head.commit().to_string();
+        let baseline_clean = observed_ws == baseline_ws;
         let _ = store.execute_command(
             &run_id,
             idem_key(&format!("baseline-{attempt_num}")).as_deref(),
@@ -988,7 +991,11 @@ pub fn run_task_pipeline_with_hook(
                 reason: if baseline_clean {
                     None
                 } else {
-                    Some("HEAD drifted before merge".into())
+                    Some(format!(
+                        "workspace or branch drifted before merge: expected=({}), observed=({})",
+                        baseline_ws.describe(),
+                        observed_ws.describe()
+                    ))
                 },
             },
         )?;
@@ -999,7 +1006,9 @@ pub fn run_task_pipeline_with_hook(
             let patch_dest = artifacts_dir.join(format!("{att_id}-drift.patch"));
             let _ = preserve_patch(&opts.repo_dir, &baseline_commit, &branch, &patch_dest);
             let diag = format!(
-                "baseline drift before merge: expected={baseline_commit}, observed={observed_head}"
+                "baseline/branch drift before merge: expected=({}), observed=({})",
+                baseline_ws.describe(),
+                observed_ws.describe()
             );
             let diag_dest = artifacts_dir.join(format!("{att_id}-drift.diagnostic.txt"));
             let _ = fs::write(&diag_dest, &diag);
@@ -1055,12 +1064,13 @@ pub fn run_task_pipeline_with_hook(
 
         fs::create_dir_all(&artifacts_dir)?;
         let patch_path = artifacts_dir.join(format!("{att_id}.patch"));
-        let merge_outcome = merge_branch_safely(
+        let merge_outcome = merge_branch_safely_with_identity(
             &opts.repo_dir,
-            &baseline_commit,
+            &baseline_ws,
             &branch,
             &patch_path,
             &format!("merge: deliver verified {}/{}", task.task_id, att_id),
+            None,
         )?;
 
         match merge_outcome {
@@ -1117,9 +1127,9 @@ pub fn run_task_pipeline_with_hook(
 
                 if !pm_passed {
                     let rb_dir = artifacts_dir.join(format!("rollback-{att_id}"));
-                    match rollback_merge_with_artifacts(
+                    match rollback_merge_with_identity(
                         &opts.repo_dir,
-                        &baseline_commit,
+                        &baseline_ws,
                         &merged_commit,
                         Some(&rb_dir),
                     ) {
