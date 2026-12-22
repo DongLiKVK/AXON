@@ -6,8 +6,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -101,12 +101,43 @@ pub struct UnifiedBatchStageSummary {
     pub detail: String,
 }
 
+/// Per-task outcome inside a strategy batch comparison.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StrategyTaskOutcome {
+    pub task_id: String,
+    pub budget_before: u64,
+    pub budget_after: u64,
+    pub reserve_required: u64,
+    pub attempts: usize,
+    pub settled: u64,
+    pub delivered: bool,
+    pub status: String,
+    pub reason: Option<String>,
+}
+
+/// Strategy-level summary across the shared same-batch task set.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StrategyBatchComparison {
+    pub strategy: String,
+    pub initial_budget: u64,
+    pub remaining_budget: u64,
+    pub total_settled: u64,
+    pub total_attempts: usize,
+    pub delivered_count: usize,
+    pub tasks: Vec<StrategyTaskOutcome>,
+}
+
 /// Same-batch end-to-end comparison chaining `bench -> context -> route -> swarm -> replay`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnifiedBatchComparison {
     pub ok: bool,
     pub batch_id: String,
+    pub requested_budget: u64,
+    pub effective_budget: u64,
+    pub batch_input_sha256: String,
     pub task_ids: Vec<String>,
     pub bench_tasks_verified: usize,
     pub context_byte_reduction_pct: f64,
@@ -116,7 +147,9 @@ pub struct UnifiedBatchComparison {
     pub swarm_delivered_workers: usize,
     pub swarm_settled_budget: u64,
     pub replay_dbs_verified: usize,
+    pub replay_runs_verified: usize,
     pub replay_all_byte_identical: bool,
+    pub strategy_comparisons: Vec<StrategyBatchComparison>,
     pub stages: Vec<UnifiedBatchStageSummary>,
     pub scope_disclosure: UnifiedBatchScopeDisclosure,
 }
@@ -159,6 +192,7 @@ pub struct SoakRoundReport {
     pub worktree_count_after: usize,
     pub stale_locks_found: usize,
     pub residual_processes_found: usize,
+    pub process_probe_kind: String,
     pub reserved_remaining: u64,
     pub unknown_pending_remaining: u64,
     pub sqlite_integrity_ok: bool,
@@ -303,7 +337,11 @@ struct CompareMockServer {
 }
 
 impl CompareMockServer {
-    fn start(fixed_add: &'static str, wrong_add: &'static str) -> Result<Self, SoakError> {
+    fn start(
+        fixed_add: &'static str,
+        wrong_add: &'static str,
+        fixed_mul: &'static str,
+    ) -> Result<Self, SoakError> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -326,21 +364,34 @@ impl CompareMockServer {
                 let parsed: serde_json::Value =
                     serde_json::from_slice(&body_bytes).unwrap_or_default();
                 let model = parsed["model"].as_str().unwrap_or("strong");
+                let prompt_text = parsed["messages"].to_string();
+                let is_mul = prompt_text.contains("calc_mul");
                 let idx = req_count.fetch_add(1, Ordering::AcqRel);
                 let is_cheap = model == "cheap";
-                let edit_code = if is_cheap { wrong_add } else { fixed_add };
-                let cost_amount = if is_cheap {
-                    4u64
-                } else if idx == 0 {
-                    14u64
+                let (file_path, edit_code, cost_amount, summary) = if is_mul {
+                    (
+                        "src/calc_mul.mjs",
+                        fixed_mul,
+                        if is_cheap { 5u64 } else { 12u64 },
+                        if is_cheap {
+                            "cheap mul fix"
+                        } else {
+                            "strong mul fix"
+                        },
+                    )
+                } else if is_cheap {
+                    ("src/calc_add.mjs", wrong_add, 4u64, "cheap wrong attempt")
                 } else {
-                    10u64
+                    ("src/calc_add.mjs", fixed_add, 12u64, "strong verified fix")
                 };
+                let mut edits = serde_json::Map::new();
+                edits.insert(
+                    file_path.to_string(),
+                    serde_json::Value::String(edit_code.to_string()),
+                );
                 let content = serde_json::json!({
-                    "edits": {
-                        "src/calc_add.mjs": edit_code
-                    },
-                    "summary": if is_cheap { "cheap wrong attempt" } else { "strong verified fix" }
+                    "edits": edits,
+                    "summary": summary
                 })
                 .to_string();
                 let reply = serde_json::json!({
@@ -518,27 +569,60 @@ fn run_same_batch_end_to_end(
         ),
     });
 
-    // Stage 3: route
+    // Stage 3: route (strict requested budget, same 2-task batch across both strategies)
     let tmp = TempDir::new()?;
-    let task_path = tmp.path().join("calc_add_task.json");
-    let eff_budget = budget.max(60);
+    let eff_budget = budget;
+    let add_task_spec = serde_json::json!({
+        "schemaVersion": 1,
+        "taskId": "calc_add",
+        "title": "Fix add",
+        "prompt": "Task calc_add: Return a + b",
+        "testFiles": ["test/calc_add.test.mjs"],
+        "allowFiles": ["src/calc_add.mjs"],
+        "budgetUnit": "offline_logical_units",
+        "initialBudget": eff_budget,
+        "reservePerAttempt": 20,
+        "maxAttempts": 3,
+        "model": "strong"
+    });
+    let mul_task_spec = serde_json::json!({
+        "schemaVersion": 1,
+        "taskId": "calc_mul",
+        "title": "Fix mul",
+        "prompt": "Task calc_mul: Return a * b",
+        "testFiles": ["test/calc_mul.test.mjs"],
+        "allowFiles": ["src/calc_mul.mjs"],
+        "budgetUnit": "offline_logical_units",
+        "initialBudget": eff_budget,
+        "reservePerAttempt": 20,
+        "maxAttempts": 3,
+        "model": "strong"
+    });
+    let batch_input_sha256 = axon_core::sha256_hex(
+        serde_json::json!({
+            "calc_add": add_task_spec,
+            "calc_mul": mul_task_spec,
+            "unused_bloat": bloat_src,
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let add_task_path = tmp.path().join("calc_add_task.json");
+    let mul_task_path = tmp.path().join("calc_mul_task.json");
     fs::write(
-        &task_path,
-        serde_json::to_string_pretty(&serde_json::json!({
-            "schemaVersion": 1,
-            "taskId": "calc_add",
-            "title": "Fix add",
-            "prompt": "Return a + b",
-            "testFiles": ["test/calc_add.test.mjs"],
-            "allowFiles": ["src/calc_add.mjs"],
-            "budgetUnit": "offline_logical_units",
-            "initialBudget": eff_budget,
-            "reservePerAttempt": 20,
-            "maxAttempts": 3,
-            "model": "strong"
-        }))
-        .map_err(|e| SoakError::InvalidParam(e.to_string()))?,
+        &add_task_path,
+        serde_json::to_string_pretty(&add_task_spec)
+            .map_err(|e| SoakError::InvalidParam(e.to_string()))?,
     )?;
+    fs::write(
+        &mul_task_path,
+        serde_json::to_string_pretty(&mul_task_spec)
+            .map_err(|e| SoakError::InvalidParam(e.to_string()))?,
+    )?;
+    let route_tasks = [
+        ("calc_add", add_task_path.as_path()),
+        ("calc_mul", mul_task_path.as_path()),
+    ];
     let route_single_repo = tmp.path().join("route-single-repo");
     let route_single_db = tmp.path().join("route-single.db");
     let route_esc_repo = tmp.path().join("route-esc-repo");
@@ -559,48 +643,102 @@ fn run_same_batch_end_to_end(
         ADD_TEST,
         MUL_TEST,
     )?;
-    let server = CompareMockServer::start(ADD_REF, ADD_WRONG)?;
+    let server = CompareMockServer::start(ADD_REF, ADD_WRONG, MUL_REF)?;
     let server_url = server.url();
-    let r_single = run_routed_pipeline(&RouteRunOptions {
-        strategy: RoutingStrategy::SingleModel {
+    let run_strategy_batch = |strategy: RoutingStrategy,
+                              repo_dir: &Path,
+                              db_path: &Path|
+     -> Result<(StrategyBatchComparison, Vec<String>), SoakError> {
+        let mut remaining = eff_budget;
+        let mut total_settled = 0u64;
+        let mut total_attempts = 0usize;
+        let mut delivered_count = 0usize;
+        let mut task_outcomes = Vec::with_capacity(route_tasks.len());
+        let mut run_ids = Vec::with_capacity(route_tasks.len());
+        let label = strategy.label();
+        for (tid, tpath) in &route_tasks {
+            let budget_before = remaining;
+            let rep = run_routed_pipeline(&RouteRunOptions {
+                strategy: strategy.clone(),
+                task_path: (*tpath).to_path_buf(),
+                repo_dir: repo_dir.to_path_buf(),
+                db_path: db_path.to_path_buf(),
+                provider_url: server_url.clone(),
+                budget: budget_before,
+                reserve_per_attempt: Some(20),
+                timeout_ms: 15_000,
+                max_concurrency: concurrency.max(1),
+            })?;
+            remaining = remaining.saturating_sub(rep.settled_budget);
+            total_settled = total_settled.saturating_add(rep.settled_budget);
+            total_attempts += rep.attempts.len();
+            let delivered = rep.ok && rep.delivery_status == DeliveryStatus::Delivered;
+            if delivered {
+                delivered_count += 1;
+            }
+            let status = if delivered {
+                "delivered".to_string()
+            } else if budget_before < 20 && rep.attempts.is_empty() {
+                "budget_blocked".to_string()
+            } else {
+                format!("{:?}", rep.delivery_status).to_ascii_lowercase()
+            };
+            task_outcomes.push(StrategyTaskOutcome {
+                task_id: (*tid).to_string(),
+                budget_before,
+                budget_after: remaining,
+                reserve_required: 20,
+                attempts: rep.attempts.len(),
+                settled: rep.settled_budget,
+                delivered,
+                status,
+                reason: rep.errors.first().cloned(),
+            });
+            run_ids.push(rep.run_id);
+        }
+        Ok((
+            StrategyBatchComparison {
+                strategy: label,
+                initial_budget: eff_budget,
+                remaining_budget: remaining,
+                total_settled,
+                total_attempts,
+                delivered_count,
+                tasks: task_outcomes,
+            },
+            run_ids,
+        ))
+    };
+    let (single_cmp, single_run_ids) = run_strategy_batch(
+        RoutingStrategy::SingleModel {
             model: "strong".into(),
         },
-        task_path: task_path.clone(),
-        repo_dir: route_single_repo,
-        db_path: route_single_db.clone(),
-        provider_url: server_url.clone(),
-        budget: eff_budget,
-        reserve_per_attempt: Some(20),
-        timeout_ms: 15_000,
-        max_concurrency: concurrency.max(1),
-    })?;
-    let r_esc = run_routed_pipeline(&RouteRunOptions {
-        strategy: RoutingStrategy::LowCostEscalate {
+        &route_single_repo,
+        &route_single_db,
+    )?;
+    let (esc_cmp, esc_run_ids) = run_strategy_batch(
+        RoutingStrategy::LowCostEscalate {
             tiers: vec!["cheap".into(), "strong".into()],
         },
-        task_path,
-        repo_dir: route_esc_repo,
-        db_path: route_esc_db.clone(),
-        provider_url: server_url,
-        budget: eff_budget,
-        reserve_per_attempt: Some(20),
-        timeout_ms: 15_000,
-        max_concurrency: concurrency.max(1),
-    })?;
+        &route_esc_repo,
+        &route_esc_db,
+    )?;
     drop(server);
-    let route_ok = r_single.ok
-        && r_single.delivery_status == DeliveryStatus::Delivered
-        && r_esc.ok
-        && r_esc.delivery_status == DeliveryStatus::Delivered
-        && r_esc.attempts.len() == 2;
+    let route_ok = single_cmp.delivered_count == 2
+        && esc_cmp.delivered_count == 2
+        && single_cmp.total_settled <= eff_budget
+        && esc_cmp.total_settled <= eff_budget
+        && esc_cmp.total_attempts == 3;
     stages.push(UnifiedBatchStageSummary {
         stage: "route".into(),
         ok: route_ok,
         detail: format!(
-            "single_settled={} escalate_settled={} escalate_attempts={}",
-            r_single.settled_budget,
-            r_esc.settled_budget,
-            r_esc.attempts.len()
+            "single_delivered={}/2 single_settled={} escalate_delivered={}/2 escalate_settled={} escalate_attempts={}",
+            single_cmp.delivered_count,
+            single_cmp.total_settled,
+            esc_cmp.delivered_count,
+            esc_cmp.total_settled,
+            esc_cmp.total_attempts
         ),
     });
 
@@ -658,13 +796,39 @@ fn run_same_batch_end_to_end(
         None,
         None,
     )?;
-    let swarm_delivered_workers = swarm_rep
+    let swarm_outcomes: Vec<StrategyTaskOutcome> = swarm_rep
         .waves
         .iter()
         .flat_map(|w| w.workers.iter())
-        .filter(|w| w.status == axon_swarm::DagWorkerStatus::Delivered)
-        .count();
-    let swarm_ok = swarm_rep.ok && swarm_rep.replay_ok && swarm_delivered_workers == 2;
+        .map(|w| {
+            let delivered = w.status == axon_swarm::DagWorkerStatus::Delivered;
+            StrategyTaskOutcome {
+                task_id: w.task_id.clone(),
+                budget_before: eff_budget,
+                budget_after: eff_budget.saturating_sub(swarm_rep.settled_budget),
+                reserve_required: 20,
+                attempts: usize::from(w.merge_status != MergeStatus::NotApplicable || delivered),
+                settled: w.settled,
+                delivered,
+                status: format!("{:?}", w.status).to_ascii_lowercase(),
+                reason: w.diagnostic.clone(),
+            }
+        })
+        .collect();
+    let swarm_delivered_workers = swarm_outcomes.iter().filter(|w| w.delivered).count();
+    let swarm_cmp = StrategyBatchComparison {
+        strategy: "swarm_dag".into(),
+        initial_budget: eff_budget,
+        remaining_budget: eff_budget.saturating_sub(swarm_rep.settled_budget),
+        total_settled: swarm_rep.settled_budget,
+        total_attempts: swarm_outcomes.iter().map(|t| t.attempts).sum(),
+        delivered_count: swarm_delivered_workers,
+        tasks: swarm_outcomes,
+    };
+    let swarm_ok = swarm_rep.ok
+        && swarm_rep.replay_ok
+        && swarm_delivered_workers == 2
+        && swarm_rep.settled_budget <= eff_budget;
     stages.push(UnifiedBatchStageSummary {
         stage: "swarm".into(),
         ok: swarm_ok,
@@ -674,23 +838,34 @@ fn run_same_batch_end_to_end(
         ),
     });
 
-    // Stage 5: replay (strict read-only + byte-identical verification across all 3 DBs)
-    let replay_targets = [
-        (route_single_db, r_single.run_id),
-        (route_esc_db, r_esc.run_id),
-        (swarm_db, swarm_rep.run_id),
+    // Stage 5: replay (strict read-only + byte-identical verification across all 3 DBs and all runs)
+    let replay_targets: Vec<(std::path::PathBuf, Vec<String>)> = vec![
+        (route_single_db, single_run_ids),
+        (route_esc_db, esc_run_ids),
+        (swarm_db, vec![swarm_rep.run_id]),
     ];
     let mut replay_dbs_verified = 0usize;
+    let mut replay_runs_verified = 0usize;
     let mut replay_all_byte_identical = true;
-    for (db_path, run_id) in &replay_targets {
+    for (db_path, run_ids) in &replay_targets {
         let before = fs::read(db_path)?;
-        let rv = SqliteStore::open_read_only(db_path)?.replay_verify(run_id)?;
+        let ro = SqliteStore::open_read_only(db_path)?;
+        let mut db_runs_ok = !run_ids.is_empty();
+        for run_id in run_ids {
+            let rv = ro.replay_verify(run_id)?;
+            if rv.ok && rv.states_match && rv.db_tables_match {
+                replay_runs_verified += 1;
+            } else {
+                db_runs_ok = false;
+            }
+        }
+        drop(ro);
         let after = fs::read(db_path)?;
         let same_bytes = before == after;
         if !same_bytes {
             replay_all_byte_identical = false;
         }
-        if same_bytes && rv.ok && rv.states_match && rv.db_tables_match {
+        if same_bytes && db_runs_ok {
             replay_dbs_verified += 1;
         }
     }
@@ -699,7 +874,7 @@ fn run_same_batch_end_to_end(
         stage: "replay".into(),
         ok: replay_ok,
         detail: format!(
-            "dbs_verified={replay_dbs_verified}/3 byte_identical={replay_all_byte_identical}"
+            "dbs_verified={replay_dbs_verified}/3 runs_verified={replay_runs_verified} byte_identical={replay_all_byte_identical}"
         ),
     });
 
@@ -707,16 +882,21 @@ fn run_same_batch_end_to_end(
     Ok(UnifiedBatchComparison {
         ok,
         batch_id: format!("same_batch_s{seed}_b{budget}_c{concurrency}"),
+        requested_budget: budget,
+        effective_budget: eff_budget,
+        batch_input_sha256,
         task_ids: vec!["calc_add".into(), "calc_mul".into()],
         bench_tasks_verified,
         context_byte_reduction_pct,
-        route_single_settled: r_single.settled_budget,
-        route_escalate_settled: r_esc.settled_budget,
-        route_escalate_attempts: r_esc.attempts.len(),
+        route_single_settled: single_cmp.total_settled,
+        route_escalate_settled: esc_cmp.total_settled,
+        route_escalate_attempts: esc_cmp.total_attempts,
         swarm_delivered_workers,
         swarm_settled_budget: swarm_rep.settled_budget,
         replay_dbs_verified,
+        replay_runs_verified,
         replay_all_byte_identical,
+        strategy_comparisons: vec![single_cmp, esc_cmp, swarm_cmp],
         stages,
         scope_disclosure: UnifiedBatchScopeDisclosure {
             simulated: vec![
@@ -756,7 +936,7 @@ fn run_seeded_state_machine_replay(
     let mut state = KernelState::new_empty();
     let mut events = Vec::new();
     let mut ts = 1_000u64;
-    let init_budget = budget.max(40);
+    let init_budget = budget;
     let mut step = |st: &mut KernelState, cmd: CoreCommand| -> Result<(), SoakError> {
         ts += 10;
         let out = st.transition(cmd, &run_id, "ev", None, ts)?;
@@ -953,348 +1133,369 @@ pub fn run_soak(rounds: usize, inject_interrupts: bool) -> Result<SoakReport, So
             fs::write(repo.join("SOAK_FAIL.flag"), "post-merge gate\n")?;
         }
 
-        let run_id = format!("soak_{r}_{}", &Uuid::new_v4().simple().to_string()[..8]);
-        let mut store = SqliteStore::open(&db)?;
-        let mut ts = 1_000u64;
-        let mut next_ts = || {
-            ts += 50;
-            ts
-        };
-        store.execute_command(
-            &run_id,
-            Some("init"),
-            next_ts(),
-            CoreCommand::InitializeRun {
-                budgets: vec![BudgetUnitSpec {
-                    unit: "soak_units".into(),
-                    is_real_currency: false,
-                    initial: 100,
-                }],
-            },
-        )?;
-        store.execute_command(
-            &run_id,
-            Some("create"),
-            next_ts(),
-            CoreCommand::CreateTask {
-                task_id: "t1".into(),
-                title: format!("Soak round {r}"),
-            },
-        )?;
-        store.execute_command(
-            &run_id,
-            Some("res"),
-            next_ts(),
-            CoreCommand::ReserveBudget {
-                reservation_id: "res-1".into(),
-                task_id: "t1".into(),
-                unit: "soak_units".into(),
-                amount: 30,
-            },
-        )?;
-        store.execute_command(
-            &run_id,
-            Some("disp"),
-            next_ts(),
-            CoreCommand::DispatchAttempt {
-                task_id: "t1".into(),
-                attempt_id: "att-1".into(),
-                reservation_id: "res-1".into(),
-                baseline_commit: baseline.clone(),
-            },
-        )?;
-
+        let mut run_id = format!("soak_{r}_{}", &Uuid::new_v4().simple().to_string()[..8]);
         let mut err_msg = None;
         let mut residual_processes_found = 0usize;
-        let kind = match fault_slot {
-            2 => {
-                // Simulate expired in-flight worker lease with a real child process + worktree -> kill/reap -> reclaim -> reconcile cleanly.
-                injected_fault_rounds += 1;
-                recovered_rounds += 1;
-                let wt = tmp.path().join("wt-crash");
-                let branch = format!("axon-soak/crash-r{r}");
-                let wt_rec = create_owned_worktree(
-                    &repo, &wt, &branch, &baseline, &run_id, "t1", "att-1", 1_000,
-                )?;
-                let mut child = Command::new("node")
-                    .args(["-e", "setTimeout(() => {}, 60000)"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()?;
-                let pid = child.id();
-                let payload = serde_json::json!({
-                    "repoDir": repo.display().to_string(),
-                    "worktreePath": wt.display().to_string(),
-                    "branch": branch,
-                    "pid": pid,
-                    "worktreeInstance": wt_rec,
-                })
-                .to_string();
-                store.enqueue_task(&run_id, "t1", 1, 2, Some(&payload), 1_000)?;
-                let lease = store
-                    .claim_next_task(&run_id, "w-soak", 1_050, 200, 1)?
-                    .expect("lease");
-                let _ = store.mark_lease_dispatched(&lease, Some("res-1"), 1_060)?;
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = safe_remove_owned_worktree(&repo, &wt_rec, true, 1_900);
-                if is_pid_alive(pid) {
-                    residual_processes_found += 1;
-                    residual_process_violations += 1;
+        let mut process_probe_kind = "in_process_round".to_string();
+        let current_exe = std::env::current_exe().ok();
+        let is_axon_exe = current_exe
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("axon"));
+
+        let kind = if fault_slot == 2 && is_axon_exe {
+            // Spawn a real `axon run` worker subprocess, kill it mid-request, then reclaim & reconcile via `axon recover`.
+            injected_fault_rounds += 1;
+            recovered_rounds += 1;
+            process_probe_kind = "real_axon_worker_process".to_string();
+            let exe = current_exe.expect("checked current_exe");
+            let prefix = format!("soak-r{r}-{}", &Uuid::new_v4().simple().to_string()[..8]);
+            run_id = format!("run_{}", &axon_core::sha256_hex(prefix.as_bytes())[..24]);
+            let task_path = tmp.path().join("soak_task.json");
+            fs::write(
+                &task_path,
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "schemaVersion": 1,
+                    "taskId": "t1",
+                    "title": format!("Soak round {r}"),
+                    "prompt": "fix add",
+                    "allowFiles": ["src/fn.mjs"],
+                    "testFiles": ["test/fn.test.mjs"],
+                    "reservePerAttempt": 30,
+                    "initialBudget": 100,
+                    "maxAttempts": 1,
+                    "budgetUnit": "soak_units"
+                }))
+                .map_err(|e| SoakError::InvalidParam(e.to_string()))?,
+            )?;
+            let stall = SoakStallServer::start()?;
+            let mut child = Command::new(&exe)
+                .args([
+                    "run",
+                    "--idempotency-prefix",
+                    &prefix,
+                    "--task",
+                    &task_path.display().to_string(),
+                    "--repo",
+                    &repo.display().to_string(),
+                    "--db",
+                    &db.display().to_string(),
+                    "--provider-url",
+                    &stall.url(),
+                    "--json",
+                ])
+                .env("TMP", tmp.path())
+                .env("TEMP", tmp.path())
+                .env("TMPDIR", tmp.path())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let pid = child.id();
+            let hit_deadline = Instant::now() + Duration::from_secs(15);
+            while stall.hits.load(Ordering::Acquire) == 0 {
+                if let Some(status) = child.try_wait()? {
+                    err_msg = Some(format!(
+                        "soak worker exited early before provider hit: {status}"
+                    ));
+                    break;
                 }
-                let _ = store.reclaim_expired_leases(&run_id, 2_000)?;
-                store.reconcile_unknown_and_close_queue(
-                    &run_id,
-                    "res-1",
-                    10,
-                    Some("soak reconciled".into()),
-                    2_100,
-                )?;
-                SoakRoundKind::RecoveredFromExpiredLease
+                if Instant::now() >= hit_deadline {
+                    err_msg = Some("timed out waiting for soak worker provider hit".into());
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
             }
-            1 => {
-                // Simulate baseline drift -> refuse merge cleanly, preserve patch, settle.
-                injected_fault_rounds += 1;
-                rolled_back_rounds += 1;
-                let wt = tmp.path().join("wt-drift");
-                let branch = format!("axon-soak/r{r}");
-                let wt_rec = create_owned_worktree(
-                    &repo, &wt, &branch, &baseline, &run_id, "t1", "att-1", 1_000,
-                )?;
-                fs::write(
-                    wt.join("src/fn.mjs"),
-                    "export const add = (a, b) => a + b;\n",
-                )?;
-                let _ = commit_all(&wt, "fix")?;
-                let v = run_dir_node_tests(&wt, &["test/fn.test.mjs".into()], &bench_cfg)
-                    .map_err(|e| SoakError::InvalidParam(e.to_string()))?;
-                let _ = safe_remove_owned_worktree(&repo, &wt_rec, true, 1_100);
-                fs::write(repo.join("USER.txt"), "drift\n")?;
-                let observed = commit_all(&repo, "external drift")?;
-                store.execute_command(
-                    &run_id,
-                    Some("fin"),
-                    next_ts(),
-                    CoreCommand::FinishExecution {
-                        task_id: "t1".into(),
-                        attempt_id: "att-1".into(),
-                        status: ExecutionStatus::Succeeded,
-                        summary: "ok".into(),
-                    },
-                )?;
-                store.execute_command(
-                    &run_id,
-                    Some("ver"),
-                    next_ts(),
-                    CoreCommand::RecordVerification {
-                        task_id: "t1".into(),
-                        attempt_id: "att-1".into(),
-                        status: VerificationStatus::Passed,
-                        exit_code: v.exit_code,
-                        tests_run: v.tests_run,
-                        tests_failed: v.tests_failed,
-                        summary: "ok".into(),
-                    },
-                )?;
-                store.execute_command(
-                    &run_id,
-                    Some("base"),
-                    next_ts(),
-                    CoreCommand::RecordBaselineCheck {
-                        task_id: "t1".into(),
-                        attempt_id: "att-1".into(),
-                        observed_commit: observed,
-                        clean: false,
-                        reason: Some("soak drift".into()),
-                    },
-                )?;
-                store.execute_command(
-                    &run_id,
-                    Some("set"),
-                    next_ts(),
-                    CoreCommand::SettleBudget {
-                        reservation_id: "res-1".into(),
-                        actual_amount: 8,
-                        note: None,
-                    },
-                )?;
-                SoakRoundKind::RefusedOnDrift
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(stall);
+            let reap_deadline = Instant::now() + Duration::from_millis(500);
+            while is_pid_alive(pid) && Instant::now() < reap_deadline {
+                thread::sleep(Duration::from_millis(25));
             }
-            3 => {
-                // Inject post-merge failure -> targeted rollback -> clean repo + ledger.
-                injected_fault_rounds += 1;
-                rolled_back_rounds += 1;
-                let wt = tmp.path().join("wt-pm");
-                let branch = format!("axon-soak/r{r}");
-                let wt_rec = create_owned_worktree(
-                    &repo, &wt, &branch, &baseline, &run_id, "t1", "att-1", 1_000,
-                )?;
-                fs::write(
-                    wt.join("src/fn.mjs"),
-                    "export const add = (a, b) => a + b;\n",
-                )?;
-                let _ = commit_all(&wt, "fix")?;
-                let v = run_dir_node_tests(&wt, &["test/fn.test.mjs".into()], &bench_cfg)
-                    .map_err(|e| SoakError::InvalidParam(e.to_string()))?;
-                let _ = safe_remove_owned_worktree(&repo, &wt_rec, true, 1_100);
-                store.execute_command(
-                    &run_id,
-                    Some("fin"),
-                    next_ts(),
-                    CoreCommand::FinishExecution {
-                        task_id: "t1".into(),
-                        attempt_id: "att-1".into(),
-                        status: ExecutionStatus::Succeeded,
-                        summary: "ok".into(),
-                    },
-                )?;
-                store.execute_command(
-                    &run_id,
-                    Some("ver"),
-                    next_ts(),
-                    CoreCommand::RecordVerification {
-                        task_id: "t1".into(),
-                        attempt_id: "att-1".into(),
-                        status: VerificationStatus::Passed,
-                        exit_code: v.exit_code,
-                        tests_run: v.tests_run,
-                        tests_failed: v.tests_failed,
-                        summary: "ok".into(),
-                    },
-                )?;
-                store.execute_command(
-                    &run_id,
-                    Some("base"),
-                    next_ts(),
-                    CoreCommand::RecordBaselineCheck {
-                        task_id: "t1".into(),
-                        attempt_id: "att-1".into(),
-                        observed_commit: baseline.clone(),
-                        clean: true,
-                        reason: None,
-                    },
-                )?;
-                let patch = tmp.path().join("p.patch");
-                if let MergeOutcome::Applied { merged_commit } =
-                    merge_branch_safely(&repo, &baseline, &branch, &patch, "soak merge")?
-                {
-                    let pm = run_dir_node_tests(&repo, &["test/fn.test.mjs".into()], &bench_cfg)
+            if is_pid_alive(pid) {
+                residual_processes_found += 1;
+                residual_process_violations += 1;
+            }
+            if err_msg.is_none() {
+                let rec1 = Command::new(&exe)
+                    .args([
+                        "recover",
+                        "--db",
+                        &db.display().to_string(),
+                        "--run-id",
+                        &run_id,
+                        "--reclaim-now-ms",
+                        "9000000000000",
+                        "--json",
+                    ])
+                    .env("TMP", tmp.path())
+                    .env("TEMP", tmp.path())
+                    .env("TMPDIR", tmp.path())
+                    .output()?;
+                let r1_json: serde_json::Value =
+                    serde_json::from_slice(&rec1.stdout).unwrap_or_default();
+                let cleaned_len = r1_json["cleanedWorktrees"].as_array().map_or(0, Vec::len);
+                let held = r1_json["diagnosis"]["replay"]["budgets"][0]["unknownHeld"]
+                    .as_u64()
+                    .unwrap_or(0);
+                if cleaned_len != 1 || held != 30 {
+                    err_msg = Some(format!(
+                        "soak reclaim mismatch: cleaned={cleaned_len} unknownHeld={held} json={r1_json}"
+                    ));
+                } else {
+                    let rec2 = Command::new(&exe)
+                        .args([
+                            "recover",
+                            "--db",
+                            &db.display().to_string(),
+                            "--run-id",
+                            &run_id,
+                            "--reconcile",
+                            "res-1",
+                            "--actual",
+                            "10",
+                            "--json",
+                        ])
+                        .env("TMP", tmp.path())
+                        .env("TEMP", tmp.path())
+                        .env("TMPDIR", tmp.path())
+                        .output()?;
+                    let r2_json: serde_json::Value =
+                        serde_json::from_slice(&rec2.stdout).unwrap_or_default();
+                    if !rec2.status.success() || r2_json["ok"] != true {
+                        err_msg = Some(format!(
+                            "soak reconcile failed: status={} json={r2_json}",
+                            rec2.status
+                        ));
+                    }
+                }
+            }
+            SoakRoundKind::RecoveredFromExpiredLease
+        } else {
+            let mut store = SqliteStore::open(&db)?;
+            let mut ts = 1_000u64;
+            let mut next_ts = || {
+                ts += 50;
+                ts
+            };
+            store.execute_command(
+                &run_id,
+                Some("init"),
+                next_ts(),
+                CoreCommand::InitializeRun {
+                    budgets: vec![BudgetUnitSpec {
+                        unit: "soak_units".into(),
+                        is_real_currency: false,
+                        initial: 100,
+                    }],
+                },
+            )?;
+            store.execute_command(
+                &run_id,
+                Some("create"),
+                next_ts(),
+                CoreCommand::CreateTask {
+                    task_id: "t1".into(),
+                    title: format!("Soak round {r}"),
+                },
+            )?;
+            store.execute_command(
+                &run_id,
+                Some("res"),
+                next_ts(),
+                CoreCommand::ReserveBudget {
+                    reservation_id: "res-1".into(),
+                    task_id: "t1".into(),
+                    unit: "soak_units".into(),
+                    amount: 30,
+                },
+            )?;
+            store.execute_command(
+                &run_id,
+                Some("disp"),
+                next_ts(),
+                CoreCommand::DispatchAttempt {
+                    task_id: "t1".into(),
+                    attempt_id: "att-1".into(),
+                    reservation_id: "res-1".into(),
+                    baseline_commit: baseline.clone(),
+                },
+            )?;
+
+            let kind = match fault_slot {
+                2 => {
+                    // Fallback synthetic child when invoked outside the `axon` binary.
+                    injected_fault_rounds += 1;
+                    recovered_rounds += 1;
+                    process_probe_kind = "synthetic_wait_child".to_string();
+                    let wt = tmp.path().join("wt-crash");
+                    let branch = format!("axon-soak/crash-r{r}");
+                    let wt_rec = create_owned_worktree(
+                        &repo, &wt, &branch, &baseline, &run_id, "t1", "att-1", 1_000,
+                    )?;
+                    let mut child = Command::new("node")
+                        .args(["-e", "setTimeout(() => {}, 60000)"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()?;
+                    let pid = child.id();
+                    let payload = serde_json::json!({
+                        "repoDir": repo.display().to_string(),
+                        "worktreePath": wt.display().to_string(),
+                        "branch": branch,
+                        "pid": pid,
+                        "worktreeInstance": wt_rec,
+                    })
+                    .to_string();
+                    store.enqueue_task(&run_id, "t1", 1, 2, Some(&payload), 1_000)?;
+                    let lease = store
+                        .claim_next_task(&run_id, "w-soak", 1_050, 200, 1)?
+                        .expect("lease");
+                    let _ = store.mark_lease_dispatched(&lease, Some("res-1"), 1_060)?;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = safe_remove_owned_worktree(&repo, &wt_rec, true, 1_900);
+                    if is_pid_alive(pid) {
+                        residual_processes_found += 1;
+                        residual_process_violations += 1;
+                    }
+                    let _ = store.reclaim_expired_leases(&run_id, 2_000)?;
+                    store.reconcile_unknown_and_close_queue(
+                        &run_id,
+                        "res-1",
+                        10,
+                        Some("soak reconciled".into()),
+                        2_100,
+                    )?;
+                    SoakRoundKind::RecoveredFromExpiredLease
+                }
+                1 => {
+                    // Simulate baseline drift -> refuse merge cleanly, preserve patch, settle.
+                    injected_fault_rounds += 1;
+                    rolled_back_rounds += 1;
+                    let wt = tmp.path().join("wt-drift");
+                    let branch = format!("axon-soak/r{r}");
+                    let wt_rec = create_owned_worktree(
+                        &repo, &wt, &branch, &baseline, &run_id, "t1", "att-1", 1_000,
+                    )?;
+                    fs::write(
+                        wt.join("src/fn.mjs"),
+                        "export const add = (a, b) => a + b;\n",
+                    )?;
+                    let _ = commit_all(&wt, "fix")?;
+                    let v = run_dir_node_tests(&wt, &["test/fn.test.mjs".into()], &bench_cfg)
                         .map_err(|e| SoakError::InvalidParam(e.to_string()))?;
+                    let _ = safe_remove_owned_worktree(&repo, &wt_rec, true, 1_100);
+                    fs::write(repo.join("USER.txt"), "drift\n")?;
+                    let observed = commit_all(&repo, "external drift")?;
                     store.execute_command(
                         &run_id,
-                        Some("mrg"),
+                        Some("fin"),
                         next_ts(),
-                        CoreCommand::RecordMerge {
+                        CoreCommand::FinishExecution {
                             task_id: "t1".into(),
                             attempt_id: "att-1".into(),
-                            status: MergeStatus::Applied,
-                            merged_commit: Some(merged_commit.clone()),
-                            patch_path: None,
-                            diagnostic: None,
+                            status: ExecutionStatus::Succeeded,
+                            summary: "ok".into(),
                         },
                     )?;
                     store.execute_command(
                         &run_id,
-                        Some("pm"),
+                        Some("ver"),
                         next_ts(),
-                        CoreCommand::RecordPostMergeVerification {
+                        CoreCommand::RecordVerification {
                             task_id: "t1".into(),
                             attempt_id: "att-1".into(),
-                            status: VerificationStatus::Failed,
-                            exit_code: pm.exit_code,
-                            tests_run: pm.tests_run,
-                            tests_failed: pm.tests_failed,
-                            summary: "soak post-merge fail".into(),
+                            status: VerificationStatus::Passed,
+                            exit_code: v.exit_code,
+                            tests_run: v.tests_run,
+                            tests_failed: v.tests_failed,
+                            summary: "ok".into(),
                         },
-                    )?;
-                    let _ = rollback_merge_with_artifacts(
-                        &repo,
-                        &baseline,
-                        &merged_commit,
-                        Some(&tmp.path().join("rb")),
                     )?;
                     store.execute_command(
                         &run_id,
-                        Some("rb"),
+                        Some("base"),
                         next_ts(),
-                        CoreCommand::RecordMerge {
+                        CoreCommand::RecordBaselineCheck {
                             task_id: "t1".into(),
                             attempt_id: "att-1".into(),
-                            status: MergeStatus::RolledBack,
-                            merged_commit: Some(merged_commit),
-                            patch_path: None,
-                            diagnostic: None,
+                            observed_commit: observed,
+                            clean: false,
+                            reason: Some("soak drift".into()),
                         },
                     )?;
+                    store.execute_command(
+                        &run_id,
+                        Some("set"),
+                        next_ts(),
+                        CoreCommand::SettleBudget {
+                            reservation_id: "res-1".into(),
+                            actual_amount: 8,
+                            note: None,
+                        },
+                    )?;
+                    SoakRoundKind::RefusedOnDrift
                 }
-                store.execute_command(
-                    &run_id,
-                    Some("set"),
-                    next_ts(),
-                    CoreCommand::SettleBudget {
-                        reservation_id: "res-1".into(),
-                        actual_amount: 12,
-                        note: None,
-                    },
-                )?;
-                SoakRoundKind::RolledBackPostMergeFailure
-            }
-            _ => {
-                let wt = tmp.path().join("wt-clean");
-                let branch = format!("axon-soak/r{r}");
-                let wt_rec = create_owned_worktree(
-                    &repo, &wt, &branch, &baseline, &run_id, "t1", "att-1", 1_000,
-                )?;
-                fs::write(
-                    wt.join("src/fn.mjs"),
-                    "export const add = (a, b) => a + b;\n",
-                )?;
-                let _ = commit_all(&wt, "fix")?;
-                let v = run_dir_node_tests(&wt, &["test/fn.test.mjs".into()], &bench_cfg)
-                    .map_err(|e| SoakError::InvalidParam(e.to_string()))?;
-                let _ = safe_remove_owned_worktree(&repo, &wt_rec, true, 1_100);
-                store.execute_command(
-                    &run_id,
-                    Some("fin"),
-                    next_ts(),
-                    CoreCommand::FinishExecution {
-                        task_id: "t1".into(),
-                        attempt_id: "att-1".into(),
-                        status: ExecutionStatus::Succeeded,
-                        summary: "ok".into(),
-                    },
-                )?;
-                store.execute_command(
-                    &run_id,
-                    Some("ver"),
-                    next_ts(),
-                    CoreCommand::RecordVerification {
-                        task_id: "t1".into(),
-                        attempt_id: "att-1".into(),
-                        status: VerificationStatus::Passed,
-                        exit_code: v.exit_code,
-                        tests_run: v.tests_run,
-                        tests_failed: v.tests_failed,
-                        summary: "ok".into(),
-                    },
-                )?;
-                let observed = head_commit(&repo)?;
-                store.execute_command(
-                    &run_id,
-                    Some("base"),
-                    next_ts(),
-                    CoreCommand::RecordBaselineCheck {
-                        task_id: "t1".into(),
-                        attempt_id: "att-1".into(),
-                        observed_commit: observed,
-                        clean: true,
-                        reason: None,
-                    },
-                )?;
-                let patch = tmp.path().join("p.patch");
-                match merge_branch_safely(&repo, &baseline, &branch, &patch, "soak merge")? {
-                    MergeOutcome::Applied { merged_commit } => {
+                3 => {
+                    // Inject post-merge failure -> targeted rollback -> clean repo + ledger.
+                    injected_fault_rounds += 1;
+                    rolled_back_rounds += 1;
+                    let wt = tmp.path().join("wt-pm");
+                    let branch = format!("axon-soak/r{r}");
+                    let wt_rec = create_owned_worktree(
+                        &repo, &wt, &branch, &baseline, &run_id, "t1", "att-1", 1_000,
+                    )?;
+                    fs::write(
+                        wt.join("src/fn.mjs"),
+                        "export const add = (a, b) => a + b;\n",
+                    )?;
+                    let _ = commit_all(&wt, "fix")?;
+                    let v = run_dir_node_tests(&wt, &["test/fn.test.mjs".into()], &bench_cfg)
+                        .map_err(|e| SoakError::InvalidParam(e.to_string()))?;
+                    let _ = safe_remove_owned_worktree(&repo, &wt_rec, true, 1_100);
+                    store.execute_command(
+                        &run_id,
+                        Some("fin"),
+                        next_ts(),
+                        CoreCommand::FinishExecution {
+                            task_id: "t1".into(),
+                            attempt_id: "att-1".into(),
+                            status: ExecutionStatus::Succeeded,
+                            summary: "ok".into(),
+                        },
+                    )?;
+                    store.execute_command(
+                        &run_id,
+                        Some("ver"),
+                        next_ts(),
+                        CoreCommand::RecordVerification {
+                            task_id: "t1".into(),
+                            attempt_id: "att-1".into(),
+                            status: VerificationStatus::Passed,
+                            exit_code: v.exit_code,
+                            tests_run: v.tests_run,
+                            tests_failed: v.tests_failed,
+                            summary: "ok".into(),
+                        },
+                    )?;
+                    store.execute_command(
+                        &run_id,
+                        Some("base"),
+                        next_ts(),
+                        CoreCommand::RecordBaselineCheck {
+                            task_id: "t1".into(),
+                            attempt_id: "att-1".into(),
+                            observed_commit: baseline.clone(),
+                            clean: true,
+                            reason: None,
+                        },
+                    )?;
+                    let patch = tmp.path().join("p.patch");
+                    if let MergeOutcome::Applied { merged_commit } =
+                        merge_branch_safely(&repo, &baseline, &branch, &patch, "soak merge")?
+                    {
                         let pm =
                             run_dir_node_tests(&repo, &["test/fn.test.mjs".into()], &bench_cfg)
                                 .map_err(|e| SoakError::InvalidParam(e.to_string()))?;
@@ -1306,7 +1507,7 @@ pub fn run_soak(rounds: usize, inject_interrupts: bool) -> Result<SoakReport, So
                                 task_id: "t1".into(),
                                 attempt_id: "att-1".into(),
                                 status: MergeStatus::Applied,
-                                merged_commit: Some(merged_commit),
+                                merged_commit: Some(merged_commit.clone()),
                                 patch_path: None,
                                 diagnostic: None,
                             },
@@ -1318,45 +1519,164 @@ pub fn run_soak(rounds: usize, inject_interrupts: bool) -> Result<SoakReport, So
                             CoreCommand::RecordPostMergeVerification {
                                 task_id: "t1".into(),
                                 attempt_id: "att-1".into(),
-                                status: VerificationStatus::Passed,
+                                status: VerificationStatus::Failed,
                                 exit_code: pm.exit_code,
                                 tests_run: pm.tests_run,
                                 tests_failed: pm.tests_failed,
-                                summary: "ok".into(),
+                                summary: "soak post-merge fail".into(),
                             },
+                        )?;
+                        let _ = rollback_merge_with_artifacts(
+                            &repo,
+                            &baseline,
+                            &merged_commit,
+                            Some(&tmp.path().join("rb")),
                         )?;
                         store.execute_command(
                             &run_id,
-                            Some("del"),
+                            Some("rb"),
                             next_ts(),
-                            CoreCommand::RecordDelivery {
+                            CoreCommand::RecordMerge {
                                 task_id: "t1".into(),
                                 attempt_id: "att-1".into(),
+                                status: MergeStatus::RolledBack,
+                                merged_commit: Some(merged_commit),
+                                patch_path: None,
+                                diagnostic: None,
                             },
                         )?;
-                        clean_delivered += 1;
                     }
-                    other => {
-                        err_msg = Some(format!("unexpected soak merge outcome: {other:?}"));
-                    }
+                    store.execute_command(
+                        &run_id,
+                        Some("set"),
+                        next_ts(),
+                        CoreCommand::SettleBudget {
+                            reservation_id: "res-1".into(),
+                            actual_amount: 12,
+                            note: None,
+                        },
+                    )?;
+                    SoakRoundKind::RolledBackPostMergeFailure
                 }
-                store.execute_command(
-                    &run_id,
-                    Some("set"),
-                    next_ts(),
-                    CoreCommand::SettleBudget {
-                        reservation_id: "res-1".into(),
-                        actual_amount: 15,
-                        note: None,
-                    },
-                )?;
-                SoakRoundKind::CleanDelivered
-            }
-        };
+                _ => {
+                    let wt = tmp.path().join("wt-clean");
+                    let branch = format!("axon-soak/r{r}");
+                    let wt_rec = create_owned_worktree(
+                        &repo, &wt, &branch, &baseline, &run_id, "t1", "att-1", 1_000,
+                    )?;
+                    fs::write(
+                        wt.join("src/fn.mjs"),
+                        "export const add = (a, b) => a + b;\n",
+                    )?;
+                    let _ = commit_all(&wt, "fix")?;
+                    let v = run_dir_node_tests(&wt, &["test/fn.test.mjs".into()], &bench_cfg)
+                        .map_err(|e| SoakError::InvalidParam(e.to_string()))?;
+                    let _ = safe_remove_owned_worktree(&repo, &wt_rec, true, 1_100);
+                    store.execute_command(
+                        &run_id,
+                        Some("fin"),
+                        next_ts(),
+                        CoreCommand::FinishExecution {
+                            task_id: "t1".into(),
+                            attempt_id: "att-1".into(),
+                            status: ExecutionStatus::Succeeded,
+                            summary: "ok".into(),
+                        },
+                    )?;
+                    store.execute_command(
+                        &run_id,
+                        Some("ver"),
+                        next_ts(),
+                        CoreCommand::RecordVerification {
+                            task_id: "t1".into(),
+                            attempt_id: "att-1".into(),
+                            status: VerificationStatus::Passed,
+                            exit_code: v.exit_code,
+                            tests_run: v.tests_run,
+                            tests_failed: v.tests_failed,
+                            summary: "ok".into(),
+                        },
+                    )?;
+                    let observed = head_commit(&repo)?;
+                    store.execute_command(
+                        &run_id,
+                        Some("base"),
+                        next_ts(),
+                        CoreCommand::RecordBaselineCheck {
+                            task_id: "t1".into(),
+                            attempt_id: "att-1".into(),
+                            observed_commit: observed,
+                            clean: true,
+                            reason: None,
+                        },
+                    )?;
+                    let patch = tmp.path().join("p.patch");
+                    match merge_branch_safely(&repo, &baseline, &branch, &patch, "soak merge")? {
+                        MergeOutcome::Applied { merged_commit } => {
+                            let pm =
+                                run_dir_node_tests(&repo, &["test/fn.test.mjs".into()], &bench_cfg)
+                                    .map_err(|e| SoakError::InvalidParam(e.to_string()))?;
+                            store.execute_command(
+                                &run_id,
+                                Some("mrg"),
+                                next_ts(),
+                                CoreCommand::RecordMerge {
+                                    task_id: "t1".into(),
+                                    attempt_id: "att-1".into(),
+                                    status: MergeStatus::Applied,
+                                    merged_commit: Some(merged_commit),
+                                    patch_path: None,
+                                    diagnostic: None,
+                                },
+                            )?;
+                            store.execute_command(
+                                &run_id,
+                                Some("pm"),
+                                next_ts(),
+                                CoreCommand::RecordPostMergeVerification {
+                                    task_id: "t1".into(),
+                                    attempt_id: "att-1".into(),
+                                    status: VerificationStatus::Passed,
+                                    exit_code: pm.exit_code,
+                                    tests_run: pm.tests_run,
+                                    tests_failed: pm.tests_failed,
+                                    summary: "ok".into(),
+                                },
+                            )?;
+                            store.execute_command(
+                                &run_id,
+                                Some("del"),
+                                next_ts(),
+                                CoreCommand::RecordDelivery {
+                                    task_id: "t1".into(),
+                                    attempt_id: "att-1".into(),
+                                },
+                            )?;
+                            clean_delivered += 1;
+                        }
+                        other => {
+                            err_msg = Some(format!("unexpected soak merge outcome: {other:?}"));
+                        }
+                    }
+                    store.execute_command(
+                        &run_id,
+                        Some("set"),
+                        next_ts(),
+                        CoreCommand::SettleBudget {
+                            reservation_id: "res-1".into(),
+                            actual_amount: 15,
+                            note: None,
+                        },
+                    )?;
+                    SoakRoundKind::CleanDelivered
+                }
+            };
 
-        store.save_checkpoint(&run_id, next_ts())?;
-        store.checkpoint_wal()?;
-        drop(store);
+            store.save_checkpoint(&run_id, next_ts())?;
+            store.checkpoint_wal()?;
+            drop(store);
+            kind
+        };
 
         let wt_count = count_worktrees(&repo)?;
         if wt_count != 1 {
@@ -1392,6 +1712,7 @@ pub fn run_soak(rounds: usize, inject_interrupts: bool) -> Result<SoakReport, So
             worktree_count_after: wt_count,
             stale_locks_found: stale_locks,
             residual_processes_found,
+            process_probe_kind,
             reserved_remaining,
             unknown_pending_remaining,
             sqlite_integrity_ok,
@@ -1428,6 +1749,66 @@ pub fn run_soak(rounds: usize, inject_interrupts: bool) -> Result<SoakReport, So
         elapsed_ms: t_total.elapsed().as_millis() as u64,
         rounds: round_reports,
     })
+}
+
+struct SoakStallServer {
+    addr: std::net::SocketAddr,
+    hits: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    held: Arc<Mutex<Vec<TcpStream>>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl SoakStallServer {
+    fn start() -> Result<Self, SoakError> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let held = Arc::new(Mutex::new(Vec::<TcpStream>::new()));
+        let held_bg = Arc::clone(&held);
+        let handle = thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = incoming else {
+                    break;
+                };
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                if read_http_request(&mut stream).is_some() {
+                    hits_bg.fetch_add(1, Ordering::AcqRel);
+                    held_bg.lock().unwrap().push(stream);
+                }
+            }
+        });
+        Ok(Self {
+            addr,
+            hits,
+            stop,
+            held,
+            handle: Some(handle),
+        })
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.addr.port())
+    }
+}
+
+impl Drop for SoakStallServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.held.lock().unwrap().clear();
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 #[cfg(windows)]

@@ -1095,3 +1095,124 @@ fn round4_stop_after_merge_recovery_is_honest_and_idempotent() {
     assert_eq!(r_rb2["ok"], true);
     assert_eq!(r_rb2["postMergeAction"]["status"], "already_rolled_back");
 }
+
+#[test]
+fn round4_compare_enforces_budget_and_same_batch_task_parity() {
+    let tmp = TempDir::new().unwrap();
+
+    // Budget 100: all strategies complete both `calc_add` and `calc_mul` within budget.
+    let (ok100, j100) = run_json_allow_fail(
+        &[
+            "compare",
+            "--seed",
+            "51",
+            "--budget",
+            "100",
+            "--concurrency",
+            "2",
+            "--json",
+        ],
+        tmp.path(),
+    );
+    assert!(ok100, "{j100}");
+    assert_eq!(j100["ok"], true);
+    assert_eq!(j100["budget"], 100);
+    let b100 = &j100["endToEndBatch"];
+    assert_eq!(b100["requestedBudget"], 100);
+    assert_eq!(b100["effectiveBudget"], 100);
+    assert_eq!(b100["routeSingleSettled"], 24);
+    assert_eq!(b100["routeEscalateSettled"], 21);
+    assert_eq!(b100["routeEscalateAttempts"], 3);
+    assert_eq!(b100["swarmSettledBudget"], 13);
+    assert_eq!(b100["swarmDeliveredWorkers"], 2);
+    assert_eq!(b100["replayDbsVerified"], 3);
+    assert_eq!(b100["replayRunsVerified"], 5);
+    assert_eq!(b100["replayAllByteIdentical"], true);
+    assert!(
+        b100["batchInputSha256"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64)
+    );
+    let strats100 = b100["strategyComparisons"].as_array().unwrap();
+    assert_eq!(strats100.len(), 3);
+    for s in strats100 {
+        let task_ids: Vec<&str> = s["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["taskId"].as_str().unwrap())
+            .collect();
+        assert_eq!(task_ids, vec!["calc_add", "calc_mul"], "{s}");
+    }
+
+    // Budget 1: zero dispatches, zero spend, no silent budget inflation, 3/3 DBs still replay cleanly.
+    let (ok1, j1) = run_json_allow_fail(
+        &[
+            "compare",
+            "--seed",
+            "51",
+            "--budget",
+            "1",
+            "--concurrency",
+            "2",
+            "--json",
+        ],
+        tmp.path(),
+    );
+    assert!(!ok1, "{j1}");
+    assert_eq!(j1["ok"], false);
+    assert_eq!(j1["budget"], 1);
+    let b1 = &j1["endToEndBatch"];
+    assert_eq!(b1["requestedBudget"], 1);
+    assert_eq!(b1["effectiveBudget"], 1);
+    assert_eq!(b1["routeSingleSettled"], 0);
+    assert_eq!(b1["routeEscalateSettled"], 0);
+    assert_eq!(b1["swarmSettledBudget"], 0);
+    assert_eq!(b1["replayDbsVerified"], 3);
+    assert_eq!(b1["replayAllByteIdentical"], true);
+
+    // Budget 25: partial delivery for routing strictly capped at 25; swarm wave (reserve 40) blocked honestly.
+    let (ok25, j25) = run_json_allow_fail(
+        &[
+            "compare",
+            "--seed",
+            "51",
+            "--budget",
+            "25",
+            "--concurrency",
+            "2",
+            "--json",
+        ],
+        tmp.path(),
+    );
+    assert!(!ok25, "{j25}");
+    assert_eq!(j25["ok"], false);
+    let b25 = &j25["endToEndBatch"];
+    assert_eq!(b25["requestedBudget"], 25);
+    assert_eq!(b25["effectiveBudget"], 25);
+    assert_eq!(b25["routeSingleSettled"], 12);
+    assert_eq!(b25["routeEscalateSettled"], 16);
+    assert_eq!(b25["swarmSettledBudget"], 0);
+    assert!(b25["routeSingleSettled"].as_u64().unwrap() <= 25);
+    assert!(b25["routeEscalateSettled"].as_u64().unwrap() <= 25);
+    assert!(b25["swarmSettledBudget"].as_u64().unwrap() <= 25);
+    assert_eq!(b25["replayDbsVerified"], 3);
+    assert_eq!(b25["replayAllByteIdentical"], true);
+}
+
+#[test]
+fn round4_soak_uses_real_axon_worker_process_probe() {
+    let tmp = TempDir::new().unwrap();
+    let (ok, j) = run_json_allow_fail(
+        &["soak", "--rounds", "4", "--inject-interrupts", "--json"],
+        tmp.path(),
+    );
+    assert!(ok, "{j}");
+    assert_eq!(j["ok"], true);
+    assert_eq!(j["danglingWorktreeViolations"], 0);
+    assert_eq!(j["residualProcessViolations"], 0);
+    assert_eq!(j["frozenBalanceViolations"], 0);
+    let round3 = &j["rounds"][2];
+    assert_eq!(round3["kind"], "recovered_from_expired_lease");
+    assert_eq!(round3["processProbeKind"], "real_axon_worker_process");
+}
