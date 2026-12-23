@@ -10,6 +10,8 @@ use std::{
 };
 use uuid::Uuid;
 
+const PREPARE_SUFFIX: &str = "\nReturn ONLY JSON {\"files\":[{\"path\":\"relative/path\",\"content\":\"complete new text\"}]}. No commands, markdown or extra fields. Only changed files from ownedFiles: ";
+
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -346,9 +348,13 @@ impl Baseline {
         Ok(())
     }
 
+    pub(super) fn prepare_suffix_len(owned: &[String]) -> usize {
+        PREPARE_SUFFIX.len() + json!(owned).to_string().len()
+    }
+
     pub(super) fn prepare(&self, owned: &[String], prompt: &mut String) -> Result<()> {
         self.authorize(owned)?;
-        prompt.push_str("\nReturn ONLY JSON {\"files\":[{\"path\":\"relative/path\",\"content\":\"complete new text\"}]}. No commands, markdown or extra fields. Only changed files from ownedFiles: ");
+        prompt.push_str(PREPARE_SUFFIX);
         prompt.push_str(&json!(owned).to_string());
         Ok(())
     }

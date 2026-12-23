@@ -52,8 +52,16 @@ pub(super) fn scan(root: &Path, query: &str, files: &[String]) -> Result<String,
         }
         return Err(if query.is_empty() {
             "no readable files found".into()
+        } else if files.is_empty() {
+            format!(
+                "no matches for `{query}` (case-sensitive UTF-8 literal search across workspace). Check exact casing, CJK text, or leading indentation; shorten query or specify files."
+            )
         } else {
-            format!("no matches for `{query}`")
+            format!(
+                "no matches for `{query}` (case-sensitive UTF-8 literal search across {} approved file(s): {}). Check exact casing, CJK text, or leading indentation; shorten query or omit query to read the approved files directly.",
+                files.len(),
+                files.join(", ")
+            )
         });
     }
     if out.truncated {

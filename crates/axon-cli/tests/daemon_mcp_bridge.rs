@@ -45,8 +45,18 @@ if (action === 'report') {
 
 if (action === 'task') {
   const prompt = readStdinJson();
-  const match = prompt.match(/^(src\/lib\.rs:\d+: .+)$/m);
-  const ev = match ? `Evidence: ${match[1]}\n` : '';
+  let ev = '';
+  if (prompt.includes('PARITY_MISUSE')) {
+    ev = 'Evidence: upstream.rs:1:     let 上游中文 = 1;\n';
+  } else if (prompt.includes('PARITY_BLANK')) {
+    ev = 'Evidence:\n';
+  } else {
+    const downMatch = prompt.match(/^(downstream\.rs:2: .+)$/m);
+    const upMatch = prompt.match(/^(upstream\.rs:1: .+)$/m);
+    const libMatch = prompt.match(/^(src\/lib\.rs:\d+: .+)$/m);
+    const picked = downMatch || upMatch || libMatch;
+    ev = picked ? `Evidence: ${picked[1]}\n` : '';
+  }
   const response = ev + 'Analysis ' + '中文😀边界🚀'.repeat(12) + ' DONE';
   process.stdout.write(JSON.stringify({
     ok: true,
@@ -326,5 +336,167 @@ fn real_axon_mcp_drives_pure_rust_daemon_end_to_end() {
     assert!(git_status.stdout.is_empty());
 
     drop(mcp);
+    daemon.stop();
+}
+
+#[test]
+fn round4_real_daemon_repeat_review_zero_settlement_and_session_isolation() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    fs::write(repo.join("upstream.rs"), "    let 上游中文 = 1;\n").unwrap();
+    fs::write(
+        repo.join("downstream.rs"),
+        "fn check() {\n    let 下游中文 = 42;\n}\n",
+    )
+    .unwrap();
+
+    let script = write_mock_dispatch(tmp.path());
+    let cfg = PoolConfig {
+        policy: PoolPolicy {
+            max_cost_tier: CostTier::FreePool,
+            max_global_concurrency: 2,
+            max_cli_concurrency: 2,
+            allow_external_writer: false,
+            ..PoolPolicy::default()
+        },
+        cli_accounts: vec![CliAccountConfig {
+            account: "md".into(),
+            display_name: "Md".into(),
+            enabled: true,
+            model: "gemini-4-neon-low".into(),
+            rank: 0,
+            isolation: "worktree".into(),
+        }],
+        ..PoolConfig::default()
+    };
+    let ledger = PoolLedger::open(&tmp.path().join("pool.db")).unwrap();
+    let driver = CliDriver::with_paths(resolve_node_exe(), Some(script));
+    let scheduler = Arc::new(PoolScheduler::with_cli_driver(cfg, ledger, driver).unwrap());
+    let daemon = spawn_daemon(
+        DaemonOptions {
+            host: "127.0.0.1".into(),
+            port: 0,
+            state_dir: tmp.path().join("state"),
+            worktree_dir: tmp.path().join("state").join("worktrees"),
+            config_path: tmp.path().join("pool.toml"),
+            db_path: tmp.path().join("pool.db"),
+            allow_writer: false,
+            probe_on_start: true,
+            inline_utf16_limit: 24,
+            mcp_token: None,
+        },
+        scheduler,
+    )
+    .unwrap();
+
+    let mut session_a = McpClient::spawn(&repo, daemon.port());
+    let mut session_b = McpClient::spawn(&repo, daemon.port());
+    let init_params = json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "parity", "version": "1"}});
+    session_a.request("initialize", init_params.clone());
+    session_b.request("initialize", init_params);
+
+    let ledger_snapshot = |port: u16| -> Value {
+        let status = axon_pool::query_daemon_status(port).expect("query daemon status");
+        status["pool"]["ledger"].clone()
+    };
+
+    // 1. Direct readonly job with indented CJK excerpt.
+    let (err, disp) = session_a.call_tool(
+        "axon_dispatch",
+        json!({"prompt": "parity-direct", "role": "readonly", "files": ["downstream.rs"]}),
+    );
+    assert!(!err, "{disp}");
+    let direct_id = disp["jobId"].as_str().unwrap().to_owned();
+    let done = session_a.poll_until_done(&direct_id);
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["receiptState"], "fresh");
+    assert_eq!(done["verified"], false);
+    assert_eq!(done["truncated"], false);
+
+    let before_direct_review = ledger_snapshot(daemon.port());
+    for expected in 1..=3u64 {
+        let (e, replay) = session_a.call_tool("axon_job_status", json!({"jobId": direct_id}));
+        assert!(!e, "{replay}");
+        assert_eq!(replay["status"], "completed");
+        assert_eq!(replay["receiptState"], "claimed");
+        assert_eq!(replay["reviewCount"], expected);
+        assert_eq!(replay["verified"], false);
+        assert!(replay.get("output").is_none());
+    }
+    let after_direct_review = ledger_snapshot(daemon.port());
+    assert_eq!(
+        before_direct_review, after_direct_review,
+        "repeat reviews must not change SQLite ledger: before={before_direct_review}, after={after_direct_review}"
+    );
+
+    // 2. Session B connected to the SAME daemon cannot read session A's real jobId.
+    let (cross_err, cross_val) =
+        session_b.call_tool("axon_job_status", json!({"jobId": direct_id}));
+    assert!(cross_err, "cross-session read must fail: {cross_val}");
+    assert_eq!(ledger_snapshot(daemon.port()), after_direct_review);
+
+    // 3. Whole-phase 2-task DAG -> internal jobIds reviewable 3 times with 0 ledger delta.
+    let (e, phase) = session_a.call_tool(
+        "axon_phase",
+        json!({
+            "maxCostTier": "free_pool",
+            "maxRetries": 0,
+            "tasks": [
+                {"taskId": "up", "role": "readonly", "prompt": "parity-up", "files": ["upstream.rs"]},
+                {"taskId": "down", "role": "readonly", "prompt": "parity-down", "dependsOn": ["up"], "files": ["downstream.rs"]}
+            ]
+        }),
+    );
+    assert!(!e, "{phase}");
+    assert_eq!(phase["status"], "completed", "{phase}");
+    let before_phase_review = ledger_snapshot(daemon.port());
+    for idx in 0..2 {
+        let jid = phase["tasks"][idx]["receipt"]["jobId"].as_str().unwrap();
+        for expected in 1..=3u64 {
+            let (re, replay) = session_a.call_tool("axon_job_status", json!({"jobId": jid}));
+            assert!(!re, "{replay}");
+            assert_eq!(replay["status"], "completed");
+            assert_eq!(replay["receiptState"], "claimed");
+            assert_eq!(replay["reviewCount"], expected);
+            assert!(replay.get("output").is_none());
+        }
+    }
+    let after_phase_review = ledger_snapshot(daemon.port());
+    assert_eq!(before_phase_review, after_phase_review);
+
+    // 4. Upstream misuse & blank Evidence return needs_evidence over real daemon bridge.
+    for prompt in ["PARITY_MISUSE", "PARITY_BLANK"] {
+        let (de, d) = session_a.call_tool(
+            "axon_dispatch",
+            json!({"prompt": prompt, "role": "readonly", "files": ["downstream.rs"]}),
+        );
+        assert!(!de, "{d}");
+        let jid = d["jobId"].as_str().unwrap().to_owned();
+        let done_ev = session_a.poll_until_done(&jid);
+        assert_eq!(done_ev["status"], "needs_evidence", "{prompt}: {done_ev}");
+        assert_eq!(done_ev["verified"], false);
+        let before_ev_review = ledger_snapshot(daemon.port());
+        for expected in 1..=3u64 {
+            let (re, replay) = session_a.call_tool("axon_job_status", json!({"jobId": jid}));
+            assert!(!re, "{replay}");
+            assert_eq!(replay["status"], "needs_evidence");
+            assert_eq!(replay["receiptState"], "claimed");
+            assert_eq!(replay["reviewCount"], expected);
+            assert_eq!(replay["verified"], false);
+        }
+        assert_eq!(ledger_snapshot(daemon.port()), before_ev_review);
+    }
+
+    let final_ledger = ledger_snapshot(daemon.port());
+    assert_eq!(final_ledger["totalDispatches"], 5);
+    assert_eq!(final_ledger["completed"], 5);
+    assert_eq!(final_ledger["failed"], 0);
+    assert_eq!(final_ledger["running"], 0);
+    println!("R4 real daemon SQLite ledger: {final_ledger}");
+
+    drop(session_a);
+    drop(session_b);
     daemon.stop();
 }

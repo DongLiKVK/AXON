@@ -241,12 +241,16 @@ impl Live {
                 let Some(t) = self.tasks.iter_mut().find(|t| !id.is_empty() && t.id == id) else {
                     return;
                 };
-                // Completed receipts are single-use. A second poll cannot revoke them.
-                if matches!(t.node.state, Received | NeedsEvidence) {
+                // Terminal receipts are sticky. Re-polling cannot revert them to Active.
+                if matches!(t.node.state, Received | NeedsEvidence | Failed) {
                     return;
                 }
                 let r = receipt();
-                t.node.state = if result.is_err() {
+                t.node.state = if result.is_err()
+                    || matches!(
+                        r["status"].as_str(),
+                        Some("failed" | "cancelled" | "timeout" | "expired")
+                    ) {
                     Failed
                 } else if r["status"] == "completed" {
                     Received

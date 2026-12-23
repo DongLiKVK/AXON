@@ -1,6 +1,11 @@
 use super::native_writer::{Baseline, overlaps};
+use super::pool::{
+    RetentionPolicy, Role, TerminalRecord, TerminalStatus, TerminalStore, classify_error_status,
+    sanitize_usage,
+};
 use std::collections::HashSet;
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -29,10 +34,18 @@ pub(super) struct NativePool {
     slots: Vec<Slot>,
     next: usize,
     baseline: Option<Baseline>,
+    terminal: TerminalStore,
 }
 
 impl NativePool {
     pub(super) fn new(models: &[String]) -> Result<Self, String> {
+        Self::with_retention(models, RetentionPolicy::default())
+    }
+
+    pub(super) fn with_retention(
+        models: &[String],
+        policy: RetentionPolicy,
+    ) -> Result<Self, String> {
         if models.is_empty() {
             return Err("native pool requires at least one PORT/MODEL slot".to_string());
         }
@@ -57,6 +70,7 @@ impl NativePool {
             slots,
             next: 0,
             baseline: None,
+            terminal: TerminalStore::new(policy),
         })
     }
 
@@ -118,7 +132,14 @@ impl NativePool {
         };
         let slot = &mut self.slots[index];
 
-        let job_id = Uuid::new_v4().to_string();
+        let mut job_id = Uuid::new_v4().to_string();
+        let now = Instant::now();
+        if self.terminal.has_seen(&job_id, now) {
+            job_id = Uuid::new_v4().to_string();
+            if self.terminal.has_seen(&job_id, now) {
+                return Err("duplicate jobId generated".into());
+            }
+        }
         let port = slot.port;
         let model = slot.model.clone();
         let thread_model = model.clone();
@@ -151,50 +172,181 @@ impl NativePool {
     }
 
     pub(super) fn poll(&mut self, id: &str) -> Result<Value, String> {
-        let slot = self
+        let Some(slot_index) = self
             .slots
-            .iter_mut()
-            .find(|s| s.active.as_ref().is_some_and(|job| job.id == id))
-            .ok_or("unknown job in this session")?;
+            .iter()
+            .position(|s| s.active.as_ref().is_some_and(|job| job.id == id))
+        else {
+            return self.terminal.poll_non_active(id, Instant::now());
+        };
 
-        if !slot
+        if !self.slots[slot_index]
             .active
             .as_ref()
             .is_some_and(|job| job.handle.is_finished())
         {
-            return Ok(json!({ "jobId": id, "status": "running" }));
+            return Ok(json!({ "jobId": id, "status": "running", "receiptState": "active" }));
         }
 
-        let job = slot.active.take().ok_or("unknown job in this session")?;
-        let payload = job
+        let model = self.slots[slot_index].model.clone();
+        let job = self.slots[slot_index]
+            .active
+            .take()
+            .ok_or("Unknown job in this session: jobId was never submitted in this session.")?;
+        let role = if job.owned.is_empty() {
+            Role::Readonly
+        } else {
+            Role::Writer
+        };
+        let payload = match job
             .handle
             .join()
-            .map_err(|_| "native worker thread panicked".to_string())??;
+            .map_err(|_| "native worker thread panicked".to_string())
+            .and_then(|res| res)
+        {
+            Ok(payload) => payload,
+            Err(err) => {
+                self.terminal.insert(
+                    TerminalRecord {
+                        job_id: job.id,
+                        status: classify_error_status(&err),
+                        role,
+                        finished_at: Instant::now(),
+                        output_bytes: None,
+                        output_chars: None,
+                        truncated: None,
+                        reason: Some(err.clone()),
+                        model: Some(model),
+                        usage: None,
+                        worktree_path: None,
+                        owned_files: job.owned,
+                        changed_files: None,
+                        base_head: None,
+                        review_count: 0,
+                    },
+                    Instant::now(),
+                );
+                return Err(err);
+            }
+        };
 
         if !job.owned.is_empty() {
             let mut report = payload;
             report["jobId"] = json!(job.id);
-            report["model"] = json!(slot.model);
+            report["model"] = json!(model);
+            let output_text = report.get("output").and_then(Value::as_str);
+            let changed_files = report
+                .get("changedFiles")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                });
+            let record = TerminalRecord {
+                job_id: job.id,
+                status: TerminalStatus::Completed,
+                role,
+                finished_at: Instant::now(),
+                output_bytes: output_text.map(str::len),
+                output_chars: output_text.map(|s| s.chars().count()),
+                truncated: Some(false),
+                reason: None,
+                model: Some(model),
+                usage: None,
+                worktree_path: report
+                    .get("worktreePath")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                owned_files: job.owned,
+                changed_files,
+                base_head: report
+                    .get("baseHead")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                review_count: 0,
+            };
+            self.terminal.annotate_fresh(&mut report);
+            self.terminal.insert(record, Instant::now());
             return Ok(report);
         }
-        let output = payload
+        let output = match payload
             .get("output")
             .and_then(Value::as_str)
-            .ok_or_else(|| "native completion missing string output".to_string())?;
-        if output.trim().is_empty() {
-            return Err("native completion output must not be blank".to_string());
-        }
+            .ok_or_else(|| "native completion missing string output".to_string())
+            .and_then(|s| {
+                if s.trim().is_empty() {
+                    Err("native completion output must not be blank".to_string())
+                } else {
+                    Ok(s)
+                }
+            }) {
+            Ok(out) => out,
+            Err(err) => {
+                self.terminal.insert(
+                    TerminalRecord {
+                        job_id: job.id,
+                        status: TerminalStatus::Failed,
+                        role,
+                        finished_at: Instant::now(),
+                        output_bytes: None,
+                        output_chars: None,
+                        truncated: None,
+                        reason: Some(err.clone()),
+                        model: Some(model),
+                        usage: None,
+                        worktree_path: None,
+                        owned_files: Vec::new(),
+                        changed_files: None,
+                        base_head: None,
+                        review_count: 0,
+                    },
+                    Instant::now(),
+                );
+                return Err(err);
+            }
+        };
 
         let usage = payload.get("usage").cloned().unwrap_or(Value::Null);
+        let safe_usage = sanitize_usage(Some(&usage));
         let mut report = json!({
             "jobId": job.id,
             "status": "completed",
             "verified": false,
-            "model": slot.model,
+            "model": model,
             "output": output,
             "usage": usage,
         });
         super::pool::apply_evidence_status(&mut report, output, job.evidence_lines.as_ref());
+        let status = if report["status"] == "needs_evidence" {
+            TerminalStatus::NeedsEvidence
+        } else {
+            TerminalStatus::Completed
+        };
+        let reason = report
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let record = TerminalRecord {
+            job_id: job.id,
+            status,
+            role,
+            finished_at: Instant::now(),
+            output_bytes: Some(output.len()),
+            output_chars: Some(output.chars().count()),
+            truncated: Some(false),
+            reason,
+            model: Some(model),
+            usage: safe_usage,
+            worktree_path: None,
+            owned_files: Vec::new(),
+            changed_files: None,
+            base_head: None,
+            review_count: 0,
+        };
+        self.terminal.annotate_fresh(&mut report);
+        self.terminal.insert(record, Instant::now());
         Ok(report)
     }
 }
@@ -220,4 +372,123 @@ fn parse_slot_spec(raw: &str) -> Result<(u16, String), String> {
         return Err("invalid model name in slot spec".into());
     }
     Ok((port, model.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    fn spawn_ok_model(reply_text: &'static str) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.strip_prefix("Content-Length: ") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            let _ = reader.read_exact(&mut body);
+            let resp = json!({
+                "choices": [{"message": {"role": "assistant", "content": reply_text}, "finish_reason": "stop"}],
+                "usage": {"total_tokens": 7}
+            })
+            .to_string();
+            write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp.len(),
+                resp
+            )
+            .unwrap();
+        });
+        (port, handle)
+    }
+
+    fn poll_to_terminal(pool: &mut NativePool, id: &str) -> Result<Value, String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let v = pool.poll(id)?;
+            if v["status"] != "running" {
+                return Ok(v);
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn native_pool_enforces_capacity_eviction_and_ttl_expiry() {
+        let (p1, h1) = spawn_ok_model("first-done");
+        let (p2, h2) = spawn_ok_model("second-done");
+        let mut cap_pool = NativePool::with_retention(
+            &[format!("{p1}/m1"), format!("{p2}/m2")],
+            RetentionPolicy {
+                capacity: 1,
+                ttl: Duration::from_secs(60),
+                tombstone_capacity: 8,
+            },
+        )
+        .unwrap();
+        let id1 = cap_pool.submit("one".into(), None, Vec::new()).unwrap()["jobId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            poll_to_terminal(&mut cap_pool, &id1).unwrap()["status"],
+            "completed"
+        );
+        let id2 = cap_pool.submit("two".into(), None, Vec::new()).unwrap()["jobId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            poll_to_terminal(&mut cap_pool, &id2).unwrap()["status"],
+            "completed"
+        );
+        h1.join().unwrap();
+        h2.join().unwrap();
+
+        let evicted = cap_pool.poll(&id1).unwrap();
+        assert_eq!(evicted["status"], "expired");
+        assert_eq!(evicted["expiredReason"], "capacity_evicted");
+        let kept = cap_pool.poll(&id2).unwrap();
+        assert_eq!(kept["status"], "completed");
+        assert_eq!(kept["receiptState"], "claimed");
+
+        let (p3, h3) = spawn_ok_model("ttl-done");
+        let mut ttl_pool = NativePool::with_retention(
+            &[format!("{p3}/m3")],
+            RetentionPolicy {
+                capacity: 4,
+                ttl: Duration::from_millis(40),
+                tombstone_capacity: 8,
+            },
+        )
+        .unwrap();
+        let id3 = ttl_pool.submit("three".into(), None, Vec::new()).unwrap()["jobId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            poll_to_terminal(&mut ttl_pool, &id3).unwrap()["status"],
+            "completed"
+        );
+        h3.join().unwrap();
+        thread::sleep(Duration::from_millis(60));
+        let expired = ttl_pool.poll(&id3).unwrap();
+        assert_eq!(expired["status"], "expired");
+        assert_eq!(expired["expiredReason"], "ttl_exceeded");
+        assert!(ttl_pool.poll("never-existed").is_err());
+    }
 }

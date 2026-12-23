@@ -415,14 +415,40 @@ fn native_pool_mcp_end_to_end() {
 
     let done = tool_call(&mut stdin, &rx, req_id, "axon_status", json!({}));
     assert_eq!(done["freeReadonlyIdle"], 1);
-    let duplicate = rpc_call(
+    for expected_review in 1..=3u64 {
+        let replay = tool_call(
+            &mut stdin,
+            &rx,
+            req_id + expected_review,
+            "axon_job_status",
+            json!({"jobId": job_id}),
+        );
+        assert_eq!(replay["jobId"], job_id);
+        assert_eq!(replay["status"], "completed");
+        assert_eq!(replay["verified"], false);
+        assert_eq!(replay["receiptState"], "claimed");
+        assert_eq!(replay["alreadyClaimed"], true);
+        assert_eq!(replay["outputOmitted"], true);
+        assert_eq!(replay["reviewCount"], expected_review);
+        assert!(
+            replay.get("output").is_none(),
+            "replay must omit full output: {replay}"
+        );
+    }
+    let unknown = rpc_call(
         &mut stdin,
         &rx,
-        req_id + 1,
+        req_id + 4,
         "tools/call",
-        json!({"name":"axon_job_status","arguments":{"jobId":job_id}}),
+        json!({"name":"axon_job_status","arguments":{"jobId":"foreign-job-id"}}),
     );
-    assert_eq!(duplicate["result"]["isError"], true);
+    assert_eq!(unknown["result"]["isError"], true);
+    assert!(
+        unknown["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("never submitted in this session")
+    );
     drop(stdin);
     let exit_status = guard.wait_with_timeout(Duration::from_secs(10));
     let _ = stdout_handle.join();
@@ -728,4 +754,190 @@ fn two_slots_dispatch_independently_and_reject_excess_or_writer_work() {
     let html = fs::read_to_string(page).unwrap();
     assert!(html.contains("待补证") && html.contains("引用缺失"));
     assert!(!html.contains("marker-123") && !html.contains("unrelated"));
+}
+
+#[test]
+fn round4_native_parity_review_isolation_and_evidence() {
+    let server = MockModelServer::start_with_replies(vec![
+        r#"{"choices":[{"message":{"role":"assistant","content":"直接分析完成\nEvidence: downstream.rs:2:     let 下游中文 = 42;"},"finish_reason":"stop"}]}"#.to_owned(),
+        r#"{"choices":[{"message":{"role":"assistant","content":"上游分析完成\nEvidence: upstream.rs:1:     let 上游中文 = 1;"},"finish_reason":"stop"}]}"#.to_owned(),
+        r#"{"choices":[{"message":{"role":"assistant","content":"核实下游\nEvidence: downstream.rs:2:     let 下游中文 = 42;"},"finish_reason":"stop"}]}"#.to_owned(),
+        r#"{"choices":[{"message":{"role":"assistant","content":"复用上游\nEvidence: upstream.rs:1:     let 上游中文 = 1;"},"finish_reason":"stop"}]}"#.to_owned(),
+        r#"{"choices":[{"message":{"role":"assistant","content":"空白引用\nEvidence:"},"finish_reason":"stop"}]}"#.to_owned(),
+    ]);
+    let workspace = TempDir::new().unwrap();
+    fs::write(
+        workspace.path().join("upstream.rs"),
+        "    let 上游中文 = 1;\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.path().join("downstream.rs"),
+        "fn check() {\n    let 下游中文 = 42;\n}\n",
+    )
+    .unwrap();
+
+    let spawn_session = |port: u16, ws: &std::path::Path| {
+        let child = Command::new(env!("CARGO_BIN_EXE_axon"))
+            .args([
+                "mcp",
+                "--workspace",
+                ws.to_str().unwrap(),
+                "--free-model",
+                &format!("{port}/local-parity"),
+            ])
+            .env_remove("AXON_WORKER")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut guard = ChildGuard(child);
+        let stdin = guard.0.stdin.take().unwrap();
+        let stdout = guard.0.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        (guard, stdin, rx)
+    };
+
+    let (mut guard_a, mut stdin_a, rx_a) = spawn_session(server.port, workspace.path());
+    let (mut guard_b, mut stdin_b, rx_b) = spawn_session(server.port, workspace.path());
+    rpc_call(&mut stdin_a, &rx_a, 1, "initialize", json!({}));
+    rpc_call(&mut stdin_b, &rx_b, 1, "initialize", json!({}));
+
+    let wait_done = |stdin: &mut std::process::ChildStdin,
+                     rx: &mpsc::Receiver<String>,
+                     job_id: &str,
+                     id_base: u64| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut next = id_base;
+        loop {
+            let v = tool_call(stdin, rx, next, "axon_job_status", json!({"jobId": job_id}));
+            next += 1;
+            if v["status"] != "running" {
+                return (v, next);
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(15));
+        }
+    };
+
+    // 1. Direct task with indented CJK excerpt -> fresh + 3 claimed reviews.
+    let disp = tool_call(
+        &mut stdin_a,
+        &rx_a,
+        2,
+        "axon_dispatch",
+        json!({"prompt": "parity-direct", "files": ["downstream.rs"]}),
+    );
+    let direct_id = disp["jobId"].as_str().unwrap().to_owned();
+    let (fresh, mut req_id) = wait_done(&mut stdin_a, &rx_a, &direct_id, 3);
+    assert_eq!(fresh["status"], "completed");
+    assert_eq!(fresh["receiptState"], "fresh");
+    assert_eq!(fresh["verified"], false);
+    for expected in 1..=3u64 {
+        let replay = tool_call(
+            &mut stdin_a,
+            &rx_a,
+            req_id,
+            "axon_job_status",
+            json!({"jobId": direct_id}),
+        );
+        req_id += 1;
+        assert_eq!(replay["status"], "completed");
+        assert_eq!(replay["receiptState"], "claimed");
+        assert_eq!(replay["reviewCount"], expected);
+        assert_eq!(replay["verified"], false);
+        assert!(replay.get("output").is_none());
+    }
+
+    // 2. Cross-session query from session B must fail without exposing session A data.
+    let cross = rpc_call(
+        &mut stdin_b,
+        &rx_b,
+        2,
+        "tools/call",
+        json!({"name": "axon_job_status", "arguments": {"jobId": direct_id}}),
+    );
+    assert_eq!(cross["result"]["isError"], true);
+
+    // 3. Two-task axon_phase -> both internal jobIds reviewable 3 times with consistent state.
+    let phase = tool_call(
+        &mut stdin_a,
+        &rx_a,
+        req_id,
+        "axon_phase",
+        json!({
+            "maxRetries": 0,
+            "tasks": [
+                {"taskId": "up", "prompt": "parity-up", "files": ["upstream.rs"]},
+                {"taskId": "down", "prompt": "parity-down", "dependsOn": ["up"], "files": ["downstream.rs"]}
+            ]
+        }),
+    );
+    req_id += 1;
+    assert_eq!(phase["status"], "completed", "{phase}");
+    assert_eq!(phase["verified"], false);
+    for idx in 0..2 {
+        let id = phase["tasks"][idx]["receipt"]["jobId"].as_str().unwrap();
+        for expected in 1..=3u64 {
+            let replay = tool_call(
+                &mut stdin_a,
+                &rx_a,
+                req_id,
+                "axon_job_status",
+                json!({"jobId": id}),
+            );
+            req_id += 1;
+            assert_eq!(replay["status"], "completed");
+            assert_eq!(replay["receiptState"], "claimed");
+            assert_eq!(replay["reviewCount"], expected);
+            assert!(replay.get("output").is_none());
+        }
+    }
+
+    // 4. Upstream misuse & blank Evidence return needs_evidence and stay consistent on repeat.
+    for tag in ["misuse", "blank"] {
+        let d = tool_call(
+            &mut stdin_a,
+            &rx_a,
+            req_id,
+            "axon_dispatch",
+            json!({"prompt": format!("parity-{tag}"), "files": ["downstream.rs"]}),
+        );
+        req_id += 1;
+        let jid = d["jobId"].as_str().unwrap().to_owned();
+        let (first, next) = wait_done(&mut stdin_a, &rx_a, &jid, req_id);
+        req_id = next;
+        assert_eq!(first["status"], "needs_evidence", "{tag}: {first}");
+        assert_eq!(first["verified"], false);
+        for expected in 1..=3u64 {
+            let replay = tool_call(
+                &mut stdin_a,
+                &rx_a,
+                req_id,
+                "axon_job_status",
+                json!({"jobId": jid}),
+            );
+            req_id += 1;
+            assert_eq!(replay["status"], "needs_evidence");
+            assert_eq!(replay["receiptState"], "claimed");
+            assert_eq!(replay["reviewCount"], expected);
+            assert_eq!(replay["verified"], false);
+            assert!(replay.get("reason").is_some());
+        }
+    }
+
+    drop(stdin_a);
+    drop(stdin_b);
+    assert!(guard_a.wait_with_timeout(Duration::from_secs(5)).success());
+    assert!(guard_b.wait_with_timeout(Duration::from_secs(5)).success());
+    let requests = server.finish();
+    assert_eq!(requests.len(), 5, "repeat reviews must add 0 model calls");
 }
