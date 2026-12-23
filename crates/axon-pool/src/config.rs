@@ -390,10 +390,7 @@ pub fn is_sensitive_header_name(name: &str) -> bool {
             token.push(ch);
         }
     }
-    if !token.is_empty() && check_tok(&token) && (token != "key" || prev_api) {
-        return true;
-    }
-    false
+    !token.is_empty() && check_tok(&token) && (token != "key" || prev_api)
 }
 
 /// Validate a header key and value against credential smuggling and CRLF injection.
