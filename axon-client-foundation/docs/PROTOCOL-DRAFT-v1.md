@@ -35,20 +35,22 @@ Every wire envelope (`GatewayRequest`, `GatewayResponse`, `GatewayStreamEvent`) 
 
 ## 3. Capability Negotiation (6-Item Probe Matrix)
 
-Provider capabilities MUST NOT be guessed from model names alone. `axon-gateway` records explicit probe results in `ProviderCapabilities`, containing 6 named `ProbeObservation` items:
+Provider prompt-cache capabilities MUST NOT be guessed from model names alone. `axon-gateway` records explicit probe results in `ProviderCapabilities`, containing 6 named prompt-cache fields plus `probe_evidence: Vec<ProbeObservation>`:
 
-| # | Capability Field | Meaning |
-|---|---|---|
-| 1 | `streaming` | Incremental SSE / chunked token streaming support |
-| 2 | `tool_calling` | Structured tool schema declaration and tool-call emission |
-| 3 | `prompt_caching` | Prefix prompt caching with cache-read / cache-write telemetry |
-| 4 | `usage_reporting` | Authoritative token usage receipts on completion or final stream event |
-| 5 | `structured_json` | Strict JSON / JSON-Schema constrained output mode |
-| 6 | `multimodal_attachments` | Binary/image/document attachment reference handling |
+| # | Capability Field | Type | Meaning |
+|---|---|---|---|
+| 1 | `supports_prefix_cache` | `Option<bool>` | Whether the provider supports stable prefix prompt caching |
+| 2 | `cache_ttl_secs` | `Option<u64>` | Observed prompt-cache time-to-live in seconds |
+| 3 | `min_cacheable_prefix_tokens` | `Option<u64>` | Observed minimum prefix token threshold required for caching |
+| 4 | `requires_request_affinity` | `Option<bool>` | Whether cache hits require session/routing affinity across turns |
+| 5 | `supports_cached_usage_receipt` | `Option<bool>` | Whether the provider emits authoritative cached-token counts in usage receipts |
+| 6 | `invalidates_on_model_switch` | `Option<bool>` | Whether switching models invalidates an existing cached prefix |
 
-Each `ProbeObservation` records:
-- `capability`: canonical probe identifier
-- `supported: Option<bool>` (`None` = unprobed/unknown, `Some(true)` = verified supported, `Some(false)` = verified unsupported)
+All 6 fields use `Option<_>` so `None` (unprobed/unknown) is strictly distinguished from `Some(false)` (verified unsupported).
+
+Each `ProbeObservation` in `probe_evidence` records:
+- `probe_name`: canonical prompt-cache probe identifier
+- `observed: Option<serde_json::Value>` (`None` = unprobed/unknown, `Some(true)` / numeric value = verified observation, `Some(false)` = verified unsupported)
 - `observed_latency_ms: Option<u64>`
 - `detail: Option<String>`
 - `provenance: UsageProvenance` (distinguishing live provider probes from local mock probes)
