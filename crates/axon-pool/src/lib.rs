@@ -44,7 +44,7 @@ pub use scheduler::{
 pub use worktree::{
     IsolatedWorktree, ReaperOutcome, WORKTREE_OWNER_STAMP_FILE, WorktreeChangeReport,
     WorktreeOwnerStamp, dos_git_path, normalize_owned_path, reap_abandoned_writer_worktree,
-    validate_owned_files,
+    sweep_abandoned_writer_worktrees, validate_owned_files,
 };
 
 use thiserror::Error;

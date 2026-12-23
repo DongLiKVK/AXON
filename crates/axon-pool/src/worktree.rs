@@ -31,6 +31,8 @@ pub struct WorktreeOwnerStamp {
     pub logical_task_id: String,
     pub attempt_id: String,
     pub run_id: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
     pub reservation_id: Option<String>,
     pub slot_id: Option<String>,
     pub repo_root: String,
@@ -39,6 +41,8 @@ pub struct WorktreeOwnerStamp {
     pub owner_pid: u32,
     pub created_at_ms: u64,
     pub dispatched: bool,
+    #[serde(default)]
+    pub retained_completed: bool,
 }
 
 /// Result returned by [`reap_abandoned_writer_worktree`].
@@ -255,6 +259,7 @@ impl IsolatedWorktree {
                 logical_task_id,
                 attempt_id,
                 run_id,
+                task_id: None,
                 reservation_id,
                 slot_id,
                 repo_root: dos_git_path(&canonical_repo)?,
@@ -263,6 +268,7 @@ impl IsolatedWorktree {
                 owner_pid: std::process::id(),
                 created_at_ms,
                 dispatched: false,
+                retained_completed: false,
             };
             write_owner_stamp(&parent_dir, &rec)?;
             Some(rec)
@@ -308,6 +314,25 @@ impl IsolatedWorktree {
             if let Some(slot) = slot_id {
                 stamp.slot_id = Some(slot.to_string());
             }
+            write_owner_stamp(&self.parent_dir, stamp)?;
+        }
+        Ok(())
+    }
+
+    /// Persist the exact kernel `task_id` on this worktree's ownership stamp.
+    pub fn set_stamp_task_id(&mut self, task_id: impl Into<String>) -> Result<(), PoolError> {
+        if let Some(ref mut stamp) = self.stamp {
+            stamp.task_id = Some(task_id.into());
+            write_owner_stamp(&self.parent_dir, stamp)?;
+        }
+        Ok(())
+    }
+
+    /// Mark a completed writer worktree as intentionally retained (`keepWorktree: true`)
+    /// so startup orphan reaping will never delete it.
+    pub fn mark_retained_completed(&mut self) -> Result<(), PoolError> {
+        if let Some(ref mut stamp) = self.stamp {
+            stamp.retained_completed = true;
             write_owner_stamp(&self.parent_dir, stamp)?;
         }
         Ok(())
@@ -599,6 +624,87 @@ pub fn reap_abandoned_writer_worktree(
         budget_action,
         slot_releasable: true,
     })
+}
+
+/// Sweep abandoned writer worktrees under `worktree_base_dir` on daemon startup.
+///
+/// Strictly skips:
+/// - directories without `WORKTREE_OWNER_STAMP_FILE`,
+/// - completed candidates marked `retained_completed == true`,
+/// - worktrees owned by `current_pid`.
+pub fn sweep_abandoned_writer_worktrees(
+    store: &mut SqliteStore,
+    worktree_base_dir: &Path,
+    current_pid: u32,
+    now_ms: u64,
+) -> Result<Vec<ReaperOutcome>, PoolError> {
+    if !worktree_base_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(worktree_base_dir)?
+        .filter_map(|res| res.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    entries.sort();
+
+    let mut outcomes = Vec::new();
+    for entry_path in entries {
+        let stamp_path = entry_path.join(WORKTREE_OWNER_STAMP_FILE);
+        if !stamp_path.is_file() {
+            continue;
+        }
+        let raw = match fs::read(&stamp_path) {
+            Ok(bytes) => bytes,
+            Err(_) => continue,
+        };
+        let stamp: WorktreeOwnerStamp = match serde_json::from_slice(&raw) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        if stamp.retained_completed || stamp.owner_pid == current_pid {
+            continue;
+        }
+        if let Some(run_id) = stamp.run_id.as_deref() {
+            let task_id = stamp.task_id.as_deref().unwrap_or(&stamp.logical_task_id);
+            let outcome =
+                reap_abandoned_writer_worktree(store, &entry_path, run_id, task_id, now_ms)?;
+            outcomes.push(outcome);
+        } else {
+            let wt_dir = PathBuf::from(&stamp.worktree_path);
+            let worktree_removed = if wt_dir.exists() {
+                let repo_root = Path::new(&stamp.repo_root);
+                if repo_root.exists() {
+                    if let Ok(wt_str) = dos_git_path(&wt_dir) {
+                        let _ = git_out(
+                            repo_root,
+                            "worktree remove",
+                            &["worktree", "remove", "--force", &wt_str],
+                        );
+                    }
+                    let _ = git_out(repo_root, "worktree prune", &["worktree", "prune"]);
+                }
+                let _ = fs::remove_dir_all(&wt_dir);
+                !wt_dir.exists()
+            } else {
+                true
+            };
+            if worktree_removed {
+                let _ = fs::remove_dir_all(&entry_path);
+            }
+            outcomes.push(ReaperOutcome {
+                stamp: Some(stamp),
+                worktree_removed,
+                leases_reclaimed: 0,
+                budget_action: if worktree_removed {
+                    "no_run_id_cleanup".into()
+                } else {
+                    "deferred_worktree_cleanup_failed".into()
+                },
+                slot_releasable: worktree_removed,
+            });
+        }
+    }
+    Ok(outcomes)
 }
 
 /// Normalize and strictly validate one repository-relative `ownedFiles` entry.

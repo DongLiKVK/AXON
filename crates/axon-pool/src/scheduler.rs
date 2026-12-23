@@ -401,6 +401,21 @@ impl PoolScheduler {
         self
     }
 
+    /// Sweep abandoned writer worktrees under `worktree_dir` via the unified store ledger.
+    pub fn reap_abandoned_worktrees(
+        &self,
+        worktree_dir: &Path,
+        now_ms: u64,
+    ) -> Result<Vec<crate::worktree::ReaperOutcome>, PoolError> {
+        let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        crate::worktree::sweep_abandoned_writer_worktrees(
+            ledger.store_mut(),
+            worktree_dir,
+            std::process::id(),
+            now_ms,
+        )
+    }
+
     /// Current online routing policy.
     pub fn online_policy(&self) -> &OnlineRoutingPolicy {
         &self.online_policy
@@ -789,7 +804,6 @@ impl PoolScheduler {
             )));
         }
 
-        let prompt = req.prompt_text();
         let mut last_err: Option<PoolError> = None;
         let mut attempt_idx = 0usize;
 
@@ -829,10 +843,7 @@ impl PoolScheduler {
                 ReadonlyCandidate::Cli(acc) => {
                     let res = self.try_cli_readonly_slot(
                         acc,
-                        &req.request_id,
-                        &prompt,
-                        req.model.as_deref(),
-                        req.timeout_ms,
+                        req,
                         &probes_snapshot,
                         attempt_idx,
                         cancel,
@@ -876,11 +887,39 @@ impl PoolScheduler {
         timeout_ms: Option<u64>,
         cancel: &AtomicBool,
     ) -> Result<DispatchReceipt, PoolError> {
+        self.dispatch_cli_writer_with_context(
+            request_id,
+            prompt,
+            worktree_path,
+            model_override,
+            timeout_ms,
+            None,
+            None,
+            0,
+            cancel,
+        )
+    }
+
+    /// Execute an isolated workspace writer turn while persisting kernel task/budget spine context.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_cli_writer_with_context(
+        &self,
+        request_id: &str,
+        prompt: &str,
+        worktree_path: &Path,
+        model_override: Option<&str>,
+        timeout_ms: Option<u64>,
+        logical_task_id: Option<&str>,
+        budget: Option<&DispatchBudgetSpec>,
+        worktree_ms: u64,
+        cancel: &AtomicBool,
+    ) -> Result<DispatchReceipt, PoolError> {
         if !self.cli_driver.is_available() {
             return Err(PoolError::NoEligibleEndpoint(
                 "dispatch.mjs not found".into(),
             ));
         }
+        let queue_t0 = Instant::now();
         let global_permit = self.global_limiter.try_acquire().map_err(|_| {
             PoolError::NoEligibleEndpoint("global concurrency limit reached".into())
         })?;
@@ -888,6 +927,7 @@ impl PoolScheduler {
             .cli_global_limiter
             .try_acquire()
             .map_err(|_| PoolError::NoEligibleEndpoint("CLI concurrency limit reached".into()))?;
+        let queue_wait_ms = queue_t0.elapsed().as_millis() as u64;
         let _ = self.probe_cli_if_needed(false, cancel);
 
         let now_ms = wall_now_ms();
@@ -927,6 +967,10 @@ impl PoolScheduler {
                 "no healthy writer-capable CLI account available".into(),
             ));
         }
+
+        let effective_ltask = logical_task_id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| budget.map(|b| b.logical_task_id.as_str()));
 
         let mut last_err: Option<PoolError> = None;
         for (idx, (_, _, _, acc)) in candidates.into_iter().enumerate() {
@@ -971,6 +1015,7 @@ impl PoolScheduler {
                     CostTier::FreePool.as_str(),
                     now_block,
                 );
+                start.logical_task_id = effective_ltask;
                 start.redaction_hits = redaction_hits;
                 start.redaction_categories = redaction_cats_csv.as_deref();
                 let _ = ledger.record_start(&start);
@@ -978,6 +1023,8 @@ impl PoolScheduler {
                 fin.error_code = Some("l0_secret_blocked");
                 fin.failure_class = Some(DispatchFailureClass::Capability.as_str());
                 fin.failure_reason = Some("l0_rejected");
+                fin.timings.queue_wait_ms = queue_wait_ms;
+                fin.timings.worktree_ms = worktree_ms;
                 fin.redaction_hits = Some(redaction_hits);
                 fin.redaction_categories = redaction_cats_csv.as_deref();
                 let _ = ledger.record_finish(&fin);
@@ -991,6 +1038,17 @@ impl PoolScheduler {
                 });
             }
             let effective_prompt = scan.redacted_text.as_deref().unwrap_or(prompt);
+            let kernel_attempt = if let Some(spec) = budget {
+                let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                Some(reserve_kernel_attempt(
+                    &mut ledger,
+                    spec,
+                    &attempt_id,
+                    wall_now_ms(),
+                )?)
+            } else {
+                None
+            };
             let start_ms = wall_now_ms();
             {
                 let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
@@ -1003,6 +1061,15 @@ impl PoolScheduler {
                     CostTier::FreePool.as_str(),
                     start_ms,
                 );
+                if let Some(ref ka) = kernel_attempt {
+                    start.run_id = Some(&ka.run_id);
+                    start.logical_task_id = Some(&ka.logical_task_id);
+                    start.task_id = Some(&ka.task_id);
+                    start.attempt_id = Some(&ka.attempt_id);
+                    start.reservation_id = Some(&ka.reservation_id);
+                } else {
+                    start.logical_task_id = effective_ltask;
+                }
                 start.redaction_hits = redaction_hits;
                 start.redaction_categories = redaction_cats_csv.as_deref();
                 ledger.record_start(&start)?;
@@ -1019,15 +1086,17 @@ impl PoolScheduler {
             );
             let llm_wait_ms = llm_t0.elapsed().as_millis() as u64;
             let finish_ms = wall_now_ms();
+            let timings = StageTimings {
+                queue_wait_ms,
+                worktree_ms,
+                llm_wait_ms,
+                ..StageTimings::default()
+            };
             match call {
                 Ok(res) if res.ok && !res.text.trim().is_empty() => {
                     guards.breaker.record_success();
                     self.update_cli_probe_after_run(&acc.account, &res);
-                    let timings = StageTimings {
-                        llm_wait_ms,
-                        ..StageTimings::default()
-                    };
-                    let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
                     let mut fin = DispatchFinish::minimal(
                         &attempt_id,
                         "completed",
@@ -1036,7 +1105,19 @@ impl PoolScheduler {
                     );
                     fin.timings = timings;
                     ledger.record_finish(&fin)?;
+                    if let Some(ref ka) = kernel_attempt {
+                        finalize_kernel_attempt(
+                            &mut ledger,
+                            ka,
+                            ExecutionStatus::Succeeded,
+                            None,
+                            None,
+                            "cli writer dispatch completed",
+                            finish_ms,
+                        )?;
+                    }
                     ledger.record_slot_ok(&slot_id, finish_ms)?;
+                    drop(ledger);
                     drop(slot_permit);
                     drop(cli_global_permit);
                     drop(global_permit);
@@ -1052,10 +1133,13 @@ impl PoolScheduler {
                             "CLI subscription quota; token billing unknown",
                         ),
                         latency_ms: res.elapsed_ms,
-                        run_id: None,
-                        logical_task_id: None,
-                        attempt_id: None,
-                        reservation_id: None,
+                        run_id: kernel_attempt.as_ref().map(|ka| ka.run_id.clone()),
+                        logical_task_id: kernel_attempt
+                            .as_ref()
+                            .map(|ka| ka.logical_task_id.clone())
+                            .or_else(|| effective_ltask.map(str::to_string)),
+                        attempt_id: kernel_attempt.as_ref().map(|ka| ka.attempt_id.clone()),
+                        reservation_id: kernel_attempt.as_ref().map(|ka| ka.reservation_id.clone()),
                         prefix_hash: None,
                         prefix_bytes: 0,
                         redaction_hits,
@@ -1081,8 +1165,20 @@ impl PoolScheduler {
                         true,
                         Some(DispatchFailureClass::Capability),
                         Some("empty_receipt"),
-                        llm_wait_ms,
+                        timings,
                     );
+                    if let Some(ref ka) = kernel_attempt {
+                        let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = finalize_kernel_attempt(
+                            &mut ledger,
+                            ka,
+                            ExecutionStatus::Failed,
+                            None,
+                            None,
+                            "empty receipt from cli writer slot",
+                            finish_ms,
+                        );
+                    }
                     last_err = Some(PoolError::EmptyOutput { slot_id });
                     drop(slot_permit);
                     if res.submitted {
@@ -1106,8 +1202,20 @@ impl PoolScheduler {
                         false,
                         Some(DispatchFailureClass::Transient),
                         Some(classify_cli_failure_reason(&err_code)),
-                        llm_wait_ms,
+                        timings,
                     );
+                    if let Some(ref ka) = kernel_attempt {
+                        let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = finalize_kernel_attempt(
+                            &mut ledger,
+                            ka,
+                            ExecutionStatus::Failed,
+                            None,
+                            None,
+                            &format!("cli writer error: {err_code}"),
+                            finish_ms,
+                        );
+                    }
                     if is_human {
                         self.mark_probe_blocked_human(&acc.account, &err_code);
                     }
@@ -1121,7 +1229,7 @@ impl PoolScheduler {
                 }
                 Err(err) => {
                     if matches!(err, PoolError::InvalidRequest(_)) {
-                        let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
                         let mut fin = DispatchFinish::minimal(
                             &attempt_id,
                             "failed",
@@ -1131,8 +1239,16 @@ impl PoolScheduler {
                         fin.error_code = Some("invalid_request");
                         fin.failure_class = Some(DispatchFailureClass::Capability.as_str());
                         fin.failure_reason = Some("l0_rejected");
-                        fin.timings.llm_wait_ms = llm_wait_ms;
+                        fin.timings = timings;
                         let _ = ledger.record_finish(&fin);
+                        if let Some(ref ka) = kernel_attempt {
+                            let _ = release_kernel_attempt(
+                                &mut ledger,
+                                ka,
+                                "cli_invalid_request",
+                                finish_ms,
+                            );
+                        }
                         drop(slot_permit);
                         return Err(err);
                     }
@@ -1151,8 +1267,20 @@ impl PoolScheduler {
                         false,
                         Some(fc),
                         Some(fr),
-                        llm_wait_ms,
+                        timings,
                     );
+                    if let Some(ref ka) = kernel_attempt {
+                        let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = finalize_kernel_attempt(
+                            &mut ledger,
+                            ka,
+                            ExecutionStatus::Failed,
+                            None,
+                            None,
+                            &format!("cli writer failed: {err_code}"),
+                            finish_ms,
+                        );
+                    }
                     let stop = matches!(err, PoolError::Cancelled | PoolError::Timeout);
                     last_err = Some(err);
                     drop(slot_permit);
@@ -1765,27 +1893,39 @@ impl PoolScheduler {
                         routing_snapshot_sha256: route_snap_opt,
                     });
                     if let Some(ref ka) = kernel_attempt {
-                        let exec_status = if matches!(err, PoolError::Timeout) {
-                            ExecutionStatus::TimedOut
-                        } else if matches!(err, PoolError::Cancelled) {
-                            ExecutionStatus::Cancelled
+                        if failure_reason == "rate_limited_429" {
+                            let summary = if route_event_tag.is_empty() {
+                                "upstream rate_limited_429 (unbilled rejection; safe to fail over)"
+                                    .to_string()
+                            } else {
+                                format!(
+                                    "upstream rate_limited_429 (unbilled rejection; safe to fail over) {route_event_tag}"
+                                )
+                            };
+                            let _ = release_kernel_attempt(&mut ledger, ka, &summary, finish_ms);
                         } else {
-                            ExecutionStatus::Failed
-                        };
-                        let summary = if route_event_tag.is_empty() {
-                            format!("upstream error: {err_code}")
-                        } else {
-                            format!("upstream error: {err_code} {route_event_tag}")
-                        };
-                        let _ = finalize_kernel_attempt(
-                            &mut ledger,
-                            ka,
-                            exec_status,
-                            None,
-                            None,
-                            &summary,
-                            finish_ms,
-                        );
+                            let exec_status = if matches!(err, PoolError::Timeout) {
+                                ExecutionStatus::TimedOut
+                            } else if matches!(err, PoolError::Cancelled) {
+                                ExecutionStatus::Cancelled
+                            } else {
+                                ExecutionStatus::Failed
+                            };
+                            let summary = if route_event_tag.is_empty() {
+                                format!("upstream error: {err_code}")
+                            } else {
+                                format!("upstream error: {err_code} {route_event_tag}")
+                            };
+                            let _ = finalize_kernel_attempt(
+                                &mut ledger,
+                                ka,
+                                exec_status,
+                                None,
+                                None,
+                                &summary,
+                                finish_ms,
+                            );
+                        }
                     }
                     if status_label != "cancelled" {
                         let prev_failures = ledger
@@ -1822,10 +1962,7 @@ impl PoolScheduler {
     fn try_cli_readonly_slot(
         &self,
         acc: &CliAccountConfig,
-        request_id: &str,
-        prompt: &str,
-        model_override: Option<&str>,
-        timeout_ms: Option<u64>,
+        req: &DispatchRequest,
         probes_snapshot: &BTreeMap<String, CliAccountProbe>,
         attempt_idx: usize,
         cancel: &AtomicBool,
@@ -1833,6 +1970,8 @@ impl PoolScheduler {
     ) -> Result<Option<DispatchReceipt>, PoolError> {
         let route_reason_opt = route_meta.map(|m| m.0);
         let route_snap_opt = route_meta.map(|m| m.1);
+        let route_event_tag = route_meta.map(|m| m.2).unwrap_or("");
+        let queue_t0 = Instant::now();
         let Ok(cli_permit) = self.cli_global_limiter.try_acquire() else {
             return Ok(None);
         };
@@ -1846,21 +1985,25 @@ impl PoolScheduler {
             drop(cli_permit);
             return Ok(None);
         };
+        let queue_wait_ms = queue_t0.elapsed().as_millis() as u64;
+        let prompt = req.prompt_text();
         let probe = probes_snapshot.get(&acc.account);
         let budget_state = probe
             .map(|p| p.budget_state)
             .unwrap_or(CliBudgetState::Unknown);
         let live_models = probe.map(|p| p.models.as_slice()).unwrap_or(&[]);
-        let preferred = model_override.unwrap_or(&acc.model);
+        let preferred = req.model.as_deref().unwrap_or(&acc.model);
         let model = pick_effective_cli_model(preferred, live_models, budget_state, false);
         let attempt_id = if attempt_idx == 0 {
-            request_id.to_string()
+            req.request_id.clone()
         } else {
-            format!("{request_id}-cli-{}", acc.account)
+            format!("{}-cli-{}", req.request_id, acc.account)
         };
         let slot_id = format!("cli:{}", acc.account);
+        let logical_task_id = req.effective_logical_task_id();
+        let (prefix_hash, prefix_bytes) = req.frozen_prefix_digest();
         let secret_policy = self.config.policy.outbound_secret_policy;
-        let scan = axon_security::l0_redact::scan_outbound_text(prompt, secret_policy);
+        let scan = axon_security::l0_redact::scan_outbound_text(&prompt, secret_policy);
         let redaction_hits = scan.hits as u32;
         let redaction_cats: Vec<String> = scan.categories.iter().map(|c| c.to_string()).collect();
         let redaction_cats_csv = (!redaction_cats.is_empty()).then(|| redaction_cats.join(","));
@@ -1878,6 +2021,9 @@ impl PoolScheduler {
                 CostTier::FreePool.as_str(),
                 now_block,
             );
+            start.logical_task_id = logical_task_id;
+            start.prefix_hash = prefix_hash.as_deref();
+            start.prefix_bytes = prefix_bytes;
             start.redaction_hits = redaction_hits;
             start.redaction_categories = redaction_cats_csv.as_deref();
             start.routing_reason = route_reason_opt;
@@ -1887,6 +2033,7 @@ impl PoolScheduler {
             fin.error_code = Some("l0_secret_blocked");
             fin.failure_class = Some(DispatchFailureClass::Capability.as_str());
             fin.failure_reason = Some("l0_rejected");
+            fin.timings.queue_wait_ms = queue_wait_ms;
             fin.redaction_hits = Some(redaction_hits);
             fin.redaction_categories = redaction_cats_csv.as_deref();
             fin.routing_reason = route_reason_opt;
@@ -1900,7 +2047,18 @@ impl PoolScheduler {
                 categories: redaction_cats,
             });
         }
-        let effective_prompt = scan.redacted_text.as_deref().unwrap_or(prompt);
+        let effective_prompt = scan.redacted_text.as_deref().unwrap_or(&prompt);
+        let kernel_attempt = if let Some(spec) = &req.budget {
+            let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            Some(reserve_kernel_attempt(
+                &mut ledger,
+                spec,
+                &attempt_id,
+                wall_now_ms(),
+            )?)
+        } else {
+            None
+        };
         let start_ms = wall_now_ms();
         {
             let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
@@ -1913,6 +2071,17 @@ impl PoolScheduler {
                 CostTier::FreePool.as_str(),
                 start_ms,
             );
+            if let Some(ref ka) = kernel_attempt {
+                start.run_id = Some(&ka.run_id);
+                start.logical_task_id = Some(&ka.logical_task_id);
+                start.task_id = Some(&ka.task_id);
+                start.attempt_id = Some(&ka.attempt_id);
+                start.reservation_id = Some(&ka.reservation_id);
+            } else {
+                start.logical_task_id = logical_task_id;
+            }
+            start.prefix_hash = prefix_hash.as_deref();
+            start.prefix_bytes = prefix_bytes;
             start.redaction_hits = redaction_hits;
             start.redaction_categories = redaction_cats_csv.as_deref();
             start.routing_reason = route_reason_opt;
@@ -1924,25 +2093,43 @@ impl PoolScheduler {
             &acc.account,
             &model,
             effective_prompt,
-            timeout_ms.unwrap_or(90_000),
+            req.timeout_ms.unwrap_or(90_000),
             cancel,
         );
         let llm_wait_ms = llm_t0.elapsed().as_millis() as u64;
         let finish_ms = wall_now_ms();
+        let timings = StageTimings {
+            queue_wait_ms,
+            llm_wait_ms,
+            ..StageTimings::default()
+        };
         match call {
             Ok(res) if res.ok && !res.text.trim().is_empty() => {
                 guards.breaker.record_success();
                 self.update_cli_probe_after_run(&acc.account, &res);
-                let timings = StageTimings {
-                    llm_wait_ms,
-                    ..StageTimings::default()
-                };
-                let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
                 let mut fin =
                     DispatchFinish::minimal(&attempt_id, "completed", res.elapsed_ms, finish_ms);
                 fin.timings = timings;
                 ledger.record_finish(&fin)?;
+                if let Some(ref ka) = kernel_attempt {
+                    let summary = if route_event_tag.is_empty() {
+                        "cli readonly dispatch completed".to_string()
+                    } else {
+                        format!("cli readonly dispatch completed {route_event_tag}")
+                    };
+                    finalize_kernel_attempt(
+                        &mut ledger,
+                        ka,
+                        ExecutionStatus::Succeeded,
+                        None,
+                        None,
+                        &summary,
+                        finish_ms,
+                    )?;
+                }
                 ledger.record_slot_ok(&slot_id, finish_ms)?;
+                drop(ledger);
                 drop(slot_permit);
                 drop(cli_permit);
                 Ok(Some(DispatchReceipt {
@@ -1955,12 +2142,15 @@ impl PoolScheduler {
                     finish_reason: "stop".into(),
                     usage: UsageReport::unknown("CLI subscription quota; token billing unknown"),
                     latency_ms: res.elapsed_ms,
-                    run_id: None,
-                    logical_task_id: None,
-                    attempt_id: None,
-                    reservation_id: None,
-                    prefix_hash: None,
-                    prefix_bytes: 0,
+                    run_id: kernel_attempt.as_ref().map(|ka| ka.run_id.clone()),
+                    logical_task_id: kernel_attempt
+                        .as_ref()
+                        .map(|ka| ka.logical_task_id.clone())
+                        .or_else(|| logical_task_id.map(str::to_string)),
+                    attempt_id: kernel_attempt.as_ref().map(|ka| ka.attempt_id.clone()),
+                    reservation_id: kernel_attempt.as_ref().map(|ka| ka.reservation_id.clone()),
+                    prefix_hash,
+                    prefix_bytes,
                     redaction_hits,
                     redaction_categories: redaction_cats_csv,
                     routing_reason: route_reason_opt.map(str::to_string),
@@ -1983,8 +2173,25 @@ impl PoolScheduler {
                     true,
                     Some(DispatchFailureClass::Capability),
                     Some("empty_receipt"),
-                    llm_wait_ms,
+                    timings,
                 );
+                if let Some(ref ka) = kernel_attempt {
+                    let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                    let summary = if route_event_tag.is_empty() {
+                        "empty receipt from cli slot".to_string()
+                    } else {
+                        format!("empty receipt from cli slot {route_event_tag}")
+                    };
+                    let _ = finalize_kernel_attempt(
+                        &mut ledger,
+                        ka,
+                        ExecutionStatus::Failed,
+                        None,
+                        None,
+                        &summary,
+                        finish_ms,
+                    );
+                }
                 drop(slot_permit);
                 drop(cli_permit);
                 Err(PoolError::EmptyOutput { slot_id })
@@ -2006,8 +2213,25 @@ impl PoolScheduler {
                     false,
                     Some(DispatchFailureClass::Transient),
                     Some(classify_cli_failure_reason(&err_code)),
-                    llm_wait_ms,
+                    timings,
                 );
+                if let Some(ref ka) = kernel_attempt {
+                    let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                    let summary = if route_event_tag.is_empty() {
+                        format!("cli readonly error: {err_code}")
+                    } else {
+                        format!("cli readonly error: {err_code} {route_event_tag}")
+                    };
+                    let _ = finalize_kernel_attempt(
+                        &mut ledger,
+                        ka,
+                        ExecutionStatus::Failed,
+                        None,
+                        None,
+                        &summary,
+                        finish_ms,
+                    );
+                }
                 if is_human {
                     self.mark_probe_blocked_human(&acc.account, &err_code);
                 }
@@ -2017,7 +2241,7 @@ impl PoolScheduler {
             }
             Err(err) => {
                 if matches!(err, PoolError::InvalidRequest(_)) {
-                    let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
                     let mut fin = DispatchFinish::minimal(
                         &attempt_id,
                         "failed",
@@ -2027,8 +2251,16 @@ impl PoolScheduler {
                     fin.error_code = Some("invalid_request");
                     fin.failure_class = Some(DispatchFailureClass::Capability.as_str());
                     fin.failure_reason = Some("l0_rejected");
-                    fin.timings.llm_wait_ms = llm_wait_ms;
+                    fin.timings = timings;
                     let _ = ledger.record_finish(&fin);
+                    if let Some(ref ka) = kernel_attempt {
+                        let _ = release_kernel_attempt(
+                            &mut ledger,
+                            ka,
+                            "cli_invalid_request",
+                            finish_ms,
+                        );
+                    }
                     drop(slot_permit);
                     drop(cli_permit);
                     return Err(err);
@@ -2048,8 +2280,25 @@ impl PoolScheduler {
                     false,
                     Some(fc),
                     Some(fr),
-                    llm_wait_ms,
+                    timings,
                 );
+                if let Some(ref ka) = kernel_attempt {
+                    let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                    let summary = if route_event_tag.is_empty() {
+                        format!("cli readonly failed: {err_code}")
+                    } else {
+                        format!("cli readonly failed: {err_code} {route_event_tag}")
+                    };
+                    let _ = finalize_kernel_attempt(
+                        &mut ledger,
+                        ka,
+                        ExecutionStatus::Failed,
+                        None,
+                        None,
+                        &summary,
+                        finish_ms,
+                    );
+                }
                 drop(slot_permit);
                 drop(cli_permit);
                 Err(err)
@@ -2073,7 +2322,7 @@ impl PoolScheduler {
         empty_output: bool,
         failure_class: Option<DispatchFailureClass>,
         failure_reason: Option<&str>,
-        llm_wait_ms: u64,
+        timings: StageTimings,
     ) {
         guards
             .breaker
@@ -2084,7 +2333,7 @@ impl PoolScheduler {
         fin.empty_output = empty_output;
         fin.failure_class = failure_class.map(DispatchFailureClass::as_str);
         fin.failure_reason = failure_reason;
-        fin.timings.llm_wait_ms = llm_wait_ms;
+        fin.timings = timings;
         let _ = ledger.record_finish(&fin);
         if status_label != "cancelled" {
             let prev_failures = ledger
@@ -2305,11 +2554,12 @@ fn release_kernel_attempt(
     )?;
     let _ = store.execute_command(
         &ka.run_id,
-        Some(&format!("rel-{}", ka.attempt_id)),
+        Some(&format!("set0-{}", ka.attempt_id)),
         ts,
-        Command::ReleaseBudget {
+        Command::SettleBudget {
             reservation_id: ka.reservation_id.clone(),
-            reason: reason.to_string(),
+            actual_amount: 0,
+            note: Some(reason.to_string()),
         },
     )?;
     let _ = store.save_checkpoint(&ka.run_id, ts);

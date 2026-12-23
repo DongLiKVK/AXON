@@ -155,6 +155,7 @@ struct DaemonState {
     bind_addr: SocketAddr,
     control_token: String,
     mcp_token: Option<String>,
+    startup_reaped_worktrees: usize,
     shutdown: Arc<AtomicBool>,
     jobs: Mutex<JobStore>,
     outputs: Mutex<OutputStore>,
@@ -330,6 +331,11 @@ fn prepare_daemon(
     };
     write_runtime_meta(&runtime_meta_path(&opts.state_dir, bound_port), &meta)?;
 
+    let startup_reaped_worktrees = scheduler
+        .reap_abandoned_worktrees(&opts.worktree_dir, wall_now_ms())
+        .map(|items| items.iter().filter(|o| o.worktree_removed).count())
+        .unwrap_or(0);
+
     let state = Arc::new(DaemonState {
         scheduler,
         writer_enabled,
@@ -339,6 +345,7 @@ fn prepare_daemon(
         bind_addr: bound_addr,
         control_token,
         mcp_token,
+        startup_reaped_worktrees,
         shutdown: Arc::new(AtomicBool::new(false)),
         jobs: Mutex::new(JobStore::default()),
         outputs: Mutex::new(OutputStore::default()),
@@ -457,6 +464,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) {
                         "writerEnabled": state.writer_enabled,
                         "activeJobs": jobs.active_count(),
                         "totalJobs": jobs.map.len(),
+                        "startupReapedWorktrees": state.startup_reaped_worktrees,
                         "pool": pool,
                     }),
                 );
@@ -873,14 +881,16 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                 let job_id_bg = job_id.clone();
                 move || {
                     let cancel = AtomicBool::new(false);
-                    let logical_task_id = format!("ltask_{job_id_bg}");
+                    let budget_spec = DispatchBudgetSpec::logical_default(&job_id_bg);
+                    let logical_task_id = budget_spec.logical_task_id.clone();
+                    let wt_t0 = std::time::Instant::now();
                     let mut wt = match IsolatedWorktree::create_for_attempt(
                         &repo_root,
                         &state_bg.worktree_dir,
                         &owned_files,
                         &logical_task_id,
                         &job_id_bg,
-                        None,
+                        Some(budget_spec.run_id.as_str()),
                         None,
                         None,
                         wall_now_ms(),
@@ -896,13 +906,18 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                         finish_failed(&state_bg, &job_id_bg, e.to_string());
                         return;
                     }
+                    let _ = wt.set_stamp_task_id(budget_spec.task_id.clone());
+                    let worktree_ms = wt_t0.elapsed().as_millis() as u64;
                     let _ = wt.mark_dispatched(None);
-                    let call = state_bg.scheduler.dispatch_cli_writer(
+                    let call = state_bg.scheduler.dispatch_cli_writer_with_context(
                         &job_id_bg,
                         &prompt,
                         wt.worktree_path(),
                         model.as_deref(),
                         None,
+                        Some(logical_task_id.as_str()),
+                        Some(&budget_spec),
+                        worktree_ms,
                         &cancel,
                     );
                     let receipt = match call {
@@ -921,7 +936,9 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                             return;
                         }
                     };
-                    if !keep_worktree {
+                    if keep_worktree {
+                        let _ = wt.mark_retained_completed();
+                    } else {
                         wt.cleanup();
                     }
                     let (full_text, total_utf16, truncated, handle) = store_and_truncate(
@@ -936,10 +953,15 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                         job.result = Some(json!({
                             "ok": true,
                             "role": "writer",
+                            "runId": receipt.run_id,
+                            "logicalTaskId": receipt.logical_task_id,
+                            "attemptId": receipt.attempt_id,
+                            "reservationId": receipt.reservation_id,
                             "slotId": receipt.slot_id,
                             "model": receipt.model,
                             "costTier": receipt.cost_tier.as_str(),
                             "latencyMs": receipt.latency_ms,
+                            "redactionHits": receipt.redaction_hits,
                             "fullText": full_text,
                             "fullTextChars": total_utf16,
                             "fullTextTruncated": truncated,

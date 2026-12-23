@@ -776,3 +776,179 @@ fn daemon_mcp_streamable_http_handshake_and_schemas() {
 
     handle.stop();
 }
+
+#[test]
+fn daemon_startup_reaps_abandoned_worktree_and_preserves_retained_completed() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let wt_base = tmp.path().join("worktrees");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&wt_base).unwrap();
+    init_temp_git_repo(&repo);
+
+    let db_path = tmp.path().join("pool.db");
+    let owned = vec!["src/lib.rs".to_string()];
+
+    // Create abandoned worktree with foreign dead owner PID, dispatched=true, and expired lease.
+    let mut abandoned = axon_pool::IsolatedWorktree::create_for_attempt(
+        &repo,
+        &wt_base,
+        &owned,
+        "ltask_abandoned",
+        "att_abandoned",
+        Some("run_abandoned"),
+        Some("res_abandoned"),
+        Some("cli:worker-a"),
+        1_000,
+    )
+    .unwrap();
+    abandoned.set_stamp_task_id("task_abandoned").unwrap();
+    abandoned.mark_dispatched(Some("cli:worker-a")).unwrap();
+    let ab_stamp_path = abandoned
+        .parent_dir()
+        .join(axon_pool::WORKTREE_OWNER_STAMP_FILE);
+    let mut ab_stamp: axon_pool::WorktreeOwnerStamp =
+        serde_json::from_slice(&fs::read(&ab_stamp_path).unwrap()).unwrap();
+    ab_stamp.owner_pid = 999_999_991;
+    fs::write(
+        &ab_stamp_path,
+        serde_json::to_vec_pretty(&ab_stamp).unwrap(),
+    )
+    .unwrap();
+    let ab_parent = abandoned.parent_dir().to_path_buf();
+
+    // Create retained completed worktree with foreign PID and retained_completed=true.
+    let mut retained = axon_pool::IsolatedWorktree::create_for_attempt(
+        &repo,
+        &wt_base,
+        &owned,
+        "ltask_retained",
+        "att_retained",
+        Some("run_retained"),
+        None,
+        Some("cli:worker-a"),
+        1_000,
+    )
+    .unwrap();
+    retained.mark_retained_completed().unwrap();
+    let ret_stamp_path = retained
+        .parent_dir()
+        .join(axon_pool::WORKTREE_OWNER_STAMP_FILE);
+    let mut ret_stamp: axon_pool::WorktreeOwnerStamp =
+        serde_json::from_slice(&fs::read(&ret_stamp_path).unwrap()).unwrap();
+    ret_stamp.owner_pid = 999_999_992;
+    fs::write(
+        &ret_stamp_path,
+        serde_json::to_vec_pretty(&ret_stamp).unwrap(),
+    )
+    .unwrap();
+    let ret_parent = retained.parent_dir().to_path_buf();
+
+    // Seed unified store with active reservation and expired lease for abandoned task.
+    {
+        let mut store = axon_store::SqliteStore::open(&db_path).unwrap();
+        store
+            .execute_command(
+                "run_abandoned",
+                None,
+                1_000,
+                axon_core::Command::InitializeRun {
+                    budgets: vec![axon_core::BudgetUnitSpec {
+                        unit: "pool_logical_units".into(),
+                        is_real_currency: false,
+                        initial: 100,
+                    }],
+                },
+            )
+            .unwrap();
+        store
+            .execute_command(
+                "run_abandoned",
+                None,
+                1_010,
+                axon_core::Command::CreateTask {
+                    task_id: "task_abandoned".into(),
+                    title: "abandoned".into(),
+                },
+            )
+            .unwrap();
+        store
+            .execute_command(
+                "run_abandoned",
+                None,
+                1_020,
+                axon_core::Command::ReserveBudget {
+                    reservation_id: "res_abandoned".into(),
+                    task_id: "task_abandoned".into(),
+                    unit: "pool_logical_units".into(),
+                    amount: 10,
+                },
+            )
+            .unwrap();
+        store
+            .execute_command(
+                "run_abandoned",
+                None,
+                1_030,
+                axon_core::Command::DispatchAttempt {
+                    task_id: "task_abandoned".into(),
+                    attempt_id: "att_abandoned".into(),
+                    reservation_id: "res_abandoned".into(),
+                    baseline_commit: abandoned.base_head().into(),
+                },
+            )
+            .unwrap();
+        store
+            .enqueue_task("run_abandoned", "task_abandoned", 0, 1, None, 1_000)
+            .unwrap();
+        let lease = store
+            .claim_next_task("run_abandoned", "dead-daemon", 1_030, 500, 1)
+            .unwrap()
+            .unwrap();
+        let _ = store
+            .mark_lease_dispatched(&lease, Some("res_abandoned"), 1_040)
+            .unwrap();
+    }
+
+    let cfg = PoolConfig::default();
+    let ledger = PoolLedger::open(&db_path).unwrap();
+    let scheduler = Arc::new(PoolScheduler::new(cfg, ledger).unwrap());
+    let handle = spawn_daemon(
+        DaemonOptions {
+            host: "127.0.0.1".into(),
+            port: 0,
+            state_dir: tmp.path().join("state"),
+            worktree_dir: wt_base,
+            config_path: tmp.path().join("pool.toml"),
+            db_path: db_path.clone(),
+            allow_writer: true,
+            probe_on_start: false,
+            inline_utf16_limit: DEFAULT_INLINE_UTF16_LIMIT,
+            mcp_token: None,
+        },
+        scheduler,
+    )
+    .unwrap();
+
+    let (code, status) = http_req(handle.port(), "GET", "/api/status", None, None);
+    assert_eq!(code, 200);
+    assert_eq!(status["startupReapedWorktrees"], 1);
+    assert!(
+        !ab_parent.exists(),
+        "abandoned writer worktree should be reaped on startup"
+    );
+    assert!(
+        ret_parent.exists(),
+        "retained completed candidate worktree must be preserved on startup"
+    );
+    handle.stop();
+
+    let ro = axon_store::SqliteStore::open_read_only(&db_path).unwrap();
+    let events = ro.load_events("run_abandoned", 0).unwrap();
+    let state = axon_core::replay_events(None, &events).unwrap();
+    assert!(matches!(
+        state.reservations["res_abandoned"].status,
+        axon_core::ReservationStatus::UnknownPending { held: 10, .. }
+    ));
+    retained.cleanup();
+}

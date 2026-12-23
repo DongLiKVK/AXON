@@ -476,3 +476,155 @@ fn writer_worktree_refuses_dirty_overlap_and_dirty_reuse_and_reaper_gates_releas
         ReservationStatus::UnknownPending { held: 20, .. }
     ));
 }
+
+#[test]
+fn cli_readonly_and_writer_propagate_spine_context_and_pass_replay() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_repo(&dir);
+    let wt_base = dir.path().join("wts");
+    std::fs::create_dir_all(&wt_base).unwrap();
+
+    let script = dir.path().join("mock_cli_spine.mjs");
+    std::fs::write(
+        &script,
+        r#"
+import fs from 'node:fs';
+import path from 'node:path';
+const [action, account, model, workspace] = process.argv.slice(2);
+if (action === 'report') {
+  process.stdout.write(JSON.stringify({
+    action: 'report', ok: true,
+    accounts: [{ account: 'worker-a', ok: true, signedIn: true, remaining: { 'g': 0.9 }, models: ['gemini-4-neon-low'], budget: { state: 'normal' } }]
+  }) + '\n');
+  process.exit(0);
+}
+if (action === 'task') {
+  process.stdout.write(JSON.stringify({ ok: true, submitted: true, model, response: 'CLI_SPINE_RO_OK', truncated: false, elapsedMs: 12 }) + '\n');
+  process.exit(0);
+}
+if (action === 'write') {
+  fs.writeFileSync(path.join(workspace, 'a.rs'), 'pub fn a() -> i32 { 2 }\n');
+  process.stdout.write(JSON.stringify({ ok: true, submitted: true, model, response: 'CLI_SPINE_WR_OK', toolCalls: 1, elapsedMs: 18 }) + '\n');
+  process.exit(0);
+}
+process.exit(1);
+"#,
+    )
+    .unwrap();
+
+    let cfg = PoolConfig {
+        cli_accounts: vec![axon_pool::CliAccountConfig {
+            account: "worker-a".into(),
+            display_name: "Worker A".into(),
+            enabled: true,
+            model: "gemini-4-neon-low".into(),
+            rank: 1,
+            isolation: "worktree".into(),
+        }],
+        cli_dispatch_script: Some(script.to_string_lossy().into_owned()),
+        policy: PoolPolicy {
+            max_cost_tier: CostTier::FreePool,
+            allow_external_writer: true,
+            ..PoolPolicy::default()
+        },
+        ..PoolConfig::default()
+    };
+    let db_path = dir.path().join("cli_spine.db");
+    let ledger = PoolLedger::open(&db_path).unwrap();
+    let driver = axon_pool::CliDriver::with_paths(axon_pool::resolve_node_exe(), Some(script));
+    let scheduler = PoolScheduler::with_cli_driver(cfg, ledger, driver).unwrap();
+    let cancel = AtomicBool::new(false);
+
+    // 1. CLI readonly with frozen prefix + budget spec
+    let mut ro_req = DispatchRequest::with_frozen_prefix(
+        "stable frozen system prefix",
+        "say hi",
+        CostTier::FreePool,
+    );
+    ro_req.request_id = "req_cli_ro".into();
+    ro_req.logical_task_id = Some("ltask_cli_ro".into());
+    ro_req.budget = Some(DispatchBudgetSpec::logical_default("cli_ro"));
+    let ro_receipt = scheduler.dispatch_readonly(&ro_req, &cancel).unwrap();
+    assert_eq!(ro_receipt.text, "CLI_SPINE_RO_OK");
+    assert_eq!(ro_receipt.run_id.as_deref(), Some("run_pool_cli_ro"));
+    assert_eq!(ro_receipt.logical_task_id.as_deref(), Some("ltask_cli_ro"));
+    assert_eq!(ro_receipt.attempt_id.as_deref(), Some("req_cli_ro"));
+    assert_eq!(ro_receipt.reservation_id.as_deref(), Some("res_req_cli_ro"));
+    assert!(ro_receipt.prefix_hash.is_some());
+    assert!(ro_receipt.prefix_bytes > 0);
+    assert!(ro_receipt.routing_snapshot_sha256.is_some());
+
+    // 2. CLI writer with budget spec + worktree_ms
+    let wr_budget = DispatchBudgetSpec::logical_default("cli_wr");
+    let owned = vec!["a.rs".to_string()];
+    let mut wt = IsolatedWorktree::create_for_attempt(
+        &repo,
+        &wt_base,
+        &owned,
+        &wr_budget.logical_task_id,
+        "req_cli_wr",
+        Some(&wr_budget.run_id),
+        None,
+        None,
+        wall_now_ms(),
+    )
+    .unwrap();
+    let _ = wt.set_stamp_task_id(&wr_budget.task_id);
+    let _ = wt.mark_dispatched(None);
+    let wr_receipt = scheduler
+        .dispatch_cli_writer_with_context(
+            "req_cli_wr",
+            "update a.rs",
+            wt.worktree_path(),
+            None,
+            None,
+            Some(&wr_budget.logical_task_id),
+            Some(&wr_budget),
+            17,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(wr_receipt.text, "CLI_SPINE_WR_OK");
+    assert_eq!(wr_receipt.run_id.as_deref(), Some("run_pool_cli_wr"));
+    assert_eq!(wr_receipt.logical_task_id.as_deref(), Some("ltask_cli_wr"));
+    assert_eq!(wr_receipt.attempt_id.as_deref(), Some("req_cli_wr"));
+    assert_eq!(wr_receipt.reservation_id.as_deref(), Some("res_req_cli_wr"));
+    assert_eq!(wr_receipt.timings.worktree_ms, 17);
+    wt.cleanup();
+
+    drop(scheduler);
+
+    // 3. Verify strict read-only replay & dispatch_log persistence
+    let ro_store = SqliteStore::open_read_only(&db_path).unwrap();
+    for run_id in ["run_pool_cli_ro", "run_pool_cli_wr"] {
+        let rep = ro_store.replay_verify(run_id).unwrap();
+        assert!(rep.ok, "replay mismatch for {run_id}");
+        let events = ro_store.load_events(run_id, 0).unwrap();
+        let state = axon_core::replay_events(None, &events).unwrap();
+        let res = state.reservations.values().next().unwrap();
+        assert!(
+            matches!(
+                res.status,
+                ReservationStatus::UnknownPending { held: 10, .. }
+            ),
+            "expected UnknownPending on CLI billing for {run_id}, got {:?}",
+            res.status
+        );
+    }
+    let rows = ro_store
+        .query_dispatch_logs_for_run("run_pool_cli_ro")
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].logical_task_id.as_deref(), Some("ltask_cli_ro"));
+    assert_eq!(rows[0].attempt_id.as_deref(), Some("req_cli_ro"));
+    assert_eq!(rows[0].reservation_id.as_deref(), Some("res_req_cli_ro"));
+    assert!(rows[0].routing_snapshot_sha256.is_some());
+    assert!(rows[0].prefix_hash.is_some());
+
+    let wr_rows = ro_store
+        .query_dispatch_logs_for_run("run_pool_cli_wr")
+        .unwrap();
+    assert_eq!(wr_rows.len(), 1);
+    assert_eq!(wr_rows[0].timings.worktree_ms, 17);
+    assert_eq!(wr_rows[0].reservation_id.as_deref(), Some("res_req_cli_wr"));
+}
