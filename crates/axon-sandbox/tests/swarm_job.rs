@@ -56,6 +56,14 @@ fn kernel_probe() {
                 thread::sleep(Duration::from_millis(10));
             }
             assert!(helper("allocate", dir).status().unwrap().success());
+            let drain = Instant::now();
+            while swarm_usage(id).unwrap().active != 2 {
+                assert!(
+                    drain.elapsed() < Duration::from_secs(6),
+                    "allocate process did not leave job"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
             let mut third = helper("idle", dir).spawn().unwrap();
             let usage = swarm_usage(id).unwrap();
             assert_eq!(usage.active, 3);
