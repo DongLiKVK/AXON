@@ -50,10 +50,14 @@ jobs:
         run: |
           # LPAC Cargo sandbox verification requires self-contained rust-lld (x86_64-pc-windows-gnu),
           # rather than relying on host Visual Studio or Windows SDK paths.
-          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component rustfmt clippy --no-self-update
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component rustfmt --component clippy --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup default stable-x86_64-pc-windows-gnu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc -Vv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: Swatinem/rust-cache@v2
         with:
