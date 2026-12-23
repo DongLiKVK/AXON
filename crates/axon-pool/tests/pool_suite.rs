@@ -19,6 +19,39 @@ use axon_provider::ChatMessage;
 use serde_json::json;
 use tempfile::TempDir;
 
+fn read_http_request(stream: &mut std::net::TcpStream) {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 1024];
+    let mut header_end = None;
+    let mut content_len = 0usize;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    while let Ok(n) = stream.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if header_end.is_none()
+            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let end = pos + 4;
+            header_end = Some(end);
+            let headers = String::from_utf8_lossy(&buf[..pos]);
+            for line in headers.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                }
+            }
+        }
+        if let Some(end) = header_end
+            && buf.len() >= end + content_len
+        {
+            break;
+        }
+    }
+}
+
 fn spawn_mock_server(
     status: u16,
     body: String,
@@ -30,8 +63,7 @@ fn spawn_mock_server(
     let hits_bg = Arc::clone(&hits);
     let handle = thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
+            read_http_request(&mut stream);
             hits_bg.fetch_add(1, Ordering::AcqRel);
             let resp = if chunked {
                 format!(
@@ -46,6 +78,9 @@ fn spawn_mock_server(
             };
             let _ = stream.write_all(resp.as_bytes());
             let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let mut drain = [0u8; 256];
+            while stream.read(&mut drain).is_ok_and(|n| n > 0) {}
         }
     });
     (format!("http://127.0.0.1:{}", addr.port()), hits, handle)
