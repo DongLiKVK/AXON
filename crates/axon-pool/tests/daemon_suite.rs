@@ -686,6 +686,21 @@ fn daemon_mcp_streamable_http_handshake_and_schemas() {
         init_json["result"]["serverInfo"]["name"],
         "axon-pool-daemon"
     );
+    let instructions = init_json["result"]["instructions"]
+        .as_str()
+        .expect("initialize result.instructions should be a string");
+    for kw in [
+        "axon_status",
+        "axon_dispatch",
+        "free_pool",
+        "worktree",
+        "recursion",
+    ] {
+        assert!(
+            instructions.contains(kw),
+            "daemon instructions missing `{kw}`: {instructions}"
+        );
+    }
 
     // 2. notifications/initialized (no id) returns 202 Accepted with empty body
     let (notif_code, _, notif_body) = http_raw_req(

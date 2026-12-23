@@ -39,6 +39,18 @@ const MAX_OUTPUT_HANDLES: usize = 256;
 const MAX_JOB_RECORDS: usize = 512;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
+const DAEMON_MCP_INSTRUCTIONS: &str = "\
+Read-only readiness checks via `axon_status` are safe without extra setup prompts. \
+Whenever `free_pool` slots are ready on a trusted workspace, prefer `axon_dispatch` \
+(`role: \"readonly\"`, `maxCostTier: \"free_pool\"`, `async: true`) to offload multi-file \
+investigation, independent review, or parallel analysis and save lead quota. \
+Use `role: \"writer\"` (`isolation: \"worktree\"`, disjoint `ownedFiles`, `keepWorktree: true`) \
+only when `writerEnabled` is true; writers never auto-merge, so the lead must inspect diffs \
+and run tests before accepting. Poll `axon_job_status` for terminal receipts, read truncated \
+outputs with `axon_read_output`, and never accept empty receipts. Never transmit secrets or \
+credentials, forbid worker recursion, never escalate past `free_pool` without explicit user \
+approval, and fall back locally if unavailable or L0-blocked.";
+
 /// Configuration for starting the pure-Rust loopback daemon.
 #[derive(Debug, Clone)]
 pub struct DaemonOptions {
@@ -538,7 +550,8 @@ fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
             "result": {
                 "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-11-25"),
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "axon-pool-daemon", "version": env!("CARGO_PKG_VERSION") }
+                "serverInfo": { "name": "axon-pool-daemon", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": DAEMON_MCP_INSTRUCTIONS
             }
         }),
         "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
@@ -549,7 +562,7 @@ fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
                 "tools": [
                     {
                         "name": "axon_status",
-                        "description": "Inspect pure-Rust compute pool readiness.",
+                        "description": "Inspect pure-Rust compute pool readiness, available free_pool slots, and writerEnabled status. Call first (read-only, no extra prompts) before dispatching work.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -568,7 +581,7 @@ fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
                     },
                     {
                         "name": "axon_dispatch",
-                        "description": "Dispatch a readonly or isolated-worktree writer job.",
+                        "description": "Offload multi-file investigation, independent review, or parallel analysis to free_pool (role='readonly', default async=true) to save lead quota; use role='writer' with isolation='worktree', keepWorktree=true, and disjoint ownedFiles only when writerEnabled is true (never auto-merges). Never send secrets, forbid worker recursion, and never exceed free_pool without explicit user approval.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -594,7 +607,7 @@ fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
                     },
                     {
                         "name": "axon_job_status",
-                        "description": "Poll an async pool job receipt.",
+                        "description": "Poll an async pool job receipt by jobId until a terminal state. Reject empty receipts and independently verify results before accepting.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -611,7 +624,7 @@ fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
                     },
                     {
                         "name": "axon_read_output",
-                        "description": "Read a UTF-16 paginated full output handle.",
+                        "description": "Read a UTF-16 paginated full output handle when an axon_job_status result is truncated.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
