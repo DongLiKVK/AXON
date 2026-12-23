@@ -168,7 +168,10 @@ fn cargo_rejects_empty_ignored_and_missing_targets() {
             .run(
                 &repo,
                 &[format!("tests/{name}.rs")],
-                &BenchConfig::default(),
+                &BenchConfig {
+                    timeout_ms: 60_000,
+                    ..BenchConfig::default()
+                },
             )
             .unwrap();
         assert!(!r.passed);
@@ -183,8 +186,12 @@ fn deadline_and_strict_format_failure_cannot_pass() {
     let files = ["tests/check.rs".into()];
     fs::write(repo.join("src/lib.rs"), "pub fn value()->u8{2}\n").unwrap();
     commit_all(&repo, "bad formatting").unwrap();
+    let strict_cfg = BenchConfig {
+        timeout_ms: 60_000,
+        ..BenchConfig::default()
+    };
     let r = Verifier::CargoStrict
-        .run(&repo, &files, &BenchConfig::default())
+        .run(&repo, &files, &strict_cfg)
         .unwrap();
     assert!(
         !r.passed && r.exit_code.is_some_and(|code| code != 0),

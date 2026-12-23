@@ -400,6 +400,7 @@ pub fn run_task_variant(
             );
         }
     };
+    let exec_started = Instant::now();
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -414,7 +415,7 @@ pub fn run_task_variant(
         match child.try_wait() {
             Ok(Some(st)) => break Ok(st),
             Ok(None) => {
-                if t0.elapsed() >= timeout {
+                if exec_started.elapsed() >= timeout {
                     timed_out = true;
                     crate::sandbox::stop(&mut child);
                     break Err(std::io::Error::new(

@@ -193,6 +193,7 @@ fn snapshot(repo: &Path, tmp: &Path) -> io::Result<PathBuf> {
 
 struct CargoRun {
     started: Instant,
+    deadline_started: Instant,
     timeout: Duration,
     cap: usize,
     result: RunOutcome,
@@ -200,8 +201,10 @@ struct CargoRun {
 
 impl CargoRun {
     fn new(cfg: &BenchConfig) -> Self {
+        let now = Instant::now();
         Self {
-            started: Instant::now(),
+            started: now,
+            deadline_started: now,
             timeout: Duration::from_millis(cfg.timeout_ms.max(50)),
             cap: cfg.max_output_bytes.max(1024),
             result: RunOutcome::default(),
@@ -242,6 +245,9 @@ impl CargoRun {
             }
         }
         let sandbox = sandbox::prepare(&root, None)?;
+        // Exclude host-side read-only snapshot and LPAC toolchain staging (~880 MB)
+        // from the guest Cargo execution deadline so parallel runs do not starve before spawn.
+        self.deadline_started = Instant::now();
         if strict
             && (!self.step(
                 &sandbox,
@@ -293,7 +299,7 @@ impl CargoRun {
         self.result.exit_code = None;
         self.result.sandbox = None;
         self.record(&format!("$ cargo {}\n", args.join(" ")));
-        if self.started.elapsed() >= self.timeout {
+        if self.deadline_started.elapsed() >= self.timeout {
             self.fail(InfraErrorKind::Timeout, "Cargo deadline exceeded");
             return false;
         }
@@ -318,7 +324,7 @@ impl CargoRun {
         let out = drain(child.stdout.take(), cap);
         let err = drain(child.stderr.take(), cap);
         let status = loop {
-            if self.started.elapsed() >= self.timeout {
+            if self.deadline_started.elapsed() >= self.timeout {
                 sandbox::stop(&mut child);
                 self.fail(InfraErrorKind::Timeout, "Cargo deadline exceeded");
                 return false;
@@ -337,7 +343,7 @@ impl CargoRun {
         let mut stdout = String::new();
         for (index, channel) in [out, err].into_iter().enumerate() {
             let Ok((text, truncated)) =
-                channel.recv_timeout(self.timeout.saturating_sub(self.started.elapsed()))
+                channel.recv_timeout(self.timeout.saturating_sub(self.deadline_started.elapsed()))
             else {
                 self.fail(InfraErrorKind::Timeout, "Cargo output stream remained open");
                 return false;

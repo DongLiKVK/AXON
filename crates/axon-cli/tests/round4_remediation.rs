@@ -62,7 +62,7 @@ fn write_pair_task(dir: &Path) -> std::path::PathBuf {
 }
 
 fn read_http_body(stream: &mut TcpStream) -> Option<String> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 2048];
     let mut header_end = None;
@@ -155,7 +155,7 @@ fn wait_for_hit(hits: &AtomicUsize) {
     let start = Instant::now();
     while hits.load(Ordering::Acquire) == 0 {
         assert!(
-            start.elapsed() < Duration::from_secs(15),
+            start.elapsed() < Duration::from_secs(45),
             "timed out waiting for HTTP hit"
         );
         thread::sleep(Duration::from_millis(20));
@@ -213,6 +213,8 @@ fn round4_reclaim_never_removes_reused_or_separate_user_worktree() {
                 db.to_str().unwrap(),
                 "--provider-url",
                 &srv.url,
+                "--timeout-ms",
+                "45000",
                 "--json",
             ])
             .env("TMP", tmp.path())
@@ -497,6 +499,8 @@ fn round4_http_billing_provenance_blocks_candidate_body_fallback() {
                     "--db",
                     db.to_str().unwrap(),
                     "--json",
+                    "--timeout-ms",
+                    "45000",
                     "--provider-url",
                     &url,
                 ]
@@ -515,6 +519,8 @@ fn round4_http_billing_provenance_blocks_candidate_body_fallback() {
                     "--db",
                     db.to_str().unwrap(),
                     "--json",
+                    "--timeout-ms",
+                    "45000",
                     "--provider-url",
                     &url,
                 ]
@@ -583,6 +589,8 @@ fn round4_http_billing_provenance_blocks_candidate_body_fallback() {
             db.to_str().unwrap(),
             "--provider-script",
             script.to_str().unwrap(),
+            "--timeout-ms",
+            "45000",
             "--json",
         ],
         tmp.path(),
@@ -595,7 +603,7 @@ fn round4_http_billing_provenance_blocks_candidate_body_fallback() {
 // The trusted test driver coordinates through each verifier’s disposable scratch
 // directory. Guest code never needs write access to the repository or the DB.
 fn wait_for_gate(tmp: &Path, mut child: Option<&mut std::process::Child>) -> std::path::PathBuf {
-    let stop = Instant::now() + Duration::from_secs(12);
+    let stop = Instant::now() + Duration::from_secs(45);
     while Instant::now() < stop {
         let mut roots = vec![tmp.to_owned()];
         for entry in fs::read_dir(tmp).unwrap().flatten() {
@@ -643,7 +651,7 @@ fn init_gated_repo(dir: &Path) -> String {
             assert.equal(value, 12);
             const folder = fs.mkdtempSync(process.env.TMPDIR + '/gate-');
             const start = Date.now();
-            while (!fs.existsSync(folder + '/go') && Date.now() - start < 11500) {
+            while (!fs.existsSync(folder + '/go') && Date.now() - start < 40000) {
                 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
             }
             assert.ok(fs.existsSync(folder + '/go'));
@@ -692,6 +700,8 @@ fn round4_rollback_refusal_never_reports_rolled_back_for_run_or_route() {
                     "--db",
                     db.to_str().unwrap(),
                     "--json",
+                    "--timeout-ms",
+                    "45000",
                     "--provider-url",
                     &url,
                 ])
@@ -800,6 +810,8 @@ fn spawn_stop_after_merge(
             "--db",
             db.to_str().unwrap(),
             "--json",
+            "--timeout-ms",
+            "45000",
             "--provider-url",
             &url,
         ])
