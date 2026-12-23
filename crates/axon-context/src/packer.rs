@@ -166,17 +166,36 @@ fn static_closure(
                     queue.push_back(next);
                 }
             }
-            // Cross-file relative imports matching referenced identifier.
-            for imp in &fi.imports {
-                if let Some(orig_name) = imp.imported_names.get(ident)
-                    && let Some(resolved) = resolve_relative_import(&file, &imp.spec_path)
-                    && let Some(dep_fi) = index.files.get(&resolved)
-                    && dep_fi.symbols.contains_key(orig_name)
-                {
-                    let next = (resolved, orig_name.clone());
-                    if visited.insert(next.clone()) {
-                        queue.push_back(next);
-                    }
+        }
+
+        // Reconstruction emits the entire statement. ESM links every named
+        // binding, even when only one local alias occurs in this symbol.
+        for imp in &fi.imports {
+            if !imp
+                .imported_names
+                .keys()
+                .any(|local| sym.referenced_identifiers.contains(local))
+            {
+                continue;
+            }
+            let Some(resolved) = resolve_relative_import(&file, &imp.spec_path) else {
+                continue;
+            };
+            let Some(dep_fi) = index.files.get(&resolved) else {
+                continue;
+            };
+            for original in imp.imported_names.values() {
+                if !dep_fi.symbols.contains_key(original) {
+                    dynamic_reason.get_or_insert_with(|| {
+                        format!(
+                            "cannot resolve named import `{resolved}::{original}` from `{file}`"
+                        )
+                    });
+                    continue;
+                }
+                let next = (resolved.clone(), original.clone());
+                if visited.insert(next.clone()) {
+                    queue.push_back(next);
                 }
             }
         }
