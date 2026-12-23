@@ -1,7 +1,7 @@
 //! Offline integration tests for `cli_driver`, `worktree`, and pure-Rust `axon daemon`.
 //!
 //! Uses a temporary mock `dispatch.mjs` script, temporary loopback servers, and temporary Git repos.
-//! Zero external network traffic, zero real credentials, zero dependency on `dsh-axon`.
+//! Zero external network traffic, zero real credentials, standalone pure-Rust daemon.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -38,17 +38,17 @@ if (action === 'report') {
   const mode = process.env.MOCK_REPORT_MODE || 'normal';
   if (mode === 'partial') {
     const accounts = [
-      { account: 'md', ok: true, signedIn: true, remaining: { 'gemini-5h': 0.8, 'gemini-weekly': 0.7 }, models: ['gemini-4-neon-low', 'gemini-4-neon-medium'], budget: { state: 'normal' } },
-      { account: 'lido', ok: true, signedIn: true, remaining: { 'gemini-5h': 0.2, 'gemini-weekly': 0.5 }, models: ['gemini-4-neon-low', 'gemini-4-neon-medium'], budget: { state: 'conserve' } },
-      { account: 'jie', ok: false, signedIn: true, remaining: { 'gemini-5h': 0.05, 'gemini-weekly': 0.4 }, models: ['gemini-4-neon-low'], error: 'QUOTA_RESERVE', stage: 'usage', budget: { state: 'hold' } },
+      { account: 'worker-a', ok: true, signedIn: true, remaining: { 'gemini-5h': 0.8, 'gemini-weekly': 0.7 }, models: ['gemini-4-neon-low', 'gemini-4-neon-medium'], budget: { state: 'normal' } },
+      { account: 'worker-b', ok: true, signedIn: true, remaining: { 'gemini-5h': 0.2, 'gemini-weekly': 0.5 }, models: ['gemini-4-neon-low', 'gemini-4-neon-medium'], budget: { state: 'conserve' } },
+      { account: 'worker-c', ok: false, signedIn: true, remaining: { 'gemini-5h': 0.05, 'gemini-weekly': 0.4 }, models: ['gemini-4-neon-low'], error: 'QUOTA_RESERVE', stage: 'usage', budget: { state: 'hold' } },
       { account: 'authbad', ok: false, signedIn: false, error: 'AUTH_REQUIRED', stage: 'status' }
     ];
     process.stdout.write(JSON.stringify({ action: 'report', ok: false, accounts }) + '\n');
     process.exit(1);
   }
   const accounts = [
-    { account: 'md', ok: true, signedIn: true, remaining: { 'gemini-5h': 0.9, 'gemini-weekly': 0.8 }, models: ['gemini-4-neon-low', 'gemini-4-neon-medium'], budget: { state: 'normal' } },
-    { account: 'lido', ok: true, signedIn: true, remaining: { 'gemini-5h': 0.6, 'gemini-weekly': 0.6 }, models: ['gemini-4-neon-low', 'gemini-4-neon-medium'], budget: { state: 'normal' } }
+    { account: 'worker-a', ok: true, signedIn: true, remaining: { 'gemini-5h': 0.9, 'gemini-weekly': 0.8 }, models: ['gemini-4-neon-low', 'gemini-4-neon-medium'], budget: { state: 'normal' } },
+    { account: 'worker-b', ok: true, signedIn: true, remaining: { 'gemini-5h': 0.6, 'gemini-weekly': 0.6 }, models: ['gemini-4-neon-low', 'gemini-4-neon-medium'], budget: { state: 'normal' } }
   ];
   process.stdout.write(JSON.stringify({ action: 'report', ok: true, accounts }) + '\n');
   process.exit(0);
@@ -221,9 +221,9 @@ fn cli_driver_parses_partial_failure_report_and_classifies_states() {
     .unwrap();
     let driver = CliDriver::with_paths(resolve_node_exe(), Some(wrapper));
     let probes = driver.probe_all(&AtomicBool::new(false)).unwrap();
-    assert_eq!(probes["md"].budget_state, CliBudgetState::Normal);
-    assert_eq!(probes["lido"].budget_state, CliBudgetState::Conserve);
-    assert_eq!(probes["jie"].budget_state, CliBudgetState::Hold);
+    assert_eq!(probes["worker-a"].budget_state, CliBudgetState::Normal);
+    assert_eq!(probes["worker-b"].budget_state, CliBudgetState::Conserve);
+    assert_eq!(probes["worker-c"].budget_state, CliBudgetState::Hold);
     assert_eq!(probes["authbad"].budget_state, CliBudgetState::BlockedHuman);
 }
 
@@ -233,8 +233,8 @@ fn daemon_http_health_status_auth_and_shutdown() {
     let script = write_mock_dispatch_script(tmp.path());
     let cfg = PoolConfig {
         cli_accounts: vec![CliAccountConfig {
-            account: "md".into(),
-            display_name: "Md".into(),
+            account: "worker-a".into(),
+            display_name: "Worker A".into(),
             enabled: true,
             model: "gemini-4-neon-low".into(),
             rank: 0,
@@ -379,8 +379,8 @@ fn daemon_mcp_readonly_failover_and_cost_cap() {
             },
         ],
         cli_accounts: vec![CliAccountConfig {
-            account: "md".into(),
-            display_name: "Md".into(),
+            account: "worker-a".into(),
+            display_name: "Worker A".into(),
             enabled: true,
             model: "gemini-4-neon-low".into(),
             rank: 1,
@@ -413,7 +413,7 @@ fn daemon_mcp_readonly_failover_and_cost_cap() {
     );
     assert!(paid_err);
 
-    // Free readonly dispatch fails over from 429 OpenAI endpoint to CLI md.
+    // Free readonly dispatch fails over from 429 OpenAI endpoint to CLI worker-a.
     let (disp_err, disp) = mcp_call(
         port,
         None,
@@ -423,7 +423,7 @@ fn daemon_mcp_readonly_failover_and_cost_cap() {
     assert!(!disp_err);
     let job = poll_job_done(port, disp["jobId"].as_str().unwrap());
     assert_eq!(job["status"], "completed");
-    assert_eq!(job["result"]["slotId"], "cli:md");
+    assert_eq!(job["result"]["slotId"], "cli:worker-a");
     assert_eq!(fail_hits.load(Ordering::Acquire), 1);
     assert_eq!(paid_hits.load(Ordering::Acquire), 0);
     handle.stop();
@@ -444,8 +444,8 @@ fn daemon_mcp_writer_worktree_and_scope_enforcement() {
             ..PoolPolicy::default()
         },
         cli_accounts: vec![CliAccountConfig {
-            account: "md".into(),
-            display_name: "Md".into(),
+            account: "worker-a".into(),
+            display_name: "Worker A".into(),
             enabled: true,
             model: "auto".into(),
             rank: 0,
@@ -557,8 +557,8 @@ fn daemon_utf16_output_pagination_reassembles_exact_text() {
     let script = write_mock_dispatch_script(tmp.path());
     let cfg = PoolConfig {
         cli_accounts: vec![CliAccountConfig {
-            account: "md".into(),
-            display_name: "Md".into(),
+            account: "worker-a".into(),
+            display_name: "Worker A".into(),
             enabled: true,
             model: "gemini-4-neon-low".into(),
             rank: 0,

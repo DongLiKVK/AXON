@@ -1,8 +1,10 @@
-//! Standalone multi-account CLI pool driver invoking `~/.dsh/skills/gemini-dispatch/dispatch.mjs`.
+//! Standalone external CLI worker adapter configured explicitly via `cli_dispatch_script`
+//! in `pool.toml` or the `AXON_CLI_DISPATCH_SCRIPT` environment variable.
 //!
-//! Communicates strictly across a sanitized process boundary (zero dependency on `dsh-axon`).
-//! Enforces prompt/model safety guards, 10% reserve hold / 25% conserve `-low` downgrade, and
-//! human-intervention error classification without ever exposing credentials or raw diagnostics.
+//! Communicates strictly across a sanitized process boundary without auto-discovering
+//! private user directories. Enforces prompt/model safety guards, 10% reserve hold /
+//! 25% conserve `-low` downgrade, and human-intervention error classification without
+//! ever exposing credentials or raw diagnostics.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -261,29 +263,27 @@ impl CliDriver {
     }
 }
 
-/// Locate the standalone `dispatch.mjs` script without depending on `dsh-axon`.
+/// Locate the external CLI adapter script solely from explicit config (`cli_dispatch_script`)
+/// or `AXON_CLI_DISPATCH_SCRIPT`. Never auto-discovers private home directories.
 pub fn resolve_dispatch_script(configured: Option<&str>) -> Option<PathBuf> {
-    if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(raw);
-        return p.is_file().then_some(p);
-    }
-    if let Some(dsh_home) = env::var_os("DSH_HOME").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(dsh_home)
-            .join("skills")
-            .join("gemini-dispatch")
-            .join("dispatch.mjs");
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Some(home) = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")) {
-        let p = PathBuf::from(home)
-            .join(".dsh")
-            .join("skills")
-            .join("gemini-dispatch")
-            .join("dispatch.mjs");
-        if p.is_file() {
-            return Some(p);
+    let env_val = env::var("AXON_CLI_DISPATCH_SCRIPT").ok();
+    resolve_dispatch_script_from(configured, env_val.as_deref())
+}
+
+fn resolve_dispatch_script_from(
+    configured: Option<&str>,
+    env_override: Option<&str>,
+) -> Option<PathBuf> {
+    for candidate in [configured, env_override] {
+        if let Some(raw) = candidate.map(str::trim).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(raw);
+            if p.is_file() {
+                return Some(p);
+            }
+            // Explicit config takes precedence; don't fall through to env if it was set.
+            if candidate == configured {
+                return None;
+            }
         }
     }
     None
@@ -291,12 +291,10 @@ pub fn resolve_dispatch_script(configured: Option<&str>) -> Option<PathBuf> {
 
 /// Locate the Node.js runtime executable.
 pub fn resolve_node_exe() -> PathBuf {
-    for var in ["AXON_NODE_EXE", "DSH_AXON_NODE_EXE"] {
-        if let Some(val) = env::var_os(var).filter(|v| !v.is_empty()) {
-            let p = PathBuf::from(val);
-            if p.is_file() {
-                return p;
-            }
+    if let Some(val) = env::var_os("AXON_NODE_EXE").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(val);
+        if p.is_file() {
+            return p;
         }
     }
     #[cfg(windows)]
@@ -1035,5 +1033,41 @@ mod tests {
 
         let (st3, _) = assess_quota(&BTreeMap::new(), "gemini-4-neon-low", Some("AUTH_REQUIRED"));
         assert_eq!(st3, CliBudgetState::BlockedHuman);
+    }
+
+    #[test]
+    fn resolve_dispatch_script_requires_explicit_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let script = tmp.path().join("adapter.mjs");
+        std::fs::write(&script, "// mock\n").unwrap();
+        let script_str = script.to_string_lossy().into_owned();
+
+        // No config and no env -> None (never auto-discovers private home directories).
+        assert_eq!(resolve_dispatch_script_from(None, None), None);
+        assert_eq!(resolve_dispatch_script_from(Some("   "), Some("")), None);
+        if env::var_os("AXON_CLI_DISPATCH_SCRIPT").is_none() {
+            assert_eq!(resolve_dispatch_script(None), None);
+        }
+
+        // Explicit config resolves valid file and stops fallback if missing.
+        assert_eq!(
+            resolve_dispatch_script_from(Some(&script_str), None),
+            Some(script.clone())
+        );
+        let missing = tmp
+            .path()
+            .join("missing.mjs")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            resolve_dispatch_script_from(Some(&missing), Some(&script_str)),
+            None
+        );
+
+        // Env override resolves when config is absent.
+        assert_eq!(
+            resolve_dispatch_script_from(None, Some(&script_str)),
+            Some(script)
+        );
     }
 }

@@ -206,9 +206,9 @@ fn legacy_import_strips_inline_secrets_and_defaults_to_free_pool() {
                 }
             ],
             "cliSlotProfiles": {
-                "md": { "displayName": "Md", "isolation": "worktree", "model": "gemini-4-neon-low", "rank": 1 },
-                "lido": { "displayName": "LiDo", "isolation": "worktree", "model": "gemini-4-neon-low", "rank": 2 },
-                "jie": { "displayName": "Jie", "isolation": "worktree", "model": "gemini-4-neon-low", "rank": 3 }
+                "worker-a": { "displayName": "Worker A", "isolation": "worktree", "model": "gemini-4-neon-low", "rank": 1 },
+                "worker-b": { "displayName": "Worker B", "isolation": "worktree", "model": "gemini-4-neon-low", "rank": 2 },
+                "worker-c": { "displayName": "Worker C", "isolation": "worktree", "model": "gemini-4-neon-low", "rank": 3 }
             }
         }
     });
