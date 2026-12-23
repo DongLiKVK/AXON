@@ -1,0 +1,128 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workspace-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Git and MinGW64
+        shell: pwsh
+        run: |
+          git config --global user.name "axon-ci"
+          git config --global user.email "axon-ci@example.invalid"
+          $candidates = @(
+            'C:\msys64\mingw64\bin',
+            'C:\ProgramData\mingw64\mingw64\bin'
+          )
+          $mingwBin = $candidates | Where-Object { Test-Path (Join-Path $_ 'gcc.exe') } | Select-Object -First 1
+          if ($mingwBin) {
+            Add-Content -Path $env:GITHUB_PATH -Value $mingwBin
+            $env:PATH = "$mingwBin;$env:PATH"
+            Write-Host "Using MinGW64 from $mingwBin"
+            gcc --version
+          } elseif (Get-Command gcc -ErrorAction SilentlyContinue) {
+            gcc --version
+          } else {
+            Write-Error 'MinGW64 gcc.exe not found on runner.'
+            exit 1
+          }
+
+      - name: Install Rust GNU toolchain
+        shell: pwsh
+        run: |
+          # LPAC Cargo sandbox verification requires self-contained rust-lld (x86_64-pc-windows-gnu),
+          # rather than relying on host Visual Studio or Windows SDK paths.
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component rustfmt clippy --no-self-update
+          rustup default stable-x86_64-pc-windows-gnu
+          rustc -Vv
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            axon-client-foundation -> target
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check Rust formatting
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fmt --manifest-path axon-client-foundation/Cargo.toml --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check Rust clippy
+        shell: pwsh
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --manifest-path axon-client-foundation/Cargo.toml --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run root workspace Rust tests
+        shell: pwsh
+        run: |
+          # Skip native_tools_are_private_and_read_only because it requires host-pinned D:/mingw64 16.1.0 UCRT and a cached cc crate.
+          cargo test --locked --workspace -- --skip native_tools_are_private_and_read_only
+
+      - name: Run axon-client-foundation Rust tests
+        shell: pwsh
+        run: cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --workspace
+
+      - name: Run Node script tests
+        shell: pwsh
+        run: node --test scripts/evolution/select.test.mjs scripts/self-repair/trial.test.mjs scripts/cost-audit/audit.test.mjs scripts/first-run/start.test.mjs
+
+      - name: Run Python script tests
+        shell: pwsh
+        run: |
+          python -I -B -X utf8 scripts/test_axon_memory.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B -X utf8 scripts/test_clean_artifacts.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  client-foundation-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: axon-client-foundation -> target
+
+      - name: Check formatting, clippy, and tests
+        run: |
+          cargo fmt --manifest-path axon-client-foundation/Cargo.toml --all -- --check
+          cargo clippy --manifest-path axon-client-foundation/Cargo.toml --workspace --all-targets --locked -- -D warnings
+          cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --workspace
