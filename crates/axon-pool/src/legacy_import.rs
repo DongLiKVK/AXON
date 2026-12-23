@@ -284,6 +284,7 @@ pub fn import_legacy_preferences(
             dynamic_cli_model,
             cli_allowed_models,
             outbound_secret_policy: axon_security::l0_redact::OutboundSecretPolicy::Block,
+            ..PoolPolicy::default()
         },
         endpoints,
         cli_accounts,

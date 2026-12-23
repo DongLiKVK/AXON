@@ -14,6 +14,7 @@ use crate::PoolError;
 use crate::http::parse_endpoint_url;
 
 pub const POOL_CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const HARD_MAX_BEST_OF_N: usize = 3;
 
 const BLOCKED_ENV_EXACT: &[&str] = &["PATH", "DATABASE_URL"];
 const BLOCKED_ENV_PREFIXES: &[&str] = &[
@@ -114,6 +115,12 @@ fn default_max_global_concurrency() -> usize {
 fn default_max_cli_concurrency() -> usize {
     3
 }
+fn default_best_of_n() -> usize {
+    1
+}
+fn default_max_best_of_n() -> usize {
+    HARD_MAX_BEST_OF_N
+}
 fn default_true() -> bool {
     true
 }
@@ -138,6 +145,8 @@ pub struct PoolPolicy {
     pub dynamic_cli_model: bool,
     pub cli_allowed_models: Vec<String>,
     pub outbound_secret_policy: axon_security::l0_redact::OutboundSecretPolicy,
+    pub default_best_of_n: usize,
+    pub max_best_of_n: usize,
 }
 
 impl Default for PoolPolicy {
@@ -150,6 +159,8 @@ impl Default for PoolPolicy {
             dynamic_cli_model: false,
             cli_allowed_models: Vec::new(),
             outbound_secret_policy: axon_security::l0_redact::OutboundSecretPolicy::Block,
+            default_best_of_n: default_best_of_n(),
+            max_best_of_n: default_max_best_of_n(),
         }
     }
 }
@@ -252,6 +263,21 @@ impl PoolConfig {
         if self.policy.max_cli_concurrency == 0 {
             return Err(PoolError::InvalidConfig(
                 "policy.max_cli_concurrency must be >= 1".into(),
+            ));
+        }
+        if !(1..=HARD_MAX_BEST_OF_N).contains(&self.policy.default_best_of_n) {
+            return Err(PoolError::InvalidConfig(format!(
+                "policy.default_best_of_n must be in 1..={HARD_MAX_BEST_OF_N}"
+            )));
+        }
+        if !(1..=HARD_MAX_BEST_OF_N).contains(&self.policy.max_best_of_n) {
+            return Err(PoolError::InvalidConfig(format!(
+                "policy.max_best_of_n must be in 1..={HARD_MAX_BEST_OF_N}"
+            )));
+        }
+        if self.policy.default_best_of_n > self.policy.max_best_of_n {
+            return Err(PoolError::InvalidConfig(
+                "policy.default_best_of_n must be <= policy.max_best_of_n".into(),
             ));
         }
 

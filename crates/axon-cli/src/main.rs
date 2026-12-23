@@ -51,14 +51,20 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Read-only diagnostics, redacted timeline replay, and HTML/text/JSON export.
+    /// Read-only diagnostics, redacted timeline replay, trace diagnostic bundle, and HTML/text/JSON export.
     Inspect {
         #[arg(long)]
         db: PathBuf,
         #[arg(long = "run-id")]
-        run_id: String,
+        run_id: Option<String>,
         #[arg(long, value_enum, default_value_t = InspectFormatArg::Json)]
         format: InspectFormatArg,
+        /// Emit a strictly read-only redacted JSON trace diagnostic bundle (whole DB or filtered by --run-id).
+        #[arg(long = "trace-bundle")]
+        trace_bundle: bool,
+        /// Convenience flag for JSON output (trace-bundle always emits JSON).
+        #[arg(long)]
+        json: bool,
     },
     /// Run the offline real-Git retry, verify, merge, re-verify, and idempotent budget demo.
     Demo {
@@ -351,7 +357,9 @@ impl Commands {
             Recover { .. }
             | Pool {
                 action:
-                    pool_cmd::PoolAction::ImportLegacy { .. } | pool_cmd::PoolAction::Dispatch { .. },
+                    pool_cmd::PoolAction::ImportLegacy { .. }
+                    | pool_cmd::PoolAction::Dispatch { .. }
+                    | pool_cmd::PoolAction::VerifyFeedback { .. },
             } => Operation::TrustedTool,
             Pool {
                 action: pool_cmd::PoolAction::Status { .. },
@@ -476,17 +484,48 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Commands::Inspect { db, run_id, format } => {
-            let report = inspect::inspect_run(&db, &run_id);
-            match format {
-                InspectFormatArg::Json => print_json(&report),
-                InspectFormatArg::Text => print!("{}", inspect::render_text(&report)),
-                InspectFormatArg::Html => print!("{}", inspect::render_html(&report)),
-            }
-            if report.replay_ok {
-                ExitCode::SUCCESS
+        Commands::Inspect {
+            db,
+            run_id,
+            format,
+            trace_bundle,
+            json,
+        } => {
+            if trace_bundle {
+                let bundle = inspect::build_trace_bundle(&db, run_id.as_deref());
+                let mut val = match serde_json::to_value(&bundle) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("axon inspect trace-bundle serialize error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                inspect::redact_json_value(&mut val);
+                print_json(&val);
+                if bundle.ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
             } else {
-                ExitCode::FAILURE
+                let Some(rid) = run_id else {
+                    eprintln!(
+                        "axon inspect error: --run-id is required unless --trace-bundle is passed"
+                    );
+                    return ExitCode::FAILURE;
+                };
+                let report = inspect::inspect_run(&db, &rid);
+                let effective_fmt = if json { InspectFormatArg::Json } else { format };
+                match effective_fmt {
+                    InspectFormatArg::Json => print_json(&report),
+                    InspectFormatArg::Text => print!("{}", inspect::render_text(&report)),
+                    InspectFormatArg::Html => print!("{}", inspect::render_html(&report)),
+                }
+                if report.replay_ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
             }
         }
         Commands::Demo { db, json } => match demo::run_demo(&db) {

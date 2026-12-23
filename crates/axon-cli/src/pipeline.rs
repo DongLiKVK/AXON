@@ -20,7 +20,11 @@ use axon_provider::{
     CostVisibility, LegacyAxonAdapter, Provider, ProviderError, ProviderRequest, ProviderResponse,
     ProviderSourceKind, StreamEvent, UsageReport,
 };
-use axon_store::{QueueStatus, ReplayVerification, SqliteStore};
+use axon_store::{
+    NewNegativeResult, QueueStatus, ReplayVerification, SqliteStore, StageTimings,
+    StoredDispatchFinish, StoredDispatchStart, StoredDispatchVerification, StoredNegativeResult,
+    VerificationOutcome,
+};
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use tempfile::TempDir;
@@ -693,6 +697,7 @@ pub fn run_task_pipeline_with_hook(
     let lease_ttl_ms = opts.timeout_ms.max(15_000).saturating_add(60_000);
     let worker_id = format!("run-pid-{}", std::process::id());
     let run_short: String = run_id.chars().take(12).collect();
+    let task_profile_key = task_profile_key_for_verifier(task.verifier);
     let mut expected_min_tests: Option<u32> = task.min_tests_run;
     let mut failed_patches: BTreeMap<String, String> = BTreeMap::new();
     let mut last_failure_signature: Option<String> = None;
@@ -782,9 +787,13 @@ pub fn run_task_pipeline_with_hook(
         store.merge_queue_payload_json(&run_id, &task.task_id, &attempt_payload, wall_now_ms())?;
         lease = store.mark_lease_dispatched(&lease, Some(&res_id), wall_now_ms())?;
 
+        let req_id = format!("{run_id}-{att_id}");
+        let slot_id = provider_box.name();
+        let attempt_t0_ms = wall_now_ms();
+        let mut dispatch_started = false;
         let cancel = AtomicBool::new(false);
         let req = ProviderRequest {
-            request_id: format!("{run_id}-{att_id}"),
+            request_id: req_id.clone(),
             idempotency_key: idem_key(&format!("provider-{attempt_num}")),
             model: task.model.clone(),
             messages: vec![axon_provider::ChatMessage {
@@ -796,6 +805,31 @@ pub fn run_task_pipeline_with_hook(
             timeout_ms: opts.timeout_ms.max(50),
             max_cost_tier: "free_pool".into(),
         };
+
+        if !store.has_dispatch_request(&req_id)? {
+            store.record_dispatch_start(&StoredDispatchStart {
+                request_id: &req_id,
+                backend_kind: "pipeline_provider",
+                slot_id,
+                family: "offline",
+                model: &task.model,
+                cost_tier: "free_pool",
+                created_at_ms: attempt_t0_ms,
+                run_id: Some(&run_id),
+                logical_task_id: Some(&task.task_id),
+                task_id: Some(&task.task_id),
+                attempt_id: Some(&att_id),
+                reservation_id: Some(&res_id),
+                prefix_hash: None,
+                prefix_bytes: 0,
+                redaction_hits: 0,
+                redaction_categories: None,
+                routing_reason: None,
+                routing_snapshot_sha256: None,
+                task_profile_key: Some(task_profile_key),
+            })?;
+            dispatch_started = true;
+        }
 
         let invoke_res = provider_box.invoke(&req, &cancel, &mut |_| {});
         if let Ok(renewed) = store.heartbeat_lease(&lease, wall_now_ms(), lease_ttl_ms) {
@@ -855,6 +889,24 @@ pub fn run_task_pipeline_with_hook(
                     current_state = out.state;
                     (Some(0), None)
                 };
+                let err_reason = if matches!(err, ProviderError::Timeout) {
+                    "timeout"
+                } else {
+                    "provider_error"
+                };
+                finish_pipeline_dispatch(
+                    &store,
+                    &req_id,
+                    dispatch_started,
+                    err_reason,
+                    settled,
+                    &task.budget_unit,
+                    attempt_t0_ms,
+                    Some(err_reason),
+                    Some("transient"),
+                    Some(err_reason),
+                    0,
+                )?;
                 let next_q = if ambiguous {
                     QueueStatus::ReconciliationPending
                 } else if attempt_num < task.max_attempts {
@@ -884,13 +936,14 @@ pub fn run_task_pipeline_with_hook(
             }
         };
 
-        let (payload, edited_files, patch_sha256) = match prepare_candidate_with_history(
+        let (payload, edited_files, patch_sha256) = match prepare_candidate_with_store(
             &resp.text,
             &wt_dir,
             &test_ci,
             allow_ci.as_ref(),
             attempt_num,
             &failed_patches,
+            Some((&store, &baseline_commit)),
         )? {
             CandidateCheck::Ready(payload, paths, patch_sha256) => (payload, paths, patch_sha256),
             CandidateCheck::Rejected {
@@ -967,6 +1020,85 @@ pub fn run_task_pipeline_with_hook(
                     idem_key(&format!("settle-{key}-{attempt_num}")).as_deref(),
                     idem_key(&format!("unknown-{key}-{attempt_num}")).as_deref(),
                 )?;
+                let is_dup = matches!(kind, Rejection::DuplicateFailedPatch);
+                let is_reward_tamper = message.contains("reward_tamper");
+                let is_l0 = matches!(kind, Rejection::PreflightRetryable)
+                    || message.contains("L0 preflight rejected");
+                let fail_reason = if is_dup {
+                    "duplicate_failed_patch"
+                } else if is_reward_tamper {
+                    "reward_tamper"
+                } else if is_l0 {
+                    "l0_rejected"
+                } else {
+                    "candidate_rejected"
+                };
+                let derived_sig = failure_signature.clone().unwrap_or_else(|| match kind {
+                    Rejection::Malformed => "l0:malformed".to_string(),
+                    Rejection::Forbidden if is_reward_tamper => "l0:reward_tamper".to_string(),
+                    Rejection::Forbidden => "l0:forbidden".to_string(),
+                    Rejection::NoChange => "l0:noop".to_string(),
+                    Rejection::PreflightRetryable => "l0:preflight".to_string(),
+                    Rejection::DuplicateFailedPatch => "l0:dup_patch".to_string(),
+                });
+                finish_pipeline_dispatch(
+                    &store,
+                    &req_id,
+                    dispatch_started,
+                    "failed",
+                    settled,
+                    &task.budget_unit,
+                    attempt_t0_ms,
+                    Some(fail_reason),
+                    Some("capability"),
+                    Some(fail_reason),
+                    0,
+                )?;
+                if dispatch_started {
+                    let v_outcome = if is_reward_tamper {
+                        VerificationOutcome::RewardTamper
+                    } else {
+                        VerificationOutcome::VerifyFailed
+                    };
+                    store.record_dispatch_verification(
+                        &req_id,
+                        &StoredDispatchVerification {
+                            outcome: v_outcome,
+                            failure_signature: Some(&derived_sig),
+                            tests_run: None,
+                            baseline_tests_run: expected_min_tests,
+                            verify_ms: Some(0),
+                        },
+                    )?;
+                }
+                if !is_dup
+                    && matches!(kind, Rejection::PreflightRetryable | Rejection::Forbidden)
+                    && let Some(sha) = patch_sha256.as_deref()
+                {
+                    let neg_stage = if is_reward_tamper {
+                        "l0_reward_tamper"
+                    } else {
+                        "l0_preflight"
+                    };
+                    let neg_class = if is_reward_tamper {
+                        "reward_tamper"
+                    } else {
+                        "capability"
+                    };
+                    redact_and_record_negative_result(
+                        &store,
+                        Some(&run_id),
+                        Some(&task.task_id),
+                        &baseline_commit,
+                        sha,
+                        neg_stage,
+                        neg_class,
+                        &derived_sig,
+                        &message,
+                        Some(slot_id),
+                        wall_now_ms(),
+                    )?;
+                }
                 let queue =
                     kind.queue_status(held_unknown, attempt_num, task.max_attempts, early_stopped);
                 if queue != QueueStatus::Queued {
@@ -1008,6 +1140,7 @@ pub fn run_task_pipeline_with_hook(
             lease = renewed;
         }
         let mut outcome = verify_res?;
+        let prior_min_tests = expected_min_tests;
         let gate = task
             .verifier
             .evaluate_outcome("worktree", &outcome, expected_min_tests);
@@ -1070,7 +1203,7 @@ pub fn run_task_pipeline_with_hook(
 
         if !passed_clean {
             let sig = verification_failure_signature(&outcome, &gate);
-            failed_patches.insert(patch_sha256, sig.clone());
+            failed_patches.insert(patch_sha256.clone(), sig.clone());
             let early_stopped = record_failure_signature(
                 &sig,
                 &mut last_failure_signature,
@@ -1089,6 +1222,67 @@ pub fn run_task_pipeline_with_hook(
                 &mut current_state,
                 idem_key(&format!("settle-{attempt_num}")).as_deref(),
                 idem_key(&format!("unknown-{attempt_num}")).as_deref(),
+            )?;
+            let fail_reason = if gate.test_count_regression {
+                "reward_tamper"
+            } else {
+                "verify_failed"
+            };
+            finish_pipeline_dispatch(
+                &store,
+                &req_id,
+                dispatch_started,
+                "completed",
+                settled,
+                &task.budget_unit,
+                attempt_t0_ms,
+                Some(fail_reason),
+                Some("capability"),
+                Some(fail_reason),
+                outcome.duration_ms,
+            )?;
+            if dispatch_started {
+                let v_outcome = if gate.test_count_regression {
+                    VerificationOutcome::RewardTamper
+                } else {
+                    VerificationOutcome::VerifyFailed
+                };
+                store.record_dispatch_verification(
+                    &req_id,
+                    &StoredDispatchVerification {
+                        outcome: v_outcome,
+                        failure_signature: Some(&sig),
+                        tests_run: Some(outcome.tests_run),
+                        baseline_tests_run: prior_min_tests,
+                        verify_ms: Some(outcome.duration_ms),
+                    },
+                )?;
+            }
+            let neg_stage = if gate.test_count_regression {
+                "l1_reward_tamper"
+            } else {
+                "l1_verify"
+            };
+            let neg_summary = gate
+                .diagnostic
+                .clone()
+                .unwrap_or_else(|| task.verifier.summary_with_gate("worktree", &gate, &outcome));
+            redact_and_record_negative_result(
+                &store,
+                Some(&run_id),
+                Some(&task.task_id),
+                &baseline_commit,
+                &patch_sha256,
+                neg_stage,
+                if gate.test_count_regression {
+                    "reward_tamper"
+                } else {
+                    "capability"
+                },
+                &sig,
+                &neg_summary,
+                Some(slot_id),
+                wall_now_ms(),
             )?;
             let mut attempt_err = err_opt;
             if gate.test_count_regression && attempt_err.is_none() {
@@ -1169,6 +1363,31 @@ pub fn run_task_pipeline_with_hook(
                     },
                 )?;
                 current_state = out.state;
+                finish_pipeline_dispatch(
+                    &store,
+                    &req_id,
+                    dispatch_started,
+                    "completed",
+                    None,
+                    &task.budget_unit,
+                    attempt_t0_ms,
+                    None,
+                    None,
+                    None,
+                    outcome.duration_ms,
+                )?;
+                if dispatch_started {
+                    store.record_dispatch_verification(
+                        &req_id,
+                        &StoredDispatchVerification {
+                            outcome: VerificationOutcome::VerifiedOk,
+                            failure_signature: None,
+                            tests_run: Some(outcome.tests_run),
+                            baseline_tests_run: prior_min_tests,
+                            verify_ms: Some(outcome.duration_ms),
+                        },
+                    )?;
+                }
                 let _ = store.complete_leased_task(
                     &lease,
                     QueueStatus::ReconciliationPending,
@@ -1261,6 +1480,31 @@ pub fn run_task_pipeline_with_hook(
                 &mut current_state,
                 idem_key(&format!("settle-{attempt_num}")).as_deref(),
             )?;
+            finish_pipeline_dispatch(
+                &store,
+                &req_id,
+                dispatch_started,
+                "completed",
+                Some(cost_amount),
+                &task.budget_unit,
+                attempt_t0_ms,
+                None,
+                None,
+                None,
+                outcome.duration_ms,
+            )?;
+            if dispatch_started {
+                store.record_dispatch_verification(
+                    &req_id,
+                    &StoredDispatchVerification {
+                        outcome: VerificationOutcome::VerifiedOk,
+                        failure_signature: None,
+                        tests_run: Some(outcome.tests_run),
+                        baseline_tests_run: prior_min_tests,
+                        verify_ms: Some(outcome.duration_ms),
+                    },
+                )?;
+            }
             let _ = store.complete_leased_task(
                 &lease,
                 QueueStatus::Failed,
@@ -1366,7 +1610,9 @@ pub fn run_task_pipeline_with_hook(
                     },
                 )?;
 
+                let total_verify_ms = outcome.duration_ms.saturating_add(pm.duration_ms);
                 if !pm_passed {
+                    let pm_sig = verification_failure_signature(&pm, &pm_gate);
                     let rb_dir = artifacts_dir.join(format!("rollback-{att_id}"));
                     let pm_reason = if pm_gate.test_count_regression {
                         pm_gate.diagnostic.clone().unwrap_or_else(|| {
@@ -1453,6 +1699,70 @@ pub fn run_task_pipeline_with_hook(
                         cost_amount,
                         &mut current_state,
                         idem_key(&format!("settle-{attempt_num}")).as_deref(),
+                    )?;
+                    let fail_reason = if !merge_report.rolled_back {
+                        "rollback_failed"
+                    } else if pm_gate.test_count_regression {
+                        "reward_tamper"
+                    } else {
+                        "verify_failed"
+                    };
+                    finish_pipeline_dispatch(
+                        &store,
+                        &req_id,
+                        dispatch_started,
+                        "completed",
+                        Some(cost_amount),
+                        &task.budget_unit,
+                        attempt_t0_ms,
+                        Some(fail_reason),
+                        Some("capability"),
+                        Some(fail_reason),
+                        total_verify_ms,
+                    )?;
+                    if dispatch_started {
+                        let v_outcome = if !merge_report.rolled_back {
+                            VerificationOutcome::RollbackFailed
+                        } else if pm_gate.test_count_regression {
+                            VerificationOutcome::RewardTamper
+                        } else {
+                            VerificationOutcome::VerifyFailed
+                        };
+                        store.record_dispatch_verification(
+                            &req_id,
+                            &StoredDispatchVerification {
+                                outcome: v_outcome,
+                                failure_signature: Some(&pm_sig),
+                                tests_run: Some(pm.tests_run),
+                                baseline_tests_run: prior_min_tests,
+                                verify_ms: Some(total_verify_ms),
+                            },
+                        )?;
+                    }
+                    let neg_stage = if !merge_report.rolled_back {
+                        "post_merge_rollback_failed"
+                    } else {
+                        "post_merge_verify"
+                    };
+                    let neg_class = if pm_gate.test_count_regression {
+                        "reward_tamper"
+                    } else if !merge_report.rolled_back {
+                        "rollback_failed"
+                    } else {
+                        "capability"
+                    };
+                    redact_and_record_negative_result(
+                        &store,
+                        Some(&run_id),
+                        Some(&task.task_id),
+                        &baseline_commit,
+                        &patch_sha256,
+                        neg_stage,
+                        neg_class,
+                        &pm_sig,
+                        &pm_reason,
+                        Some(slot_id),
+                        wall_now_ms(),
                     )?;
                     let _ = store.complete_leased_task(
                         &lease,
@@ -1572,6 +1882,58 @@ pub fn run_task_pipeline_with_hook(
                             },
                         )?;
                         current_state = unk.state;
+                        let fail_reason = if !merge_report.rolled_back {
+                            "rollback_failed"
+                        } else {
+                            "settlement_failed"
+                        };
+                        finish_pipeline_dispatch(
+                            &store,
+                            &req_id,
+                            dispatch_started,
+                            "completed",
+                            None,
+                            &task.budget_unit,
+                            attempt_t0_ms,
+                            Some(fail_reason),
+                            Some("transient"),
+                            Some(fail_reason),
+                            total_verify_ms,
+                        )?;
+                        if dispatch_started {
+                            let v_outcome = if !merge_report.rolled_back {
+                                VerificationOutcome::RollbackFailed
+                            } else {
+                                VerificationOutcome::VerifyFailed
+                            };
+                            store.record_dispatch_verification(
+                                &req_id,
+                                &StoredDispatchVerification {
+                                    outcome: v_outcome,
+                                    failure_signature: Some("post_merge:settlement_failed"),
+                                    tests_run: Some(pm.tests_run),
+                                    baseline_tests_run: prior_min_tests,
+                                    verify_ms: Some(total_verify_ms),
+                                },
+                            )?;
+                        }
+                        redact_and_record_negative_result(
+                            &store,
+                            Some(&run_id),
+                            Some(&task.task_id),
+                            &baseline_commit,
+                            &patch_sha256,
+                            "post_merge_settlement",
+                            if !merge_report.rolled_back {
+                                "rollback_failed"
+                            } else {
+                                "transient"
+                            },
+                            "post_merge:settlement_failed",
+                            &reason,
+                            Some(slot_id),
+                            wall_now_ms(),
+                        )?;
                         let _ = store.complete_leased_task(
                             &lease,
                             QueueStatus::ReconciliationPending,
@@ -1605,6 +1967,31 @@ pub fn run_task_pipeline_with_hook(
                     },
                 )?;
                 current_state = del_out.state;
+                finish_pipeline_dispatch(
+                    &store,
+                    &req_id,
+                    dispatch_started,
+                    "completed",
+                    Some(cost_amount),
+                    &task.budget_unit,
+                    attempt_t0_ms,
+                    None,
+                    None,
+                    None,
+                    total_verify_ms,
+                )?;
+                if dispatch_started {
+                    store.record_dispatch_verification(
+                        &req_id,
+                        &StoredDispatchVerification {
+                            outcome: VerificationOutcome::VerifiedOk,
+                            failure_signature: None,
+                            tests_run: Some(pm.tests_run),
+                            baseline_tests_run: prior_min_tests,
+                            verify_ms: Some(total_verify_ms),
+                        },
+                    )?;
+                }
                 let _ =
                     store.complete_leased_task(&lease, QueueStatus::Completed, None, wall_now_ms());
                 attempt_reports.push(PipelineAttemptReport {
@@ -1657,6 +2044,31 @@ pub fn run_task_pipeline_with_hook(
                     &mut current_state,
                     idem_key(&format!("settle-{attempt_num}")).as_deref(),
                 )?;
+                finish_pipeline_dispatch(
+                    &store,
+                    &req_id,
+                    dispatch_started,
+                    "completed",
+                    Some(cost_amount),
+                    &task.budget_unit,
+                    attempt_t0_ms,
+                    None,
+                    None,
+                    None,
+                    outcome.duration_ms,
+                )?;
+                if dispatch_started {
+                    store.record_dispatch_verification(
+                        &req_id,
+                        &StoredDispatchVerification {
+                            outcome: VerificationOutcome::VerifiedOk,
+                            failure_signature: None,
+                            tests_run: Some(outcome.tests_run),
+                            baseline_tests_run: prior_min_tests,
+                            verify_ms: Some(outcome.duration_ms),
+                        },
+                    )?;
+                }
                 let _ = store.complete_leased_task(
                     &lease,
                     QueueStatus::Failed,
@@ -1710,6 +2122,31 @@ pub fn run_task_pipeline_with_hook(
                     &mut current_state,
                     idem_key(&format!("settle-{attempt_num}")).as_deref(),
                 )?;
+                finish_pipeline_dispatch(
+                    &store,
+                    &req_id,
+                    dispatch_started,
+                    "completed",
+                    Some(cost_amount),
+                    &task.budget_unit,
+                    attempt_t0_ms,
+                    None,
+                    None,
+                    None,
+                    outcome.duration_ms,
+                )?;
+                if dispatch_started {
+                    store.record_dispatch_verification(
+                        &req_id,
+                        &StoredDispatchVerification {
+                            outcome: VerificationOutcome::VerifiedOk,
+                            failure_signature: None,
+                            tests_run: Some(outcome.tests_run),
+                            baseline_tests_run: prior_min_tests,
+                            verify_ms: Some(outcome.duration_ms),
+                        },
+                    )?;
+                }
                 let _ = store.complete_leased_task(
                     &lease,
                     QueueStatus::Failed,
@@ -2012,6 +2449,150 @@ fn record_worktree_cleanup(
     }
 }
 
+/// Map a pipeline verifier to its canonical online routing task profile key.
+pub fn task_profile_key_for_verifier(verifier: crate::verifier::Verifier) -> &'static str {
+    match verifier {
+        crate::verifier::Verifier::Cargo | crate::verifier::Verifier::CargoStrict => {
+            axon_router::TASK_PROFILE_WRITER_RUST
+        }
+        crate::verifier::Verifier::Node => axon_router::TASK_PROFILE_WRITER_JS,
+    }
+}
+
+/// Convert persisted `negative_results` rows (fetched `ORDER BY id DESC`) into
+/// chronological, L0-redacted [`axon_context::NegativeAttemptNote`] items capped at
+/// `max_items.min(axon_context::DEFAULT_MAX_NEGATIVE_ITEMS)`.
+pub fn stored_negatives_to_attempt_notes(
+    rows: &[StoredNegativeResult],
+    max_items: usize,
+) -> Vec<axon_context::NegativeAttemptNote> {
+    let cap = max_items.min(axon_context::DEFAULT_MAX_NEGATIVE_ITEMS);
+    if rows.is_empty() || cap == 0 {
+        return Vec::new();
+    }
+    let take = rows.len().min(cap);
+    rows[..take]
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(idx, row)| {
+            let (failure_signature, _, _) =
+                axon_security::l0_redact::redact_text_lossless(&row.failure_signature);
+            let (summary, _, _) =
+                axon_security::l0_redact::redact_text_lossless(&row.sanitized_summary);
+            let patch_sha256_short: String = row.patch_sha256.chars().take(12).collect();
+            axon_context::NegativeAttemptNote {
+                attempt_number: (idx + 1) as u32,
+                patch_sha256_short,
+                failure_stage: row.failure_stage.clone(),
+                failure_signature,
+                summary,
+            }
+        })
+        .collect()
+}
+
+/// Assemble a KV-Cache-stable frozen prompt with persisted negative results appended
+/// strictly to `mutable_suffix` so `prefix_hash` and `prefix_bytes` stay identical.
+pub fn assemble_frozen_prompt_with_stored_negatives(
+    system_constraints: &str,
+    packed: &axon_context::PackedContext,
+    task_suffix: &str,
+    stored: &[StoredNegativeResult],
+) -> axon_context::FrozenPromptAssembly {
+    let notes = stored_negatives_to_attempt_notes(stored, axon_context::DEFAULT_MAX_NEGATIVE_ITEMS);
+    axon_context::assemble_frozen_prompt_with_negatives(
+        system_constraints,
+        packed,
+        task_suffix,
+        &notes,
+    )
+}
+
+/// Redact sensitive patterns via L0 before persisting a bounded negative-result record.
+/// Never persists raw source code or full prompts.
+#[allow(clippy::too_many_arguments)]
+pub fn redact_and_record_negative_result(
+    store: &SqliteStore,
+    run_id: Option<&str>,
+    logical_task_id: Option<&str>,
+    repo_baseline: &str,
+    patch_sha256: &str,
+    failure_stage: &str,
+    failure_class: &str,
+    failure_signature: &str,
+    summary: &str,
+    slot_id: Option<&str>,
+    created_at_ms: u64,
+) -> Result<i64, PipelineError> {
+    let (redacted_stage, _, _) = axon_security::l0_redact::redact_text_lossless(failure_stage);
+    let (redacted_class, _, _) = axon_security::l0_redact::redact_text_lossless(failure_class);
+    let (redacted_sig, _, _) = axon_security::l0_redact::redact_text_lossless(failure_signature);
+    let (redacted_summary, _, _) = axon_security::l0_redact::redact_text_lossless(summary);
+    let redacted_slot = slot_id.map(|s| axon_security::l0_redact::redact_text_lossless(s).0);
+    let row_id = store.record_negative_result(&NewNegativeResult {
+        run_id,
+        logical_task_id,
+        repo_baseline,
+        patch_sha256,
+        failure_stage: &redacted_stage,
+        failure_class: &redacted_class,
+        failure_signature: &redacted_sig,
+        summary: &redacted_summary,
+        slot_id: redacted_slot.as_deref(),
+        created_at_ms,
+    })?;
+    Ok(row_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_pipeline_dispatch(
+    store: &SqliteStore,
+    request_id: &str,
+    dispatch_started: bool,
+    status: &str,
+    settled: Option<u64>,
+    budget_unit: &str,
+    attempt_t0_ms: u64,
+    error_code: Option<&str>,
+    failure_class: Option<&str>,
+    failure_reason: Option<&str>,
+    verify_ms: u64,
+) -> Result<(), PipelineError> {
+    if !dispatch_started {
+        return Ok(());
+    }
+    let finished_at_ms = wall_now_ms();
+    let latency_ms = finished_at_ms.saturating_sub(attempt_t0_ms);
+    store.record_dispatch_finish(&StoredDispatchFinish {
+        request_id,
+        status,
+        prompt_tokens: None,
+        completion_tokens: None,
+        total_tokens: None,
+        cached_prompt_tokens: None,
+        finish_reason: None,
+        cost_known: settled.is_some(),
+        cost_unit: settled.map(|_| budget_unit),
+        cost_amount: settled,
+        latency_ms,
+        error_code,
+        finished_at_ms,
+        empty_output: false,
+        failure_class,
+        failure_reason,
+        timings: StageTimings {
+            verify_ms,
+            ..StageTimings::default()
+        },
+        redaction_hits: None,
+        redaction_categories: None,
+        routing_reason: None,
+        routing_snapshot_sha256: None,
+    })?;
+    Ok(())
+}
+
 /// Compute a canonical order- and line-ending-independent SHA-256 digest for candidate edits.
 pub fn canonical_patch_sha256(edits: &[(String, String)]) -> String {
     let mut normalized: Vec<(String, String)> = edits
@@ -2127,19 +2708,20 @@ fn prepare_candidate(
     tests: &BTreeSet<String>,
     allowed: Option<&BTreeSet<String>>,
     attempt: u32,
-) -> Result<CandidateCheck, GitOpError> {
+) -> Result<CandidateCheck, PipelineError> {
     let empty = BTreeMap::new();
-    prepare_candidate_with_history(text, wt_dir, tests, allowed, attempt, &empty)
+    prepare_candidate_with_store(text, wt_dir, tests, allowed, attempt, &empty, None)
 }
 
-fn prepare_candidate_with_history(
+fn prepare_candidate_with_store(
     text: &str,
     wt_dir: &Path,
     tests: &BTreeSet<String>,
     allowed: Option<&BTreeSet<String>>,
     attempt: u32,
     failed_patches: &BTreeMap<String, String>,
-) -> Result<CandidateCheck, GitOpError> {
+    store_lookup: Option<(&SqliteStore, &str)>,
+) -> Result<CandidateCheck, PipelineError> {
     let payload: CandidatePayload = match serde_json::from_str(text) {
         Ok(payload) => payload,
         Err(e) => {
@@ -2171,6 +2753,22 @@ fn prepare_candidate_with_history(
             payload: Some(payload),
             patch_sha256: Some(patch_sha256),
             failure_signature: Some(prev_sig.clone()),
+        });
+    }
+    if let Some((store, baseline_commit)) = store_lookup
+        && let Some(prev) = store.find_failed_patch(baseline_commit, &patch_sha256)?
+    {
+        let sha_short: String = patch_sha256.chars().take(12).collect();
+        return Ok(CandidateCheck::Rejected {
+            kind: Rejection::DuplicateFailedPatch,
+            message: format!(
+                "duplicate failed patch rejected before L1 sandbox [duplicate_failed_patch]: sha256={sha_short} previously failed with `{}` (cross_run_negative_results)",
+                prev.failure_signature
+            ),
+            edited_files,
+            payload: Some(payload),
+            patch_sha256: Some(patch_sha256),
+            failure_signature: Some(prev.failure_signature),
         });
     }
     // L0 deterministic diff preflight before writing files or entering L1 test sandboxes.

@@ -209,7 +209,26 @@ CREATE TABLE IF NOT EXISTS dispatch_log (
     routing_reason TEXT,
     routing_snapshot_sha256 TEXT,
     cached_prompt_tokens INTEGER,
-    finish_reason TEXT
+    finish_reason TEXT,
+    verification_outcome TEXT NOT NULL DEFAULT 'unverified',
+    failure_signature TEXT,
+    tests_run INTEGER,
+    baseline_tests_run INTEGER,
+    task_profile_key TEXT
+);
+
+CREATE TABLE IF NOT EXISTS negative_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT,
+    logical_task_id TEXT,
+    repo_baseline TEXT NOT NULL,
+    patch_sha256 TEXT NOT NULL,
+    failure_stage TEXT NOT NULL,
+    failure_class TEXT NOT NULL,
+    failure_signature TEXT NOT NULL,
+    sanitized_summary TEXT NOT NULL,
+    slot_id TEXT,
+    created_at_ms INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS slot_health (
@@ -244,6 +263,11 @@ const DISPATCH_LOG_ADDITIVE_COLS: &[(&str, &str)] = &[
     ("routing_snapshot_sha256", "TEXT"),
     ("cached_prompt_tokens", "INTEGER"),
     ("finish_reason", "TEXT"),
+    ("verification_outcome", "TEXT NOT NULL DEFAULT 'unverified'"),
+    ("failure_signature", "TEXT"),
+    ("tests_run", "INTEGER"),
+    ("baseline_tests_run", "INTEGER"),
+    ("task_profile_key", "TEXT"),
 ];
 
 pub fn configure_wal(conn: &Connection) -> Result<(), StoreError> {
@@ -288,7 +312,14 @@ pub fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_dispatch_log_run_id ON dispatch_log(run_id);
              CREATE INDEX IF NOT EXISTS idx_dispatch_log_logical_task ON dispatch_log(logical_task_id);
-             CREATE INDEX IF NOT EXISTS idx_dispatch_log_slot_created ON dispatch_log(slot_id, id DESC);",
+             CREATE INDEX IF NOT EXISTS idx_dispatch_log_slot_created ON dispatch_log(slot_id, id DESC);
+             CREATE INDEX IF NOT EXISTS idx_dispatch_log_slot_profile ON dispatch_log(slot_id, task_profile_key, id DESC);",
+        )?;
+    }
+    if table_exists(conn, "negative_results")? {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_negative_results_baseline_patch ON negative_results(repo_baseline, patch_sha256);
+             CREATE INDEX IF NOT EXISTS idx_negative_results_logical_task ON negative_results(logical_task_id, id DESC);",
         )?;
     }
     Ok(())

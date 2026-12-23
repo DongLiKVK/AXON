@@ -1,4 +1,4 @@
-//! Pure-Rust compute pool CLI subcommands (`axon pool status|import-legacy|dispatch`).
+//! Pure-Rust compute pool CLI subcommands (`axon pool status|import-legacy|dispatch|verify-feedback`).
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -6,8 +6,8 @@ use std::sync::atomic::AtomicBool;
 use axon_pool::legacy_import::default_legacy_preferences_path;
 use axon_pool::{
     CostTier, DispatchBudgetSpec, DispatchRequest, PoolConfig, PoolLedger, PoolScheduler,
-    default_config_path, default_ledger_path, import_legacy_preferences, load_config, save_config,
-    wall_now_ms,
+    StoredDispatchVerification, VerificationOutcome, default_config_path, default_ledger_path,
+    import_legacy_preferences, load_config, save_config, wall_now_ms,
 };
 use clap::Subcommand;
 
@@ -45,6 +45,8 @@ pub(crate) enum PoolAction {
         model: Option<String>,
         #[arg(long)]
         family: Option<String>,
+        #[arg(long = "task-profile")]
+        task_profile: Option<String>,
         #[arg(long = "max-cost-tier", default_value = "free_pool")]
         max_cost_tier: String,
         #[arg(long)]
@@ -53,6 +55,25 @@ pub(crate) enum PoolAction {
         db: Option<PathBuf>,
         #[arg(long = "timeout-ms")]
         timeout_ms: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record verifier-grounded outcome truth for a completed dispatch request.
+    VerifyFeedback {
+        #[arg(long = "request-id")]
+        request_id: String,
+        #[arg(long)]
+        outcome: String,
+        #[arg(long = "failure-signature")]
+        failure_signature: Option<String>,
+        #[arg(long = "tests-run")]
+        tests_run: Option<u32>,
+        #[arg(long = "baseline-tests-run")]
+        baseline_tests_run: Option<u32>,
+        #[arg(long = "verify-ms")]
+        verify_ms: Option<u64>,
+        #[arg(long)]
+        db: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -137,6 +158,7 @@ pub(crate) fn run(action: PoolAction) -> Result<bool, String> {
             prompt,
             model,
             family,
+            task_profile,
             max_cost_tier,
             config,
             db,
@@ -157,6 +179,7 @@ pub(crate) fn run(action: PoolAction) -> Result<bool, String> {
             let mut req = DispatchRequest::simple(prompt, tier);
             req.model = model;
             req.family = family;
+            req.task_profile_key = task_profile;
             req.timeout_ms = timeout_ms;
             let req_id = req.request_id.clone();
             req.logical_task_id = Some(format!("ltask_{req_id}"));
@@ -178,6 +201,56 @@ pub(crate) fn run(action: PoolAction) -> Result<bool, String> {
                 );
             }
             Ok(true)
+        }
+        PoolAction::VerifyFeedback {
+            request_id,
+            outcome,
+            failure_signature,
+            tests_run,
+            baseline_tests_run,
+            verify_ms,
+            db,
+            json,
+        } => {
+            let trimmed_id = request_id.trim();
+            if trimmed_id.is_empty() {
+                return Err("--request-id must not be empty".to_string());
+            }
+            let parsed = VerificationOutcome::parse(&outcome).ok_or_else(|| {
+                format!(
+                    "invalid --outcome `{outcome}` (expected unverified|verified_ok|verify_failed|reward_tamper|rollback_failed)"
+                )
+            })?;
+            let db_path = db.unwrap_or_else(default_ledger_path);
+            let ledger =
+                PoolLedger::open(&db_path).map_err(|e| format!("{}: {e}", db_path.display()))?;
+            let updated = ledger
+                .record_verification(
+                    trimmed_id,
+                    &StoredDispatchVerification {
+                        outcome: parsed,
+                        failure_signature: failure_signature.as_deref(),
+                        tests_run,
+                        baseline_tests_run,
+                        verify_ms,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            if json {
+                let payload = serde_json::json!({
+                    "ok": updated,
+                    "updated": updated,
+                    "requestId": trimmed_id,
+                    "outcome": parsed.as_str(),
+                });
+                super::print_json(&payload);
+            } else {
+                println!(
+                    "verify-feedback updated={updated} request_id={trimmed_id} outcome={}",
+                    parsed.as_str()
+                );
+            }
+            Ok(updated)
         }
     }
 }

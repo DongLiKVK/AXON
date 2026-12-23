@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use crate::PoolError;
 use crate::config::CostTier;
+use crate::ledger::{StoredDispatchVerification, VerificationOutcome};
 use crate::scheduler::{DispatchBudgetSpec, DispatchRequest, PoolScheduler, wall_now_ms};
 use crate::worktree::{IsolatedWorktree, paths_overlap, validate_owned_files};
 
@@ -478,6 +479,97 @@ fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) {
                 );
             }
         },
+        ("POST", "/api/verify-feedback") => {
+            if !check_bearer_header(&req.headers, &state.control_token) {
+                send_json_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    &json!({"ok": false, "error": "invalid control token"}),
+                );
+                return;
+            }
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(_) => {
+                    send_json_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"ok": false, "error": "invalid JSON body"}),
+                    );
+                    return;
+                }
+            };
+            let Some(request_id) = body
+                .get("requestId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                send_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({"ok": false, "error": "missing non-empty requestId"}),
+                );
+                return;
+            };
+            let Some(outcome_raw) = body.get("outcome").and_then(Value::as_str) else {
+                send_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({"ok": false, "error": "missing outcome"}),
+                );
+                return;
+            };
+            let Some(parsed) = VerificationOutcome::parse(outcome_raw) else {
+                send_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({"ok": false, "error": format!("invalid outcome `{outcome_raw}`")}),
+                );
+                return;
+            };
+            let failure_signature = body.get("failureSignature").and_then(Value::as_str);
+            let tests_run = body
+                .get("testsRun")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let baseline_tests_run = body
+                .get("baselineTestsRun")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let verify_ms = body.get("verifyMs").and_then(Value::as_u64);
+            let update = StoredDispatchVerification {
+                outcome: parsed,
+                failure_signature,
+                tests_run,
+                baseline_tests_run,
+                verify_ms,
+            };
+            match state.scheduler.record_verification(request_id, &update) {
+                Ok(updated) => send_json_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &json!({
+                        "ok": true,
+                        "updated": updated,
+                        "requestId": request_id,
+                        "outcome": parsed.as_str(),
+                    }),
+                ),
+                Err(e) => send_json_response(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &json!({"ok": false, "error": e.to_string()}),
+                ),
+            }
+        }
         ("POST", "/shutdown") => {
             if !check_bearer_header(&req.headers, &state.control_token) {
                 send_json_response(
@@ -806,6 +898,7 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
             req.exclude_models = exclude_models;
             req.exclude_families = exclude_families;
             req.logical_task_id = Some(format!("ltask_{job_id}"));
+            req.task_profile_key = Some(axon_router::TASK_PROFILE_READONLY.to_string());
             req.budget = Some(DispatchBudgetSpec::logical_default(&job_id));
 
             let run = {
@@ -961,7 +1054,8 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                     let _ = wt.set_stamp_task_id(budget_spec.task_id.clone());
                     let worktree_ms = wt_t0.elapsed().as_millis() as u64;
                     let _ = wt.mark_dispatched(None);
-                    let call = state_bg.scheduler.dispatch_cli_writer_with_context(
+                    let task_profile = axon_router::infer_writer_task_profile_key(&owned_files);
+                    let call = state_bg.scheduler.dispatch_cli_writer_with_profile(
                         &job_id_bg,
                         &prompt,
                         wt.worktree_path(),
@@ -970,6 +1064,7 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                         Some(logical_task_id.as_str()),
                         Some(&budget_spec),
                         worktree_ms,
+                        Some(task_profile),
                         &cancel,
                     );
                     let receipt = match call {

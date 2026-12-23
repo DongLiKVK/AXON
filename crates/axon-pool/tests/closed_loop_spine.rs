@@ -630,3 +630,55 @@ process.exit(1);
     assert_eq!(wr_rows[0].timings.worktree_ms, 17);
     assert_eq!(wr_rows[0].reservation_id.as_deref(), Some("res_req_cli_wr"));
 }
+
+#[test]
+fn pool_ledger_negative_results_redact_secrets_and_dedupe_by_baseline_patch() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("neg.db");
+    let ledger = PoolLedger::open(&db_path).unwrap();
+    let fake_key = "sk-FAKE999999999999999999999999";
+    let fake_gh = "ghp_FAKE111122223333444455556666";
+    let summary_raw = format!("patch failed with Authorization: Bearer {fake_key} and {fake_gh}");
+    let sig_raw = format!("ERR token={fake_key}");
+    let stage_raw = format!("verify:{fake_gh}");
+    let class_raw = format!("cap:{fake_key}");
+    let slot_raw = format!("slot:{fake_gh}");
+
+    let row_id = ledger
+        .record_negative_result(&axon_pool::NewNegativeResult {
+            run_id: Some("run_neg_1"),
+            logical_task_id: Some("lt_neg_1"),
+            repo_baseline: "0123456789abcdef",
+            patch_sha256: "fedcba9876543210",
+            failure_stage: &stage_raw,
+            failure_class: &class_raw,
+            failure_signature: &sig_raw,
+            summary: &summary_raw,
+            slot_id: Some(&slot_raw),
+            created_at_ms: 42_000,
+        })
+        .unwrap();
+    assert!(row_id > 0);
+
+    let hit = ledger
+        .find_failed_patch("0123456789abcdef", "fedcba9876543210")
+        .unwrap()
+        .expect("recorded negative patch must be found");
+    assert!(!hit.sanitized_summary.contains(fake_key));
+    assert!(!hit.sanitized_summary.contains(fake_gh));
+    assert!(!hit.failure_signature.contains(fake_key));
+    assert!(!hit.failure_stage.contains(fake_gh));
+    assert!(!hit.failure_class.contains(fake_key));
+    assert!(!hit.slot_id.as_deref().unwrap_or("").contains(fake_gh));
+    assert!(hit.sanitized_summary.contains("<REDACTED:"));
+
+    assert!(
+        ledger
+            .find_failed_patch("other_baseline", "fedcba9876543210")
+            .unwrap()
+            .is_none()
+    );
+    let recent = ledger.recent_negative_results("lt_neg_1", 5).unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].id, row_id);
+}

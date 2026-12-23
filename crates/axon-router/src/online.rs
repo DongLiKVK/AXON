@@ -45,6 +45,110 @@ pub enum FailureClass {
     Transient,
 }
 
+/// Ground-truth verification status separating generation completion from verified task outcome.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationOutcome {
+    #[default]
+    Unverified,
+    VerifiedOk,
+    VerifyFailed,
+    RewardTamper,
+    RollbackFailed,
+}
+
+impl VerificationOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unverified => "unverified",
+            Self::VerifiedOk => "verified_ok",
+            Self::VerifyFailed => "verify_failed",
+            Self::RewardTamper => "reward_tamper",
+            Self::RollbackFailed => "rollback_failed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "unverified" => Some(Self::Unverified),
+            "verified_ok" => Some(Self::VerifiedOk),
+            "verify_failed" => Some(Self::VerifyFailed),
+            "reward_tamper" => Some(Self::RewardTamper),
+            "rollback_failed" => Some(Self::RollbackFailed),
+            _ => None,
+        }
+    }
+
+    pub fn is_verified_sample(self) -> bool {
+        self != Self::Unverified
+    }
+}
+
+pub const TASK_PROFILE_READONLY: &str = "readonly";
+pub const TASK_PROFILE_WRITER_RUST: &str = "writer_rust";
+pub const TASK_PROFILE_WRITER_JS: &str = "writer_js";
+pub const TASK_PROFILE_WRITER_OTHER: &str = "writer_other";
+
+/// Normalize a task profile key into lowercase ASCII `[a-z0-9_]` capped at 64 characters.
+pub fn normalize_task_profile_key(raw: &str) -> String {
+    let sanitized: String = raw
+        .trim()
+        .chars()
+        .filter_map(|ch| {
+            let lower = ch.to_ascii_lowercase();
+            if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == '_' {
+                Some(lower)
+            } else if lower.is_whitespace() || matches!(lower, '-' | '/') {
+                Some('_')
+            } else {
+                None
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('_');
+    let capped = &trimmed[..trimmed.len().min(64)];
+    match capped {
+        "" => "unspecified".to_string(),
+        TASK_PROFILE_READONLY => TASK_PROFILE_READONLY.to_string(),
+        TASK_PROFILE_WRITER_RUST => TASK_PROFILE_WRITER_RUST.to_string(),
+        TASK_PROFILE_WRITER_JS => TASK_PROFILE_WRITER_JS.to_string(),
+        TASK_PROFILE_WRITER_OTHER => TASK_PROFILE_WRITER_OTHER.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Infer the writer task profile key from owned file paths.
+pub fn infer_writer_task_profile_key(owned_files: &[String]) -> &'static str {
+    let mut has_js = false;
+    for file in owned_files {
+        let normalized = file.trim().replace('\\', "/").to_ascii_lowercase();
+        let base = normalized.rsplit('/').next().unwrap_or(&normalized);
+        if base.ends_with(".rs") || base == "cargo.toml" || base == "cargo.lock" {
+            return TASK_PROFILE_WRITER_RUST;
+        }
+        if base.ends_with(".js")
+            || base.ends_with(".mjs")
+            || base.ends_with(".cjs")
+            || base.ends_with(".jsx")
+            || base.ends_with(".ts")
+            || base.ends_with(".tsx")
+            || base.ends_with(".mts")
+            || base.ends_with(".cts")
+        {
+            has_js = true;
+        }
+    }
+    if has_js {
+        TASK_PROFILE_WRITER_JS
+    } else {
+        TASK_PROFILE_WRITER_OTHER
+    }
+}
+
+fn default_profile_scope() -> String {
+    "global".to_string()
+}
+
 /// Single recent terminal dispatch observation for one slot (newest first or arbitrary order).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +160,10 @@ pub struct SlotObservationSample {
     pub latency_ms: u64,
     pub cost_known: bool,
     pub created_at_ms: u64,
+    #[serde(default)]
+    pub verification_outcome: VerificationOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_profile_key: Option<String>,
 }
 
 /// Cooldown and consecutive-failure snapshot for one slot.
@@ -133,6 +241,18 @@ pub struct SlotProfile {
     pub consecutive_failures: u32,
     pub exploration_protected: bool,
     pub capability_demoted: bool,
+    pub generation_ok_rate_bps: u32,
+    pub verified_sample_count: usize,
+    pub verified_ok_count: usize,
+    pub verify_failed_count: usize,
+    pub reward_tamper_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_pass_rate_bps: Option<u32>,
+    pub verification_grounded: bool,
+    #[serde(default = "default_profile_scope")]
+    pub profile_scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_profile_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
 }
@@ -233,6 +353,10 @@ pub fn build_slot_profile(
     let mut empty_receipt_count = 0usize;
     let mut capability_failure_count = 0usize;
     let mut transient_failure_count = 0usize;
+    let mut verified_sample_count = 0usize;
+    let mut verified_ok_count = 0usize;
+    let mut verify_failed_count = 0usize;
+    let mut reward_tamper_count = 0usize;
     let mut known_cost_count = 0usize;
     let mut latencies = Vec::with_capacity(sample_count);
 
@@ -241,6 +365,9 @@ pub fn build_slot_profile(
             known_cost_count += 1;
         }
         latencies.push(s.latency_ms);
+        let is_transient = !s.empty_output
+            && !s.completed_ok
+            && matches!(s.failure_class, Some(FailureClass::Transient) | None);
         if s.empty_output {
             empty_receipt_count += 1;
             capability_failure_count += 1;
@@ -250,6 +377,17 @@ pub fn build_slot_profile(
             match s.failure_class {
                 Some(FailureClass::Capability) => capability_failure_count += 1,
                 Some(FailureClass::Transient) | None => transient_failure_count += 1,
+            }
+        }
+        if !is_transient && s.verification_outcome.is_verified_sample() {
+            verified_sample_count += 1;
+            match s.verification_outcome {
+                VerificationOutcome::VerifiedOk => verified_ok_count += 1,
+                VerificationOutcome::VerifyFailed | VerificationOutcome::RollbackFailed => {
+                    verify_failed_count += 1;
+                }
+                VerificationOutcome::RewardTamper => reward_tamper_count += 1,
+                VerificationOutcome::Unverified => {}
             }
         }
     }
@@ -267,6 +405,9 @@ pub fn build_slot_profile(
     } else {
         to_bps(effective_completed_count, capability_sample_count)
     };
+    let generation_ok_rate_bps = effective_completion_rate_bps;
+    let verified_pass_rate_bps =
+        (verified_sample_count > 0).then(|| to_bps(verified_ok_count, verified_sample_count));
     let empty_receipt_rate_bps = to_bps(empty_receipt_count, capability_sample_count);
     let capability_failure_rate_bps = to_bps(capability_failure_count, capability_sample_count);
     let known_cost_coverage_bps = to_bps(known_cost_count, sample_count);
@@ -283,10 +424,22 @@ pub fn build_slot_profile(
     let latency_p50_ms = percentile(&latencies, 50);
     let latency_p95_ms = percentile(&latencies, 95);
     let in_cooldown = health.cooldown_until_ms > now_ms;
-    let exploration_protected = capability_sample_count < policy.min_samples_for_demotion;
-    let capability_demoted = !exploration_protected
+    let tamper_demoted = reward_tamper_count >= 1;
+    let verification_grounded =
+        tamper_demoted || verified_sample_count >= policy.min_samples_for_demotion;
+    let verified_fail_rate_bps = to_bps(
+        verified_sample_count.saturating_sub(verified_ok_count),
+        verified_sample_count,
+    );
+    let verified_demoted = verified_sample_count >= policy.min_samples_for_demotion
+        && verified_fail_rate_bps >= policy.demote_failure_rate_bps;
+    let gen_demoted = capability_sample_count >= policy.min_samples_for_demotion
         && (empty_receipt_rate_bps >= policy.demote_empty_rate_bps
             || capability_failure_rate_bps >= policy.demote_failure_rate_bps);
+    let capability_demoted = tamper_demoted || verified_demoted || gen_demoted;
+    let exploration_protected = !tamper_demoted
+        && capability_sample_count < policy.min_samples_for_demotion
+        && verified_sample_count < policy.min_samples_for_demotion;
 
     SlotProfile {
         slot_id: slot_id.to_string(),
@@ -309,8 +462,112 @@ pub fn build_slot_profile(
         consecutive_failures: health.consecutive_failures,
         exploration_protected,
         capability_demoted,
+        generation_ok_rate_bps,
+        verified_sample_count,
+        verified_ok_count,
+        verify_failed_count,
+        reward_tamper_count,
+        verified_pass_rate_bps,
+        verification_grounded,
+        profile_scope: default_profile_scope(),
+        task_profile_key: None,
         max_output_tokens: None,
     }
+}
+
+/// Build a 2D slot profile from pre-split scoped and global observation windows,
+/// falling back to global when the scoped window is too sparse (and has no reward tamper).
+#[allow(clippy::too_many_arguments)]
+pub fn build_slot_profile_from_split(
+    slot_id: &str,
+    task_profile_key: Option<&str>,
+    cost_tier: OnlineCostTier,
+    base_rank: i32,
+    scoped_samples: &[SlotObservationSample],
+    global_samples: &[SlotObservationSample],
+    health: &SlotHealthSnapshot,
+    now_ms: u64,
+    policy: &OnlineRoutingPolicy,
+) -> SlotProfile {
+    let Some(raw_key) = task_profile_key else {
+        return build_slot_profile(
+            slot_id,
+            cost_tier,
+            base_rank,
+            global_samples,
+            health,
+            now_ms,
+            policy,
+        );
+    };
+    let key = normalize_task_profile_key(raw_key);
+    let mut scoped = build_slot_profile(
+        slot_id,
+        cost_tier,
+        base_rank,
+        scoped_samples,
+        health,
+        now_ms,
+        policy,
+    );
+    if scoped
+        .capability_sample_count
+        .max(scoped.verified_sample_count)
+        >= policy.min_samples_for_demotion
+        || scoped.reward_tamper_count >= 1
+    {
+        scoped.profile_scope = "scoped".to_string();
+        scoped.task_profile_key = Some(key);
+        scoped
+    } else {
+        let mut global = build_slot_profile(
+            slot_id,
+            cost_tier,
+            base_rank,
+            global_samples,
+            health,
+            now_ms,
+            policy,
+        );
+        global.profile_scope = "fallback_global".to_string();
+        global.task_profile_key = Some(key);
+        global
+    }
+}
+
+/// Build a 2D slot profile for `task_profile_key` by filtering `all_samples`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_slot_profile_for_task(
+    slot_id: &str,
+    task_profile_key: &str,
+    cost_tier: OnlineCostTier,
+    base_rank: i32,
+    all_samples: &[SlotObservationSample],
+    health: &SlotHealthSnapshot,
+    now_ms: u64,
+    policy: &OnlineRoutingPolicy,
+) -> SlotProfile {
+    let key = normalize_task_profile_key(task_profile_key);
+    let scoped: Vec<SlotObservationSample> = all_samples
+        .iter()
+        .filter(|s| {
+            s.task_profile_key
+                .as_deref()
+                .is_some_and(|raw| normalize_task_profile_key(raw) == key)
+        })
+        .cloned()
+        .collect();
+    build_slot_profile_from_split(
+        slot_id,
+        Some(&key),
+        cost_tier,
+        base_rank,
+        &scoped,
+        all_samples,
+        health,
+        now_ms,
+        policy,
+    )
 }
 
 /// Filter candidates whose configured `max_output_tokens` is strictly below `requested_output_tokens`.
@@ -408,12 +665,18 @@ pub fn rank_online_slots(
                 && total_pool_dispatches.is_multiple_of(policy.explore_every_n_dispatches)
                 && p.exploration_protected
                 && !p.capability_demoted;
+            let diag = format_profile_diag(p);
             let (adjusted_score, action, reason) = if p.capability_demoted {
+                let tag = if p.reward_tamper_count >= 1 {
+                    "reward_tamper_demoted"
+                } else {
+                    "capability_demoted"
+                };
                 (
                     score - 5_000,
                     SlotRoutingAction::Demoted,
                     format!(
-                        "capability_demoted cap_n={} eff={}bps empty={}bps transient_ignored={}",
+                        "{tag} cap_n={} eff={}bps empty={}bps transient_ignored={} {diag}",
                         p.capability_sample_count,
                         p.effective_completion_rate_bps,
                         p.empty_receipt_rate_bps,
@@ -425,7 +688,7 @@ pub fn rank_online_slots(
                     score + 1_500,
                     SlotRoutingAction::Explore,
                     format!(
-                        "cold_start_explore cap_n={} min_n={} transient_ignored={}",
+                        "cold_start_explore cap_n={} min_n={} transient_ignored={} {diag}",
                         p.capability_sample_count,
                         policy.min_samples_for_demotion,
                         p.transient_failure_count
@@ -436,7 +699,7 @@ pub fn rank_online_slots(
                     score,
                     SlotRoutingAction::Prefer,
                     format!(
-                        "online_prefer cap_n={} eff={}bps p95={}ms cost={} transient_ignored={}",
+                        "online_prefer cap_n={} eff={}bps p95={}ms cost={} transient_ignored={} {diag}",
                         p.capability_sample_count,
                         p.effective_completion_rate_bps,
                         p.latency_p95_ms.unwrap_or(0),
@@ -520,6 +783,7 @@ pub fn rank_online_slots(
                     let esc_reason = escalation_reason
                         .clone()
                         .unwrap_or_else(|| "paid_escalation".into());
+                    let diag = format_profile_diag(p);
                     (
                         p.cost_tier,
                         score,
@@ -531,7 +795,7 @@ pub fn rank_online_slots(
                             action: SlotRoutingAction::Escalated,
                             score,
                             reason: format!(
-                                "{esc_reason} cap_n={} eff={}bps",
+                                "{esc_reason} cap_n={} eff={}bps {diag}",
                                 p.capability_sample_count, p.effective_completion_rate_bps
                             ),
                         },
@@ -601,10 +865,32 @@ pub fn rank_online_slots(
     }
 }
 
+fn format_profile_diag(p: &SlotProfile) -> String {
+    let ver_str = match p.verified_pass_rate_bps {
+        Some(bps) => format!("{bps}bps"),
+        None => "unverified".to_string(),
+    };
+    let profile_part = match p.task_profile_key.as_deref() {
+        Some(k) => format!("profile={k} "),
+        None => String::new(),
+    };
+    format!(
+        "{profile_part}profile_scope={} ver_n={} ver={ver_str} tamper={}",
+        p.profile_scope, p.verified_sample_count, p.reward_tamper_count
+    )
+}
+
 fn compute_capability_score(p: &SlotProfile, policy: &OnlineRoutingPolicy) -> i64 {
-    // Empirical-Bayes smoothed capability completion rate in basis points (prior 2/3 = 6667 bps).
-    let smoothed = ((p.effective_completed_count as i64 + 2) * 10_000)
-        / (p.capability_sample_count as i64 + 3);
+    // Empirical-Bayes smoothed rate in basis points (prior 2/3 = 6667 bps).
+    let (smoothed, tamper_penalty) = if p.verification_grounded {
+        let s = ((p.verified_ok_count as i64 + 2) * 10_000) / (p.verified_sample_count as i64 + 3);
+        let tp = (p.reward_tamper_count as i64) * 8_000;
+        (s, tp)
+    } else {
+        let s = ((p.effective_completed_count as i64 + 2) * 10_000)
+            / (p.capability_sample_count as i64 + 3);
+        (s, 0)
+    };
     // Empty receipts are strictly worse than neutral cold-start prior.
     let empty_penalty = if p.capability_sample_count >= policy.min_samples_for_demotion {
         p.empty_receipt_rate_bps as i64 / 2
@@ -620,7 +906,7 @@ fn compute_capability_score(p: &SlotProfile, policy: &OnlineRoutingPolicy) -> i6
         .unwrap_or(0);
     // Small deterministic tie-breaker favoring lower static rank.
     let rank_bonus = -(p.base_rank as i64);
-    smoothed - empty_penalty - latency_penalty + rank_bonus
+    smoothed - tamper_penalty - empty_penalty - latency_penalty + rank_bonus
 }
 
 fn build_canonical_snapshot_payload(
@@ -647,15 +933,23 @@ fn build_canonical_snapshot_payload(
     sorted_cands.sort_by(|a, b| a.profile.slot_id.cmp(&b.profile.slot_id));
     for c in sorted_cands {
         let p = &c.profile;
+        let profile_part = match p.task_profile_key.as_deref() {
+            Some(k) => format!(":profile={k}"),
+            None => String::new(),
+        };
         parts.push(format!(
-            "c:{}:cap={}/{}:empty={}:tr={}:cd={}:p95={}",
+            "c:{}:cap={}/{}:empty={}:tr={}:cd={}:p95={}:ver={}/{}:tamper={}:scope={}{profile_part}",
             p.slot_id,
             p.effective_completed_count,
             p.capability_sample_count,
             p.empty_receipt_count,
             p.transient_failure_count,
             p.in_cooldown,
-            p.latency_p95_ms.unwrap_or(0)
+            p.latency_p95_ms.unwrap_or(0),
+            p.verified_ok_count,
+            p.verified_sample_count,
+            p.reward_tamper_count,
+            p.profile_scope,
         ));
     }
     parts.join("|")

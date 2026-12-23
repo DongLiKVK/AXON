@@ -958,3 +958,102 @@ fn daemon_startup_reaps_abandoned_worktree_and_preserves_retained_completed() {
     ));
     retained.cleanup();
 }
+
+#[test]
+fn verify_feedback_endpoint_requires_control_token_and_preserves_cost_and_status() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("vf.db");
+    let ledger = PoolLedger::open(&db_path).unwrap();
+    let now = axon_pool::wall_now_ms();
+    ledger
+        .record_start(&axon_pool::DispatchStart::minimal(
+            "req_vf_1",
+            "openai_compat",
+            "slot-a",
+            "test",
+            "mock",
+            "free_pool",
+            now - 50,
+        ))
+        .unwrap();
+    let mut fin = axon_pool::DispatchFinish::minimal("req_vf_1", "completed", 37, now - 13);
+    fin.cost_known = true;
+    fin.cost_unit = Some("pool_logical_units");
+    fin.cost_amount = Some(9);
+    ledger.record_finish(&fin).unwrap();
+
+    let scheduler = Arc::new(PoolScheduler::new(PoolConfig::default(), ledger).unwrap());
+    let handle = spawn_daemon(
+        DaemonOptions {
+            host: "127.0.0.1".into(),
+            port: 0,
+            state_dir: tmp.path().join("state"),
+            worktree_dir: tmp.path().join("wts"),
+            config_path: tmp.path().join("pool.toml"),
+            db_path: db_path.clone(),
+            allow_writer: false,
+            probe_on_start: false,
+            inline_utf16_limit: DEFAULT_INLINE_UTF16_LIMIT,
+            mcp_token: None,
+        },
+        scheduler,
+    )
+    .unwrap();
+
+    let body = json!({
+        "requestId": "req_vf_1",
+        "outcome": "verified_ok",
+        "testsRun": 12,
+        "baselineTestsRun": 10,
+        "verifyMs": 45,
+    });
+    // 1. Unauthenticated rejected (401)
+    let (code_unauth, _) = http_req(
+        handle.port(),
+        "POST",
+        "/api/verify-feedback",
+        None,
+        Some(&body),
+    );
+    assert_eq!(code_unauth, 401);
+
+    // 2. Invalid outcome rejected (400)
+    let bad_body = json!({
+        "requestId": "req_vf_1",
+        "outcome": "not_a_real_outcome",
+    });
+    let (code_bad, _) = http_req(
+        handle.port(),
+        "POST",
+        "/api/verify-feedback",
+        Some(handle.control_token()),
+        Some(&bad_body),
+    );
+    assert_eq!(code_bad, 400);
+
+    // 3. Valid authenticated update succeeds (200)
+    let (code_ok, resp_ok) = http_req(
+        handle.port(),
+        "POST",
+        "/api/verify-feedback",
+        Some(handle.control_token()),
+        Some(&body),
+    );
+    assert_eq!(code_ok, 200);
+    assert_eq!(resp_ok["ok"], true);
+    assert_eq!(resp_ok["updated"], true);
+    assert_eq!(resp_ok["outcome"], "verified_ok");
+
+    handle.stop();
+
+    let ro = axon_store::SqliteStore::open_read_only(&db_path).unwrap();
+    let rows = ro.query_dispatch_logs(None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verification_outcome, "verified_ok");
+    assert_eq!(rows[0].tests_run, Some(12));
+    assert_eq!(rows[0].baseline_tests_run, Some(10));
+    assert_eq!(rows[0].timings.verify_ms, 45);
+    assert_eq!(rows[0].status, "completed");
+    assert_eq!(rows[0].cost_amount, Some(9));
+    assert_eq!(rows[0].latency_ms, 37);
+}

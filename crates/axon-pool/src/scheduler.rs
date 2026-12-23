@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axon_core::{BudgetUnitSpec, Command, ExecutionStatus, sha256_hex};
@@ -12,7 +12,8 @@ use axon_provider::{BackpressureLimiter, ChatMessage, CircuitBreaker, CircuitSta
 use axon_router::{
     FailureClass, OnlineBudgetContext, OnlineCostTier, OnlineRoutingDecision, OnlineRoutingPolicy,
     OnlineSlotCandidate, SlotHealthSnapshot, SlotObservationSample, SlotProfile,
-    build_slot_profile, rank_online_slots,
+    TASK_PROFILE_READONLY, TASK_PROFILE_WRITER_OTHER, build_slot_profile,
+    build_slot_profile_from_split, normalize_task_profile_key, rank_online_slots,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -21,11 +22,13 @@ use crate::PoolError;
 use crate::cli_driver::{
     CliAccountProbe, CliBudgetState, CliDriver, is_blocked_human_error, pick_effective_cli_model,
 };
-use crate::config::{CliAccountConfig, CostTier, EndpointConfig, PoolConfig, is_loopback_host};
+use crate::config::{
+    CliAccountConfig, CostTier, EndpointConfig, HARD_MAX_BEST_OF_N, PoolConfig, is_loopback_host,
+};
 use crate::http::post_openai_chat;
 use crate::ledger::{
-    DispatchFailureClass, DispatchFinish, DispatchStart, LedgerSummary, PoolLedger, SlotHealth,
-    StageTimings,
+    DispatchFailureClass, DispatchFinish, DispatchStart, LedgerSummary, LogicalTaskDeliveryCost,
+    PoolLedger, SlotHealth, StageTimings, StoredDispatchVerification, VerificationOutcome,
 };
 
 const DEFAULT_FAILURE_THRESHOLD: u32 = 2;
@@ -108,6 +111,8 @@ pub struct DispatchRequest {
     pub timeout_ms: Option<u64>,
     pub logical_task_id: Option<String>,
     pub budget: Option<DispatchBudgetSpec>,
+    pub task_profile_key: Option<String>,
+    pub best_of_n: usize,
 }
 
 impl DispatchRequest {
@@ -131,6 +136,8 @@ impl DispatchRequest {
             timeout_ms: None,
             logical_task_id: None,
             budget: None,
+            task_profile_key: None,
+            best_of_n: 1,
         }
     }
 
@@ -165,7 +172,13 @@ impl DispatchRequest {
             timeout_ms: None,
             logical_task_id: None,
             budget: None,
+            task_profile_key: None,
+            best_of_n: 1,
         }
+    }
+
+    pub fn effective_task_profile_key(&self, default_key: &str) -> String {
+        normalize_task_profile_key(self.task_profile_key.as_deref().unwrap_or(default_key))
     }
 
     /// Effective minimum output token requirement derived from `max_tokens` and `min_output_tokens`.
@@ -248,6 +261,55 @@ pub struct DispatchReceipt {
     pub routing_snapshot_sha256: Option<String>,
     #[serde(default)]
     pub timings: StageTimings,
+}
+
+/// Admission and slot-selection plan for bounded same-tier Best-of-N execution.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BestOfNPlan {
+    pub requested_n: usize,
+    pub effective_n: usize,
+    pub degraded_to_single: bool,
+    pub reason: String,
+    pub selected_slots: Vec<String>,
+    pub cost_tier: Option<CostTier>,
+}
+
+/// Verification outcome produced by a caller-supplied verifier inside Best-of-N execution.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BestOfNCandidateOutcome {
+    pub outcome: VerificationOutcome,
+    pub failure_signature: Option<String>,
+    pub tests_run: Option<u32>,
+    pub baseline_tests_run: Option<u32>,
+    pub verify_ms: Option<u64>,
+}
+
+/// Summary of one candidate attempt inside [`BestOfNResult`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BestOfNAttemptSummary {
+    pub request_id: String,
+    pub slot_id: String,
+    pub won: bool,
+    pub cancelled: bool,
+    pub generation_ok: bool,
+    pub verification_outcome: VerificationOutcome,
+    pub error: Option<String>,
+    pub worktree_retained: bool,
+}
+
+/// Aggregated result of a bounded Best-of-N dispatch including all loser costs.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BestOfNResult {
+    pub plan: BestOfNPlan,
+    pub logical_task_id: String,
+    pub winner_receipt: Option<DispatchReceipt>,
+    pub winner_worktree_path: Option<PathBuf>,
+    pub attempts: Vec<BestOfNAttemptSummary>,
+    pub delivery_cost: LogicalTaskDeliveryCost,
 }
 
 /// Scheduling strategy selection (default `OnlineFeedback`; `LegacyStatic` is for A/B eval).
@@ -484,6 +546,25 @@ impl PoolScheduler {
         Ok(())
     }
 
+    /// Record post-execution verification outcome without mutating dispatch status, cost, or latency.
+    pub fn record_verification(
+        &self,
+        request_id: &str,
+        update: &StoredDispatchVerification<'_>,
+    ) -> Result<bool, PoolError> {
+        let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.record_verification(request_id, update)
+    }
+
+    /// Summarize cumulative delivery cost across all attempts of `logical_task_id`.
+    pub fn summarize_logical_task_cost(
+        &self,
+        logical_task_id: &str,
+    ) -> Result<LogicalTaskDeliveryCost, PoolError> {
+        let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.summarize_logical_task_cost(logical_task_id)
+    }
+
     /// Compute the deterministic online routing decision snapshot for OpenAI endpoints (read-only).
     pub fn evaluate_online_openai_routing(
         &self,
@@ -491,11 +572,12 @@ impl PoolScheduler {
         now_ms: u64,
     ) -> OnlineRoutingDecision {
         let ceiling = req.max_cost_tier.min(self.config.policy.max_cost_tier);
-        let (health, observations, total_dispatches, budget_ctx) = {
+        let profile_key = req.effective_task_profile_key(TASK_PROFILE_READONLY);
+        let (health, scoped_obs, global_obs, total_dispatches, budget_ctx) = {
             let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             let health = ledger.load_slot_health().unwrap_or_default();
-            let obs = ledger
-                .load_slot_observations(self.online_policy.window_size, None)
+            let (scoped, global) = ledger
+                .load_scoped_slot_observations(&profile_key, self.online_policy.window_size, None)
                 .unwrap_or_default();
             let total = ledger
                 .summary_counts()
@@ -516,18 +598,21 @@ impl PoolScheduler {
                     estimated_reserve: spec.reserve_amount,
                 }
             });
-            (health, obs, total, bctx)
+            (health, scoped, global, total, bctx)
         };
         let mut cands = Vec::with_capacity(self.config.endpoints.len());
         for ep in &self.config.endpoints {
             let skip = self.skip_reason_for(ep, ceiling, req, &health, now_ms);
-            let samples = map_observations(observations.get(&ep.id));
+            let scoped_samples = map_observations(scoped_obs.get(&ep.id));
+            let global_samples = map_observations(global_obs.get(&ep.id));
             let hs = to_health_snapshot(health.get(&ep.id));
-            let profile = build_slot_profile(
+            let profile = build_slot_profile_from_split(
                 &ep.id,
+                Some(&profile_key),
                 to_online_tier(ep.cost_tier),
                 ep.rank,
-                &samples,
+                &scoped_samples,
+                &global_samples,
                 &hs,
                 now_ms,
                 &self.online_policy,
@@ -547,6 +632,463 @@ impl PoolScheduler {
             total_dispatches,
             &self.online_policy,
         )
+    }
+
+    /// Build a bounded, same-tier, budget-gated Best-of-N execution plan without dispatching.
+    pub fn plan_best_of_n(
+        &self,
+        req: &DispatchRequest,
+        now_ms: u64,
+    ) -> Result<(BestOfNPlan, OnlineRoutingDecision), PoolError> {
+        if req.best_of_n == 0 || req.best_of_n > HARD_MAX_BEST_OF_N {
+            return Err(PoolError::InvalidRequest(format!(
+                "best_of_n={} out of bounds (must be in 1..={HARD_MAX_BEST_OF_N})",
+                req.best_of_n
+            )));
+        }
+        let capped_n = req.best_of_n.min(self.config.policy.max_best_of_n);
+        let decision = self.evaluate_online_openai_routing(req, now_ms);
+        if decision.ranked.is_empty() {
+            let ceiling = req.max_cost_tier.min(self.config.policy.max_cost_tier);
+            return Err(PoolError::NoEligibleEndpoint(format!(
+                "no healthy endpoint within max_cost_tier={}",
+                ceiling.as_str()
+            )));
+        }
+        let top_tier = decision.ranked[0].cost_tier;
+        let same_tier: Vec<String> = decision
+            .ranked
+            .iter()
+            .filter(|r| r.cost_tier == top_tier)
+            .map(|r| r.slot_id.clone())
+            .collect();
+        let cost_tier = Some(from_online_tier(top_tier));
+        if capped_n == 1 {
+            let degraded = req.best_of_n > 1;
+            let reason = if degraded {
+                "best_of_n_capped_by_policy"
+            } else {
+                "single_dispatch"
+            };
+            return Ok((
+                BestOfNPlan {
+                    requested_n: req.best_of_n,
+                    effective_n: 1,
+                    degraded_to_single: degraded,
+                    reason: reason.to_string(),
+                    selected_slots: vec![same_tier[0].clone()],
+                    cost_tier,
+                },
+                decision,
+            ));
+        }
+        if same_tier.len() < 2 {
+            return Ok((
+                BestOfNPlan {
+                    requested_n: req.best_of_n,
+                    effective_n: 1,
+                    degraded_to_single: true,
+                    reason: "best_of_n_degraded_insufficient_slots".to_string(),
+                    selected_slots: vec![same_tier[0].clone()],
+                    cost_tier,
+                },
+                decision,
+            ));
+        }
+        let (effective_n, degraded_to_single, reason) = if let Some(spec) = &req.budget {
+            let (available, unknown_pending) = {
+                let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                let mut avail = spec.initial_budget;
+                let mut unk = 0u64;
+                if let Ok(rows) = ledger.store().query_budget_rows(&spec.run_id)
+                    && let Some(row) = rows.iter().find(|r| r.unit == spec.budget_unit)
+                {
+                    avail = row.available;
+                    unk = row.unknown_pending_count;
+                }
+                (avail, unk)
+            };
+            if available < spec.reserve_amount {
+                return Err(PoolError::NoEligibleEndpoint(
+                    "insufficient budget for even single reservation".into(),
+                ));
+            }
+            if unknown_pending > 0 {
+                (1, true, "best_of_n_degraded_unknown_pending")
+            } else {
+                let affordable_n = (available / spec.reserve_amount.max(1)) as usize;
+                let target_n = capped_n.min(same_tier.len());
+                if affordable_n < target_n {
+                    if affordable_n >= 2 {
+                        (affordable_n, false, "best_of_n_reduced_budget")
+                    } else {
+                        (1, true, "best_of_n_degraded_insufficient_budget")
+                    }
+                } else {
+                    (target_n, false, "best_of_n_active")
+                }
+            }
+        } else {
+            (1, true, "best_of_n_degraded_missing_budget")
+        };
+        Ok((
+            BestOfNPlan {
+                requested_n: req.best_of_n,
+                effective_n,
+                degraded_to_single,
+                reason: reason.to_string(),
+                selected_slots: same_tier.into_iter().take(effective_n).collect(),
+                cost_tier,
+            },
+            decision,
+        ))
+    }
+
+    /// Execute a bounded, same-tier Best-of-N race across OpenAI endpoints with early loser
+    /// cancellation, optional isolated worktrees, persisted verification outcomes, and full cost
+    /// accounting (including cancelled/discarded attempts).
+    pub fn dispatch_best_of_n<V>(
+        &self,
+        req: &DispatchRequest,
+        repo_root: Option<&Path>,
+        worktree_base_dir: Option<&Path>,
+        owned_files: &[String],
+        cancel: &AtomicBool,
+        verifier: V,
+    ) -> Result<BestOfNResult, PoolError>
+    where
+        V: Fn(&DispatchReceipt, Option<&Path>) -> BestOfNCandidateOutcome + Sync,
+    {
+        let now_ms = wall_now_ms();
+        let (mut plan, decision) = self.plan_best_of_n(req, now_ms)?;
+        let logical_task_id = req
+            .effective_logical_task_id()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("ltask_{}", req.request_id));
+
+        let mut permits = Vec::with_capacity(plan.effective_n);
+        for _ in 0..plan.effective_n {
+            match self.global_limiter.try_acquire() {
+                Ok(p) => permits.push(p),
+                Err(_) => break,
+            }
+        }
+        if permits.is_empty() {
+            return Err(PoolError::NoEligibleEndpoint(
+                "global concurrency limit reached".into(),
+            ));
+        }
+        if permits.len() < plan.effective_n {
+            plan.effective_n = permits.len();
+            plan.selected_slots.truncate(plan.effective_n);
+            if plan.effective_n == 1 {
+                plan.degraded_to_single = true;
+            }
+            plan.reason = "best_of_n_reduced_concurrency".to_string();
+        }
+
+        let group_cancel = AtomicBool::new(cancel.load(Ordering::Acquire));
+        let winner_claimed = AtomicBool::new(false);
+        let use_multi_suffix = plan.effective_n >= 2;
+
+        type BestOfNThreadOutcome = (
+            BestOfNAttemptSummary,
+            Option<(DispatchReceipt, Option<PathBuf>)>,
+        );
+        let outcomes: Vec<BestOfNThreadOutcome> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(plan.effective_n);
+            for (k, slot_id) in plan.selected_slots.iter().enumerate() {
+                let mut cand_req = req.clone();
+                cand_req.logical_task_id = Some(logical_task_id.clone());
+                if use_multi_suffix {
+                    cand_req.request_id = format!("{}_bon{}", req.request_id, k + 1);
+                    if let Some(ref mut spec) = cand_req.budget {
+                        spec.task_id = format!("{}_bon{}", spec.task_id, k + 1);
+                        spec.logical_task_id = logical_task_id.clone();
+                    }
+                } else if let Some(ref mut spec) = cand_req.budget {
+                    spec.logical_task_id = logical_task_id.clone();
+                }
+                let ep_opt = self.config.endpoints.iter().find(|e| e.id == *slot_id);
+                let route_owned = decision
+                    .ranked
+                    .iter()
+                    .find(|r| r.slot_id == *slot_id)
+                    .map(|r| {
+                        (
+                            r.reason.clone(),
+                            decision.snapshot_sha256.clone(),
+                            decision.compact_event_tag.clone(),
+                        )
+                    });
+                let logical_task_ref = &logical_task_id;
+                let group_cancel_ref = &group_cancel;
+                let winner_claimed_ref = &winner_claimed;
+                let verifier_ref = &verifier;
+                handles.push(scope.spawn(move || {
+                    let Some(ep) = ep_opt else {
+                        return (
+                            BestOfNAttemptSummary {
+                                request_id: cand_req.request_id,
+                                slot_id: slot_id.clone(),
+                                won: false,
+                                cancelled: false,
+                                generation_ok: false,
+                                verification_outcome: VerificationOutcome::Unverified,
+                                error: Some("slot_not_found".into()),
+                                worktree_retained: false,
+                            },
+                            None,
+                        );
+                    };
+                    let mut wt = if let (Some(repo), Some(wt_base)) = (repo_root, worktree_base_dir)
+                        && !owned_files.is_empty()
+                    {
+                        match crate::worktree::IsolatedWorktree::create_for_attempt(
+                            repo,
+                            wt_base,
+                            owned_files,
+                            logical_task_ref,
+                            &cand_req.request_id,
+                            cand_req.budget.as_ref().map(|b| b.run_id.as_str()),
+                            None,
+                            Some(&ep.id),
+                            wall_now_ms(),
+                        ) {
+                            Ok(w) => {
+                                if let Err(e) = w.assert_clean_fresh() {
+                                    w.cleanup();
+                                    return (
+                                        BestOfNAttemptSummary {
+                                            request_id: cand_req.request_id,
+                                            slot_id: ep.id.clone(),
+                                            won: false,
+                                            cancelled: false,
+                                            generation_ok: false,
+                                            verification_outcome: VerificationOutcome::Unverified,
+                                            error: Some(e.to_string()),
+                                            worktree_retained: false,
+                                        },
+                                        None,
+                                    );
+                                }
+                                let mut w = w;
+                                let _ = w.mark_dispatched(Some(&ep.id));
+                                Some(w)
+                            }
+                            Err(e) => {
+                                return (
+                                    BestOfNAttemptSummary {
+                                        request_id: cand_req.request_id,
+                                        slot_id: ep.id.clone(),
+                                        won: false,
+                                        cancelled: false,
+                                        generation_ok: false,
+                                        verification_outcome: VerificationOutcome::Unverified,
+                                        error: Some(e.to_string()),
+                                        worktree_retained: false,
+                                    },
+                                    None,
+                                );
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    let route_meta = route_owned
+                        .as_ref()
+                        .map(|(r, s, t)| (r.as_str(), s.as_str(), t.as_str()));
+                    let call = self.try_openai_slot_with_route(
+                        ep,
+                        &cand_req,
+                        0,
+                        now_ms,
+                        group_cancel_ref,
+                        route_meta,
+                    );
+                    match call {
+                        Ok(Some(receipt)) => {
+                            if group_cancel_ref.load(Ordering::Acquire) {
+                                if let Some(w) = wt.take() {
+                                    w.cleanup();
+                                }
+                                return (
+                                    BestOfNAttemptSummary {
+                                        request_id: receipt.request_id,
+                                        slot_id: ep.id.clone(),
+                                        won: false,
+                                        cancelled: true,
+                                        generation_ok: true,
+                                        verification_outcome: VerificationOutcome::Unverified,
+                                        error: Some("cancelled_after_winner".into()),
+                                        worktree_retained: false,
+                                    },
+                                    None,
+                                );
+                            }
+                            let wt_path = wt.as_ref().map(|w| w.worktree_path());
+                            let v_out = verifier_ref(&receipt, wt_path);
+                            let _ = self.record_verification(
+                                &receipt.request_id,
+                                &StoredDispatchVerification {
+                                    outcome: v_out.outcome,
+                                    failure_signature: v_out.failure_signature.as_deref(),
+                                    tests_run: v_out.tests_run,
+                                    baseline_tests_run: v_out.baseline_tests_run,
+                                    verify_ms: v_out.verify_ms,
+                                },
+                            );
+                            if v_out.outcome == VerificationOutcome::VerifiedOk {
+                                if winner_claimed_ref
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                                {
+                                    group_cancel_ref.store(true, Ordering::Release);
+                                    let (retained, winner_wt_path) = match wt.take() {
+                                        Some(mut w) => {
+                                            let ok = w.mark_retained_completed().is_ok();
+                                            let p = w.worktree_path().to_path_buf();
+                                            (ok, Some(p))
+                                        }
+                                        None => (false, None),
+                                    };
+                                    (
+                                        BestOfNAttemptSummary {
+                                            request_id: receipt.request_id.clone(),
+                                            slot_id: ep.id.clone(),
+                                            won: true,
+                                            cancelled: false,
+                                            generation_ok: true,
+                                            verification_outcome: v_out.outcome,
+                                            error: None,
+                                            worktree_retained: retained,
+                                        },
+                                        Some((receipt, winner_wt_path)),
+                                    )
+                                } else {
+                                    if let Some(w) = wt.take() {
+                                        w.cleanup();
+                                    }
+                                    (
+                                        BestOfNAttemptSummary {
+                                            request_id: receipt.request_id,
+                                            slot_id: ep.id.clone(),
+                                            won: false,
+                                            cancelled: true,
+                                            generation_ok: true,
+                                            verification_outcome: v_out.outcome,
+                                            error: Some("lost_race_after_verify".into()),
+                                            worktree_retained: false,
+                                        },
+                                        None,
+                                    )
+                                }
+                            } else {
+                                if let Some(w) = wt.take() {
+                                    w.cleanup();
+                                }
+                                (
+                                    BestOfNAttemptSummary {
+                                        request_id: receipt.request_id,
+                                        slot_id: ep.id.clone(),
+                                        won: false,
+                                        cancelled: false,
+                                        generation_ok: true,
+                                        verification_outcome: v_out.outcome,
+                                        error: v_out.failure_signature,
+                                        worktree_retained: false,
+                                    },
+                                    None,
+                                )
+                            }
+                        }
+                        Ok(None) => {
+                            if let Some(w) = wt.take() {
+                                w.cleanup();
+                            }
+                            (
+                                BestOfNAttemptSummary {
+                                    request_id: cand_req.request_id,
+                                    slot_id: ep.id.clone(),
+                                    won: false,
+                                    cancelled: false,
+                                    generation_ok: false,
+                                    verification_outcome: VerificationOutcome::Unverified,
+                                    error: Some("slot_busy_or_circuit_open".into()),
+                                    worktree_retained: false,
+                                },
+                                None,
+                            )
+                        }
+                        Err(err) => {
+                            if let Some(w) = wt.take() {
+                                w.cleanup();
+                            }
+                            let is_cancelled = matches!(err, PoolError::Cancelled);
+                            (
+                                BestOfNAttemptSummary {
+                                    request_id: cand_req.request_id,
+                                    slot_id: ep.id.clone(),
+                                    won: false,
+                                    cancelled: is_cancelled,
+                                    generation_ok: false,
+                                    verification_outcome: VerificationOutcome::Unverified,
+                                    error: Some(err.to_string()),
+                                    worktree_retained: false,
+                                },
+                                None,
+                            )
+                        }
+                    }
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| match h.join() {
+                    Ok(res) => res,
+                    Err(_) => (
+                        BestOfNAttemptSummary {
+                            request_id: String::new(),
+                            slot_id: String::new(),
+                            won: false,
+                            cancelled: false,
+                            generation_ok: false,
+                            verification_outcome: VerificationOutcome::Unverified,
+                            error: Some("candidate_thread_panicked".into()),
+                            worktree_retained: false,
+                        },
+                        None,
+                    ),
+                })
+                .collect()
+        });
+        drop(permits);
+
+        let mut attempts = Vec::with_capacity(outcomes.len());
+        let mut winner_receipt = None;
+        let mut winner_worktree_path = None;
+        for (summary, maybe_win) in outcomes {
+            if let Some((rec, wt_path)) = maybe_win {
+                winner_receipt = Some(rec);
+                winner_worktree_path = wt_path;
+            }
+            attempts.push(summary);
+        }
+        let delivery_cost = self.summarize_logical_task_cost(&logical_task_id)?;
+        Ok(BestOfNResult {
+            plan,
+            logical_task_id,
+            winner_receipt,
+            winner_worktree_path,
+            attempts,
+            delivery_cost,
+        })
     }
 
     /// Return eligible enabled OpenAI endpoints under the strict cost ceiling.
@@ -684,11 +1226,12 @@ impl PoolScheduler {
             .clone();
 
         let mut cands: Vec<OnlineSlotCandidate> = Vec::new();
-        let observations = self
+        let profile_key = req.effective_task_profile_key(TASK_PROFILE_READONLY);
+        let (scoped_obs, global_obs) = self
             .ledger
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .load_slot_observations(self.online_policy.window_size, None)
+            .load_scoped_slot_observations(&profile_key, self.online_policy.window_size, None)
             .unwrap_or_default();
         let total_dispatches = self
             .ledger
@@ -721,11 +1264,13 @@ impl PoolScheduler {
         for ep in &self.config.endpoints {
             let skip = self.skip_reason_for(ep, ceiling, req, &health, now_ms);
             ep_by_id.insert(ep.id.clone(), ep);
-            let profile = build_slot_profile(
+            let profile = build_slot_profile_from_split(
                 &ep.id,
+                Some(&profile_key),
                 to_online_tier(ep.cost_tier),
                 ep.rank,
-                &map_observations(observations.get(&ep.id)),
+                &map_observations(scoped_obs.get(&ep.id)),
+                &map_observations(global_obs.get(&ep.id)),
                 &to_health_snapshot(health.get(&ep.id)),
                 now_ms,
                 &self.online_policy,
@@ -752,11 +1297,13 @@ impl PoolScheduler {
                     self.cli_skip_reason_for(acc, req, &health, &probes_snapshot, now_ms);
                 let eligible = cli_skip.is_none();
                 cli_by_id.insert(slot_id.clone(), acc);
-                let profile = build_slot_profile(
+                let profile = build_slot_profile_from_split(
                     &slot_id,
+                    Some(&profile_key),
                     OnlineCostTier::FreePool,
                     acc.rank,
-                    &map_observations(observations.get(&slot_id)),
+                    &map_observations(scoped_obs.get(&slot_id)),
+                    &map_observations(global_obs.get(&slot_id)),
                     &to_health_snapshot(health.get(&slot_id)),
                     now_ms,
                     &self.online_policy,
@@ -947,6 +1494,36 @@ impl PoolScheduler {
         worktree_ms: u64,
         cancel: &AtomicBool,
     ) -> Result<DispatchReceipt, PoolError> {
+        self.dispatch_cli_writer_with_profile(
+            request_id,
+            prompt,
+            worktree_path,
+            model_override,
+            timeout_ms,
+            logical_task_id,
+            budget,
+            worktree_ms,
+            None,
+            cancel,
+        )
+    }
+
+    /// Execute an isolated workspace writer turn under a 2D task profile key, using online
+    /// feedback ranking when enabled and persisting spine/routing metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_cli_writer_with_profile(
+        &self,
+        request_id: &str,
+        prompt: &str,
+        worktree_path: &Path,
+        model_override: Option<&str>,
+        timeout_ms: Option<u64>,
+        logical_task_id: Option<&str>,
+        budget: Option<&DispatchBudgetSpec>,
+        worktree_ms: u64,
+        task_profile_key: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<DispatchReceipt, PoolError> {
         if !self.cli_driver.is_available() {
             return Err(PoolError::NoEligibleEndpoint(
                 "dispatch.mjs not found".into(),
@@ -964,11 +1541,35 @@ impl PoolScheduler {
         let _ = self.probe_cli_if_needed(false, cancel);
 
         let now_ms = wall_now_ms();
-        let health = self
-            .ledger
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .load_slot_health()?;
+        let profile_key =
+            normalize_task_profile_key(task_profile_key.unwrap_or(TASK_PROFILE_WRITER_OTHER));
+        let (health, scoped_obs, global_obs, total_dispatches, budget_ctx) = {
+            let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            let health = ledger.load_slot_health()?;
+            let (scoped, global) = ledger
+                .load_scoped_slot_observations(&profile_key, self.online_policy.window_size, None)
+                .unwrap_or_default();
+            let total = ledger
+                .summary_counts()
+                .map(|s| s.total_dispatches)
+                .unwrap_or(0);
+            let bctx = budget.map(|spec| {
+                let mut avail = spec.initial_budget;
+                let mut unk = 0u64;
+                if let Ok(rows) = ledger.store().query_budget_rows(&spec.run_id)
+                    && let Some(row) = rows.iter().find(|r| r.unit == spec.budget_unit)
+                {
+                    avail = row.available;
+                    unk = row.unknown_pending_count;
+                }
+                OnlineBudgetContext {
+                    available_budget: avail,
+                    unknown_pending_count: unk,
+                    estimated_reserve: spec.reserve_amount,
+                }
+            });
+            (health, scoped, global, total, bctx)
+        };
         let probes_snapshot = self
             .cli_probes
             .lock()
@@ -976,26 +1577,85 @@ impl PoolScheduler {
             .probes
             .clone();
 
-        let mut candidates: Vec<(u8, i32, i64, &CliAccountConfig)> = Vec::new();
-        for acc in &self.config.cli_accounts {
-            if acc.isolation.eq_ignore_ascii_case("readonly") {
-                continue;
+        type RouteMeta = (String, String, String);
+        let ordered_accounts: Vec<(&CliAccountConfig, Option<RouteMeta>)> = if self.scheduling_mode
+            == PoolSchedulingMode::OnlineFeedback
+        {
+            let mut cli_by_id: BTreeMap<String, &CliAccountConfig> = BTreeMap::new();
+            let mut online_cands: Vec<OnlineSlotCandidate> = Vec::new();
+            for acc in &self.config.cli_accounts {
+                if acc.isolation.eq_ignore_ascii_case("readonly") {
+                    continue;
+                }
+                let slot_id = format!("cli:{}", acc.account);
+                cli_by_id.insert(slot_id.clone(), acc);
+                let eligible = self.cli_account_eligible(acc, &health, &probes_snapshot, now_ms);
+                let profile = build_slot_profile_from_split(
+                    &slot_id,
+                    Some(&profile_key),
+                    OnlineCostTier::FreePool,
+                    acc.rank,
+                    &map_observations(scoped_obs.get(&slot_id)),
+                    &map_observations(global_obs.get(&slot_id)),
+                    &to_health_snapshot(health.get(&slot_id)),
+                    now_ms,
+                    &self.online_policy,
+                )
+                .with_max_output_tokens(acc.max_output_tokens);
+                online_cands.push(OnlineSlotCandidate {
+                    profile,
+                    eligible_now: eligible,
+                    skip_reason: (!eligible).then(|| "ineligible".to_string()),
+                });
             }
-            if !self.cli_account_eligible(acc, &health, &probes_snapshot, now_ms) {
-                continue;
+            let decision = rank_online_slots(
+                &online_cands,
+                OnlineCostTier::FreePool,
+                to_online_tier(self.config.policy.max_cost_tier),
+                budget_ctx.as_ref(),
+                total_dispatches,
+                &self.online_policy,
+            );
+            decision
+                .ranked
+                .iter()
+                .filter_map(|r| {
+                    cli_by_id.get(&r.slot_id).map(|acc| {
+                        (
+                            *acc,
+                            Some((
+                                r.reason.clone(),
+                                decision.snapshot_sha256.clone(),
+                                decision.compact_event_tag.clone(),
+                            )),
+                        )
+                    })
+                })
+                .collect()
+        } else {
+            let mut candidates: Vec<(u8, i32, i64, &CliAccountConfig)> = Vec::new();
+            for acc in &self.config.cli_accounts {
+                if acc.isolation.eq_ignore_ascii_case("readonly") {
+                    continue;
+                }
+                if !self.cli_account_eligible(acc, &health, &probes_snapshot, now_ms) {
+                    continue;
+                }
+                let probe = probes_snapshot.get(&acc.account);
+                let conserve_rank =
+                    probe.is_some_and(|p| p.budget_state == CliBudgetState::Conserve) as u8;
+                let rem_score = probe
+                    .and_then(|p| p.min_remaining)
+                    .map(|v| -(v * 1000.0) as i64)
+                    .unwrap_or(0);
+                candidates.push((conserve_rank, acc.rank, rem_score, acc));
             }
-            let probe = probes_snapshot.get(&acc.account);
-            let conserve_rank =
-                probe.is_some_and(|p| p.budget_state == CliBudgetState::Conserve) as u8;
-            let rem_score = probe
-                .and_then(|p| p.min_remaining)
-                .map(|v| -(v * 1000.0) as i64)
-                .unwrap_or(0);
-            candidates.push((conserve_rank, acc.rank, rem_score, acc));
-        }
-        candidates
-            .sort_by(|a, b| (a.0, a.1, a.2, &a.3.account).cmp(&(b.0, b.1, b.2, &b.3.account)));
-        if candidates.is_empty() {
+            candidates
+                .sort_by(|a, b| (a.0, a.1, a.2, &a.3.account).cmp(&(b.0, b.1, b.2, &b.3.account)));
+            candidates.into_iter().map(|x| (x.3, None)).collect()
+        };
+
+        if ordered_accounts.is_empty() {
             return Err(PoolError::NoEligibleEndpoint(
                 "no healthy writer-capable CLI account available".into(),
             ));
@@ -1006,7 +1666,10 @@ impl PoolScheduler {
             .or_else(|| budget.map(|b| b.logical_task_id.as_str()));
 
         let mut last_err: Option<PoolError> = None;
-        for (idx, (_, _, _, acc)) in candidates.into_iter().enumerate() {
+        for (idx, (acc, route_owned)) in ordered_accounts.into_iter().enumerate() {
+            let route_reason_opt = route_owned.as_ref().map(|m| m.0.as_str());
+            let route_snap_opt = route_owned.as_ref().map(|m| m.1.as_str());
+            let route_event_tag = route_owned.as_ref().map(|m| m.2.as_str()).unwrap_or("");
             let guards = &self.cli_guards[&acc.account];
             let Ok(slot_permit) = guards.limiter.try_acquire() else {
                 continue;
@@ -1051,6 +1714,9 @@ impl PoolScheduler {
                 start.logical_task_id = effective_ltask;
                 start.redaction_hits = redaction_hits;
                 start.redaction_categories = redaction_cats_csv.as_deref();
+                start.routing_reason = route_reason_opt;
+                start.routing_snapshot_sha256 = route_snap_opt;
+                start.task_profile_key = Some(profile_key.as_str());
                 let _ = ledger.record_start(&start);
                 let mut fin = DispatchFinish::minimal(&attempt_id, "blocked_l0", 0, now_block);
                 fin.error_code = Some("l0_secret_blocked");
@@ -1060,6 +1726,8 @@ impl PoolScheduler {
                 fin.timings.worktree_ms = worktree_ms;
                 fin.redaction_hits = Some(redaction_hits);
                 fin.redaction_categories = redaction_cats_csv.as_deref();
+                fin.routing_reason = route_reason_opt;
+                fin.routing_snapshot_sha256 = route_snap_opt;
                 let _ = ledger.record_finish(&fin);
                 drop(ledger);
                 drop(slot_permit);
@@ -1105,6 +1773,9 @@ impl PoolScheduler {
                 }
                 start.redaction_hits = redaction_hits;
                 start.redaction_categories = redaction_cats_csv.as_deref();
+                start.routing_reason = route_reason_opt;
+                start.routing_snapshot_sha256 = route_snap_opt;
+                start.task_profile_key = Some(profile_key.as_str());
                 ledger.record_start(&start)?;
             }
 
@@ -1137,15 +1808,22 @@ impl PoolScheduler {
                         finish_ms,
                     );
                     fin.timings = timings;
+                    fin.routing_reason = route_reason_opt;
+                    fin.routing_snapshot_sha256 = route_snap_opt;
                     ledger.record_finish(&fin)?;
                     if let Some(ref ka) = kernel_attempt {
+                        let summary = if route_event_tag.is_empty() {
+                            "cli writer dispatch completed".to_string()
+                        } else {
+                            format!("cli writer dispatch completed {route_event_tag}")
+                        };
                         finalize_kernel_attempt(
                             &mut ledger,
                             ka,
                             ExecutionStatus::Succeeded,
                             None,
                             None,
-                            "cli writer dispatch completed",
+                            &summary,
                             finish_ms,
                         )?;
                     }
@@ -1177,8 +1855,8 @@ impl PoolScheduler {
                         prefix_bytes: 0,
                         redaction_hits,
                         redaction_categories: redaction_cats_csv,
-                        routing_reason: None,
-                        routing_snapshot_sha256: None,
+                        routing_reason: route_reason_opt.map(str::to_string),
+                        routing_snapshot_sha256: route_snap_opt.map(str::to_string),
                         timings,
                     });
                 }
@@ -1202,13 +1880,18 @@ impl PoolScheduler {
                     );
                     if let Some(ref ka) = kernel_attempt {
                         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                        let summary = if route_event_tag.is_empty() {
+                            "empty receipt from cli writer slot".to_string()
+                        } else {
+                            format!("empty receipt from cli writer slot {route_event_tag}")
+                        };
                         let _ = finalize_kernel_attempt(
                             &mut ledger,
                             ka,
                             ExecutionStatus::Failed,
                             None,
                             None,
-                            "empty receipt from cli writer slot",
+                            &summary,
                             finish_ms,
                         );
                     }
@@ -1239,13 +1922,18 @@ impl PoolScheduler {
                     );
                     if let Some(ref ka) = kernel_attempt {
                         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                        let summary = if route_event_tag.is_empty() {
+                            format!("cli writer error: {err_code}")
+                        } else {
+                            format!("cli writer error: {err_code} {route_event_tag}")
+                        };
                         let _ = finalize_kernel_attempt(
                             &mut ledger,
                             ka,
                             ExecutionStatus::Failed,
                             None,
                             None,
-                            &format!("cli writer error: {err_code}"),
+                            &summary,
                             finish_ms,
                         );
                     }
@@ -1273,14 +1961,16 @@ impl PoolScheduler {
                         fin.failure_class = Some(DispatchFailureClass::Capability.as_str());
                         fin.failure_reason = Some("l0_rejected");
                         fin.timings = timings;
+                        fin.routing_reason = route_reason_opt;
+                        fin.routing_snapshot_sha256 = route_snap_opt;
                         let _ = ledger.record_finish(&fin);
                         if let Some(ref ka) = kernel_attempt {
-                            let _ = release_kernel_attempt(
-                                &mut ledger,
-                                ka,
-                                "cli_invalid_request",
-                                finish_ms,
-                            );
+                            let summary = if route_event_tag.is_empty() {
+                                "cli_invalid_request".to_string()
+                            } else {
+                                format!("cli_invalid_request {route_event_tag}")
+                            };
+                            let _ = release_kernel_attempt(&mut ledger, ka, &summary, finish_ms);
                         }
                         drop(slot_permit);
                         return Err(err);
@@ -1304,13 +1994,18 @@ impl PoolScheduler {
                     );
                     if let Some(ref ka) = kernel_attempt {
                         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                        let summary = if route_event_tag.is_empty() {
+                            format!("cli writer failed: {err_code}")
+                        } else {
+                            format!("cli writer failed: {err_code} {route_event_tag}")
+                        };
                         let _ = finalize_kernel_attempt(
                             &mut ledger,
                             ka,
                             ExecutionStatus::Failed,
                             None,
                             None,
-                            &format!("cli writer failed: {err_code}"),
+                            &summary,
                             finish_ms,
                         );
                     }
@@ -1606,6 +2301,7 @@ impl PoolScheduler {
             format!("{}-{}", req.request_id, ep.id)
         };
         let logical_task_id = req.effective_logical_task_id();
+        let profile_key = req.effective_task_profile_key(TASK_PROFILE_READONLY);
         let (prefix_hash, prefix_bytes) = req.frozen_prefix_digest();
 
         // L0 outbound credential gate BEFORE reserving budget or opening any socket.
@@ -1655,6 +2351,7 @@ impl PoolScheduler {
                 redaction_categories: redaction_cats_csv.as_deref(),
                 routing_reason: None,
                 routing_snapshot_sha256: None,
+                task_profile_key: Some(profile_key.as_str()),
             });
             let _ = ledger.record_finish(&DispatchFinish {
                 request_id: &attempt_id,
@@ -1745,6 +2442,7 @@ impl PoolScheduler {
                 redaction_categories: redaction_cats_csv.as_deref(),
                 routing_reason: route_reason_opt,
                 routing_snapshot_sha256: route_snap_opt,
+                task_profile_key: Some(profile_key.as_str()),
             })?;
         }
 
@@ -2095,6 +2793,7 @@ impl PoolScheduler {
         };
         let slot_id = format!("cli:{}", acc.account);
         let logical_task_id = req.effective_logical_task_id();
+        let profile_key = req.effective_task_profile_key(TASK_PROFILE_READONLY);
         let (prefix_hash, prefix_bytes) = req.frozen_prefix_digest();
         let secret_policy = self.config.policy.outbound_secret_policy;
         let scan = axon_security::l0_redact::scan_outbound_text(&prompt, secret_policy);
@@ -2122,6 +2821,7 @@ impl PoolScheduler {
             start.redaction_categories = redaction_cats_csv.as_deref();
             start.routing_reason = route_reason_opt;
             start.routing_snapshot_sha256 = route_snap_opt;
+            start.task_profile_key = Some(profile_key.as_str());
             let _ = ledger.record_start(&start);
             let mut fin = DispatchFinish::minimal(&attempt_id, "blocked_l0", 0, now_block);
             fin.error_code = Some("l0_secret_blocked");
@@ -2180,6 +2880,7 @@ impl PoolScheduler {
             start.redaction_categories = redaction_cats_csv.as_deref();
             start.routing_reason = route_reason_opt;
             start.routing_snapshot_sha256 = route_snap_opt;
+            start.task_profile_key = Some(profile_key.as_str());
             ledger.record_start(&start)?;
         }
         let llm_t0 = Instant::now();
@@ -2968,6 +3669,15 @@ fn to_online_tier(tier: CostTier) -> OnlineCostTier {
     }
 }
 
+fn from_online_tier(tier: OnlineCostTier) -> CostTier {
+    match tier {
+        OnlineCostTier::FreePool => CostTier::FreePool,
+        OnlineCostTier::PaidLow => CostTier::PaidLow,
+        OnlineCostTier::PaidMid => CostTier::PaidMid,
+        OnlineCostTier::PaidHigh => CostTier::PaidHigh,
+    }
+}
+
 fn to_health_snapshot(h: Option<&SlotHealth>) -> SlotHealthSnapshot {
     match h {
         Some(h) => SlotHealthSnapshot {
@@ -3004,6 +3714,11 @@ fn map_observations(
                 latency_ms: o.latency_ms,
                 cost_known: o.cost_known,
                 created_at_ms: o.created_at_ms,
+                verification_outcome: axon_router::VerificationOutcome::parse(
+                    &o.verification_outcome,
+                )
+                .unwrap_or_default(),
+                task_profile_key: o.task_profile_key.clone(),
             }
         })
         .collect()

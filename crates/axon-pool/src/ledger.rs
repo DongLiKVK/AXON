@@ -13,7 +13,8 @@ use axon_store::{
 };
 
 pub use axon_store::{
-    DispatchFailureClass, LogicalTaskDeliveryCost, StageTimings, TokenUsageBreakdown,
+    DispatchFailureClass, LogicalTaskDeliveryCost, NewNegativeResult, StageTimings,
+    StoredDispatchVerification, StoredNegativeResult, TokenUsageBreakdown, VerificationOutcome,
 };
 
 use crate::PoolError;
@@ -39,6 +40,7 @@ pub struct DispatchStart<'a> {
     pub redaction_categories: Option<&'a str>,
     pub routing_reason: Option<&'a str>,
     pub routing_snapshot_sha256: Option<&'a str>,
+    pub task_profile_key: Option<&'a str>,
 }
 
 impl<'a> DispatchStart<'a> {
@@ -70,6 +72,7 @@ impl<'a> DispatchStart<'a> {
             redaction_categories: None,
             routing_reason: None,
             routing_snapshot_sha256: None,
+            task_profile_key: None,
         }
     }
 }
@@ -196,8 +199,75 @@ impl PoolLedger {
             redaction_categories: entry.redaction_categories,
             routing_reason: entry.routing_reason,
             routing_snapshot_sha256: entry.routing_snapshot_sha256,
+            task_profile_key: entry.task_profile_key,
         })?;
         Ok(())
+    }
+
+    pub fn has_dispatch_request(&self, request_id: &str) -> Result<bool, PoolError> {
+        Ok(self.store.has_dispatch_request(request_id)?)
+    }
+
+    pub fn record_verification(
+        &self,
+        request_id: &str,
+        update: &StoredDispatchVerification<'_>,
+    ) -> Result<bool, PoolError> {
+        let redacted_sig = update
+            .failure_signature
+            .map(|sig| axon_security::l0_redact::redact_text_lossless(sig).0);
+        let sanitized = StoredDispatchVerification {
+            outcome: update.outcome,
+            failure_signature: redacted_sig.as_deref(),
+            tests_run: update.tests_run,
+            baseline_tests_run: update.baseline_tests_run,
+            verify_ms: update.verify_ms,
+        };
+        Ok(self
+            .store
+            .record_dispatch_verification(request_id, &sanitized)?)
+    }
+
+    pub fn record_negative_result(&self, entry: &NewNegativeResult<'_>) -> Result<i64, PoolError> {
+        let (summary, _, _) = axon_security::l0_redact::redact_text_lossless(entry.summary);
+        let (failure_signature, _, _) =
+            axon_security::l0_redact::redact_text_lossless(entry.failure_signature);
+        let (failure_stage, _, _) =
+            axon_security::l0_redact::redact_text_lossless(entry.failure_stage);
+        let (failure_class, _, _) =
+            axon_security::l0_redact::redact_text_lossless(entry.failure_class);
+        let slot_id = entry
+            .slot_id
+            .map(|s| axon_security::l0_redact::redact_text_lossless(s).0);
+        let sanitized = NewNegativeResult {
+            run_id: entry.run_id,
+            logical_task_id: entry.logical_task_id,
+            repo_baseline: entry.repo_baseline,
+            patch_sha256: entry.patch_sha256,
+            failure_stage: &failure_stage,
+            failure_class: &failure_class,
+            failure_signature: &failure_signature,
+            summary: &summary,
+            slot_id: slot_id.as_deref(),
+            created_at_ms: entry.created_at_ms,
+        };
+        Ok(self.store.record_negative_result(&sanitized)?)
+    }
+
+    pub fn find_failed_patch(
+        &self,
+        repo_baseline: &str,
+        patch_sha256: &str,
+    ) -> Result<Option<StoredNegativeResult>, PoolError> {
+        Ok(self.store.find_failed_patch(repo_baseline, patch_sha256)?)
+    }
+
+    pub fn recent_negative_results(
+        &self,
+        logical_task_id: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredNegativeResult>, PoolError> {
+        Ok(self.store.recent_negative_results(logical_task_id, limit)?)
     }
 
     pub fn record_finish(&self, entry: &DispatchFinish<'_>) -> Result<(), PoolError> {
@@ -274,6 +344,24 @@ impl PoolLedger {
         Ok(self
             .store
             .load_slot_observations(window_per_slot, since_ms)?)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn load_scoped_slot_observations(
+        &self,
+        task_profile_key: &str,
+        window_per_slot: usize,
+        since_ms: Option<u64>,
+    ) -> Result<
+        (
+            BTreeMap<String, Vec<SlotObservation>>,
+            BTreeMap<String, Vec<SlotObservation>>,
+        ),
+        PoolError,
+    > {
+        Ok(self
+            .store
+            .load_scoped_slot_observations(task_profile_key, window_per_slot, since_ms)?)
     }
 
     pub fn summary_counts(&self) -> Result<LedgerSummary, PoolError> {

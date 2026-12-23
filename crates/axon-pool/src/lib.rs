@@ -21,8 +21,8 @@ pub use cli_driver::{
     validate_cli_model, validate_cli_prompt,
 };
 pub use config::{
-    CliAccountConfig, CostTier, EndpointConfig, PoolConfig, PoolPolicy, default_config_path,
-    default_ledger_path, load_config, save_config,
+    CliAccountConfig, CostTier, EndpointConfig, HARD_MAX_BEST_OF_N, PoolConfig, PoolPolicy,
+    default_config_path, default_ledger_path, load_config, save_config,
 };
 pub use daemon::{
     DEFAULT_DAEMON_PORT, DEFAULT_INLINE_UTF16_LIMIT, DaemonHandle, DaemonOptions,
@@ -34,13 +34,15 @@ pub use http::{
 };
 pub use ledger::{
     DispatchFailureClass, DispatchFinish, DispatchLogEntry, DispatchStart, LedgerSummary,
-    LogicalTaskDeliveryCost, PoolLedger, SlotHealth, SlotObservation, StageTimings,
-    TokenUsageBreakdown,
+    LogicalTaskDeliveryCost, NewNegativeResult, PoolLedger, SlotHealth, SlotObservation,
+    StageTimings, StoredDispatchVerification, StoredNegativeResult, TokenUsageBreakdown,
+    VerificationOutcome,
 };
 pub use legacy_import::{ImportSummary, import_legacy_preferences};
 pub use scheduler::{
-    CliSlotStatus, DispatchBudgetSpec, DispatchReceipt, DispatchRequest, EndpointSlotStatus,
-    PoolScheduler, PoolSchedulingMode, PoolStatusReport, wall_now_ms,
+    BestOfNAttemptSummary, BestOfNCandidateOutcome, BestOfNPlan, BestOfNResult, CliSlotStatus,
+    DispatchBudgetSpec, DispatchReceipt, DispatchRequest, EndpointSlotStatus, PoolScheduler,
+    PoolSchedulingMode, PoolStatusReport, wall_now_ms,
 };
 pub use worktree::{
     IsolatedWorktree, ReaperOutcome, WORKTREE_OWNER_STAMP_FILE, WorktreeChangeReport,

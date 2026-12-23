@@ -9,8 +9,64 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
+use crate::negative_results::{MAX_NEGATIVE_SUMMARY_BYTES, sanitize_and_truncate_summary};
 use crate::schema::{configure_wal, init_schema, table_exists, table_has_column};
 use crate::store::SqliteStore;
+
+/// `(scoped_by_slot, global_by_slot)` terminal observation maps keyed by `slot_id`.
+pub type ScopedSlotObservations = (
+    BTreeMap<String, Vec<StoredSlotObservation>>,
+    BTreeMap<String, Vec<StoredSlotObservation>>,
+);
+
+/// Post-execution verification outcome recorded on `dispatch_log` without mutating cost/status.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationOutcome {
+    #[default]
+    Unverified,
+    VerifiedOk,
+    VerifyFailed,
+    RewardTamper,
+    RollbackFailed,
+}
+
+impl VerificationOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unverified => "unverified",
+            Self::VerifiedOk => "verified_ok",
+            Self::VerifyFailed => "verify_failed",
+            Self::RewardTamper => "reward_tamper",
+            Self::RollbackFailed => "rollback_failed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "unverified" => Some(Self::Unverified),
+            "verified_ok" => Some(Self::VerifiedOk),
+            "verify_failed" => Some(Self::VerifyFailed),
+            "reward_tamper" => Some(Self::RewardTamper),
+            "rollback_failed" => Some(Self::RollbackFailed),
+            _ => None,
+        }
+    }
+}
+
+/// Verification-stage update persisted onto an existing `dispatch_log` row.
+#[derive(Debug, Clone)]
+pub struct StoredDispatchVerification<'a> {
+    pub outcome: VerificationOutcome,
+    pub failure_signature: Option<&'a str>,
+    pub tests_run: Option<u32>,
+    pub baseline_tests_run: Option<u32>,
+    pub verify_ms: Option<u64>,
+}
+
+fn default_unverified() -> String {
+    VerificationOutcome::Unverified.as_str().to_string()
+}
 
 /// Failure classification separating model/candidate capability issues from transient infra issues.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +135,7 @@ pub struct StoredDispatchStart<'a> {
     pub redaction_categories: Option<&'a str>,
     pub routing_reason: Option<&'a str>,
     pub routing_snapshot_sha256: Option<&'a str>,
+    pub task_profile_key: Option<&'a str>,
 }
 
 /// Terminal update written after a pool backend request finishes (or is blocked at L0).
@@ -174,6 +231,16 @@ pub struct StoredDispatchRow {
     pub cached_prompt_tokens: Option<u64>,
     #[serde(default)]
     pub finish_reason: Option<String>,
+    #[serde(default = "default_unverified")]
+    pub verification_outcome: String,
+    #[serde(default)]
+    pub failure_signature: Option<String>,
+    #[serde(default)]
+    pub tests_run: Option<u32>,
+    #[serde(default)]
+    pub baseline_tests_run: Option<u32>,
+    #[serde(default)]
+    pub task_profile_key: Option<String>,
 }
 
 /// Compact observation row fed into `axon-router` online slot profiling.
@@ -191,6 +258,12 @@ pub struct StoredSlotObservation {
     #[serde(default)]
     pub failure_reason: Option<String>,
     pub created_at_ms: u64,
+    #[serde(default = "default_unverified")]
+    pub verification_outcome: String,
+    #[serde(default)]
+    pub failure_signature: Option<String>,
+    #[serde(default)]
+    pub task_profile_key: Option<String>,
 }
 
 /// Three-segment token usage breakdown keeping unknown cache splits explicit (never coerced to 0).
@@ -216,6 +289,12 @@ pub struct LogicalTaskDeliveryCost {
     pub empty_receipts: u64,
     pub l0_rejections: u64,
     pub verify_failures: u64,
+    #[serde(default)]
+    pub verified_ok_attempts: u64,
+    #[serde(default)]
+    pub reward_tamper_attempts: u64,
+    #[serde(default)]
+    pub cancelled_attempts: u64,
     pub known_cost_by_unit: BTreeMap<String, u64>,
     pub unknown_cost_attempts: u64,
     pub timings: StageTimings,
@@ -306,12 +385,12 @@ impl SqliteStore {
                 request_id, backend_kind, slot_id, family, model, cost_tier, status, created_at_ms,
                 run_id, logical_task_id, task_id, attempt_id, reservation_id,
                 prefix_hash, prefix_bytes, redaction_hits, redaction_categories,
-                routing_reason, routing_snapshot_sha256
+                routing_reason, routing_snapshot_sha256, task_profile_key
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7,
                 ?8, ?9, ?10, ?11, ?12,
                 ?13, ?14, ?15, ?16,
-                ?17, ?18
+                ?17, ?18, ?19
              )",
             params![
                 entry.request_id,
@@ -332,9 +411,62 @@ impl SqliteStore {
                 entry.redaction_categories,
                 entry.routing_reason,
                 entry.routing_snapshot_sha256,
+                entry.task_profile_key,
             ],
         )?;
         Ok(())
+    }
+
+    /// Return true when a `dispatch_log` row exists for `request_id` (safe read-only).
+    pub fn has_dispatch_request(&self, request_id: &str) -> Result<bool, StoreError> {
+        if !table_exists(&self.conn, "dispatch_log")? {
+            return Ok(false);
+        }
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM dispatch_log WHERE request_id = ?1 LIMIT 1",
+                params![request_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Record post-execution verification outcome without mutating dispatch status, cost,
+    /// latency, timestamps, or token usage columns.
+    pub fn record_dispatch_verification(
+        &self,
+        request_id: &str,
+        update: &StoredDispatchVerification<'_>,
+    ) -> Result<bool, StoreError> {
+        if self.read_only {
+            return Err(read_only_err());
+        }
+        if !table_exists(&self.conn, "dispatch_log")? {
+            return Ok(false);
+        }
+        let sanitized_sig = update
+            .failure_signature
+            .map(|sig| sanitize_and_truncate_summary(sig, MAX_NEGATIVE_SUMMARY_BYTES));
+        let changed = self.conn.execute(
+            "UPDATE dispatch_log SET
+                verification_outcome = ?2,
+                failure_signature = ?3,
+                tests_run = COALESCE(?4, tests_run),
+                baseline_tests_run = COALESCE(?5, baseline_tests_run),
+                verify_ms = COALESCE(?6, verify_ms)
+             WHERE request_id = ?1",
+            params![
+                request_id,
+                update.outcome.as_str(),
+                sanitized_sig,
+                update.tests_run.map(i64::from),
+                update.baseline_tests_run.map(i64::from),
+                update.verify_ms.map(|v| v as i64),
+            ],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn record_dispatch_finish(
@@ -485,7 +617,7 @@ impl SqliteStore {
             && table_has_column(&self.conn, "dispatch_log", "routing_snapshot_sha256")?)
     }
 
-    fn dispatch_log_cache_finish_select(&self) -> Result<String, StoreError> {
+    fn dispatch_log_extended_select(&self) -> Result<String, StoreError> {
         let cached_expr = if table_has_column(&self.conn, "dispatch_log", "cached_prompt_tokens")? {
             "cached_prompt_tokens"
         } else {
@@ -496,8 +628,35 @@ impl SqliteStore {
         } else {
             "NULL"
         };
+        let outcome_expr = if table_has_column(&self.conn, "dispatch_log", "verification_outcome")?
+        {
+            "verification_outcome"
+        } else {
+            "'unverified'"
+        };
+        let sig_expr = if table_has_column(&self.conn, "dispatch_log", "failure_signature")? {
+            "failure_signature"
+        } else {
+            "NULL"
+        };
+        let tests_expr = if table_has_column(&self.conn, "dispatch_log", "tests_run")? {
+            "tests_run"
+        } else {
+            "NULL"
+        };
+        let base_tests_expr = if table_has_column(&self.conn, "dispatch_log", "baseline_tests_run")?
+        {
+            "baseline_tests_run"
+        } else {
+            "NULL"
+        };
+        let profile_expr = if table_has_column(&self.conn, "dispatch_log", "task_profile_key")? {
+            "task_profile_key"
+        } else {
+            "NULL"
+        };
         Ok(format!(
-            "{EXTENDED_SELECT_COLS}, {cached_expr}, {finish_expr}"
+            "{EXTENDED_SELECT_COLS}, {cached_expr}, {finish_expr}, {outcome_expr}, {sig_expr}, {tests_expr}, {base_tests_expr}, {profile_expr}"
         ))
     }
 
@@ -506,7 +665,7 @@ impl SqliteStore {
             return Ok(Vec::new());
         }
         if self.has_full_extended_dispatch_cols()? {
-            let cols = self.dispatch_log_cache_finish_select()?;
+            let cols = self.dispatch_log_extended_select()?;
             let sql = format!("SELECT {cols} FROM dispatch_log ORDER BY id DESC LIMIT ?1");
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(params![limit.max(1) as i64], map_extended_dispatch_row)?;
@@ -524,6 +683,40 @@ impl SqliteStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Query sanitized dispatch rows across v0.1.x, 18-col, 36-col, 38-col, and 43-col DBs.
+    pub fn query_dispatch_logs(
+        &self,
+        run_id: Option<&str>,
+    ) -> Result<Vec<StoredDispatchRow>, StoreError> {
+        if !table_exists(&self.conn, "dispatch_log")? {
+            return Ok(Vec::new());
+        }
+        if self.has_full_extended_dispatch_cols()? {
+            return match run_id {
+                Some(rid) => self.query_dispatch_logs_for_run(rid),
+                None => {
+                    let cols = self.dispatch_log_extended_select()?;
+                    let sql = format!("SELECT {cols} FROM dispatch_log ORDER BY id ASC");
+                    let mut stmt = self.conn.prepare(&sql)?;
+                    let rows = stmt.query_map([], map_extended_dispatch_row)?;
+                    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+                }
+            };
+        }
+        if run_id.is_some() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT request_id, backend_kind, slot_id, family, model, cost_tier, status,
+                    prompt_tokens, completion_tokens, total_tokens, cost_known, cost_unit,
+                    cost_amount, latency_ms, error_code, created_at_ms, finished_at_ms
+             FROM dispatch_log
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], map_legacy_dispatch_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     /// Query all sanitized dispatch rows linked to `run_id` (safe read-only on legacy DBs).
     pub fn query_dispatch_logs_for_run(
         &self,
@@ -532,7 +725,7 @@ impl SqliteStore {
         if !table_exists(&self.conn, "dispatch_log")? || !self.has_full_extended_dispatch_cols()? {
             return Ok(Vec::new());
         }
-        let cols = self.dispatch_log_cache_finish_select()?;
+        let cols = self.dispatch_log_extended_select()?;
         let sql = format!("SELECT {cols} FROM dispatch_log WHERE run_id = ?1 ORDER BY id ASC");
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![run_id], map_extended_dispatch_row)?;
@@ -545,95 +738,59 @@ impl SqliteStore {
         &self,
         logical_task_id: &str,
     ) -> Result<LogicalTaskDeliveryCost, StoreError> {
-        let mut summary = LogicalTaskDeliveryCost {
-            logical_task_id: logical_task_id.to_string(),
-            ..LogicalTaskDeliveryCost::default()
-        };
         if !table_exists(&self.conn, "dispatch_log")? || !self.has_full_extended_dispatch_cols()? {
-            return Ok(summary);
+            return Ok(LogicalTaskDeliveryCost {
+                logical_task_id: logical_task_id.to_string(),
+                ..LogicalTaskDeliveryCost::default()
+            });
         }
-        let cols = self.dispatch_log_cache_finish_select()?;
+        let cols = self.dispatch_log_extended_select()?;
         let sql =
             format!("SELECT {cols} FROM dispatch_log WHERE logical_task_id = ?1 ORDER BY id ASC");
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(params![logical_task_id], map_extended_dispatch_row)?
             .collect::<Result<Vec<_>, _>>()?;
-        for row in rows {
-            summary.total_attempts = summary.total_attempts.saturating_add(1);
-            summary.timings.add(&row.timings);
-            summary.total_tokens = summary
-                .total_tokens
-                .saturating_add(row.total_tokens.unwrap_or(0));
-            if let (Some(prompt), Some(cached)) = (row.prompt_tokens, row.cached_prompt_tokens) {
-                let uncached = prompt.saturating_sub(cached);
-                let bd = &mut summary.token_breakdown;
-                bd.uncached_prompt_tokens = Some(
-                    bd.uncached_prompt_tokens
-                        .unwrap_or(0)
-                        .saturating_add(uncached),
-                );
-                bd.cached_prompt_tokens =
-                    Some(bd.cached_prompt_tokens.unwrap_or(0).saturating_add(cached));
-                bd.known_cache_split_rows = bd.known_cache_split_rows.saturating_add(1);
-            } else {
-                summary.token_breakdown.unknown_cache_split_rows = summary
-                    .token_breakdown
-                    .unknown_cache_split_rows
-                    .saturating_add(1);
-                if let Some(cached) = row.cached_prompt_tokens {
-                    let bd = &mut summary.token_breakdown;
-                    bd.cached_prompt_tokens =
-                        Some(bd.cached_prompt_tokens.unwrap_or(0).saturating_add(cached));
-                }
-            }
-            if let Some(completion) = row.completion_tokens {
-                let bd = &mut summary.token_breakdown;
-                bd.completion_tokens =
-                    Some(bd.completion_tokens.unwrap_or(0).saturating_add(completion));
-            }
-            if row.status == "completed" && !row.empty_output {
-                summary.completed_attempts = summary.completed_attempts.saturating_add(1);
-                summary.delivered_successfully = true;
-            }
-            if row.empty_output || row.status == "empty_output" {
-                summary.empty_receipts = summary.empty_receipts.saturating_add(1);
-            }
-            if row.failure_reason.as_deref() == Some("l0_rejected") || row.status == "blocked_l0" {
-                summary.l0_rejections = summary.l0_rejections.saturating_add(1);
-            }
-            if row.failure_reason.as_deref() == Some("verify_failed") {
-                summary.verify_failures = summary.verify_failures.saturating_add(1);
-            }
-            match row.failure_class.as_deref() {
-                Some("capability") => {
-                    summary.capability_failures = summary.capability_failures.saturating_add(1);
-                }
-                Some("transient") => {
-                    summary.transient_failures = summary.transient_failures.saturating_add(1);
-                }
-                _ => {}
-            }
-            if row.cost_known
-                && let (Some(unit), Some(amount)) = (row.cost_unit, row.cost_amount)
-            {
-                *summary.known_cost_by_unit.entry(unit).or_insert(0) = summary
-                    .known_cost_by_unit
-                    .get(&unit)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_add(amount);
-            } else if row.status != "blocked_l0" {
-                summary.unknown_cost_attempts = summary.unknown_cost_attempts.saturating_add(1);
-            }
-        }
-        Ok(summary)
+        Ok(accumulate_logical_task_cost(logical_task_id, &rows))
     }
 
     /// Load up to `window_per_slot` recent terminal observations per slot for online routing.
-    /// Excludes `running` and `blocked_l0` (pre-send local secret blocks are not slot failures).
+    /// Excludes `running`, `blocked_l0`, and `cancelled`.
     pub fn load_slot_observations(
         &self,
+        window_per_slot: usize,
+        since_ms: Option<u64>,
+    ) -> Result<BTreeMap<String, Vec<StoredSlotObservation>>, StoreError> {
+        self.load_slot_observations_filtered(None, window_per_slot, since_ms)
+    }
+
+    /// Load `(scoped_by_slot, global_by_slot)` terminal observations, capping each slot bucket
+    /// independently to `window_per_slot.max(1)` so heavy traffic in one profile never evicts
+    /// observations for another profile.
+    pub fn load_scoped_slot_observations(
+        &self,
+        task_profile_key: &str,
+        window_per_slot: usize,
+        since_ms: Option<u64>,
+    ) -> Result<ScopedSlotObservations, StoreError> {
+        if !table_exists(&self.conn, "dispatch_log")? {
+            return Ok((BTreeMap::new(), BTreeMap::new()));
+        }
+        let global = self.load_slot_observations(window_per_slot, since_ms)?;
+        if !table_has_column(&self.conn, "dispatch_log", "task_profile_key")? {
+            return Ok((BTreeMap::new(), global));
+        }
+        let scoped = self.load_slot_observations_filtered(
+            Some(task_profile_key),
+            window_per_slot,
+            since_ms,
+        )?;
+        Ok((scoped, global))
+    }
+
+    fn load_slot_observations_filtered(
+        &self,
+        task_profile_key: Option<&str>,
         window_per_slot: usize,
         since_ms: Option<u64>,
     ) -> Result<BTreeMap<String, Vec<StoredSlotObservation>>, StoreError> {
@@ -642,32 +799,48 @@ impl SqliteStore {
         }
         let has_empty = table_has_column(&self.conn, "dispatch_log", "empty_output")?;
         let has_fc = table_has_column(&self.conn, "dispatch_log", "failure_class")?;
+        let has_fr = table_has_column(&self.conn, "dispatch_log", "failure_reason")?;
+        let has_vo = table_has_column(&self.conn, "dispatch_log", "verification_outcome")?;
+        let has_fs = table_has_column(&self.conn, "dispatch_log", "failure_signature")?;
+        let has_tp = table_has_column(&self.conn, "dispatch_log", "task_profile_key")?;
+        if task_profile_key.is_some() && !has_tp {
+            return Ok(BTreeMap::new());
+        }
+        let empty_expr = if has_empty { "empty_output" } else { "0" };
+        let fc_expr = if has_fc { "failure_class" } else { "NULL" };
+        let fr_expr = if has_fr { "failure_reason" } else { "NULL" };
+        let vo_expr = if has_vo {
+            "verification_outcome"
+        } else {
+            "'unverified'"
+        };
+        let fs_expr = if has_fs { "failure_signature" } else { "NULL" };
+        let tp_expr = if has_tp { "task_profile_key" } else { "NULL" };
+
         let cap = window_per_slot.max(1);
         let since_i64 = since_ms.unwrap_or(0) as i64;
-        let sql = if has_empty && has_fc {
-            "SELECT slot_id, status, empty_output, cost_known, latency_ms, error_code,
-                    failure_class, failure_reason, created_at_ms
-             FROM dispatch_log
-             WHERE status NOT IN ('running', 'blocked_l0', 'cancelled')
-               AND created_at_ms >= ?1
-             ORDER BY id DESC"
-        } else if has_empty {
-            "SELECT slot_id, status, empty_output, cost_known, latency_ms, error_code,
-                    NULL, NULL, created_at_ms
-             FROM dispatch_log
-             WHERE status NOT IN ('running', 'blocked_l0', 'cancelled')
-               AND created_at_ms >= ?1
-             ORDER BY id DESC"
+        let sql = if task_profile_key.is_some() {
+            format!(
+                "SELECT slot_id, status, {empty_expr}, cost_known, latency_ms, error_code,
+                        {fc_expr}, {fr_expr}, created_at_ms, {vo_expr}, {fs_expr}, {tp_expr}
+                 FROM dispatch_log
+                 WHERE status NOT IN ('running', 'blocked_l0', 'cancelled')
+                   AND created_at_ms >= ?1
+                   AND task_profile_key = ?2
+                 ORDER BY id DESC"
+            )
         } else {
-            "SELECT slot_id, status, 0, cost_known, latency_ms, error_code,
-                    NULL, NULL, created_at_ms
-             FROM dispatch_log
-             WHERE status NOT IN ('running', 'blocked_l0', 'cancelled')
-               AND created_at_ms >= ?1
-             ORDER BY id DESC"
+            format!(
+                "SELECT slot_id, status, {empty_expr}, cost_known, latency_ms, error_code,
+                        {fc_expr}, {fr_expr}, created_at_ms, {vo_expr}, {fs_expr}, {tp_expr}
+                 FROM dispatch_log
+                 WHERE status NOT IN ('running', 'blocked_l0', 'cancelled')
+                   AND created_at_ms >= ?1
+                 ORDER BY id DESC"
+            )
         };
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map(params![since_i64], |r| {
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mapper = |r: &rusqlite::Row<'_>| {
             Ok(StoredSlotObservation {
                 slot_id: r.get(0)?,
                 status: r.get(1)?,
@@ -678,8 +851,17 @@ impl SqliteStore {
                 failure_class: r.get(6)?,
                 failure_reason: r.get(7)?,
                 created_at_ms: r.get::<_, i64>(8)?.max(0) as u64,
+                verification_outcome: r
+                    .get::<_, Option<String>>(9)?
+                    .unwrap_or_else(default_unverified),
+                failure_signature: r.get(10)?,
+                task_profile_key: r.get(11)?,
             })
-        })?;
+        };
+        let rows = match task_profile_key {
+            Some(key) => stmt.query_map(params![since_i64, key], mapper)?,
+            None => stmt.query_map(params![since_i64], mapper)?,
+        };
         let mut grouped: BTreeMap<String, Vec<StoredSlotObservation>> = BTreeMap::new();
         for row in rows {
             let obs = row?;
@@ -782,6 +964,112 @@ impl SqliteStore {
     }
 }
 
+/// Accumulate delivery cost, token breakdowns, and verification outcomes for `logical_task_id`
+/// from already-loaded dispatch rows.
+pub fn accumulate_logical_task_cost(
+    logical_task_id: &str,
+    rows: &[StoredDispatchRow],
+) -> LogicalTaskDeliveryCost {
+    let mut summary = LogicalTaskDeliveryCost {
+        logical_task_id: logical_task_id.to_string(),
+        ..LogicalTaskDeliveryCost::default()
+    };
+    for row in rows {
+        summary.total_attempts = summary.total_attempts.saturating_add(1);
+        summary.timings.add(&row.timings);
+        summary.total_tokens = summary
+            .total_tokens
+            .saturating_add(row.total_tokens.unwrap_or(0));
+        if let (Some(prompt), Some(cached)) = (row.prompt_tokens, row.cached_prompt_tokens) {
+            let uncached = prompt.saturating_sub(cached);
+            let bd = &mut summary.token_breakdown;
+            bd.uncached_prompt_tokens = Some(
+                bd.uncached_prompt_tokens
+                    .unwrap_or(0)
+                    .saturating_add(uncached),
+            );
+            bd.cached_prompt_tokens =
+                Some(bd.cached_prompt_tokens.unwrap_or(0).saturating_add(cached));
+            bd.known_cache_split_rows = bd.known_cache_split_rows.saturating_add(1);
+        } else {
+            summary.token_breakdown.unknown_cache_split_rows = summary
+                .token_breakdown
+                .unknown_cache_split_rows
+                .saturating_add(1);
+            if let Some(cached) = row.cached_prompt_tokens {
+                let bd = &mut summary.token_breakdown;
+                bd.cached_prompt_tokens =
+                    Some(bd.cached_prompt_tokens.unwrap_or(0).saturating_add(cached));
+            }
+        }
+        if let Some(completion) = row.completion_tokens {
+            let bd = &mut summary.token_breakdown;
+            bd.completion_tokens =
+                Some(bd.completion_tokens.unwrap_or(0).saturating_add(completion));
+        }
+
+        let outcome = row.verification_outcome.as_str();
+        let outcome_is_verify_failure = matches!(
+            outcome,
+            "verify_failed" | "reward_tamper" | "rollback_failed"
+        );
+        match outcome {
+            "verified_ok" => {
+                summary.verified_ok_attempts = summary.verified_ok_attempts.saturating_add(1);
+                summary.delivered_successfully = true;
+            }
+            "reward_tamper" => {
+                summary.reward_tamper_attempts = summary.reward_tamper_attempts.saturating_add(1);
+                summary.verify_failures = summary.verify_failures.saturating_add(1);
+            }
+            "verify_failed" | "rollback_failed" => {
+                summary.verify_failures = summary.verify_failures.saturating_add(1);
+            }
+            _ => {}
+        }
+        if row.failure_reason.as_deref() == Some("verify_failed") && !outcome_is_verify_failure {
+            summary.verify_failures = summary.verify_failures.saturating_add(1);
+        }
+        if row.status == "cancelled" {
+            summary.cancelled_attempts = summary.cancelled_attempts.saturating_add(1);
+        }
+        if row.status == "completed" && !row.empty_output {
+            summary.completed_attempts = summary.completed_attempts.saturating_add(1);
+            if outcome == "unverified" {
+                summary.delivered_successfully = true;
+            }
+        }
+        if row.empty_output || row.status == "empty_output" {
+            summary.empty_receipts = summary.empty_receipts.saturating_add(1);
+        }
+        if row.failure_reason.as_deref() == Some("l0_rejected") || row.status == "blocked_l0" {
+            summary.l0_rejections = summary.l0_rejections.saturating_add(1);
+        }
+        match row.failure_class.as_deref() {
+            Some("capability") => {
+                summary.capability_failures = summary.capability_failures.saturating_add(1);
+            }
+            Some("transient") => {
+                summary.transient_failures = summary.transient_failures.saturating_add(1);
+            }
+            _ => {}
+        }
+        if row.cost_known
+            && let (Some(unit), Some(amount)) = (row.cost_unit.as_ref(), row.cost_amount)
+        {
+            *summary.known_cost_by_unit.entry(unit.clone()).or_insert(0) = summary
+                .known_cost_by_unit
+                .get(unit)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(amount);
+        } else if row.status != "blocked_l0" {
+            summary.unknown_cost_attempts = summary.unknown_cost_attempts.saturating_add(1);
+        }
+    }
+    summary
+}
+
 fn map_extended_dispatch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredDispatchRow> {
     Ok(StoredDispatchRow {
         request_id: row.get(0)?,
@@ -824,6 +1112,13 @@ fn map_extended_dispatch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Stored
         routing_snapshot_sha256: row.get(35)?,
         cached_prompt_tokens: row.get::<_, Option<i64>>(36)?.map(|v| v.max(0) as u64),
         finish_reason: row.get(37)?,
+        verification_outcome: row
+            .get::<_, Option<String>>(38)?
+            .unwrap_or_else(default_unverified),
+        failure_signature: row.get(39)?,
+        tests_run: row.get::<_, Option<i64>>(40)?.map(|v| v.max(0) as u32),
+        baseline_tests_run: row.get::<_, Option<i64>>(41)?.map(|v| v.max(0) as u32),
+        task_profile_key: row.get(42)?,
     })
 }
 
@@ -863,10 +1158,15 @@ fn map_legacy_dispatch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredDi
         routing_snapshot_sha256: None,
         cached_prompt_tokens: None,
         finish_reason: None,
+        verification_outcome: default_unverified(),
+        failure_signature: None,
+        tests_run: None,
+        baseline_tests_run: None,
+        task_profile_key: None,
     })
 }
 
-fn read_only_err() -> StoreError {
+pub(crate) fn read_only_err() -> StoreError {
     StoreError::Sqlite(rusqlite::Error::SqliteFailure(
         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
         Some("store opened read-only".into()),
