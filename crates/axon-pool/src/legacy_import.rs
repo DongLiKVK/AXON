@@ -273,6 +273,7 @@ pub fn import_legacy_preferences(
             allow_external_writer,
             dynamic_cli_model,
             cli_allowed_models,
+            outbound_secret_policy: axon_security::l0_redact::OutboundSecretPolicy::Block,
         },
         endpoints,
         cli_accounts,

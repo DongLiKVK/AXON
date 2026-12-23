@@ -188,21 +188,7 @@ pub fn resolve_commit(repo_dir: &Path, rev: &str) -> Result<String, GitError> {
 
 /// Normalize a filesystem path for cross-platform identity comparisons (strips Windows `\\?\`).
 pub fn normalize_fs_path(path: &Path) -> String {
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut s = resolved.to_string_lossy().replace('\\', "/");
-    if let Some(rest) = s.strip_prefix("//?/UNC/") {
-        s = format!("//{rest}");
-    } else if let Some(rest) = s.strip_prefix("//?/unc/") {
-        s = format!("//{rest}");
-    } else if let Some(rest) = s.strip_prefix("//?/") {
-        s = rest.to_string();
-    }
-    let trimmed = s.trim_end_matches('/');
-    if cfg!(windows) {
-        trimmed.to_ascii_lowercase()
-    } else {
-        trimmed.to_string()
-    }
+    axon_store::worktree_git::normalize_fs_path(path)
 }
 
 fn clean_display_path(path: PathBuf) -> PathBuf {
@@ -427,22 +413,10 @@ pub fn verify_target_paths_clean_for_commit(
 }
 
 pub fn has_in_progress_git_op(repo_dir: &Path) -> Result<Option<&'static str>, GitError> {
-    let git_dir = git_dir_path(repo_dir)?;
-    for (marker, label) in [
-        ("MERGE_HEAD", "merge"),
-        ("REBASE_HEAD", "rebase"),
-        ("CHERRY_PICK_HEAD", "cherry-pick"),
-        ("REVERT_HEAD", "revert"),
-    ] {
-        if git_dir.join(marker).exists() {
-            return Ok(Some(label));
-        }
-    }
-    let unmerged = git_bytes(repo_dir, &["ls-files", "-u", "-z"])?;
-    if !unmerged.is_empty() {
-        return Ok(Some("unmerged-index"));
-    }
-    Ok(None)
+    axon_store::worktree_git::has_in_progress_git_op(repo_dir).map_err(|e| GitError::GitFailed {
+        args: "status in-progress-op".into(),
+        stderr: e.to_string(),
+    })
 }
 
 pub fn list_commit_changes(

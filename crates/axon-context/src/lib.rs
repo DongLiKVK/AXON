@@ -5,6 +5,8 @@ pub mod cache;
 pub mod eval;
 pub mod index;
 pub mod packer;
+pub mod prefix;
+pub mod rust_index;
 pub mod tools;
 
 pub use cache::{
@@ -14,6 +16,9 @@ pub use eval::{
     ContextEvalReport, ContextModeEval, MultiFileComparisonReport, MultiFileTargetSpec,
     TargetEvalResult, run_context_eval, run_multi_file_comparison,
 };
-pub use index::{ContextError, FileIndex, ImportEdge, RepoIndex, SymbolDef};
+pub use index::{
+    ContextError, FileIndex, ImportEdge, RepoIndex, SourceLanguage, SymbolDef, check_js_syntax,
+};
 pub use packer::{ContextMode, PackedContext, pack_context};
+pub use prefix::{FrozenPromptAssembly, assemble_frozen_prompt};
 pub use tools::{SymbolMatch, list_files, read_slice, search_symbol};

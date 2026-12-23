@@ -33,15 +33,17 @@ pub use http::{
     EndpointCallResult, ParsedUrl, build_tls_config, parse_endpoint_url, post_openai_chat,
 };
 pub use ledger::{
-    DispatchFinish, DispatchLogEntry, DispatchStart, LedgerSummary, PoolLedger, SlotHealth,
+    DispatchFailureClass, DispatchFinish, DispatchLogEntry, DispatchStart, LedgerSummary,
+    LogicalTaskDeliveryCost, PoolLedger, SlotHealth, SlotObservation, StageTimings,
 };
 pub use legacy_import::{ImportSummary, import_legacy_preferences};
 pub use scheduler::{
-    CliSlotStatus, DispatchReceipt, DispatchRequest, EndpointSlotStatus, PoolScheduler,
-    PoolStatusReport, wall_now_ms,
+    CliSlotStatus, DispatchBudgetSpec, DispatchReceipt, DispatchRequest, EndpointSlotStatus,
+    PoolScheduler, PoolSchedulingMode, PoolStatusReport, wall_now_ms,
 };
 pub use worktree::{
-    IsolatedWorktree, WorktreeChangeReport, dos_git_path, normalize_owned_path,
+    IsolatedWorktree, ReaperOutcome, WORKTREE_OWNER_STAMP_FILE, WorktreeChangeReport,
+    WorktreeOwnerStamp, dos_git_path, normalize_owned_path, reap_abandoned_writer_worktree,
     validate_owned_files,
 };
 
@@ -81,6 +83,18 @@ pub enum PoolError {
 
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+
+    #[error("store error: {0}")]
+    Store(#[from] axon_store::StoreError),
+
+    #[error("empty output received from slot `{slot_id}`")]
+    EmptyOutput { slot_id: String },
+
+    #[error("outbound payload blocked by L0 secret guard ({hit_count} hit(s): {categories:?})")]
+    L0SecretBlocked {
+        hit_count: usize,
+        categories: Vec<String>,
+    },
 
     #[error("no eligible endpoint available: {0}")]
     NoEligibleEndpoint(String),

@@ -28,6 +28,22 @@ pub enum ContextError {
     FenceViolation(String),
 }
 
+/// Fast syntax-validity check for JS/MJS/CJS/JSX candidates using offline `tree-sitter-javascript`.
+pub fn check_js_syntax(source: &str) -> Result<(), String> {
+    let mut parser = Parser::new();
+    let lang = tree_sitter_javascript::LANGUAGE.into();
+    parser
+        .set_language(&lang)
+        .map_err(|e| format!("failed to load JS grammar: {e}"))?;
+    let tree = parser
+        .parse(source, None)
+        .ok_or_else(|| "tree-sitter returned None".to_string())?;
+    if tree.root_node().has_error() {
+        return Err("JavaScript AST contains syntax error node".into());
+    }
+    Ok(())
+}
+
 /// Extracted relative or package import edge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,15 +67,32 @@ pub struct SymbolDef {
     pub has_dynamic_lookup: bool,
 }
 
-/// Parsed structural index for a single JS/MJS file.
+/// Source language handled by the multi-language repository index.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceLanguage {
+    #[default]
+    JavaScript,
+    Rust,
+}
+
+fn is_default_language(lang: &SourceLanguage) -> bool {
+    *lang == SourceLanguage::JavaScript
+}
+
+/// Parsed structural index for a single JS/MJS or Rust file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileIndex {
     pub path: String,
+    #[serde(default, skip_serializing_if = "is_default_language")]
+    pub language: SourceLanguage,
     pub content_sha256: String,
     pub raw_source: String,
     pub imports: Vec<ImportEdge>,
     pub side_effect_imports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mod_decls: Vec<String>,
     pub symbols: BTreeMap<String, SymbolDef>,
 }
 
@@ -95,7 +128,11 @@ impl RepoIndex {
             self.cache_hits += 1;
             return Ok(false);
         }
-        let parsed = parse_js_file(&norm_path, content, hash)?;
+        let parsed = if norm_path.to_ascii_lowercase().ends_with(".rs") {
+            crate::rust_index::parse_rust_file(&norm_path, content, hash)
+        } else {
+            parse_js_file(&norm_path, content, hash)?
+        };
         self.files.insert(norm_path, parsed);
         self.cache_invalidations += 1;
         Ok(true)
@@ -169,10 +206,12 @@ fn parse_js_file(path: &str, source: &str, hash: String) -> Result<FileIndex, Co
 
     Ok(FileIndex {
         path: path.to_string(),
+        language: SourceLanguage::JavaScript,
         content_sha256: hash,
         raw_source: source.to_string(),
         imports,
         side_effect_imports,
+        mod_decls: Vec::new(),
         symbols,
     })
 }

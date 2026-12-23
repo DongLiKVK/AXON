@@ -576,6 +576,10 @@ impl SqliteStore {
         let idempotency_keys_match =
             self.verify_idempotency_keys_table(run_id, &full_state, &all_events, &mut mismatches)?;
 
+        // 9. Additive cross-check for linked pool dispatch_log rows (no-op on legacy DBs).
+        let dispatch_cross_ok =
+            self.verify_linked_pool_dispatches(run_id, &full_state, &all_events, &mut mismatches)?;
+
         let table_checks = ReplayTableChecks {
             runs_match,
             events_match,
@@ -593,7 +597,8 @@ impl SqliteStore {
             && table_checks.budget_ledger_match
             && table_checks.tasks_match
             && table_checks.attempts_match
-            && table_checks.idempotency_keys_match;
+            && table_checks.idempotency_keys_match
+            && dispatch_cross_ok;
         let ok = states_match && conservation_ok && db_tables_match && mismatches.is_empty();
 
         Ok(ReplayVerification {
@@ -1190,6 +1195,105 @@ impl SqliteStore {
             if !seen_db.contains_key(key) {
                 ok = false;
                 mismatches.push(format!("idempotency_keys missing expected key `{key}`"));
+            }
+        }
+        Ok(ok)
+    }
+
+    fn verify_linked_pool_dispatches(
+        &self,
+        run_id: &str,
+        state: &KernelState,
+        all_events: &[EventEnvelope],
+        mismatches: &mut Vec<String>,
+    ) -> Result<bool, StoreError> {
+        let rows = self.query_dispatch_logs_for_run(run_id)?;
+        if rows.is_empty() {
+            return Ok(true);
+        }
+        let mut ok = true;
+        for row in rows {
+            if let Some(tid) = row.task_id.as_deref()
+                && !state.tasks.contains_key(tid)
+            {
+                ok = false;
+                mismatches.push(format!(
+                    "dispatch_log `{}` references missing task_id `{tid}`",
+                    row.request_id
+                ));
+            }
+            if let Some(aid) = row.attempt_id.as_deref()
+                && !state.attempts.contains_key(aid)
+            {
+                ok = false;
+                mismatches.push(format!(
+                    "dispatch_log `{}` references missing attempt_id `{aid}`",
+                    row.request_id
+                ));
+            }
+            if let Some(rid) = row.reservation_id.as_deref() {
+                let Some(res) = state.reservations.get(rid) else {
+                    ok = false;
+                    mismatches.push(format!(
+                        "dispatch_log `{}` references missing reservation_id `{rid}`",
+                        row.request_id
+                    ));
+                    continue;
+                };
+                if !row.cost_known
+                    && row.status != "blocked_l0"
+                    && matches!(
+                        res.status,
+                        axon_core::ReservationStatus::Settled { actual: 0, .. }
+                    )
+                {
+                    let has_explicit_reconcile = all_events.iter().any(|ev| {
+                        matches!(
+                            &ev.payload,
+                            EventPayload::BudgetUnknownReconciled {
+                                reservation_id,
+                                ..
+                            } if reservation_id == rid
+                        )
+                    });
+                    if !has_explicit_reconcile {
+                        ok = false;
+                        mismatches.push(format!(
+                            "dispatch_log `{}` has unknown cost yet reservation `{rid}` was settled to 0 without explicit reconciliation",
+                            row.request_id
+                        ));
+                    }
+                }
+            }
+            if let Some(snap_sha) = row.routing_snapshot_sha256.as_deref()
+                && !snap_sha.is_empty()
+            {
+                let snap_prefix: String = snap_sha.chars().take(16).collect();
+                let found_in_events = all_events.iter().any(|ev| match &ev.payload {
+                    EventPayload::ExecutionFinished { summary, .. } => {
+                        summary.contains(&format!("snap={snap_prefix}"))
+                    }
+                    EventPayload::TaskCreated { title, .. } => {
+                        title.contains(&format!("snap={snap_prefix}"))
+                    }
+                    EventPayload::BudgetSettled {
+                        note: Some(note), ..
+                    }
+                    | EventPayload::BudgetUnknownReconciled {
+                        note: Some(note), ..
+                    } => note.contains(&format!("snap={snap_prefix}")),
+                    EventPayload::BudgetMarkedUnknown { reason, .. } => {
+                        reason.contains(&format!("snap={snap_prefix}"))
+                    }
+                    _ => false,
+                });
+                if !found_in_events {
+                    ok = false;
+                    mismatches.push(format!(
+                        "dispatch_log `{}` routing_snapshot_sha256 prefix `{snap_prefix}` missing from immutable events stream",
+                        row.request_id
+                    ));
+                }
             }
         }
         Ok(ok)

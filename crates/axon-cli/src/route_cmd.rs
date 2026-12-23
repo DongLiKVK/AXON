@@ -32,7 +32,8 @@ use crate::git_ops::{
 };
 use crate::pipeline::{
     CandidatePayload, CostProvenanceMode, PipelineError, ResolvedCost, TaskSpec,
-    finalize_attempt_budget, resolve_attempt_cost, safe_write_worktree_edits, wall_now_ms,
+    finalize_attempt_budget, resolve_attempt_cost, run_l0_diff_preflight,
+    safe_write_worktree_edits, wall_now_ms,
 };
 
 #[derive(Debug, Error)]
@@ -509,9 +510,15 @@ pub fn run_routed_pipeline(opts: &RouteRunOptions) -> Result<RouteRunReport, Rou
             }
         };
 
-        if let Err(e) =
+        if let Err(e) = run_l0_diff_preflight(
+            &wt_dir,
+            &payload.edits.0,
+            &test_ci,
+            allow_ci.as_ref(),
+        )
+        .and_then(|()| {
             safe_write_worktree_edits(&wt_dir, &payload.edits.0, &test_ci, allow_ci.as_ref())
-        {
+        }) {
             if let Some(cleanup_rec) = wt_guard.cleanup() {
                 let _ = store.merge_queue_payload_json(
                     &run_id,

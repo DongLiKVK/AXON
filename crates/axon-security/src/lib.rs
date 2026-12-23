@@ -1,5 +1,8 @@
 //! Trusted execution requirements. Only the host chooses an operation. Untrusted
 //! inputs may raise its minimum, but may never supply capabilities or select a backend.
+pub mod l0_preflight;
+pub mod l0_redact;
+
 use serde::{Deserialize, Serialize};
 use std::{io, str::FromStr};
 

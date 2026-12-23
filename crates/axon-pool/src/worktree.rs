@@ -1,19 +1,56 @@
-//! Isolated Git worktree creation and strict `ownedFiles` scope verification for daemon writers.
+//! Isolated Git worktree creation, ownership stamping, strict `ownedFiles` scope verification,
+//! dirty-tree non-reuse guards, and external reaper recovery for daemon writers.
 //!
+//! Converged onto `axon_core::path` (pure path validation & overlap) and `axon_store::worktree_git`
+//! (sanitized Git execution, in-progress operation guards, and dirty-tree overlap checks).
 //! Never modifies the user's main working tree, never auto-applies changes, and removes tainted
 //! worktrees on out-of-scope or empty writer results.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
-use serde::Serialize;
+use axon_core::Command;
+use axon_store::SqliteStore;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::PoolError;
 
-const MAX_OWNED_FILES: usize = 32;
+pub use axon_core::path::{
+    MAX_OWNED_FILES, normalize_owned_path as core_normalize_owned_path, paths_overlap,
+};
+
+/// Ownership stamp persisted inside the wrapper `parent_dir` of every isolated pool worktree.
+pub const WORKTREE_OWNER_STAMP_FILE: &str = "axon-pool-worktree-owner.json";
+
+/// Metadata binding one detached writer worktree to its logical task and single attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeOwnerStamp {
+    pub logical_task_id: String,
+    pub attempt_id: String,
+    pub run_id: Option<String>,
+    pub reservation_id: Option<String>,
+    pub slot_id: Option<String>,
+    pub repo_root: String,
+    pub worktree_path: String,
+    pub base_head: String,
+    pub owner_pid: u32,
+    pub created_at_ms: u64,
+    pub dispatched: bool,
+}
+
+/// Result returned by [`reap_abandoned_writer_worktree`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaperOutcome {
+    pub stamp: Option<WorktreeOwnerStamp>,
+    pub worktree_removed: bool,
+    pub leases_reclaimed: usize,
+    pub budget_action: String,
+    pub slot_releasable: bool,
+}
 
 /// Verified change summary returned for a retained isolated writer worktree.
 #[derive(Debug, Clone, Serialize)]
@@ -34,11 +71,115 @@ pub struct IsolatedWorktree {
     parent_dir: PathBuf,
     worktree_path: PathBuf,
     base_head: String,
+    stamp: Option<WorktreeOwnerStamp>,
 }
 
 impl IsolatedWorktree {
     /// Create a fresh detached worktree from `repo_root`'s `HEAD` under `worktree_base_dir`.
+    /// Refuses repositories with an in-progress merge/rebase/cherry-pick/revert/bisect.
     pub fn create(repo_root: &Path, worktree_base_dir: &Path) -> Result<Self, PoolError> {
+        Self::create_inner(repo_root, worktree_base_dir, None, None)
+    }
+
+    /// Create a detached worktree after verifying `owned_files` are valid, disjoint, no Git
+    /// merge/rebase is in progress, and no uncommitted user edits overlap `owned_files`.
+    pub fn create_for_owned(
+        repo_root: &Path,
+        worktree_base_dir: &Path,
+        owned_files: &[String],
+    ) -> Result<Self, PoolError> {
+        let normalized_owned = validate_owned_files(owned_files)?;
+        let canonical_repo = repo_root
+            .canonicalize()
+            .map_err(|_| PoolError::Worktree("cannot resolve workspace root".into()))?;
+        if let Some(op) = axon_store::worktree_git::has_in_progress_git_op(&canonical_repo)
+            .map_err(|e| PoolError::Worktree(format!("git state check failed: {e}")))?
+        {
+            return Err(PoolError::Worktree(format!(
+                "refusing isolated worktree during in-progress git operation: {op}"
+            )));
+        }
+        let overlapping =
+            axon_store::worktree_git::check_no_dirty_overlap(&canonical_repo, &normalized_owned)
+                .map_err(|e| PoolError::Worktree(format!("dirty overlap check failed: {e}")))?;
+        if !overlapping.is_empty() {
+            return Err(PoolError::Worktree(format!(
+                "uncommitted edits overlap ownedFiles: {}",
+                overlapping.join(", ")
+            )));
+        }
+        Self::create_inner(&canonical_repo, worktree_base_dir, None, None)
+    }
+
+    /// Create a fresh stamped worktree for one writer attempt of `logical_task_id`.
+    /// Every retry allocates a brand-new worktree path and preserves `logical_task_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_for_attempt(
+        repo_root: &Path,
+        worktree_base_dir: &Path,
+        owned_files: &[String],
+        logical_task_id: &str,
+        attempt_id: &str,
+        run_id: Option<&str>,
+        reservation_id: Option<&str>,
+        slot_id: Option<&str>,
+        created_at_ms: u64,
+    ) -> Result<Self, PoolError> {
+        let normalized_owned = validate_owned_files(owned_files)?;
+        let canonical_repo = repo_root
+            .canonicalize()
+            .map_err(|_| PoolError::Worktree("cannot resolve workspace root".into()))?;
+        if let Some(op) = axon_store::worktree_git::has_in_progress_git_op(&canonical_repo)
+            .map_err(|e| PoolError::Worktree(format!("git state check failed: {e}")))?
+        {
+            return Err(PoolError::Worktree(format!(
+                "refusing isolated worktree during in-progress git operation: {op}"
+            )));
+        }
+        let overlapping =
+            axon_store::worktree_git::check_no_dirty_overlap(&canonical_repo, &normalized_owned)
+                .map_err(|e| PoolError::Worktree(format!("dirty overlap check failed: {e}")))?;
+        if !overlapping.is_empty() {
+            return Err(PoolError::Worktree(format!(
+                "uncommitted edits overlap ownedFiles: {}",
+                overlapping.join(", ")
+            )));
+        }
+        let safe_att: String = attempt_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .take(24)
+            .collect();
+        let meta = (
+            logical_task_id.to_string(),
+            attempt_id.to_string(),
+            run_id.map(str::to_string),
+            reservation_id.map(str::to_string),
+            slot_id.map(str::to_string),
+            created_at_ms,
+        );
+        Self::create_inner(
+            &canonical_repo,
+            worktree_base_dir,
+            (!safe_att.is_empty()).then_some(safe_att.as_str()),
+            Some(meta),
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn create_inner(
+        repo_root: &Path,
+        worktree_base_dir: &Path,
+        attempt_prefix: Option<&str>,
+        stamp_meta: Option<(
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            u64,
+        )>,
+    ) -> Result<Self, PoolError> {
         let canonical_repo = repo_root
             .canonicalize()
             .map_err(|_| PoolError::Worktree("cannot resolve workspace root".into()))?;
@@ -54,6 +195,14 @@ impl IsolatedWorktree {
             return Err(PoolError::Worktree(
                 "workspaceKey must be a Git repository root".into(),
             ));
+        }
+
+        if let Some(op) = axon_store::worktree_git::has_in_progress_git_op(&canonical_repo)
+            .map_err(|e| PoolError::Worktree(format!("git state check failed: {e}")))?
+        {
+            return Err(PoolError::Worktree(format!(
+                "refusing isolated worktree during in-progress git operation: {op}"
+            )));
         }
 
         let base_head = git_out(
@@ -73,7 +222,11 @@ impl IsolatedWorktree {
             .canonicalize()
             .map_err(|_| PoolError::Worktree("cannot resolve worktree base dir".into()))?;
         let short_id = Uuid::new_v4().simple().to_string();
-        let parent_dir = base_canon.join(format!("wt_{}", &short_id[..12]));
+        let dir_name = match attempt_prefix {
+            Some(prefix) => format!("wt_{prefix}_{}", &short_id[..8]),
+            None => format!("wt_{}", &short_id[..12]),
+        };
+        let parent_dir = base_canon.join(dir_name);
         let worktree_path = parent_dir.join("repo");
         fs::create_dir(&parent_dir)?;
 
@@ -89,12 +242,79 @@ impl IsolatedWorktree {
             return Err(err);
         }
 
+        let stamp = if let Some((
+            logical_task_id,
+            attempt_id,
+            run_id,
+            reservation_id,
+            slot_id,
+            created_at_ms,
+        )) = stamp_meta
+        {
+            let rec = WorktreeOwnerStamp {
+                logical_task_id,
+                attempt_id,
+                run_id,
+                reservation_id,
+                slot_id,
+                repo_root: dos_git_path(&canonical_repo)?,
+                worktree_path: dos_wt,
+                base_head: base_head.clone(),
+                owner_pid: std::process::id(),
+                created_at_ms,
+                dispatched: false,
+            };
+            write_owner_stamp(&parent_dir, &rec)?;
+            Some(rec)
+        } else {
+            None
+        };
+
         Ok(Self {
             repo_root: canonical_repo,
             parent_dir,
             worktree_path,
             base_head,
+            stamp,
         })
+    }
+
+    /// Assert that this worktree is completely clean before running a writer attempt.
+    /// Guarantees a dirty worktree is never reused.
+    pub fn assert_clean_fresh(&self) -> Result<(), PoolError> {
+        let raw_status = git_out(
+            &self.worktree_path,
+            "status",
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+            ],
+        )?;
+        if !raw_status.is_empty() {
+            return Err(PoolError::Worktree(
+                "refusing to reuse dirty isolated worktree".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Persist `dispatched = true` on the ownership stamp before sending the writer request.
+    pub fn mark_dispatched(&mut self, slot_id: Option<&str>) -> Result<(), PoolError> {
+        if let Some(stamp) = &mut self.stamp {
+            stamp.dispatched = true;
+            if let Some(slot) = slot_id {
+                stamp.slot_id = Some(slot.to_string());
+            }
+            write_owner_stamp(&self.parent_dir, stamp)?;
+        }
+        Ok(())
+    }
+
+    pub fn parent_dir(&self) -> &Path {
+        &self.parent_dir
     }
 
     pub fn worktree_path(&self) -> &Path {
@@ -103,6 +323,10 @@ impl IsolatedWorktree {
 
     pub fn base_head(&self) -> &str {
         &self.base_head
+    }
+
+    pub fn stamp(&self) -> Option<&WorktreeOwnerStamp> {
+        self.stamp.as_ref()
     }
 
     /// Inspect `git status` and `git diff --numstat` in the isolated worktree and enforce `owned_files`.
@@ -186,88 +410,205 @@ impl IsolatedWorktree {
     }
 }
 
+fn write_owner_stamp(parent_dir: &Path, stamp: &WorktreeOwnerStamp) -> Result<(), PoolError> {
+    let bytes = serde_json::to_vec_pretty(stamp)?;
+    fs::write(parent_dir.join(WORKTREE_OWNER_STAMP_FILE), bytes)?;
+    Ok(())
+}
+
+/// External crash-recovery reaper for an abandoned isolated writer worktree.
+///
+/// Order of guarantees:
+/// 1. Read ownership stamp (if present) and verify worktree cleanup (never releases early).
+/// 2. Reclaim expired leases via `SqliteStore::reclaim_expired_leases` so fencing epoch advances.
+/// 3. ONLY after cleanup and lease advancement succeed:
+///    - if `dispatched == false` (confirmed pre-send abort), execute `ReleaseBudget`;
+///    - if `dispatched == true`, execute `MarkBudgetUnknown` (keeping `unknown_pending` held).
+pub fn reap_abandoned_writer_worktree(
+    store: &mut SqliteStore,
+    worktree_parent_dir: &Path,
+    run_id: &str,
+    task_id: &str,
+    now_ms: u64,
+) -> Result<ReaperOutcome, PoolError> {
+    let stamp_path = worktree_parent_dir.join(WORKTREE_OWNER_STAMP_FILE);
+    let stamp: Option<WorktreeOwnerStamp> = if stamp_path.is_file() {
+        let raw = fs::read(&stamp_path)?;
+        Some(serde_json::from_slice(&raw)?)
+    } else {
+        None
+    };
+
+    // Step 1: confirm worktree directory cleanup (or already absent), keeping stamp in memory first.
+    let wt_dir = stamp
+        .as_ref()
+        .map(|s| PathBuf::from(&s.worktree_path))
+        .unwrap_or_else(|| worktree_parent_dir.join("repo"));
+    let worktree_removed = if wt_dir.exists() {
+        if let Some(ref s) = stamp {
+            let repo_root = Path::new(&s.repo_root);
+            if repo_root.exists() {
+                let wt_str = dos_git_path(&wt_dir)?;
+                let _ = git_out(
+                    repo_root,
+                    "worktree remove",
+                    &["worktree", "remove", "--force", &wt_str],
+                );
+                let _ = git_out(repo_root, "worktree prune", &["worktree", "prune"]);
+            }
+        }
+        let _ = fs::remove_dir_all(&wt_dir);
+        !wt_dir.exists()
+    } else {
+        true
+    };
+
+    if !worktree_removed {
+        return Ok(ReaperOutcome {
+            stamp,
+            worktree_removed: false,
+            leases_reclaimed: 0,
+            budget_action: "deferred_worktree_cleanup_failed".into(),
+            slot_releasable: false,
+        });
+    }
+
+    // Step 1b: confirm no active lease still holds this task before reclaiming or touching budget.
+    let diag = store.diagnose_recovery(Path::new("<in-memory>"), run_id, now_ms)?;
+    let has_active_lease = diag.active_leases.iter().any(|l| l.task_id == task_id);
+    if has_active_lease {
+        // Keep wrapper dir & stamp on disk until lease expires and reaper confirms advancement!
+        return Ok(ReaperOutcome {
+            stamp,
+            worktree_removed: true,
+            leases_reclaimed: 0,
+            budget_action: "deferred_lease_still_active".into(),
+            slot_releasable: false,
+        });
+    }
+
+    // Step 1c: if the stamp confirms dispatch occurred, mark the reservation UnknownPending
+    // BEFORE `reclaim_expired_leases` runs so an orphan sweep cannot erroneously release it
+    // after a crash between `wt.mark_dispatched()` and `store.mark_lease_dispatched()`.
+    if let Some(ref s) = stamp
+        && s.dispatched
+        && let Some(res_id) = s.reservation_id.as_deref()
+    {
+        let events = store.load_events(run_id, 0)?;
+        let state = axon_core::replay_events(None, &events)
+            .map_err(|e| PoolError::Worktree(format!("replay before reap failed: {e}")))?;
+        if let Some(res) = state.reservations.get(res_id)
+            && matches!(res.status, axon_core::ReservationStatus::Active { .. })
+        {
+            let _ = store.execute_command(
+                run_id,
+                Some(&format!("reap-unk-{res_id}")),
+                now_ms,
+                Command::MarkBudgetUnknown {
+                    reservation_id: res_id.to_string(),
+                    reason: "external reaper: dispatched writer abandoned before receipt"
+                        .to_string(),
+                },
+            )?;
+        }
+    }
+
+    // Step 2: advance lease/fencing epoch via the unified queue store.
+    let reclaim = store.reclaim_expired_leases(run_id, now_ms)?;
+    let leases_reclaimed = reclaim.expired_leases;
+
+    // Step 3: only after cleanup + lease advancement are confirmed, settle/release budget reservation
+    // (or record the outcome of `reclaim_expired_leases`) and remove the ownership stamp wrapper dir.
+    let mut budget_action = "none".to_string();
+    if let Some(ref s) = stamp
+        && let Some(res_id) = s.reservation_id.as_deref()
+    {
+        let events = store.load_events(run_id, 0)?;
+        let state = axon_core::replay_events(None, &events)
+            .map_err(|e| PoolError::Worktree(format!("replay after reap failed: {e}")))?;
+        if let Some(res) = state.reservations.get(res_id) {
+            match res.status {
+                axon_core::ReservationStatus::Active { .. } => {
+                    if s.dispatched {
+                        let _ = store.execute_command(
+                            run_id,
+                            Some(&format!("reap-unk-{res_id}")),
+                            now_ms,
+                            Command::MarkBudgetUnknown {
+                                reservation_id: res_id.to_string(),
+                                reason:
+                                    "external reaper: dispatched writer abandoned before receipt"
+                                        .to_string(),
+                            },
+                        )?;
+                        budget_action = "marked_unknown_pending".into();
+                    } else {
+                        // If an undispatched attempt was already recorded in kernel state, finish it
+                        // as Cancelled before releasing the reservation (axon-core forbids releasing
+                        // a reservation tied to a still-Running attempt).
+                        if let Some(att_id) = res.attempt_id.as_deref()
+                            && state.attempts.get(att_id).is_some_and(|a| {
+                                a.execution_status == axon_core::ExecutionStatus::Running
+                            })
+                        {
+                            let _ = store.execute_command(
+                                run_id,
+                                Some(&format!("reap-fin-{res_id}")),
+                                now_ms,
+                                Command::FinishExecution {
+                                    task_id: res.task_id.clone(),
+                                    attempt_id: att_id.to_string(),
+                                    status: axon_core::ExecutionStatus::Cancelled,
+                                    summary: "external reaper: aborted pre-dispatch".to_string(),
+                                },
+                            )?;
+                        }
+                        let _ = store.execute_command(
+                            run_id,
+                            Some(&format!("reap-rel-{res_id}")),
+                            now_ms,
+                            Command::ReleaseBudget {
+                                reservation_id: res_id.to_string(),
+                                reason: "external reaper: pre-dispatch writer cleaned up"
+                                    .to_string(),
+                            },
+                        )?;
+                        budget_action = "released_pre_dispatch".into();
+                    }
+                }
+                axon_core::ReservationStatus::UnknownPending { .. } => {
+                    budget_action = if s.dispatched {
+                        "marked_unknown_pending".into()
+                    } else {
+                        "held_unknown_pending".into()
+                    };
+                }
+                axon_core::ReservationStatus::Released { .. } => {
+                    budget_action = "released_pre_dispatch".into();
+                }
+                axon_core::ReservationStatus::Settled { .. } => {}
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(worktree_parent_dir);
+
+    Ok(ReaperOutcome {
+        stamp,
+        worktree_removed: true,
+        leases_reclaimed,
+        budget_action,
+        slot_releasable: true,
+    })
+}
+
 /// Normalize and strictly validate one repository-relative `ownedFiles` entry.
 pub fn normalize_owned_path(raw: &str) -> Result<String, PoolError> {
-    if raw.contains('\0') || raw.chars().any(char::is_control) {
-        return Err(PoolError::InvalidRequest(
-            "unsafe control char in path".into(),
-        ));
-    }
-    let replaced = raw.replace('\\', "/");
-    let trimmed = replaced.trim_start_matches("./");
-    if trimmed.is_empty()
-        || trimmed.starts_with('/')
-        || trimmed.ends_with('/')
-        || (trimmed.len() >= 2
-            && trimmed.as_bytes()[0].is_ascii_alphabetic()
-            && trimmed.as_bytes()[1] == b':')
-    {
-        return Err(PoolError::InvalidRequest(format!(
-            "invalid owned path `{raw}`"
-        )));
-    }
-    let mut parts = Vec::new();
-    for part in trimmed.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
-            return Err(PoolError::InvalidRequest(format!(
-                "invalid segment in path `{raw}`"
-            )));
-        }
-        if part.ends_with('.') || part.ends_with(' ') || part.eq_ignore_ascii_case(".git") {
-            return Err(PoolError::InvalidRequest(format!(
-                "disallowed segment in path `{raw}`"
-            )));
-        }
-        let upper = part.to_ascii_uppercase();
-        let device = upper.split('.').next().unwrap_or_default();
-        if matches!(device, "NUL" | "PRN" | "AUX" | "CON")
-            || ((device.starts_with("COM") || device.starts_with("LPT"))
-                && device.len() == 4
-                && device.as_bytes()[3].is_ascii_digit())
-        {
-            return Err(PoolError::InvalidRequest(format!(
-                "reserved device name in path `{raw}`"
-            )));
-        }
-        parts.push(part);
-    }
-    Ok(parts.join("/"))
+    core_normalize_owned_path(raw).map_err(PoolError::InvalidRequest)
 }
 
 /// Validate `1..=32` non-overlapping normalized `ownedFiles` paths.
 pub fn validate_owned_files(owned: &[String]) -> Result<Vec<String>, PoolError> {
-    if owned.is_empty() || owned.len() > MAX_OWNED_FILES {
-        return Err(PoolError::InvalidRequest(format!(
-            "ownedFiles must contain 1 to {MAX_OWNED_FILES} paths"
-        )));
-    }
-    let mut out = Vec::with_capacity(owned.len());
-    for raw in owned {
-        let norm = normalize_owned_path(raw)?;
-        if out
-            .iter()
-            .any(|existing: &String| paths_overlap(existing, &norm))
-        {
-            return Err(PoolError::InvalidRequest(format!(
-                "ownedFiles contains duplicate or overlapping path `{norm}`"
-            )));
-        }
-        out.push(norm);
-    }
-    Ok(out)
-}
-
-/// Return true if two normalized repository-relative paths are equal or parent/child.
-pub fn paths_overlap(a: &str, b: &str) -> bool {
-    let al = a.to_ascii_lowercase();
-    let bl = b.to_ascii_lowercase();
-    al == bl
-        || al
-            .strip_prefix(&bl)
-            .is_some_and(|rest| rest.starts_with('/'))
-        || bl
-            .strip_prefix(&al)
-            .is_some_and(|rest| rest.starts_with('/'))
+    axon_core::path::validate_owned_files(owned).map_err(PoolError::InvalidRequest)
 }
 
 fn is_owned_match(candidate: &str, owned: &[String]) -> bool {
@@ -280,18 +621,7 @@ fn is_owned_match(candidate: &str, owned: &[String]) -> bool {
 
 /// Convert a canonical path to DOS/UNC syntax on Windows for Git and WSL `winPathToWsl`.
 pub fn dos_git_path(path: &Path) -> Result<String, PoolError> {
-    let raw = path
-        .to_str()
-        .ok_or_else(|| PoolError::Worktree("non UTF-8 path".into()))?;
-    if !cfg!(windows) {
-        return Ok(raw.to_string());
-    }
-    let clean = if let Some(tail) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{tail}")
-    } else {
-        raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
-    };
-    Ok(clean)
+    axon_store::worktree_git::dos_git_path(path).map_err(PoolError::Worktree)
 }
 
 fn tracked_numstat_paths(wt_root: &Path) -> Result<BTreeSet<String>, PoolError> {
@@ -333,36 +663,9 @@ fn tracked_numstat_paths(wt_root: &Path) -> Result<BTreeSet<String>, PoolError> 
 }
 
 fn git_out(root: &Path, stage: &str, args: &[&str]) -> Result<String, PoolError> {
-    let cwd = dos_git_path(root)?;
-    let mut cmd = Command::new("git");
-    for (key, _) in std::env::vars_os() {
-        if key
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
-            cmd.env_remove(key);
-        }
-    }
+    let mut cmd = axon_store::worktree_git::git_command(root, args)
+        .map_err(|e| PoolError::Worktree(format!("git {stage} setup failed: {e}")))?;
     let out = cmd
-        .current_dir(&cwd)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "submodule.recurse=false",
-            "-c",
-            "core.untrackedCache=false",
-        ])
-        .args(args)
-        .stdin(Stdio::null())
         .output()
         .map_err(|e| PoolError::Worktree(format!("git {stage} launch failed: {e}")))?;
     if !out.status.success() {

@@ -137,6 +137,7 @@ pub struct PoolPolicy {
     pub allow_external_writer: bool,
     pub dynamic_cli_model: bool,
     pub cli_allowed_models: Vec<String>,
+    pub outbound_secret_policy: axon_security::l0_redact::OutboundSecretPolicy,
 }
 
 impl Default for PoolPolicy {
@@ -148,6 +149,7 @@ impl Default for PoolPolicy {
             allow_external_writer: false,
             dynamic_cli_model: false,
             cli_allowed_models: Vec::new(),
+            outbound_secret_policy: axon_security::l0_redact::OutboundSecretPolicy::Block,
         }
     }
 }

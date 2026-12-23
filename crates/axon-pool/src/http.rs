@@ -189,6 +189,46 @@ pub fn post_openai_chat(
     if cancel.load(Ordering::Acquire) {
         return Err(PoolError::Cancelled);
     }
+    // Defense-in-depth L0 secret scan before opening socket or writing request bytes.
+    let mut hit_count = 0usize;
+    let mut cats = Vec::new();
+    for msg in messages {
+        let scan = axon_security::l0_redact::scan_outbound_text(
+            &msg.content,
+            axon_security::l0_redact::OutboundSecretPolicy::Block,
+        );
+        if scan.hits > 0 {
+            hit_count += scan.hits;
+            for c in scan.categories {
+                let s = c.to_string();
+                if !cats.contains(&s) {
+                    cats.push(s);
+                }
+            }
+        }
+    }
+    for (k, v) in extra_headers {
+        let scan = axon_security::l0_redact::scan_outbound_text(
+            &format!("{k}: {v}"),
+            axon_security::l0_redact::OutboundSecretPolicy::Block,
+        );
+        if scan.hits > 0 {
+            hit_count += scan.hits;
+            for c in scan.categories {
+                let s = c.to_string();
+                if !cats.contains(&s) {
+                    cats.push(s);
+                }
+            }
+        }
+    }
+    if hit_count > 0 {
+        cats.sort();
+        return Err(PoolError::L0SecretBlocked {
+            hit_count,
+            categories: cats,
+        });
+    }
     let parsed = parse_endpoint_url(base_url).map_err(PoolError::InvalidConfig)?;
     let t0 = Instant::now();
     let timeout = Duration::from_millis(timeout_ms.max(50));

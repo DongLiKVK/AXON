@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::PoolError;
 use crate::config::CostTier;
-use crate::scheduler::{DispatchRequest, PoolScheduler, wall_now_ms};
+use crate::scheduler::{DispatchBudgetSpec, DispatchRequest, PoolScheduler, wall_now_ms};
 use crate::worktree::{IsolatedWorktree, paths_overlap, validate_owned_files};
 
 pub const DEFAULT_DAEMON_PORT: u16 = 4771;
@@ -742,6 +742,8 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
             req.request_id = job_id.clone();
             req.model = model;
             req.family = family;
+            req.logical_task_id = Some(format!("ltask_{job_id}"));
+            req.budget = Some(DispatchBudgetSpec::logical_default(&job_id));
 
             let run = {
                 let state_bg = Arc::clone(state);
@@ -765,10 +767,18 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                             job.result = Some(json!({
                                 "ok": true,
                                 "role": "readonly",
+                                "runId": receipt.run_id,
+                                "logicalTaskId": receipt.logical_task_id,
+                                "attemptId": receipt.attempt_id,
+                                "reservationId": receipt.reservation_id,
                                 "slotId": receipt.slot_id,
                                 "model": receipt.model,
                                 "costTier": receipt.cost_tier.as_str(),
                                 "latencyMs": receipt.latency_ms,
+                                "prefixHash": receipt.prefix_hash,
+                                "prefixBytes": receipt.prefix_bytes,
+                                "redactionHits": receipt.redaction_hits,
+                                "routingReason": receipt.routing_reason,
                                 "fullText": full_text,
                                 "fullTextChars": total_utf16,
                                 "fullTextTruncated": truncated,
@@ -850,13 +860,30 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                 let job_id_bg = job_id.clone();
                 move || {
                     let cancel = AtomicBool::new(false);
-                    let wt = match IsolatedWorktree::create(&repo_root, &state_bg.worktree_dir) {
+                    let logical_task_id = format!("ltask_{job_id_bg}");
+                    let mut wt = match IsolatedWorktree::create_for_attempt(
+                        &repo_root,
+                        &state_bg.worktree_dir,
+                        &owned_files,
+                        &logical_task_id,
+                        &job_id_bg,
+                        None,
+                        None,
+                        None,
+                        wall_now_ms(),
+                    ) {
                         Ok(w) => w,
                         Err(e) => {
                             finish_failed(&state_bg, &job_id_bg, e.to_string());
                             return;
                         }
                     };
+                    if let Err(e) = wt.assert_clean_fresh() {
+                        wt.cleanup();
+                        finish_failed(&state_bg, &job_id_bg, e.to_string());
+                        return;
+                    }
+                    let _ = wt.mark_dispatched(None);
                     let call = state_bg.scheduler.dispatch_cli_writer(
                         &job_id_bg,
                         &prompt,

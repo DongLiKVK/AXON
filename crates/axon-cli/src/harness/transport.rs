@@ -58,6 +58,17 @@ pub(super) fn call(port: u16, name: &str, args: Value) -> Result<Value, String> 
 // The native pool speaks the local model protocol directly. It never receives
 // the bridge token, and never retries through the legacy service.
 pub(super) fn complete(port: u16, model: &str, prompt: &str) -> Result<Value, String> {
+    let l0 = axon_security::l0_redact::scan_outbound_text(
+        prompt,
+        axon_security::l0_redact::OutboundSecretPolicy::Block,
+    );
+    if !l0.is_clean() {
+        return Err(format!(
+            "outbound prompt blocked by L0 secret guard ({} hit(s): {})",
+            l0.hits,
+            l0.categories_csv()
+        ));
+    }
     let body = serde_json::to_vec(&json!({
         "model":model, "stream":false,
         "messages":[{"role":"user","content":prompt}]

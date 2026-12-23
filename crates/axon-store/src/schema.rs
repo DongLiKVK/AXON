@@ -169,7 +169,78 @@ CREATE TABLE IF NOT EXISTS worker_leases (
     PRIMARY KEY (run_id, task_id, fencing_epoch),
     FOREIGN KEY (run_id, task_id) REFERENCES task_queue(run_id, task_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS dispatch_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id TEXT NOT NULL UNIQUE,
+    backend_kind TEXT NOT NULL,
+    slot_id TEXT NOT NULL,
+    family TEXT NOT NULL,
+    model TEXT NOT NULL,
+    cost_tier TEXT NOT NULL,
+    status TEXT NOT NULL,
+    prompt_tokens INTEGER,
+    completion_tokens INTEGER,
+    total_tokens INTEGER,
+    cost_known INTEGER NOT NULL DEFAULT 0,
+    cost_unit TEXT,
+    cost_amount INTEGER,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    error_code TEXT,
+    created_at_ms INTEGER NOT NULL,
+    finished_at_ms INTEGER,
+    run_id TEXT,
+    logical_task_id TEXT,
+    task_id TEXT,
+    attempt_id TEXT,
+    reservation_id TEXT,
+    empty_output INTEGER NOT NULL DEFAULT 0,
+    failure_class TEXT,
+    failure_reason TEXT,
+    queue_wait_ms INTEGER NOT NULL DEFAULT 0,
+    worktree_ms INTEGER NOT NULL DEFAULT 0,
+    llm_wait_ms INTEGER NOT NULL DEFAULT 0,
+    verify_ms INTEGER NOT NULL DEFAULT 0,
+    teardown_ms INTEGER NOT NULL DEFAULT 0,
+    prefix_hash TEXT,
+    prefix_bytes INTEGER NOT NULL DEFAULT 0,
+    redaction_hits INTEGER NOT NULL DEFAULT 0,
+    redaction_categories TEXT,
+    routing_reason TEXT,
+    routing_snapshot_sha256 TEXT
+);
+
+CREATE TABLE IF NOT EXISTS slot_health (
+    slot_id TEXT PRIMARY KEY,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+    last_error_code TEXT,
+    last_ok_at_ms INTEGER,
+    last_failed_at_ms INTEGER
+);
 "#;
+
+const DISPATCH_LOG_ADDITIVE_COLS: &[(&str, &str)] = &[
+    ("run_id", "TEXT"),
+    ("logical_task_id", "TEXT"),
+    ("task_id", "TEXT"),
+    ("attempt_id", "TEXT"),
+    ("reservation_id", "TEXT"),
+    ("empty_output", "INTEGER NOT NULL DEFAULT 0"),
+    ("failure_class", "TEXT"),
+    ("failure_reason", "TEXT"),
+    ("queue_wait_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("worktree_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("llm_wait_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("verify_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("teardown_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("prefix_hash", "TEXT"),
+    ("prefix_bytes", "INTEGER NOT NULL DEFAULT 0"),
+    ("redaction_hits", "INTEGER NOT NULL DEFAULT 0"),
+    ("redaction_categories", "TEXT"),
+    ("routing_reason", "TEXT"),
+    ("routing_snapshot_sha256", "TEXT"),
+];
 
 pub fn configure_wal(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
@@ -195,7 +266,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Non-destructive additive schema migration for legacy v0.1.0 / v0.1.1 databases.
+/// Non-destructive additive schema migration for legacy v0.1.0 / v0.1.1 / standalone pool databases.
 pub fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
     if !table_has_column(conn, "idempotency_keys", "request_json")? {
         conn.execute(
@@ -203,7 +274,30 @@ pub fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
             [],
         )?;
     }
+    if table_exists(conn, "dispatch_log")? {
+        for (col, ddl) in DISPATCH_LOG_ADDITIVE_COLS {
+            if !table_has_column(conn, "dispatch_log", col)? {
+                let sql = format!("ALTER TABLE dispatch_log ADD COLUMN {col} {ddl}");
+                conn.execute(&sql, [])?;
+            }
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_dispatch_log_run_id ON dispatch_log(run_id);
+             CREATE INDEX IF NOT EXISTS idx_dispatch_log_logical_task ON dispatch_log(logical_task_id);
+             CREATE INDEX IF NOT EXISTS idx_dispatch_log_slot_created ON dispatch_log(slot_id, id DESC);",
+        )?;
+    }
     Ok(())
+}
+
+/// Check whether a table currently exists in `sqlite_master` (safe in read-only mode).
+pub fn table_exists(conn: &Connection, table: &str) -> Result<bool, StoreError> {
+    let found: Option<i64> = conn
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1")?
+        .query_map([table], |r| r.get(0))?
+        .next()
+        .transpose()?;
+    Ok(found.is_some())
 }
 
 /// Check whether a table currently contains a named column (safe in read-only mode).

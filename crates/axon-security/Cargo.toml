@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+axon-core.workspace = true
 serde.workspace = true
 
 [target.'cfg(windows)'.dependencies]

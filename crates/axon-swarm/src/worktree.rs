@@ -9,10 +9,10 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::dag::{SwarmError, norm_ci};
+use crate::dag::SwarmError;
 
 use crate::git_support::{
-    self, GitError, MergeReceipt, RepoMergeLock, effective_refusal_patch_path, git_bytes,
+    self, GitError, MergeReceipt, RepoMergeLock, effective_refusal_patch_path,
     has_in_progress_git_op, list_commit_changes, load_merge_receipt, merge_receipt_path,
     normalize_fs_path, remove_empty_parents, resolve_commit, write_merge_receipt,
 };
@@ -57,9 +57,7 @@ pub(crate) fn git(repo_dir: &Path, args: &[&str]) -> Result<String, SwarmError> 
 }
 
 fn paths_overlap(a: &str, b: &str) -> bool {
-    let ac = norm_ci(a).trim_end_matches('/').to_string();
-    let bc = norm_ci(b).trim_end_matches('/').to_string();
-    ac == bc || ac.starts_with(&format!("{bc}/")) || bc.starts_with(&format!("{ac}/"))
+    axon_core::path::paths_overlap(a, b)
 }
 
 /// Capture canonical repository, worktree, git-dir, branch/detached, and commit identity.
@@ -305,42 +303,7 @@ pub fn capture_changed_files(
 /// Capture currently dirty tracked, untracked, or ignored paths from
 /// `git status --porcelain=v1 -z -uall --ignored=matching`.
 pub fn capture_tracked_dirty_files(repo_dir: &Path) -> Result<BTreeSet<String>, SwarmError> {
-    let raw = git_bytes(
-        repo_dir,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "-uall",
-            "--ignored=matching",
-        ],
-    )?;
-    let tokens: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
-    let mut dirty = BTreeSet::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = tokens[i];
-        i += 1;
-        if tok.is_empty() {
-            continue;
-        }
-        if tok.len() >= 4 {
-            let x = tok[0];
-            let y = tok[1];
-            let path = String::from_utf8_lossy(&tok[3..]).replace('\\', "/");
-            if !path.is_empty() {
-                dirty.insert(path);
-            }
-            if (x == b'R' || x == b'C' || y == b'R' || y == b'C') && i < tokens.len() {
-                let orig = String::from_utf8_lossy(tokens[i]).replace('\\', "/");
-                if !orig.is_empty() {
-                    dirty.insert(orig);
-                }
-                i += 1;
-            }
-        }
-    }
-    Ok(dirty)
+    axon_store::worktree_git::capture_tracked_dirty_files(repo_dir).map_err(Into::into)
 }
 
 /// Check that zero uncommitted user edits overlap with `swarm_owned_files`.

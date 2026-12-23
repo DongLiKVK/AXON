@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::index::{ContextError, RepoIndex};
+use crate::index::{ContextError, RepoIndex, SourceLanguage};
+pub use crate::prefix::{FrozenPromptAssembly, assemble_frozen_prompt};
 
 /// Strategy for assembling runnable context around a target symbol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,7 +88,11 @@ pub fn pack_context(
             })
         }
         ContextMode::StaticDepsPruned | ContextMode::StaticWithDynamicFallback => {
-            let (files, selected, dynamic_hit) = static_closure(index, &norm_file, target_symbol);
+            let (files, selected, dynamic_hit) = if fi.language == SourceLanguage::Rust {
+                crate::rust_index::rust_static_closure(&index.files, &norm_file, target_symbol)
+            } else {
+                static_closure(index, &norm_file, target_symbol)
+            };
             if mode == ContextMode::StaticWithDynamicFallback
                 && let Some(reason) = dynamic_hit
             {

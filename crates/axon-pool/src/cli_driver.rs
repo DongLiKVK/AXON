@@ -393,7 +393,13 @@ pub fn validate_cli_prompt(prompt: &str, is_writer: bool) -> Result<(), PoolErro
             ));
         }
     }
-    if contains_secret_pattern(prompt) {
+    if !axon_security::l0_redact::scan_outbound_text(
+        prompt,
+        axon_security::l0_redact::OutboundSecretPolicy::Block,
+    )
+    .is_clean()
+        || contains_secret_pattern(prompt)
+    {
         return Err(PoolError::InvalidRequest(
             "prompt rejected by CLI secret/token safety guard".into(),
         ));

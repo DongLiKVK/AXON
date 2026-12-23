@@ -602,6 +602,17 @@ impl Pool {
             prompt.push_str(EXCERPTS_HEADER);
             prompt.push_str(&snippets);
         }
+        let l0 = axon_security::l0_redact::scan_outbound_text(
+            &prompt,
+            axon_security::l0_redact::OutboundSecretPolicy::Block,
+        );
+        if !l0.is_clean() {
+            return Err(format!(
+                "outbound prompt blocked by L0 secret guard ({} hit(s): {})",
+                l0.hits,
+                l0.categories_csv()
+            ));
+        }
         let native_writer_owned = native_writer.then_some(owned.as_slice());
         preflight_dispatch_budget(
             task.prompt.len(),

@@ -6,12 +6,14 @@
 pub mod budget;
 pub mod error;
 pub mod events;
+pub mod path;
 pub mod state;
 pub mod types;
 
 pub use budget::{BudgetAccount, BudgetUnitSpec, Reservation, ReservationStatus, sha256_hex};
 pub use error::CoreError;
 pub use events::{Command, Effect, EventEnvelope, EventPayload};
+pub use path::{MAX_OWNED_FILES, normalize_owned_path, paths_overlap, validate_owned_files};
 pub use state::{
     ApplyOutcome, AttemptRecord, CheckpointData, KernelState, TaskRecord, TransitionOutput,
     replay_events,

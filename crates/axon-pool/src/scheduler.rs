@@ -5,10 +5,16 @@ use std::env;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use axon_core::{BudgetUnitSpec, Command, ExecutionStatus, sha256_hex};
 use axon_provider::{BackpressureLimiter, ChatMessage, CircuitBreaker, CircuitState, UsageReport};
-use serde::Serialize;
+use axon_router::{
+    FailureClass, OnlineBudgetContext, OnlineCostTier, OnlineRoutingDecision, OnlineRoutingPolicy,
+    OnlineSlotCandidate, SlotHealthSnapshot, SlotObservationSample, SlotProfile,
+    build_slot_profile, rank_online_slots,
+};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::PoolError;
@@ -17,14 +23,64 @@ use crate::cli_driver::{
 };
 use crate::config::{CliAccountConfig, CostTier, EndpointConfig, PoolConfig, is_loopback_host};
 use crate::http::post_openai_chat;
-use crate::ledger::{DispatchFinish, DispatchStart, LedgerSummary, PoolLedger, SlotHealth};
+use crate::ledger::{
+    DispatchFailureClass, DispatchFinish, DispatchStart, LedgerSummary, PoolLedger, SlotHealth,
+    StageTimings,
+};
 
 const DEFAULT_FAILURE_THRESHOLD: u32 = 2;
 const DEFAULT_OPEN_DURATION_MS: u64 = 15_000;
 const BASE_COOLDOWN_MS: u64 = 15_000;
 const MAX_COOLDOWN_MS: u64 = 300_000;
 const AUTH_COOLDOWN_MS: u64 = 300_000;
+const RATE_LIMIT_BASE_COOLDOWN_MS: u64 = 20_000;
 const CLI_PROBE_TTL_MS: u64 = 60_000;
+pub const DEFAULT_LOGICAL_BUDGET_UNIT: &str = "pool_logical_units";
+pub const DEFAULT_LOGICAL_INITIAL_BUDGET: u64 = 100;
+pub const DEFAULT_LOGICAL_RESERVE_AMOUNT: u64 = 10;
+
+/// Optional kernel budget linkage for a pool dispatch.
+///
+/// Separates total budget accounting (`axon-core::BudgetAccount`) from concurrency & cooldown windows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchBudgetSpec {
+    pub run_id: String,
+    pub logical_task_id: String,
+    pub task_id: String,
+    pub budget_unit: String,
+    pub is_real_currency: bool,
+    pub initial_budget: u64,
+    pub reserve_amount: u64,
+}
+
+impl DispatchBudgetSpec {
+    /// Conservative non-currency logical budget spec for one standalone pool dispatch.
+    pub fn logical_default(request_id: &str) -> Self {
+        Self {
+            run_id: format!("run_pool_{request_id}"),
+            logical_task_id: format!("ltask_{request_id}"),
+            task_id: format!("task_{request_id}"),
+            budget_unit: DEFAULT_LOGICAL_BUDGET_UNIT.to_string(),
+            is_real_currency: false,
+            initial_budget: DEFAULT_LOGICAL_INITIAL_BUDGET,
+            reserve_amount: DEFAULT_LOGICAL_RESERVE_AMOUNT,
+        }
+    }
+}
+
+/// Active kernel reservation minted immediately after concurrency/cooldown admission.
+#[derive(Debug, Clone)]
+struct ActiveKernelAttempt {
+    run_id: String,
+    logical_task_id: String,
+    task_id: String,
+    attempt_id: String,
+    reservation_id: String,
+    budget_unit: String,
+    reserve_amount: u64,
+    dispatched_at_ms: u64,
+}
 
 /// Current wall-clock time in Unix milliseconds.
 pub fn wall_now_ms() -> u64 {
@@ -45,6 +101,8 @@ pub struct DispatchRequest {
     pub max_cost_tier: CostTier,
     pub max_tokens: Option<u32>,
     pub timeout_ms: Option<u64>,
+    pub logical_task_id: Option<String>,
+    pub budget: Option<DispatchBudgetSpec>,
 }
 
 impl DispatchRequest {
@@ -61,7 +119,62 @@ impl DispatchRequest {
             max_cost_tier,
             max_tokens: None,
             timeout_ms: None,
+            logical_task_id: None,
+            budget: None,
         }
+    }
+
+    /// Construct a request with an explicit frozen system prefix separated from the mutable suffix.
+    pub fn with_frozen_prefix(
+        frozen_prefix: impl Into<String>,
+        mutable_suffix: impl Into<String>,
+        max_cost_tier: CostTier,
+    ) -> Self {
+        Self {
+            request_id: format!("req_{}", Uuid::new_v4().simple()),
+            messages: vec![
+                ChatMessage {
+                    role: "system".into(),
+                    content: frozen_prefix.into(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: mutable_suffix.into(),
+                },
+            ],
+            model: None,
+            family: None,
+            required_capabilities: Vec::new(),
+            max_cost_tier,
+            max_tokens: None,
+            timeout_ms: None,
+            logical_task_id: None,
+            budget: None,
+        }
+    }
+
+    pub fn effective_logical_task_id(&self) -> Option<&str> {
+        self.logical_task_id
+            .as_deref()
+            .or_else(|| self.budget.as_ref().map(|b| b.logical_task_id.as_str()))
+    }
+
+    /// Extract canonical `(prefix_hash, prefix_bytes)` from leading `system` messages.
+    pub fn frozen_prefix_digest(&self) -> (Option<String>, u64) {
+        let mut prefix_parts = Vec::new();
+        for msg in &self.messages {
+            if msg.role.eq_ignore_ascii_case("system") {
+                prefix_parts.push(msg.content.as_str());
+            } else {
+                break;
+            }
+        }
+        if prefix_parts.is_empty() {
+            return (None, 0);
+        }
+        let joined = prefix_parts.join("\n\n");
+        let bytes = joined.len() as u64;
+        (Some(sha256_hex(joined.as_bytes())), bytes)
     }
 
     fn prompt_text(&self) -> String {
@@ -89,6 +202,37 @@ pub struct DispatchReceipt {
     pub finish_reason: String,
     pub usage: UsageReport,
     pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_hash: Option<String>,
+    #[serde(default)]
+    pub prefix_bytes: u64,
+    #[serde(default)]
+    pub redaction_hits: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redaction_categories: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_snapshot_sha256: Option<String>,
+    #[serde(default)]
+    pub timings: StageTimings,
+}
+
+/// Scheduling strategy selection (default `OnlineFeedback`; `LegacyStatic` is for A/B eval).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolSchedulingMode {
+    #[default]
+    OnlineFeedback,
+    LegacyStatic,
 }
 
 /// Sanitized readiness snapshot for one OpenAI-compatible endpoint slot.
@@ -111,6 +255,8 @@ pub struct EndpointSlotStatus {
     pub cooldown_until_ms: u64,
     pub eligible_under_policy: bool,
     pub skip_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<SlotProfile>,
 }
 
 /// Sanitized readiness snapshot for a configured CLI account (`dispatch.mjs`).
@@ -129,6 +275,8 @@ pub struct CliSlotStatus {
     pub min_remaining: Option<f64>,
     pub models_count: usize,
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<SlotProfile>,
 }
 
 /// Read-only status report emitted by `axon pool status --json`.
@@ -148,6 +296,10 @@ pub struct PoolStatusReport {
     pub endpoints: Vec<EndpointSlotStatus>,
     pub cli_accounts: Vec<CliSlotStatus>,
     pub ledger: LedgerSummary,
+    #[serde(default)]
+    pub scheduling_mode: PoolSchedulingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_routing: Option<OnlineRoutingDecision>,
 }
 
 #[derive(Debug)]
@@ -179,6 +331,8 @@ pub struct PoolScheduler {
     cli_guards: BTreeMap<String, SlotGuards>,
     cli_driver: CliDriver,
     cli_probes: Mutex<CliProbeCache>,
+    scheduling_mode: PoolSchedulingMode,
+    online_policy: OnlineRoutingPolicy,
 }
 
 impl PoolScheduler {
@@ -230,7 +384,31 @@ impl PoolScheduler {
             cli_guards,
             cli_driver,
             cli_probes: Mutex::new(CliProbeCache::default()),
+            scheduling_mode: PoolSchedulingMode::OnlineFeedback,
+            online_policy: OnlineRoutingPolicy::default(),
         })
+    }
+
+    /// Override scheduling mode (e.g., `LegacyStatic` for controlled A/B comparison tests).
+    pub fn with_scheduling_mode(mut self, mode: PoolSchedulingMode) -> Self {
+        self.scheduling_mode = mode;
+        self
+    }
+
+    /// Override online feedback routing policy (window size, demotion thresholds, paid escalation).
+    pub fn with_online_policy(mut self, policy: OnlineRoutingPolicy) -> Self {
+        self.online_policy = policy;
+        self
+    }
+
+    /// Current online routing policy.
+    pub fn online_policy(&self) -> &OnlineRoutingPolicy {
+        &self.online_policy
+    }
+
+    /// Current scheduling mode.
+    pub fn scheduling_mode(&self) -> PoolSchedulingMode {
+        self.scheduling_mode
     }
 
     pub fn config(&self) -> &PoolConfig {
@@ -263,7 +441,73 @@ impl PoolScheduler {
         Ok(())
     }
 
-    /// Return eligible enabled OpenAI endpoints under the strict cost ceiling, ordered by `(cost_tier, rank, id)`.
+    /// Compute the deterministic online routing decision snapshot for OpenAI endpoints (read-only).
+    pub fn evaluate_online_openai_routing(
+        &self,
+        req: &DispatchRequest,
+        now_ms: u64,
+    ) -> OnlineRoutingDecision {
+        let ceiling = req.max_cost_tier.min(self.config.policy.max_cost_tier);
+        let (health, observations, total_dispatches, budget_ctx) = {
+            let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            let health = ledger.load_slot_health().unwrap_or_default();
+            let obs = ledger
+                .load_slot_observations(self.online_policy.window_size, None)
+                .unwrap_or_default();
+            let total = ledger
+                .summary_counts()
+                .map(|s| s.total_dispatches)
+                .unwrap_or(0);
+            let bctx = req.budget.as_ref().map(|spec| {
+                let mut avail = spec.initial_budget;
+                let mut unk = 0u64;
+                if let Ok(rows) = ledger.store().query_budget_rows(&spec.run_id)
+                    && let Some(row) = rows.iter().find(|r| r.unit == spec.budget_unit)
+                {
+                    avail = row.available;
+                    unk = row.unknown_pending_count;
+                }
+                OnlineBudgetContext {
+                    available_budget: avail,
+                    unknown_pending_count: unk,
+                    estimated_reserve: spec.reserve_amount,
+                }
+            });
+            (health, obs, total, bctx)
+        };
+        let mut cands = Vec::with_capacity(self.config.endpoints.len());
+        for ep in &self.config.endpoints {
+            let skip = self.skip_reason_for(ep, ceiling, req, &health, now_ms);
+            let samples = map_observations(observations.get(&ep.id));
+            let hs = to_health_snapshot(health.get(&ep.id));
+            let profile = build_slot_profile(
+                &ep.id,
+                to_online_tier(ep.cost_tier),
+                ep.rank,
+                &samples,
+                &hs,
+                now_ms,
+                &self.online_policy,
+            );
+            cands.push(OnlineSlotCandidate {
+                profile,
+                eligible_now: skip.is_none(),
+                skip_reason: skip,
+            });
+        }
+        rank_online_slots(
+            &cands,
+            to_online_tier(req.max_cost_tier),
+            to_online_tier(self.config.policy.max_cost_tier),
+            budget_ctx.as_ref(),
+            total_dispatches,
+            &self.online_policy,
+        )
+    }
+
+    /// Return eligible enabled OpenAI endpoints under the strict cost ceiling.
+    /// In `OnlineFeedback` mode, uses capability-only profiles, exploration protection, and
+    /// budget-gated escalation; in `LegacyStatic` mode, orders by `(cost_tier, rank, id)`.
     pub fn select_candidates(&self, req: &DispatchRequest, now_ms: u64) -> Vec<&EndpointConfig> {
         let ceiling = req.max_cost_tier.min(self.config.policy.max_cost_tier);
         let health = self
@@ -272,6 +516,16 @@ impl PoolScheduler {
             .ok()
             .and_then(|l| l.load_slot_health().ok())
             .unwrap_or_default();
+        if self.scheduling_mode == PoolSchedulingMode::OnlineFeedback {
+            let decision = self.evaluate_online_openai_routing(req, now_ms);
+            let mut out = Vec::with_capacity(decision.ranked.len());
+            for item in &decision.ranked {
+                if let Some(ep) = self.config.endpoints.iter().find(|e| e.id == item.slot_id) {
+                    out.push(ep);
+                }
+            }
+            return out;
+        }
         let mut out: Vec<&EndpointConfig> = self
             .config
             .endpoints
@@ -385,13 +639,59 @@ impl PoolScheduler {
             .probes
             .clone();
 
+        let mut cands: Vec<OnlineSlotCandidate> = Vec::new();
+        let observations = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .load_slot_observations(self.online_policy.window_size, None)
+            .unwrap_or_default();
+        let total_dispatches = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .summary_counts()
+            .map(|s| s.total_dispatches)
+            .unwrap_or(0);
+        let budget_ctx = req.budget.as_ref().map(|spec| {
+            let mut avail = spec.initial_budget;
+            let mut unk = 0u64;
+            if let Ok(ledger) = self.ledger.lock()
+                && let Ok(rows) = ledger.store().query_budget_rows(&spec.run_id)
+                && let Some(row) = rows.iter().find(|r| r.unit == spec.budget_unit)
+            {
+                avail = row.available;
+                unk = row.unknown_pending_count;
+            }
+            OnlineBudgetContext {
+                available_budget: avail,
+                unknown_pending_count: unk,
+                estimated_reserve: spec.reserve_amount,
+            }
+        });
+
         let mut free_candidates: Vec<(i32, u8, u8, String, ReadonlyCandidate<'_>)> = Vec::new();
         let mut paid_candidates: Vec<(CostTier, i32, String, &EndpointConfig)> = Vec::new();
+        let mut ep_by_id: BTreeMap<String, &EndpointConfig> = BTreeMap::new();
+        let mut cli_by_id: BTreeMap<String, &CliAccountConfig> = BTreeMap::new();
         for ep in &self.config.endpoints {
-            if self
-                .skip_reason_for(ep, ceiling, req, &health, now_ms)
-                .is_some()
-            {
+            let skip = self.skip_reason_for(ep, ceiling, req, &health, now_ms);
+            ep_by_id.insert(ep.id.clone(), ep);
+            let profile = build_slot_profile(
+                &ep.id,
+                to_online_tier(ep.cost_tier),
+                ep.rank,
+                &map_observations(observations.get(&ep.id)),
+                &to_health_snapshot(health.get(&ep.id)),
+                now_ms,
+                &self.online_policy,
+            );
+            cands.push(OnlineSlotCandidate {
+                profile,
+                eligible_now: skip.is_none(),
+                skip_reason: skip.clone(),
+            });
+            if skip.is_some() {
                 continue;
             }
             if ep.cost_tier == CostTier::FreePool {
@@ -402,7 +702,24 @@ impl PoolScheduler {
         }
         if self.cli_driver.is_available() {
             for acc in &self.config.cli_accounts {
-                if !self.cli_account_eligible(acc, &health, &probes_snapshot, now_ms) {
+                let slot_id = format!("cli:{}", acc.account);
+                let eligible = self.cli_account_eligible(acc, &health, &probes_snapshot, now_ms);
+                cli_by_id.insert(slot_id.clone(), acc);
+                let profile = build_slot_profile(
+                    &slot_id,
+                    OnlineCostTier::FreePool,
+                    acc.rank,
+                    &map_observations(observations.get(&slot_id)),
+                    &to_health_snapshot(health.get(&slot_id)),
+                    now_ms,
+                    &self.online_policy,
+                );
+                cands.push(OnlineSlotCandidate {
+                    profile,
+                    eligible_now: eligible,
+                    skip_reason: (!eligible).then(|| "ineligible".into()),
+                });
+                if !eligible {
                     continue;
                 }
                 let conserve_rank = probes_snapshot
@@ -421,7 +738,51 @@ impl PoolScheduler {
         free_candidates.sort_by(|a, b| (a.0, a.1, a.2, &a.3).cmp(&(b.0, b.1, b.2, &b.3)));
         paid_candidates.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
 
-        if free_candidates.is_empty() && paid_candidates.is_empty() {
+        let decision_opt =
+            (self.scheduling_mode == PoolSchedulingMode::OnlineFeedback).then(|| {
+                rank_online_slots(
+                    &cands,
+                    to_online_tier(req.max_cost_tier),
+                    to_online_tier(self.config.policy.max_cost_tier),
+                    budget_ctx.as_ref(),
+                    total_dispatches,
+                    &self.online_policy,
+                )
+            });
+
+        type RouteMeta = (String, String, String);
+        let ordered: Vec<(ReadonlyCandidate<'_>, Option<RouteMeta>)> =
+            if let Some(ref dec) = decision_opt {
+                dec.ranked
+                    .iter()
+                    .filter_map(|r| {
+                        let meta = (
+                            r.reason.clone(),
+                            dec.snapshot_sha256.clone(),
+                            dec.compact_event_tag.clone(),
+                        );
+                        if let Some(ep) = ep_by_id.get(&r.slot_id) {
+                            Some((ReadonlyCandidate::OpenAi(ep), Some(meta)))
+                        } else {
+                            cli_by_id
+                                .get(&r.slot_id)
+                                .map(|acc| (ReadonlyCandidate::Cli(acc), Some(meta)))
+                        }
+                    })
+                    .collect()
+            } else {
+                free_candidates
+                    .into_iter()
+                    .map(|x| (x.4, None))
+                    .chain(
+                        paid_candidates
+                            .into_iter()
+                            .map(|x| (ReadonlyCandidate::OpenAi(x.3), None)),
+                    )
+                    .collect()
+            };
+
+        if ordered.is_empty() {
             return Err(PoolError::NoEligibleEndpoint(format!(
                 "no healthy endpoint or CLI account within max_cost_tier={}",
                 ceiling.as_str()
@@ -432,20 +793,20 @@ impl PoolScheduler {
         let mut last_err: Option<PoolError> = None;
         let mut attempt_idx = 0usize;
 
-        let ordered: Vec<ReadonlyCandidate<'_>> = free_candidates
-            .into_iter()
-            .map(|x| x.4)
-            .chain(
-                paid_candidates
-                    .into_iter()
-                    .map(|x| ReadonlyCandidate::OpenAi(x.3)),
-            )
-            .collect();
-
-        for candidate in ordered {
+        for (candidate, route_owned) in ordered {
+            let route_meta = route_owned
+                .as_ref()
+                .map(|(r, s, t)| (r.as_str(), s.as_str(), t.as_str()));
             match candidate {
                 ReadonlyCandidate::OpenAi(ep) => {
-                    let res = self.try_openai_slot(ep, req, attempt_idx, now_ms, cancel);
+                    let res = self.try_openai_slot_with_route(
+                        ep,
+                        req,
+                        attempt_idx,
+                        now_ms,
+                        cancel,
+                        route_meta,
+                    );
                     attempt_idx += 1;
                     match res {
                         Ok(Some(receipt)) => {
@@ -454,7 +815,10 @@ impl PoolScheduler {
                         }
                         Ok(None) => continue,
                         Err(err) => {
-                            let stop = matches!(err, PoolError::Cancelled);
+                            let stop = matches!(
+                                err,
+                                PoolError::Cancelled | PoolError::L0SecretBlocked { .. }
+                            );
                             last_err = Some(err);
                             if stop {
                                 break;
@@ -472,6 +836,7 @@ impl PoolScheduler {
                         &probes_snapshot,
                         attempt_idx,
                         cancel,
+                        route_meta,
                     );
                     attempt_idx += 1;
                     match res {
@@ -482,8 +847,10 @@ impl PoolScheduler {
                         Ok(None) => continue,
                         Err(err) => {
                             // Never silently forward secret-rejected prompts to another backend.
-                            let stop = matches!(err, PoolError::Cancelled)
-                                || matches!(&err, PoolError::InvalidRequest(m) if m.contains("secret"));
+                            let stop = matches!(
+                                err,
+                                PoolError::Cancelled | PoolError::L0SecretBlocked { .. }
+                            ) || matches!(&err, PoolError::InvalidRequest(m) if m.contains("secret"));
                             last_err = Some(err);
                             if stop {
                                 break;
@@ -584,47 +951,91 @@ impl PoolScheduler {
                 format!("{request_id}-cli-{}", acc.account)
             };
             let slot_id = format!("cli:{}", acc.account);
+            let secret_policy = self.config.policy.outbound_secret_policy;
+            let scan = axon_security::l0_redact::scan_outbound_text(prompt, secret_policy);
+            let redaction_hits = scan.hits as u32;
+            let redaction_cats: Vec<String> =
+                scan.categories.iter().map(|c| c.to_string()).collect();
+            let redaction_cats_csv = (!redaction_cats.is_empty()).then(|| redaction_cats.join(","));
+            if redaction_hits > 0
+                && secret_policy == axon_security::l0_redact::OutboundSecretPolicy::Block
+            {
+                let now_block = wall_now_ms();
+                let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                let mut start = DispatchStart::minimal(
+                    &attempt_id,
+                    "cli_account",
+                    &slot_id,
+                    "gemini",
+                    &model,
+                    CostTier::FreePool.as_str(),
+                    now_block,
+                );
+                start.redaction_hits = redaction_hits;
+                start.redaction_categories = redaction_cats_csv.as_deref();
+                let _ = ledger.record_start(&start);
+                let mut fin = DispatchFinish::minimal(&attempt_id, "blocked_l0", 0, now_block);
+                fin.error_code = Some("l0_secret_blocked");
+                fin.failure_class = Some(DispatchFailureClass::Capability.as_str());
+                fin.failure_reason = Some("l0_rejected");
+                fin.redaction_hits = Some(redaction_hits);
+                fin.redaction_categories = redaction_cats_csv.as_deref();
+                let _ = ledger.record_finish(&fin);
+                drop(ledger);
+                drop(slot_permit);
+                drop(cli_global_permit);
+                drop(global_permit);
+                return Err(PoolError::L0SecretBlocked {
+                    hit_count: scan.hits,
+                    categories: redaction_cats,
+                });
+            }
+            let effective_prompt = scan.redacted_text.as_deref().unwrap_or(prompt);
             let start_ms = wall_now_ms();
             {
                 let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-                ledger.record_start(&DispatchStart {
-                    request_id: &attempt_id,
-                    backend_kind: "cli_account",
-                    slot_id: &slot_id,
-                    family: "gemini",
-                    model: &model,
-                    cost_tier: CostTier::FreePool.as_str(),
-                    created_at_ms: start_ms,
-                })?;
+                let mut start = DispatchStart::minimal(
+                    &attempt_id,
+                    "cli_account",
+                    &slot_id,
+                    "gemini",
+                    &model,
+                    CostTier::FreePool.as_str(),
+                    start_ms,
+                );
+                start.redaction_hits = redaction_hits;
+                start.redaction_categories = redaction_cats_csv.as_deref();
+                ledger.record_start(&start)?;
             }
 
+            let llm_t0 = Instant::now();
             let call = self.cli_driver.run_writer(
                 &acc.account,
                 &model,
                 worktree_path,
-                prompt,
+                effective_prompt,
                 timeout_ms.unwrap_or(270_000),
                 cancel,
             );
+            let llm_wait_ms = llm_t0.elapsed().as_millis() as u64;
             let finish_ms = wall_now_ms();
             match call {
-                Ok(res) if res.ok => {
+                Ok(res) if res.ok && !res.text.trim().is_empty() => {
                     guards.breaker.record_success();
                     self.update_cli_probe_after_run(&acc.account, &res);
+                    let timings = StageTimings {
+                        llm_wait_ms,
+                        ..StageTimings::default()
+                    };
                     let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-                    ledger.record_finish(&DispatchFinish {
-                        request_id: &attempt_id,
-                        status: "completed",
-                        prompt_tokens: None,
-                        completion_tokens: None,
-                        total_tokens: None,
-                        cost_known: false,
-                        cost_unit: None,
-                        cost_amount: None,
-                        latency_ms: res.elapsed_ms,
-                        error_code: None,
-                        finished_at_ms: finish_ms,
-                    })?;
+                    let mut fin = DispatchFinish::minimal(
+                        &attempt_id,
+                        "completed",
+                        res.elapsed_ms,
+                        finish_ms,
+                    );
+                    fin.timings = timings;
+                    ledger.record_finish(&fin)?;
                     ledger.record_slot_ok(&slot_id, finish_ms)?;
                     drop(slot_permit);
                     drop(cli_global_permit);
@@ -641,7 +1052,42 @@ impl PoolScheduler {
                             "CLI subscription quota; token billing unknown",
                         ),
                         latency_ms: res.elapsed_ms,
+                        run_id: None,
+                        logical_task_id: None,
+                        attempt_id: None,
+                        reservation_id: None,
+                        prefix_hash: None,
+                        prefix_bytes: 0,
+                        redaction_hits,
+                        redaction_categories: redaction_cats_csv,
+                        routing_reason: None,
+                        routing_snapshot_sha256: None,
+                        timings,
                     });
+                }
+                Ok(res) if res.ok => {
+                    let err_code = "empty_receipt";
+                    self.record_cli_failure(
+                        &slot_id,
+                        &acc.account,
+                        &attempt_id,
+                        guards,
+                        is_probe,
+                        "empty_output",
+                        err_code,
+                        false,
+                        res.elapsed_ms,
+                        finish_ms,
+                        true,
+                        Some(DispatchFailureClass::Capability),
+                        Some("empty_receipt"),
+                        llm_wait_ms,
+                    );
+                    last_err = Some(PoolError::EmptyOutput { slot_id });
+                    drop(slot_permit);
+                    if res.submitted {
+                        break;
+                    }
                 }
                 Ok(res) => {
                     let err_code = res.error.clone().unwrap_or_else(|| "CLI_ERROR".into());
@@ -657,6 +1103,10 @@ impl PoolScheduler {
                         is_human || matches!(err_code.as_str(), "QUOTA_RESERVE" | "QUOTA_EMPTY"),
                         res.elapsed_ms,
                         finish_ms,
+                        false,
+                        Some(DispatchFailureClass::Transient),
+                        Some(classify_cli_failure_reason(&err_code)),
+                        llm_wait_ms,
                     );
                     if is_human {
                         self.mark_probe_blocked_human(&acc.account, &err_code);
@@ -672,23 +1122,21 @@ impl PoolScheduler {
                 Err(err) => {
                     if matches!(err, PoolError::InvalidRequest(_)) {
                         let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = ledger.record_finish(&DispatchFinish {
-                            request_id: &attempt_id,
-                            status: "failed",
-                            prompt_tokens: None,
-                            completion_tokens: None,
-                            total_tokens: None,
-                            cost_known: false,
-                            cost_unit: None,
-                            cost_amount: None,
-                            latency_ms: finish_ms.saturating_sub(start_ms),
-                            error_code: Some("invalid_request"),
-                            finished_at_ms: finish_ms,
-                        });
+                        let mut fin = DispatchFinish::minimal(
+                            &attempt_id,
+                            "failed",
+                            finish_ms.saturating_sub(start_ms),
+                            finish_ms,
+                        );
+                        fin.error_code = Some("invalid_request");
+                        fin.failure_class = Some(DispatchFailureClass::Capability.as_str());
+                        fin.failure_reason = Some("l0_rejected");
+                        fin.timings.llm_wait_ms = llm_wait_ms;
+                        let _ = ledger.record_finish(&fin);
                         drop(slot_permit);
                         return Err(err);
                     }
-                    let (status_label, err_code, _) = classify_error(&err);
+                    let (status_label, err_code, _, fc, fr) = classify_error(&err);
                     self.record_cli_failure(
                         &slot_id,
                         &acc.account,
@@ -700,6 +1148,10 @@ impl PoolScheduler {
                         false,
                         finish_ms.saturating_sub(start_ms),
                         finish_ms,
+                        false,
+                        Some(fc),
+                        Some(fr),
+                        llm_wait_ms,
                     );
                     let stop = matches!(err, PoolError::Cancelled | PoolError::Timeout);
                     last_err = Some(err);
@@ -727,7 +1179,16 @@ impl PoolScheduler {
             PoolError::NoEligibleEndpoint("global concurrency limit reached".into())
         })?;
         let now_ms = wall_now_ms();
-        let candidates = self.select_candidates(req, now_ms);
+        let decision_opt = (self.scheduling_mode == PoolSchedulingMode::OnlineFeedback)
+            .then(|| self.evaluate_online_openai_routing(req, now_ms));
+        let candidates: Vec<&EndpointConfig> = if let Some(ref dec) = decision_opt {
+            dec.ranked
+                .iter()
+                .filter_map(|item| self.config.endpoints.iter().find(|e| e.id == item.slot_id))
+                .collect()
+        } else {
+            self.select_candidates(req, now_ms)
+        };
         if candidates.is_empty() {
             let ceiling = req.max_cost_tier.min(self.config.policy.max_cost_tier);
             return Err(PoolError::NoEligibleEndpoint(format!(
@@ -738,14 +1199,26 @@ impl PoolScheduler {
 
         let mut last_err: Option<PoolError> = None;
         for (idx, ep) in candidates.into_iter().enumerate() {
-            match self.try_openai_slot(ep, req, idx, now_ms, cancel) {
+            let route_meta = decision_opt.as_ref().and_then(|dec| {
+                dec.ranked.iter().find(|r| r.slot_id == ep.id).map(|r| {
+                    (
+                        r.reason.as_str(),
+                        dec.snapshot_sha256.as_str(),
+                        dec.compact_event_tag.as_str(),
+                    )
+                })
+            });
+            match self.try_openai_slot_with_route(ep, req, idx, now_ms, cancel, route_meta) {
                 Ok(Some(receipt)) => {
                     drop(global_permit);
                     return Ok(receipt);
                 }
                 Ok(None) => continue,
                 Err(err) => {
-                    let stop = matches!(err, PoolError::Cancelled);
+                    let stop = matches!(
+                        err,
+                        PoolError::Cancelled | PoolError::L0SecretBlocked { .. }
+                    );
                     last_err = Some(err);
                     if stop {
                         break;
@@ -775,12 +1248,16 @@ impl PoolScheduler {
         }
         let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         let health = ledger.load_slot_health()?;
+        let observations = ledger
+            .load_slot_observations(self.online_policy.window_size, None)
+            .unwrap_or_default();
         let summary = ledger.summary_counts()?;
         drop(ledger);
 
         let dummy = DispatchRequest::simple("", self.config.policy.max_cost_tier);
         let mut eligible_openai_slots = 0usize;
         let mut endpoints = Vec::with_capacity(self.config.endpoints.len());
+        let mut online_cands = Vec::with_capacity(self.config.endpoints.len());
         for ep in &self.config.endpoints {
             let guards = &self.guards[&ep.id];
             let slot_health = health.get(&ep.id);
@@ -799,6 +1276,22 @@ impl PoolScheduler {
                 .api_key_env
                 .as_deref()
                 .is_none_or(|name| env::var_os(name).is_some_and(|v| !v.is_empty()));
+            let samples = map_observations(observations.get(&ep.id));
+            let hs = to_health_snapshot(slot_health);
+            let profile = build_slot_profile(
+                &ep.id,
+                to_online_tier(ep.cost_tier),
+                ep.rank,
+                &samples,
+                &hs,
+                now_ms,
+                &self.online_policy,
+            );
+            online_cands.push(OnlineSlotCandidate {
+                profile: profile.clone(),
+                eligible_now: eligible,
+                skip_reason: skip_reason.clone(),
+            });
             endpoints.push(EndpointSlotStatus {
                 id: ep.id.clone(),
                 display_name: ep.display_name.clone(),
@@ -820,8 +1313,20 @@ impl PoolScheduler {
                 cooldown_until_ms: slot_health.map_or(0, |h| h.cooldown_until_ms),
                 eligible_under_policy: eligible,
                 skip_reason,
+                profile: Some(profile),
             });
         }
+        let online_routing =
+            (self.scheduling_mode == PoolSchedulingMode::OnlineFeedback).then(|| {
+                rank_online_slots(
+                    &online_cands,
+                    to_online_tier(self.config.policy.max_cost_tier),
+                    to_online_tier(self.config.policy.max_cost_tier),
+                    None,
+                    summary.total_dispatches,
+                    &self.online_policy,
+                )
+            });
 
         let script_found = self.cli_driver.is_available();
         let cache = self.cli_probes.lock().unwrap_or_else(|e| e.into_inner());
@@ -858,6 +1363,15 @@ impl PoolScheduler {
                     eligible_cli_writer_slots += 1;
                 }
             }
+            let cli_profile = build_slot_profile(
+                &slot_id,
+                OnlineCostTier::FreePool,
+                acc.rank,
+                &map_observations(observations.get(&slot_id)),
+                &to_health_snapshot(slot_health),
+                now_ms,
+                &self.online_policy,
+            );
             cli_accounts.push(CliSlotStatus {
                 account: acc.account.clone(),
                 display_name: acc.display_name.clone(),
@@ -873,6 +1387,7 @@ impl PoolScheduler {
                 last_error: probe
                     .and_then(|p| p.error.clone())
                     .or_else(|| slot_health.and_then(|h| h.last_error_code.clone())),
+                profile: Some(cli_profile),
             });
         }
 
@@ -890,17 +1405,24 @@ impl PoolScheduler {
             endpoints,
             cli_accounts,
             ledger: summary,
+            scheduling_mode: self.scheduling_mode,
+            online_routing,
         })
     }
 
-    fn try_openai_slot(
+    fn try_openai_slot_with_route(
         &self,
         ep: &EndpointConfig,
         req: &DispatchRequest,
         attempt_idx: usize,
         now_ms: u64,
         cancel: &AtomicBool,
+        route_meta: Option<(&str, &str, &str)>,
     ) -> Result<Option<DispatchReceipt>, PoolError> {
+        let route_reason_opt = route_meta.map(|m| m.0);
+        let route_snap_opt = route_meta.map(|m| m.1);
+        let route_event_tag = route_meta.map(|m| m.2).unwrap_or("");
+        let queue_t0 = Instant::now();
         let guards = &self.guards[&ep.id];
         let Ok(slot_permit) = guards.limiter.try_acquire() else {
             return Ok(None);
@@ -909,16 +1431,7 @@ impl PoolScheduler {
             drop(slot_permit);
             return Ok(None);
         };
-        let api_key = match &ep.api_key_env {
-            Some(env_name) => match env::var(env_name) {
-                Ok(v) if !v.is_empty() => Some(v),
-                _ => {
-                    guards.breaker.record_failure(is_probe, false);
-                    return Err(PoolError::MissingEnvVar(env_name.clone()));
-                }
-            },
-            None => None,
-        };
+        let queue_wait_ms = queue_t0.elapsed().as_millis() as u64;
 
         let model = req.model.as_deref().unwrap_or(&ep.model);
         let timeout_ms = req.timeout_ms.unwrap_or(ep.timeout_ms).max(50);
@@ -927,6 +1440,123 @@ impl PoolScheduler {
         } else {
             format!("{}-{}", req.request_id, ep.id)
         };
+        let logical_task_id = req.effective_logical_task_id();
+        let (prefix_hash, prefix_bytes) = req.frozen_prefix_digest();
+
+        // L0 outbound credential gate BEFORE reserving budget or opening any socket.
+        let secret_policy = self.config.policy.outbound_secret_policy;
+        let mut outgoing_messages = req.messages.clone();
+        let mut redaction_hits: u32 = 0;
+        let mut redaction_cats: Vec<String> = Vec::new();
+        for msg in &mut outgoing_messages {
+            let scan = axon_security::l0_redact::scan_outbound_text(&msg.content, secret_policy);
+            if scan.hits > 0 {
+                redaction_hits = redaction_hits.saturating_add(scan.hits as u32);
+                for c in scan.categories {
+                    let s = c.to_string();
+                    if !redaction_cats.contains(&s) {
+                        redaction_cats.push(s);
+                    }
+                }
+                if let Some(redacted) = scan.redacted_text {
+                    msg.content = redacted;
+                }
+            }
+        }
+        redaction_cats.sort();
+        let redaction_cats_csv = (!redaction_cats.is_empty()).then(|| redaction_cats.join(","));
+
+        if redaction_hits > 0
+            && secret_policy == axon_security::l0_redact::OutboundSecretPolicy::Block
+        {
+            let now_block = wall_now_ms();
+            let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = ledger.record_start(&DispatchStart {
+                request_id: &attempt_id,
+                backend_kind: "openai_compat",
+                slot_id: &ep.id,
+                family: &ep.family,
+                model,
+                cost_tier: ep.cost_tier.as_str(),
+                created_at_ms: now_block,
+                run_id: None,
+                logical_task_id,
+                task_id: None,
+                attempt_id: None,
+                reservation_id: None,
+                prefix_hash: prefix_hash.as_deref(),
+                prefix_bytes,
+                redaction_hits,
+                redaction_categories: redaction_cats_csv.as_deref(),
+                routing_reason: None,
+                routing_snapshot_sha256: None,
+            });
+            let _ = ledger.record_finish(&DispatchFinish {
+                request_id: &attempt_id,
+                status: "blocked_l0",
+                prompt_tokens: None,
+                completion_tokens: None,
+                total_tokens: None,
+                cost_known: false,
+                cost_unit: None,
+                cost_amount: None,
+                latency_ms: 0,
+                error_code: Some("l0_secret_blocked"),
+                finished_at_ms: now_block,
+                empty_output: false,
+                failure_class: Some(DispatchFailureClass::Capability.as_str()),
+                failure_reason: Some("l0_rejected"),
+                timings: StageTimings {
+                    queue_wait_ms,
+                    ..StageTimings::default()
+                },
+                redaction_hits: Some(redaction_hits),
+                redaction_categories: redaction_cats_csv.as_deref(),
+                routing_reason: None,
+                routing_snapshot_sha256: None,
+            });
+            drop(ledger);
+            drop(slot_permit);
+            return Err(PoolError::L0SecretBlocked {
+                hit_count: redaction_hits as usize,
+                categories: redaction_cats,
+            });
+        }
+
+        // Reserve kernel budget strictly AFTER concurrency/cooldown & L0 admission.
+        let kernel_attempt = if let Some(spec) = &req.budget {
+            let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            Some(reserve_kernel_attempt(
+                &mut ledger,
+                spec,
+                &attempt_id,
+                wall_now_ms(),
+            )?)
+        } else {
+            None
+        };
+
+        let api_key = match &ep.api_key_env {
+            Some(env_name) => match env::var(env_name) {
+                Ok(v) if !v.is_empty() => Some(v),
+                _ => {
+                    guards.breaker.record_failure(is_probe, false);
+                    if let Some(ref ka) = kernel_attempt {
+                        let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = release_kernel_attempt(
+                            &mut ledger,
+                            ka,
+                            "missing required API key env var before send",
+                            wall_now_ms(),
+                        );
+                    }
+                    drop(slot_permit);
+                    return Err(PoolError::MissingEnvVar(env_name.clone()));
+                }
+            },
+            None => None,
+        };
+
         {
             let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             ledger.record_start(&DispatchStart {
@@ -937,32 +1567,111 @@ impl PoolScheduler {
                 model,
                 cost_tier: ep.cost_tier.as_str(),
                 created_at_ms: wall_now_ms(),
+                run_id: kernel_attempt.as_ref().map(|k| k.run_id.as_str()),
+                logical_task_id,
+                task_id: kernel_attempt.as_ref().map(|k| k.task_id.as_str()),
+                attempt_id: kernel_attempt.as_ref().map(|k| k.attempt_id.as_str()),
+                reservation_id: kernel_attempt.as_ref().map(|k| k.reservation_id.as_str()),
+                prefix_hash: prefix_hash.as_deref(),
+                prefix_bytes,
+                redaction_hits,
+                redaction_categories: redaction_cats_csv.as_deref(),
+                routing_reason: route_reason_opt,
+                routing_snapshot_sha256: route_snap_opt,
             })?;
         }
 
+        let llm_t0 = Instant::now();
         let call = post_openai_chat(
             &ep.base_url,
             api_key.as_deref(),
             &ep.headers,
             model,
-            &req.messages,
+            &outgoing_messages,
             req.max_tokens,
             timeout_ms,
             cancel,
         );
+        let llm_wait_ms = llm_t0.elapsed().as_millis() as u64;
         drop(api_key);
         let finish_ms = wall_now_ms();
+        let timings = StageTimings {
+            queue_wait_ms,
+            llm_wait_ms,
+            ..StageTimings::default()
+        };
 
         match call {
             Ok(res) => {
-                guards.breaker.record_success();
                 let (cost_known, cost_unit, cost_amount) = match &res.usage.cost {
                     axon_provider::CostVisibility::Known { unit, amount } => {
                         (true, Some(unit.as_str()), Some(*amount))
                     }
                     axon_provider::CostVisibility::Unknown { .. } => (false, None, None),
                 };
-                let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                if res.text.trim().is_empty() {
+                    guards.breaker.record_failure(is_probe, true);
+                    let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = ledger.record_finish(&DispatchFinish {
+                        request_id: &attempt_id,
+                        status: "empty_output",
+                        prompt_tokens: res.usage.prompt_tokens,
+                        completion_tokens: res.usage.completion_tokens,
+                        total_tokens: res.usage.total_tokens,
+                        cost_known,
+                        cost_unit,
+                        cost_amount,
+                        latency_ms: res.latency_ms,
+                        error_code: Some("empty_output"),
+                        finished_at_ms: finish_ms,
+                        empty_output: true,
+                        failure_class: Some(DispatchFailureClass::Capability.as_str()),
+                        failure_reason: Some("empty_receipt"),
+                        timings,
+                        redaction_hits: None,
+                        redaction_categories: None,
+                        routing_reason: route_reason_opt,
+                        routing_snapshot_sha256: route_snap_opt,
+                    });
+                    if let Some(ref ka) = kernel_attempt {
+                        let summary = if route_event_tag.is_empty() {
+                            "empty receipt from slot".to_string()
+                        } else {
+                            format!("empty receipt from slot {route_event_tag}")
+                        };
+                        let _ = finalize_kernel_attempt(
+                            &mut ledger,
+                            ka,
+                            ExecutionStatus::Failed,
+                            cost_unit,
+                            cost_amount,
+                            &summary,
+                            finish_ms,
+                        );
+                    }
+                    let prev_failures = ledger
+                        .load_slot_health()
+                        .ok()
+                        .and_then(|m| m.get(&ep.id).map(|h| h.consecutive_failures))
+                        .unwrap_or(0);
+                    let cooldown_ms = BASE_COOLDOWN_MS
+                        .saturating_mul(1u64 << prev_failures.min(5))
+                        .min(MAX_COOLDOWN_MS);
+                    let _ = ledger.record_slot_failure(
+                        &ep.id,
+                        "empty_output",
+                        finish_ms.saturating_add(cooldown_ms),
+                        finish_ms,
+                    );
+                    drop(ledger);
+                    drop(slot_permit);
+                    return Err(PoolError::EmptyOutput {
+                        slot_id: ep.id.clone(),
+                    });
+                }
+
+                guards.breaker.record_success();
+                let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
                 ledger.record_finish(&DispatchFinish {
                     request_id: &attempt_id,
                     status: "completed",
@@ -975,8 +1684,33 @@ impl PoolScheduler {
                     latency_ms: res.latency_ms,
                     error_code: None,
                     finished_at_ms: finish_ms,
+                    empty_output: false,
+                    failure_class: None,
+                    failure_reason: None,
+                    timings,
+                    redaction_hits: None,
+                    redaction_categories: None,
+                    routing_reason: route_reason_opt,
+                    routing_snapshot_sha256: route_snap_opt,
                 })?;
+                if let Some(ref ka) = kernel_attempt {
+                    let summary = if route_event_tag.is_empty() {
+                        "pool dispatch completed".to_string()
+                    } else {
+                        format!("pool dispatch completed {route_event_tag}")
+                    };
+                    finalize_kernel_attempt(
+                        &mut ledger,
+                        ka,
+                        ExecutionStatus::Succeeded,
+                        cost_unit,
+                        cost_amount,
+                        &summary,
+                        finish_ms,
+                    )?;
+                }
                 ledger.record_slot_ok(&ep.id, finish_ms)?;
+                drop(ledger);
                 drop(slot_permit);
                 Ok(Some(DispatchReceipt {
                     request_id: attempt_id,
@@ -988,15 +1722,27 @@ impl PoolScheduler {
                     finish_reason: res.finish_reason,
                     usage: res.usage,
                     latency_ms: res.latency_ms,
+                    run_id: kernel_attempt.as_ref().map(|k| k.run_id.clone()),
+                    logical_task_id: logical_task_id.map(str::to_string),
+                    attempt_id: kernel_attempt.as_ref().map(|k| k.attempt_id.clone()),
+                    reservation_id: kernel_attempt.as_ref().map(|k| k.reservation_id.clone()),
+                    prefix_hash,
+                    prefix_bytes,
+                    redaction_hits,
+                    redaction_categories: redaction_cats_csv,
+                    routing_reason: route_reason_opt.map(str::to_string),
+                    routing_snapshot_sha256: route_snap_opt.map(str::to_string),
+                    timings,
                 }))
             }
             Err(err) => {
-                let (status_label, err_code, is_auth) = classify_error(&err);
+                let (status_label, err_code, is_auth, failure_class, failure_reason) =
+                    classify_error(&err);
                 guards
                     .breaker
                     .record_failure(is_probe, status_label != "cancelled");
                 {
-                    let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = ledger.record_finish(&DispatchFinish {
                         request_id: &attempt_id,
                         status: status_label,
@@ -1009,7 +1755,38 @@ impl PoolScheduler {
                         latency_ms: finish_ms.saturating_sub(now_ms),
                         error_code: Some(&err_code),
                         finished_at_ms: finish_ms,
+                        empty_output: false,
+                        failure_class: Some(failure_class.as_str()),
+                        failure_reason: Some(failure_reason),
+                        timings,
+                        redaction_hits: None,
+                        redaction_categories: None,
+                        routing_reason: route_reason_opt,
+                        routing_snapshot_sha256: route_snap_opt,
                     });
+                    if let Some(ref ka) = kernel_attempt {
+                        let exec_status = if matches!(err, PoolError::Timeout) {
+                            ExecutionStatus::TimedOut
+                        } else if matches!(err, PoolError::Cancelled) {
+                            ExecutionStatus::Cancelled
+                        } else {
+                            ExecutionStatus::Failed
+                        };
+                        let summary = if route_event_tag.is_empty() {
+                            format!("upstream error: {err_code}")
+                        } else {
+                            format!("upstream error: {err_code} {route_event_tag}")
+                        };
+                        let _ = finalize_kernel_attempt(
+                            &mut ledger,
+                            ka,
+                            exec_status,
+                            None,
+                            None,
+                            &summary,
+                            finish_ms,
+                        );
+                    }
                     if status_label != "cancelled" {
                         let prev_failures = ledger
                             .load_slot_health()
@@ -1018,6 +1795,10 @@ impl PoolScheduler {
                             .unwrap_or(0);
                         let cooldown_ms = if is_auth {
                             AUTH_COOLDOWN_MS
+                        } else if failure_reason == "rate_limited_429" {
+                            RATE_LIMIT_BASE_COOLDOWN_MS
+                                .saturating_mul(1u64 << prev_failures.min(4))
+                                .min(MAX_COOLDOWN_MS)
                         } else {
                             BASE_COOLDOWN_MS
                                 .saturating_mul(1u64 << prev_failures.min(5))
@@ -1048,7 +1829,10 @@ impl PoolScheduler {
         probes_snapshot: &BTreeMap<String, CliAccountProbe>,
         attempt_idx: usize,
         cancel: &AtomicBool,
+        route_meta: Option<(&str, &str, &str)>,
     ) -> Result<Option<DispatchReceipt>, PoolError> {
+        let route_reason_opt = route_meta.map(|m| m.0);
+        let route_snap_opt = route_meta.map(|m| m.1);
         let Ok(cli_permit) = self.cli_global_limiter.try_acquire() else {
             return Ok(None);
         };
@@ -1075,45 +1859,89 @@ impl PoolScheduler {
             format!("{request_id}-cli-{}", acc.account)
         };
         let slot_id = format!("cli:{}", acc.account);
+        let secret_policy = self.config.policy.outbound_secret_policy;
+        let scan = axon_security::l0_redact::scan_outbound_text(prompt, secret_policy);
+        let redaction_hits = scan.hits as u32;
+        let redaction_cats: Vec<String> = scan.categories.iter().map(|c| c.to_string()).collect();
+        let redaction_cats_csv = (!redaction_cats.is_empty()).then(|| redaction_cats.join(","));
+        if redaction_hits > 0
+            && secret_policy == axon_security::l0_redact::OutboundSecretPolicy::Block
+        {
+            let now_block = wall_now_ms();
+            let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            let mut start = DispatchStart::minimal(
+                &attempt_id,
+                "cli_account",
+                &slot_id,
+                "gemini",
+                &model,
+                CostTier::FreePool.as_str(),
+                now_block,
+            );
+            start.redaction_hits = redaction_hits;
+            start.redaction_categories = redaction_cats_csv.as_deref();
+            start.routing_reason = route_reason_opt;
+            start.routing_snapshot_sha256 = route_snap_opt;
+            let _ = ledger.record_start(&start);
+            let mut fin = DispatchFinish::minimal(&attempt_id, "blocked_l0", 0, now_block);
+            fin.error_code = Some("l0_secret_blocked");
+            fin.failure_class = Some(DispatchFailureClass::Capability.as_str());
+            fin.failure_reason = Some("l0_rejected");
+            fin.redaction_hits = Some(redaction_hits);
+            fin.redaction_categories = redaction_cats_csv.as_deref();
+            fin.routing_reason = route_reason_opt;
+            fin.routing_snapshot_sha256 = route_snap_opt;
+            let _ = ledger.record_finish(&fin);
+            drop(ledger);
+            drop(slot_permit);
+            drop(cli_permit);
+            return Err(PoolError::L0SecretBlocked {
+                hit_count: scan.hits,
+                categories: redaction_cats,
+            });
+        }
+        let effective_prompt = scan.redacted_text.as_deref().unwrap_or(prompt);
         let start_ms = wall_now_ms();
         {
             let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-            ledger.record_start(&DispatchStart {
-                request_id: &attempt_id,
-                backend_kind: "cli_account",
-                slot_id: &slot_id,
-                family: "gemini",
-                model: &model,
-                cost_tier: CostTier::FreePool.as_str(),
-                created_at_ms: start_ms,
-            })?;
+            let mut start = DispatchStart::minimal(
+                &attempt_id,
+                "cli_account",
+                &slot_id,
+                "gemini",
+                &model,
+                CostTier::FreePool.as_str(),
+                start_ms,
+            );
+            start.redaction_hits = redaction_hits;
+            start.redaction_categories = redaction_cats_csv.as_deref();
+            start.routing_reason = route_reason_opt;
+            start.routing_snapshot_sha256 = route_snap_opt;
+            ledger.record_start(&start)?;
         }
+        let llm_t0 = Instant::now();
         let call = self.cli_driver.run_readonly(
             &acc.account,
             &model,
-            prompt,
+            effective_prompt,
             timeout_ms.unwrap_or(90_000),
             cancel,
         );
+        let llm_wait_ms = llm_t0.elapsed().as_millis() as u64;
         let finish_ms = wall_now_ms();
         match call {
-            Ok(res) if res.ok => {
+            Ok(res) if res.ok && !res.text.trim().is_empty() => {
                 guards.breaker.record_success();
                 self.update_cli_probe_after_run(&acc.account, &res);
+                let timings = StageTimings {
+                    llm_wait_ms,
+                    ..StageTimings::default()
+                };
                 let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-                ledger.record_finish(&DispatchFinish {
-                    request_id: &attempt_id,
-                    status: "completed",
-                    prompt_tokens: None,
-                    completion_tokens: None,
-                    total_tokens: None,
-                    cost_known: false,
-                    cost_unit: None,
-                    cost_amount: None,
-                    latency_ms: res.elapsed_ms,
-                    error_code: None,
-                    finished_at_ms: finish_ms,
-                })?;
+                let mut fin =
+                    DispatchFinish::minimal(&attempt_id, "completed", res.elapsed_ms, finish_ms);
+                fin.timings = timings;
+                ledger.record_finish(&fin)?;
                 ledger.record_slot_ok(&slot_id, finish_ms)?;
                 drop(slot_permit);
                 drop(cli_permit);
@@ -1127,7 +1955,39 @@ impl PoolScheduler {
                     finish_reason: "stop".into(),
                     usage: UsageReport::unknown("CLI subscription quota; token billing unknown"),
                     latency_ms: res.elapsed_ms,
+                    run_id: None,
+                    logical_task_id: None,
+                    attempt_id: None,
+                    reservation_id: None,
+                    prefix_hash: None,
+                    prefix_bytes: 0,
+                    redaction_hits,
+                    redaction_categories: redaction_cats_csv,
+                    routing_reason: route_reason_opt.map(str::to_string),
+                    routing_snapshot_sha256: route_snap_opt.map(str::to_string),
+                    timings,
                 }))
+            }
+            Ok(res) if res.ok => {
+                self.record_cli_failure(
+                    &slot_id,
+                    &acc.account,
+                    &attempt_id,
+                    guards,
+                    is_probe,
+                    "empty_output",
+                    "empty_receipt",
+                    false,
+                    res.elapsed_ms,
+                    finish_ms,
+                    true,
+                    Some(DispatchFailureClass::Capability),
+                    Some("empty_receipt"),
+                    llm_wait_ms,
+                );
+                drop(slot_permit);
+                drop(cli_permit);
+                Err(PoolError::EmptyOutput { slot_id })
             }
             Ok(res) => {
                 let err_code = res.error.clone().unwrap_or_else(|| "CLI_ERROR".into());
@@ -1143,6 +2003,10 @@ impl PoolScheduler {
                     is_human || matches!(err_code.as_str(), "QUOTA_RESERVE" | "QUOTA_EMPTY"),
                     res.elapsed_ms,
                     finish_ms,
+                    false,
+                    Some(DispatchFailureClass::Transient),
+                    Some(classify_cli_failure_reason(&err_code)),
+                    llm_wait_ms,
                 );
                 if is_human {
                     self.mark_probe_blocked_human(&acc.account, &err_code);
@@ -1154,24 +2018,22 @@ impl PoolScheduler {
             Err(err) => {
                 if matches!(err, PoolError::InvalidRequest(_)) {
                     let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = ledger.record_finish(&DispatchFinish {
-                        request_id: &attempt_id,
-                        status: "failed",
-                        prompt_tokens: None,
-                        completion_tokens: None,
-                        total_tokens: None,
-                        cost_known: false,
-                        cost_unit: None,
-                        cost_amount: None,
-                        latency_ms: finish_ms.saturating_sub(start_ms),
-                        error_code: Some("invalid_request"),
-                        finished_at_ms: finish_ms,
-                    });
+                    let mut fin = DispatchFinish::minimal(
+                        &attempt_id,
+                        "failed",
+                        finish_ms.saturating_sub(start_ms),
+                        finish_ms,
+                    );
+                    fin.error_code = Some("invalid_request");
+                    fin.failure_class = Some(DispatchFailureClass::Capability.as_str());
+                    fin.failure_reason = Some("l0_rejected");
+                    fin.timings.llm_wait_ms = llm_wait_ms;
+                    let _ = ledger.record_finish(&fin);
                     drop(slot_permit);
                     drop(cli_permit);
                     return Err(err);
                 }
-                let (status_label, err_code, _) = classify_error(&err);
+                let (status_label, err_code, _, fc, fr) = classify_error(&err);
                 self.record_cli_failure(
                     &slot_id,
                     &acc.account,
@@ -1183,6 +2045,10 @@ impl PoolScheduler {
                     false,
                     finish_ms.saturating_sub(start_ms),
                     finish_ms,
+                    false,
+                    Some(fc),
+                    Some(fr),
+                    llm_wait_ms,
                 );
                 drop(slot_permit);
                 drop(cli_permit);
@@ -1204,24 +2070,22 @@ impl PoolScheduler {
         long_cooldown: bool,
         latency_ms: u64,
         finish_ms: u64,
+        empty_output: bool,
+        failure_class: Option<DispatchFailureClass>,
+        failure_reason: Option<&str>,
+        llm_wait_ms: u64,
     ) {
         guards
             .breaker
             .record_failure(is_probe, status_label != "cancelled");
         let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = ledger.record_finish(&DispatchFinish {
-            request_id: attempt_id,
-            status: status_label,
-            prompt_tokens: None,
-            completion_tokens: None,
-            total_tokens: None,
-            cost_known: false,
-            cost_unit: None,
-            cost_amount: None,
-            latency_ms,
-            error_code: Some(err_code),
-            finished_at_ms: finish_ms,
-        });
+        let mut fin = DispatchFinish::minimal(attempt_id, status_label, latency_ms, finish_ms);
+        fin.error_code = Some(err_code);
+        fin.empty_output = empty_output;
+        fin.failure_class = failure_class.map(DispatchFailureClass::as_str);
+        fin.failure_reason = failure_reason;
+        fin.timings.llm_wait_ms = llm_wait_ms;
+        let _ = ledger.record_finish(&fin);
         if status_label != "cancelled" {
             let prev_failures = ledger
                 .load_slot_health()
@@ -1349,24 +2213,370 @@ impl PoolScheduler {
     }
 }
 
-fn classify_error(err: &PoolError) -> (&'static str, String, bool) {
+fn reserve_kernel_attempt(
+    ledger: &mut PoolLedger,
+    spec: &DispatchBudgetSpec,
+    attempt_id: &str,
+    ts_ms: u64,
+) -> Result<ActiveKernelAttempt, PoolError> {
+    let store = ledger.store_mut();
+    if !store.has_run(&spec.run_id)? {
+        store.execute_command(
+            &spec.run_id,
+            Some(&format!("init-{}", spec.run_id)),
+            ts_ms,
+            Command::InitializeRun {
+                budgets: vec![BudgetUnitSpec {
+                    unit: spec.budget_unit.clone(),
+                    is_real_currency: spec.is_real_currency,
+                    initial: spec.initial_budget,
+                }],
+            },
+        )?;
+    }
+    let existing_events = store.load_events(&spec.run_id, 0)?;
+    let replay_state = axon_core::replay_events(None, &existing_events)
+        .map_err(|e| PoolError::Daemon(format!("replay before reserve failed: {e}")))?;
+    if !replay_state.tasks.contains_key(&spec.task_id) {
+        let title = format!("pool task {}", spec.logical_task_id);
+        store.execute_command(
+            &spec.run_id,
+            Some(&format!("task-{}", spec.task_id)),
+            ts_ms,
+            Command::CreateTask {
+                task_id: spec.task_id.clone(),
+                title,
+            },
+        )?;
+    }
+    let res_id = format!("res_{attempt_id}");
+    store.execute_command(
+        &spec.run_id,
+        Some(&format!("res-{attempt_id}")),
+        ts_ms,
+        Command::ReserveBudget {
+            reservation_id: res_id.clone(),
+            task_id: spec.task_id.clone(),
+            unit: spec.budget_unit.clone(),
+            amount: spec.reserve_amount,
+        },
+    )?;
+    store.execute_command(
+        &spec.run_id,
+        Some(&format!("disp-{attempt_id}")),
+        ts_ms,
+        Command::DispatchAttempt {
+            task_id: spec.task_id.clone(),
+            attempt_id: attempt_id.to_string(),
+            reservation_id: res_id.clone(),
+            baseline_commit: "pool-readonly".to_string(),
+        },
+    )?;
+    Ok(ActiveKernelAttempt {
+        run_id: spec.run_id.clone(),
+        logical_task_id: spec.logical_task_id.clone(),
+        task_id: spec.task_id.clone(),
+        attempt_id: attempt_id.to_string(),
+        reservation_id: res_id,
+        budget_unit: spec.budget_unit.clone(),
+        reserve_amount: spec.reserve_amount,
+        dispatched_at_ms: ts_ms,
+    })
+}
+
+fn release_kernel_attempt(
+    ledger: &mut PoolLedger,
+    ka: &ActiveKernelAttempt,
+    reason: &str,
+    ts_ms: u64,
+) -> Result<(), PoolError> {
+    let ts = ts_ms.max(ka.dispatched_at_ms);
+    let store = ledger.store_mut();
+    let _ = store.execute_command(
+        &ka.run_id,
+        Some(&format!("fin-rel-{}", ka.attempt_id)),
+        ts,
+        Command::FinishExecution {
+            task_id: ka.task_id.clone(),
+            attempt_id: ka.attempt_id.clone(),
+            status: ExecutionStatus::Failed,
+            summary: reason.to_string(),
+        },
+    )?;
+    let _ = store.execute_command(
+        &ka.run_id,
+        Some(&format!("rel-{}", ka.attempt_id)),
+        ts,
+        Command::ReleaseBudget {
+            reservation_id: ka.reservation_id.clone(),
+            reason: reason.to_string(),
+        },
+    )?;
+    let _ = store.save_checkpoint(&ka.run_id, ts);
+    let _ = store.checkpoint_wal();
+    Ok(())
+}
+
+fn finalize_kernel_attempt(
+    ledger: &mut PoolLedger,
+    ka: &ActiveKernelAttempt,
+    exec_status: ExecutionStatus,
+    cost_unit: Option<&str>,
+    cost_amount: Option<u64>,
+    summary: &str,
+    ts_ms: u64,
+) -> Result<(), PoolError> {
+    let ts = ts_ms.max(ka.dispatched_at_ms);
+    let store = ledger.store_mut();
+    let fin_out = store.execute_command(
+        &ka.run_id,
+        Some(&format!("fin-{}", ka.attempt_id)),
+        ts,
+        Command::FinishExecution {
+            task_id: ka.task_id.clone(),
+            attempt_id: ka.attempt_id.clone(),
+            status: exec_status,
+            summary: summary.to_string(),
+        },
+    )?;
+    let available = fin_out
+        .state
+        .budgets
+        .get(&ka.budget_unit)
+        .map_or(0, |b| b.available);
+    let capacity = ka.reserve_amount.saturating_add(available);
+    match (cost_unit, cost_amount) {
+        (Some(unit), Some(amount)) if unit == ka.budget_unit && amount <= capacity => {
+            store.execute_command(
+                &ka.run_id,
+                Some(&format!("set-{}", ka.attempt_id)),
+                ts,
+                Command::SettleBudget {
+                    reservation_id: ka.reservation_id.clone(),
+                    actual_amount: amount,
+                    note: Some(summary.to_string()),
+                },
+            )?;
+        }
+        (Some(unit), Some(amount)) if unit != ka.budget_unit => {
+            store.execute_command(
+                &ka.run_id,
+                Some(&format!("unk-{}", ka.attempt_id)),
+                ts,
+                Command::MarkBudgetUnknown {
+                    reservation_id: ka.reservation_id.clone(),
+                    reason: format!(
+                        "cost unit mismatch: expected `{}`, upstream reported `{unit}` ({amount})",
+                        ka.budget_unit
+                    ),
+                },
+            )?;
+        }
+        (Some(_), Some(amount)) => {
+            store.execute_command(
+                &ka.run_id,
+                Some(&format!("unk-{}", ka.attempt_id)),
+                ts,
+                Command::MarkBudgetUnknown {
+                    reservation_id: ka.reservation_id.clone(),
+                    reason: format!(
+                        "cost overrun ({amount} > capacity {capacity}) in unit `{}`",
+                        ka.budget_unit
+                    ),
+                },
+            )?;
+        }
+        _ => {
+            store.execute_command(
+                &ka.run_id,
+                Some(&format!("unk-{}", ka.attempt_id)),
+                ts,
+                Command::MarkBudgetUnknown {
+                    reservation_id: ka.reservation_id.clone(),
+                    reason: format!(
+                        "missing upstream billing cost for logical_task_id={}; holding unknown_pending",
+                        ka.logical_task_id
+                    ),
+                },
+            )?;
+        }
+    }
+    let _ = store.save_checkpoint(&ka.run_id, ts);
+    let _ = store.checkpoint_wal();
+    Ok(())
+}
+
+fn classify_cli_failure_reason(code: &str) -> &'static str {
+    let upper = code.to_ascii_uppercase();
+    if upper.contains("429") || upper.contains("RATE") || upper.contains("QUOTA") {
+        "rate_limited_429"
+    } else if upper.contains("TIMEOUT") {
+        "timeout"
+    } else if upper.contains("KILL") || upper.contains("CANCEL") {
+        "killed"
+    } else {
+        "transient_error"
+    }
+}
+
+fn classify_error(
+    err: &PoolError,
+) -> (
+    &'static str,
+    String,
+    bool,
+    DispatchFailureClass,
+    &'static str,
+) {
     match err {
-        PoolError::Cancelled => ("cancelled", "cancelled".into(), false),
-        PoolError::Timeout => ("timeout", "timeout".into(), false),
+        PoolError::Cancelled => (
+            "cancelled",
+            "cancelled".into(),
+            false,
+            DispatchFailureClass::Transient,
+            "killed",
+        ),
+        PoolError::Timeout => (
+            "timeout",
+            "timeout".into(),
+            false,
+            DispatchFailureClass::Transient,
+            "timeout",
+        ),
+        PoolError::EmptyOutput { .. } => (
+            "empty_output",
+            "empty_output".into(),
+            false,
+            DispatchFailureClass::Capability,
+            "empty_receipt",
+        ),
+        PoolError::L0SecretBlocked { .. } => (
+            "blocked_l0",
+            "l0_secret_blocked".into(),
+            false,
+            DispatchFailureClass::Capability,
+            "l0_rejected",
+        ),
+        PoolError::InvalidResponse(_) => (
+            "failed",
+            "invalid_response".into(),
+            false,
+            DispatchFailureClass::Capability,
+            "invalid_response",
+        ),
+        PoolError::Http {
+            status: Some(429), ..
+        } => (
+            "failed",
+            "http_429".into(),
+            false,
+            DispatchFailureClass::Transient,
+            "rate_limited_429",
+        ),
         PoolError::Http {
             status: Some(401), ..
-        } => ("failed", "http_401".into(), true),
+        } => (
+            "failed",
+            "http_401".into(),
+            true,
+            DispatchFailureClass::Transient,
+            "auth_error",
+        ),
         PoolError::Http {
             status: Some(403), ..
-        } => ("failed", "http_403".into(), true),
+        } => (
+            "failed",
+            "http_403".into(),
+            true,
+            DispatchFailureClass::Transient,
+            "auth_error",
+        ),
         PoolError::Http {
             status: Some(code), ..
-        } => ("failed", format!("http_{code}"), false),
-        PoolError::Http { status: None, .. } => ("failed", "network_error".into(), false),
-        PoolError::Tls(_) => ("failed", "tls_error".into(), false),
-        PoolError::MissingEnvVar(_) => ("failed", "missing_env".into(), true),
-        _ => ("failed", "provider_error".into(), false),
+        } => (
+            "failed",
+            format!("http_{code}"),
+            false,
+            DispatchFailureClass::Transient,
+            "http_error",
+        ),
+        PoolError::Http { status: None, .. } => (
+            "failed",
+            "network_error".into(),
+            false,
+            DispatchFailureClass::Transient,
+            "network_error",
+        ),
+        PoolError::Tls(_) => (
+            "failed",
+            "tls_error".into(),
+            false,
+            DispatchFailureClass::Transient,
+            "network_error",
+        ),
+        PoolError::MissingEnvVar(_) => (
+            "failed",
+            "missing_env".into(),
+            true,
+            DispatchFailureClass::Transient,
+            "missing_env",
+        ),
+        _ => (
+            "failed",
+            "provider_error".into(),
+            false,
+            DispatchFailureClass::Transient,
+            "provider_error",
+        ),
     }
+}
+
+fn to_online_tier(tier: CostTier) -> OnlineCostTier {
+    match tier {
+        CostTier::FreePool => OnlineCostTier::FreePool,
+        CostTier::PaidLow => OnlineCostTier::PaidLow,
+        CostTier::PaidMid => OnlineCostTier::PaidMid,
+        CostTier::PaidHigh => OnlineCostTier::PaidHigh,
+    }
+}
+
+fn to_health_snapshot(h: Option<&SlotHealth>) -> SlotHealthSnapshot {
+    match h {
+        Some(h) => SlotHealthSnapshot {
+            consecutive_failures: h.consecutive_failures,
+            cooldown_until_ms: h.cooldown_until_ms,
+            last_error_code: h.last_error_code.clone(),
+        },
+        None => SlotHealthSnapshot::default(),
+    }
+}
+
+fn map_observations(
+    obs: Option<&Vec<crate::ledger::SlotObservation>>,
+) -> Vec<SlotObservationSample> {
+    let Some(list) = obs else {
+        return Vec::new();
+    };
+    list.iter()
+        .map(|o| {
+            let failure_class = match o.failure_class.as_deref() {
+                Some("capability") => Some(FailureClass::Capability),
+                Some("transient") => Some(FailureClass::Transient),
+                _ if o.empty_output || o.status == "empty_output" => Some(FailureClass::Capability),
+                _ if o.status == "failed" || o.status == "timeout" => Some(FailureClass::Transient),
+                _ => None,
+            };
+            SlotObservationSample {
+                completed_ok: o.status == "completed" && !o.empty_output,
+                empty_output: o.empty_output || o.status == "empty_output",
+                failure_class,
+                failure_reason: o.failure_reason.clone().or_else(|| o.error_code.clone()),
+                latency_ms: o.latency_ms,
+                cost_known: o.cost_known,
+                created_at_ms: o.created_at_ms,
+            }
+        })
+        .collect()
 }
 
 fn circuit_state_str(s: CircuitState) -> &'static str {

@@ -257,6 +257,17 @@ enum RouteAction {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect online feedback slot profiles and routing decisions strictly read-only.
+    InspectPool {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long = "max-cost-tier", default_value = "free_pool")]
+        max_cost_tier: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Execute a task through a loopback HTTP mock provider using a routing strategy.
     Run(Box<RouteRunArgs>),
 }
@@ -324,7 +335,7 @@ impl Commands {
             | Inspect { .. }
             | Replay { .. }
             | Route {
-                action: RouteAction::Compare { .. },
+                action: RouteAction::Compare { .. } | RouteAction::InspectPool { .. },
             } => Operation::ReadOnly,
             Recover {
                 reverify_merge: Some(_),
@@ -741,6 +752,87 @@ fn main() -> ExitCode {
                         ExitCode::FAILURE
                     }
                 }
+            }
+            RouteAction::InspectPool {
+                config,
+                db,
+                max_cost_tier,
+                json,
+            } => {
+                let Some(tier) = axon_pool::CostTier::parse(&max_cost_tier) else {
+                    eprintln!("invalid --max-cost-tier `{max_cost_tier}`");
+                    return ExitCode::FAILURE;
+                };
+                let cfg_path = config.unwrap_or_else(axon_pool::default_config_path);
+                let db_path = db.unwrap_or_else(axon_pool::default_ledger_path);
+                let cfg = if cfg_path.is_file() {
+                    match axon_pool::load_config(&cfg_path) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!("axon route inspect-pool config error: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                } else {
+                    axon_pool::PoolConfig::default()
+                };
+                let store = match axon_store::SqliteStore::open_read_only(&db_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("axon route inspect-pool db error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let ledger = axon_pool::PoolLedger::from_store(store);
+                let scheduler = match axon_pool::PoolScheduler::new(cfg, ledger) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("axon route inspect-pool scheduler error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let now = axon_pool::wall_now_ms();
+                let req = axon_pool::DispatchRequest::simple("", tier);
+                let decision = scheduler.evaluate_online_openai_routing(&req, now);
+                let status = match scheduler.status(now) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("axon route inspect-pool status error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if json {
+                    let payload = serde_json::json!({
+                        "ok": true,
+                        "mode": "read_only_online_profile",
+                        "db": db_path.display().to_string(),
+                        "config": cfg_path.display().to_string(),
+                        "decision": decision,
+                        "endpoints": status.endpoints,
+                        "cliAccounts": status.cli_accounts,
+                        "ledger": status.ledger,
+                    });
+                    print_json(&payload);
+                } else {
+                    println!(
+                        "route inspect-pool ceiling={} escalation={} snap={} ranked={}",
+                        decision.effective_ceiling.as_str(),
+                        decision.escalation_allowed,
+                        &decision.snapshot_sha256[..16],
+                        decision.ranked.len()
+                    );
+                    for r in &decision.ranked {
+                        println!(
+                            "  - {} tier={} action={} score={} reason={}",
+                            r.slot_id,
+                            r.cost_tier.as_str(),
+                            r.action.as_str(),
+                            r.score,
+                            r.reason
+                        );
+                    }
+                }
+                ExitCode::SUCCESS
             }
             RouteAction::Run(args) => {
                 let RouteRunArgs {

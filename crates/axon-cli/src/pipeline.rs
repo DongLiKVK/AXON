@@ -911,6 +911,7 @@ pub fn run_task_pipeline_with_hook(
                     Rejection::Malformed => ("parse-err", "invalid candidate payload JSON"),
                     Rejection::Forbidden => ("edit-err", "rejected candidate edits"),
                     Rejection::NoChange => ("noop", "no-op candidate edit"),
+                    Rejection::PreflightRetryable => ("l0-err", "L0 preflight rejected candidate"),
                 };
                 let (settled, held_unknown, _) = finalize_attempt_budget(
                     &mut store,
@@ -1932,13 +1933,14 @@ enum Rejection {
     Malformed,
     Forbidden,
     NoChange,
+    PreflightRetryable,
 }
 
 impl Rejection {
     fn queue_status(self, held_unknown: Option<u64>, attempt: u32, limit: u32) -> QueueStatus {
         if held_unknown.is_some() {
             QueueStatus::ReconciliationPending
-        } else if self == Self::NoChange && attempt < limit {
+        } else if matches!(self, Self::NoChange | Self::PreflightRetryable) && attempt < limit {
             QueueStatus::Queued
         } else {
             QueueStatus::Failed
@@ -1976,12 +1978,23 @@ fn prepare_candidate(
             });
         }
     };
-    let edited_files = payload
+    let edited_files: Vec<String> = payload
         .edits
         .0
         .iter()
         .map(|(path, _)| path.clone())
         .collect();
+    // L0 deterministic diff preflight before writing files or entering L1 test sandboxes.
+    if let Err((l0_kind, l0_msg)) =
+        run_l0_diff_preflight_classified(wt_dir, &payload.edits.0, tests, allowed)
+    {
+        return Ok(CandidateCheck::Rejected {
+            kind: l0_kind,
+            message: l0_msg,
+            edited_files,
+            payload: Some(payload),
+        });
+    }
     let (kind, message) = match safe_write_worktree_edits(wt_dir, &payload.edits.0, tests, allowed)
     {
         Err(err) => (Rejection::Forbidden, err),
@@ -1997,6 +2010,96 @@ fn prepare_candidate(
         edited_files,
         payload: Some(payload),
     })
+}
+
+/// Run millisecond L0 candidate diff preflight (scope, size, conflict markers, lexical + JS AST).
+/// Short-circuits before writing edits or launching L1 LPAC / Node sandboxes.
+pub fn run_l0_diff_preflight(
+    wt_dir: &Path,
+    edits: &[(String, String)],
+    test_files_ci: &BTreeSet<String>,
+    allow_files_ci: Option<&BTreeSet<String>>,
+) -> Result<(), String> {
+    run_l0_diff_preflight_classified(wt_dir, edits, test_files_ci, allow_files_ci)
+        .map_err(|(_, m)| m)
+}
+
+fn run_l0_diff_preflight_classified(
+    wt_dir: &Path,
+    edits: &[(String, String)],
+    test_files_ci: &BTreeSet<String>,
+    allow_files_ci: Option<&BTreeSet<String>>,
+) -> Result<(), (Rejection, String)> {
+    let mut baseline = BTreeMap::new();
+    for (rel, _) in edits {
+        let norm = rel.replace('\\', "/");
+        if !rel.contains("..")
+            && !norm.starts_with('/')
+            && !(norm.len() >= 2 && norm.as_bytes()[1] == b':')
+        {
+            let full = wt_dir.join(rel);
+            if full.is_file()
+                && let Ok(text) = fs::read_to_string(&full)
+            {
+                baseline.insert(norm, text.replace("\r\n", "\n"));
+            }
+        }
+    }
+    let normalized_edits: Vec<(String, String)> = edits
+        .iter()
+        .map(|(k, v)| (k.clone(), v.replace("\r\n", "\n")))
+        .collect();
+    let rules = axon_security::l0_preflight::PreflightRules {
+        read_only_test_files_ci: test_files_ci.clone(),
+        allow_files_ci: allow_files_ci.cloned(),
+        ..axon_security::l0_preflight::PreflightRules::default()
+    };
+    let report = axon_security::l0_preflight::preflight_candidate_edits(
+        &normalized_edits,
+        &baseline,
+        &rules,
+    );
+    if !report.ok {
+        let kind = if report.issues.iter().any(|i| {
+            matches!(
+                i.code,
+                "out_of_scope"
+                    | "readonly_test_file"
+                    | "unsafe_path"
+                    | "duplicate_path"
+                    | "binary_nul"
+                    | "empty_edits"
+            )
+        }) {
+            Rejection::Forbidden
+        } else if report.issues.iter().all(|i| i.code == "noop_edit") {
+            Rejection::NoChange
+        } else {
+            Rejection::PreflightRetryable
+        };
+        return Err((
+            kind,
+            format!(
+                "L0 preflight rejected [capability/l0_rejected]: {}",
+                report.summary()
+            ),
+        ));
+    }
+    for (rel, content) in edits {
+        let lower = rel.to_ascii_lowercase();
+        if (lower.ends_with(".js")
+            || lower.ends_with(".mjs")
+            || lower.ends_with(".cjs")
+            || lower.ends_with(".jsx"))
+            && let Err(msg) = axon_context::index::check_js_syntax(content)
+        {
+            return Err((
+                Rejection::PreflightRetryable,
+                format!("L0 preflight rejected [capability/l0_rejected]: [js_ast:{rel}] {msg}"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Strictly validate and apply candidate edits inside an isolated worktree.

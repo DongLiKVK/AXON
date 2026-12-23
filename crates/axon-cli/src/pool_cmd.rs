@@ -5,8 +5,9 @@ use std::sync::atomic::AtomicBool;
 
 use axon_pool::legacy_import::default_legacy_preferences_path;
 use axon_pool::{
-    CostTier, DispatchRequest, PoolConfig, PoolLedger, PoolScheduler, default_config_path,
-    default_ledger_path, import_legacy_preferences, load_config, save_config, wall_now_ms,
+    CostTier, DispatchBudgetSpec, DispatchRequest, PoolConfig, PoolLedger, PoolScheduler,
+    default_config_path, default_ledger_path, import_legacy_preferences, load_config, save_config,
+    wall_now_ms,
 };
 use clap::Subcommand;
 
@@ -157,6 +158,9 @@ pub(crate) fn run(action: PoolAction) -> Result<bool, String> {
             req.model = model;
             req.family = family;
             req.timeout_ms = timeout_ms;
+            let req_id = req.request_id.clone();
+            req.logical_task_id = Some(format!("ltask_{req_id}"));
+            req.budget = Some(DispatchBudgetSpec::logical_default(&req_id));
             let cancel = AtomicBool::new(false);
             let receipt = scheduler
                 .dispatch_openai(&req, &cancel)

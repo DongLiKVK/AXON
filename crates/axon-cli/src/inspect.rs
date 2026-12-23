@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use axon_core::EventPayload;
-use axon_store::{SqliteStore, StoredBudgetRow, StoredTaskRow};
+use axon_store::{SqliteStore, StoredBudgetRow, StoredDispatchRow, StoredTaskRow};
 use serde::Serialize;
 
 /// Output format for `axon inspect`.
@@ -35,10 +35,14 @@ pub struct InspectReport {
     pub run_id: String,
     pub replay_ok: bool,
     pub has_scheduler_tables: bool,
+    #[serde(default)]
+    pub has_pool_tables: bool,
     pub event_count: usize,
     pub timeline: Vec<TimelineEntry>,
     pub budgets: Vec<StoredBudgetRow>,
     pub tasks: Vec<StoredTaskRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pool_dispatches: Vec<StoredDispatchRow>,
     pub failure_attributions: Vec<String>,
     pub recovery_commands: Vec<String>,
     pub warnings: Vec<String>,
@@ -53,10 +57,12 @@ pub fn inspect_run(db_path: &Path, run_id: &str) -> InspectReport {
         run_id: redact_secrets(run_id),
         replay_ok: false,
         has_scheduler_tables: false,
+        has_pool_tables: false,
         event_count: 0,
         timeline: Vec::new(),
         budgets: Vec::new(),
         tasks: Vec::new(),
+        pool_dispatches: Vec::new(),
         failure_attributions: Vec::new(),
         recovery_commands: Vec::new(),
         warnings: Vec::new(),
@@ -172,6 +178,21 @@ pub fn inspect_run(db_path: &Path, run_id: &str) -> InspectReport {
             report
                 .warnings
                 .push(redact_secrets(&format!("load_events degraded: {e}")));
+        }
+    }
+
+    if let Ok(has_pool) = store.has_pool_tables() {
+        report.has_pool_tables = has_pool;
+        if has_pool && let Ok(rows) = store.query_dispatch_logs_for_run(run_id) {
+            report.pool_dispatches = rows
+                .into_iter()
+                .map(|mut r| {
+                    r.error_code = r.error_code.map(|e| redact_secrets(&e));
+                    r.routing_reason = r.routing_reason.map(|e| redact_secrets(&e));
+                    r.redaction_categories = r.redaction_categories.map(|e| redact_secrets(&e));
+                    r
+                })
+                .collect();
         }
     }
 
@@ -332,8 +353,8 @@ fn summarize_event(payload: &EventPayload) -> (&'static str, String) {
 
 /// Deterministically redact common credential/token patterns (case-insensitive).
 pub fn redact_secrets(input: &str) -> String {
-    let mut s = input.to_string();
-    // Key-value headers/params that consume the next token value (possibly preceded by `Bearer `).
+    let (mut s, _, _) = axon_security::l0_redact::redact_text_lossless(input);
+    // Keep legacy case-insensitive key/prefix coverage.
     for prefix in [
         "authorization:",
         "authorization=",
@@ -345,7 +366,6 @@ pub fn redact_secrets(input: &str) -> String {
     ] {
         s = redact_after_prefix_ci(&s, prefix, "<REDACTED>");
     }
-    // Self-identifying secret prefixes (`sk-...`, `tk_...`, `mdcg1....`).
     for token_prefix in ["sk-", "tk_", "mdcg1."] {
         s = redact_token_prefix_ci(&s, token_prefix);
     }
@@ -481,6 +501,25 @@ pub fn render_text(report: &InspectReport) -> String {
             );
         }
     }
+    if !report.pool_dispatches.is_empty() {
+        let _ = writeln!(out, "Pool Dispatches:");
+        for d in &report.pool_dispatches {
+            let _ = writeln!(
+                out,
+                "  - {} slot={} status={} empty={} cost_known={} fc={} fr={} llm_ms={} redaction_hits={} prefix_bytes={}",
+                d.request_id,
+                d.slot_id,
+                d.status,
+                d.empty_output,
+                d.cost_known,
+                d.failure_class.as_deref().unwrap_or("-"),
+                d.failure_reason.as_deref().unwrap_or("-"),
+                d.timings.llm_wait_ms,
+                d.redaction_hits,
+                d.prefix_bytes
+            );
+        }
+    }
     if !report.failure_attributions.is_empty() {
         let _ = writeln!(out, "Failures / Attributions:");
         for f in &report.failure_attributions {
@@ -551,6 +590,32 @@ pub fn render_html(report: &InspectReport) -> String {
         );
     }
     let _ = writeln!(out, "</table>");
+    if !report.pool_dispatches.is_empty() {
+        let _ = writeln!(
+            out,
+            "<h2>Pool Dispatches</h2><table><tr><th>Request</th><th>Slot</th><th>Status</th><th>Cost Known</th><th>Failure</th><th>Redaction Hits</th><th>Prefix Bytes</th><th>Routing</th></tr>"
+        );
+        for d in &report.pool_dispatches {
+            let failure = match (d.failure_class.as_deref(), d.failure_reason.as_deref()) {
+                (Some(c), Some(r)) => format!("{c}/{r}"),
+                (Some(c), None) => c.to_string(),
+                _ => "-".to_string(),
+            };
+            let _ = writeln!(
+                out,
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                escape_html(&d.request_id),
+                escape_html(&d.slot_id),
+                escape_html(&d.status),
+                d.cost_known,
+                escape_html(&failure),
+                d.redaction_hits,
+                d.prefix_bytes,
+                escape_html(d.routing_reason.as_deref().unwrap_or("-"))
+            );
+        }
+        let _ = writeln!(out, "</table>");
+    }
     if !report.failure_attributions.is_empty() {
         let _ = writeln!(out, "<h2>Failures / Attributions</h2><ul>");
         for f in &report.failure_attributions {

@@ -1,0 +1,753 @@
+//! Unified pool dispatch ledger and slot-health persistence inside `SqliteStore`.
+//!
+//! Strictly additive over `v0.1.0`–`v0.2.0-rc.1` databases and compatible with legacy 18-column
+//! standalone `pool.db` tables. Never persists prompts, completions, API keys, or auth headers.
+
+use std::collections::BTreeMap;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::error::StoreError;
+use crate::schema::{configure_wal, init_schema, table_exists, table_has_column};
+use crate::store::SqliteStore;
+
+/// Failure classification separating model/candidate capability issues from transient infra issues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchFailureClass {
+    Capability,
+    Transient,
+}
+
+impl DispatchFailureClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Capability => "capability",
+            Self::Transient => "transient",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "capability" => Some(Self::Capability),
+            "transient" => Some(Self::Transient),
+            _ => None,
+        }
+    }
+}
+
+/// Measured per-stage durations in milliseconds for one dispatch attempt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageTimings {
+    pub queue_wait_ms: u64,
+    pub worktree_ms: u64,
+    pub llm_wait_ms: u64,
+    pub verify_ms: u64,
+    pub teardown_ms: u64,
+}
+
+impl StageTimings {
+    pub fn add(&mut self, other: &Self) {
+        self.queue_wait_ms = self.queue_wait_ms.saturating_add(other.queue_wait_ms);
+        self.worktree_ms = self.worktree_ms.saturating_add(other.worktree_ms);
+        self.llm_wait_ms = self.llm_wait_ms.saturating_add(other.llm_wait_ms);
+        self.verify_ms = self.verify_ms.saturating_add(other.verify_ms);
+        self.teardown_ms = self.teardown_ms.saturating_add(other.teardown_ms);
+    }
+}
+
+/// Start record inserted before executing a pool backend request.
+#[derive(Debug, Clone)]
+pub struct StoredDispatchStart<'a> {
+    pub request_id: &'a str,
+    pub backend_kind: &'a str,
+    pub slot_id: &'a str,
+    pub family: &'a str,
+    pub model: &'a str,
+    pub cost_tier: &'a str,
+    pub created_at_ms: u64,
+    pub run_id: Option<&'a str>,
+    pub logical_task_id: Option<&'a str>,
+    pub task_id: Option<&'a str>,
+    pub attempt_id: Option<&'a str>,
+    pub reservation_id: Option<&'a str>,
+    pub prefix_hash: Option<&'a str>,
+    pub prefix_bytes: u64,
+    pub redaction_hits: u32,
+    pub redaction_categories: Option<&'a str>,
+    pub routing_reason: Option<&'a str>,
+    pub routing_snapshot_sha256: Option<&'a str>,
+}
+
+/// Terminal update written after a pool backend request finishes (or is blocked at L0).
+#[derive(Debug, Clone)]
+pub struct StoredDispatchFinish<'a> {
+    pub request_id: &'a str,
+    pub status: &'a str,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub cost_known: bool,
+    pub cost_unit: Option<&'a str>,
+    pub cost_amount: Option<u64>,
+    pub latency_ms: u64,
+    pub error_code: Option<&'a str>,
+    pub finished_at_ms: u64,
+    pub empty_output: bool,
+    pub failure_class: Option<&'a str>,
+    pub failure_reason: Option<&'a str>,
+    pub timings: StageTimings,
+    pub redaction_hits: Option<u32>,
+    pub redaction_categories: Option<&'a str>,
+    pub routing_reason: Option<&'a str>,
+    pub routing_snapshot_sha256: Option<&'a str>,
+}
+
+/// Persisted cooldown and consecutive-failure state for one compute-pool slot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredSlotHealth {
+    pub slot_id: String,
+    pub consecutive_failures: u32,
+    pub cooldown_until_ms: u64,
+    pub last_error_code: Option<String>,
+    pub last_ok_at_ms: Option<u64>,
+    pub last_failed_at_ms: Option<u64>,
+}
+
+/// Sanitized dispatch row returned by unified store queries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredDispatchRow {
+    pub request_id: String,
+    pub backend_kind: String,
+    pub slot_id: String,
+    pub family: String,
+    pub model: String,
+    pub cost_tier: String,
+    pub status: String,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub cost_known: bool,
+    pub cost_unit: Option<String>,
+    pub cost_amount: Option<u64>,
+    pub latency_ms: u64,
+    pub error_code: Option<String>,
+    pub created_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub logical_task_id: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub attempt_id: Option<String>,
+    #[serde(default)]
+    pub reservation_id: Option<String>,
+    #[serde(default)]
+    pub empty_output: bool,
+    #[serde(default)]
+    pub failure_class: Option<String>,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+    #[serde(default)]
+    pub timings: StageTimings,
+    #[serde(default)]
+    pub prefix_hash: Option<String>,
+    #[serde(default)]
+    pub prefix_bytes: u64,
+    #[serde(default)]
+    pub redaction_hits: u32,
+    #[serde(default)]
+    pub redaction_categories: Option<String>,
+    #[serde(default)]
+    pub routing_reason: Option<String>,
+    #[serde(default)]
+    pub routing_snapshot_sha256: Option<String>,
+}
+
+/// Compact observation row fed into `axon-router` online slot profiling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredSlotObservation {
+    pub slot_id: String,
+    pub status: String,
+    pub empty_output: bool,
+    pub cost_known: bool,
+    pub latency_ms: u64,
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub failure_class: Option<String>,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+    pub created_at_ms: u64,
+}
+
+/// Aggregated cost and retry roll-up for one `logical_task_id` ("cost per successful delivery").
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogicalTaskDeliveryCost {
+    pub logical_task_id: String,
+    pub total_attempts: u64,
+    pub completed_attempts: u64,
+    pub capability_failures: u64,
+    pub transient_failures: u64,
+    pub empty_receipts: u64,
+    pub l0_rejections: u64,
+    pub verify_failures: u64,
+    pub known_cost_by_unit: BTreeMap<String, u64>,
+    pub unknown_cost_attempts: u64,
+    pub timings: StageTimings,
+    pub total_tokens: u64,
+    pub delivered_successfully: bool,
+}
+
+/// Aggregate pool ledger counts surfaced in `axon pool status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredLedgerSummary {
+    pub total_dispatches: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub running: u64,
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub empty_outputs: u64,
+    #[serde(default)]
+    pub blocked_l0: u64,
+    #[serde(default)]
+    pub capability_failures: u64,
+    #[serde(default)]
+    pub transient_failures: u64,
+}
+
+const EXTENDED_SELECT_COLS: &str =
+    "request_id, backend_kind, slot_id, family, model, cost_tier, status,
+    prompt_tokens, completion_tokens, total_tokens, cost_known, cost_unit,
+    cost_amount, latency_ms, error_code, created_at_ms, finished_at_ms,
+    run_id, logical_task_id, task_id, attempt_id, reservation_id, empty_output,
+    failure_class, failure_reason,
+    queue_wait_ms, worktree_ms, llm_wait_ms, verify_ms, teardown_ms,
+    prefix_hash, prefix_bytes, redaction_hits, redaction_categories,
+    routing_reason, routing_snapshot_sha256";
+
+impl SqliteStore {
+    /// Open an isolated in-memory unified SQLite store with the full additive schema.
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        configure_wal(&conn)?;
+        init_schema(&conn)?;
+        Ok(Self {
+            conn,
+            read_only: false,
+        })
+    }
+
+    /// Return true when both `dispatch_log` and `slot_health` tables exist (safe read-only).
+    pub fn has_pool_tables(&self) -> Result<bool, StoreError> {
+        Ok(table_exists(&self.conn, "dispatch_log")? && table_exists(&self.conn, "slot_health")?)
+    }
+
+    /// Check whether a `runs` row exists for `run_id` (safe read-only).
+    pub fn has_run(&self, run_id: &str) -> Result<bool, StoreError> {
+        if !table_exists(&self.conn, "runs")? {
+            return Ok(false);
+        }
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM runs WHERE run_id = ?1 LIMIT 1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn record_dispatch_start(&self, entry: &StoredDispatchStart<'_>) -> Result<(), StoreError> {
+        if self.read_only {
+            return Err(read_only_err());
+        }
+        self.conn.execute(
+            "INSERT INTO dispatch_log (
+                request_id, backend_kind, slot_id, family, model, cost_tier, status, created_at_ms,
+                run_id, logical_task_id, task_id, attempt_id, reservation_id,
+                prefix_hash, prefix_bytes, redaction_hits, redaction_categories,
+                routing_reason, routing_snapshot_sha256
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7,
+                ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16,
+                ?17, ?18
+             )",
+            params![
+                entry.request_id,
+                entry.backend_kind,
+                entry.slot_id,
+                entry.family,
+                entry.model,
+                entry.cost_tier,
+                entry.created_at_ms as i64,
+                entry.run_id,
+                entry.logical_task_id,
+                entry.task_id,
+                entry.attempt_id,
+                entry.reservation_id,
+                entry.prefix_hash,
+                entry.prefix_bytes as i64,
+                i64::from(entry.redaction_hits),
+                entry.redaction_categories,
+                entry.routing_reason,
+                entry.routing_snapshot_sha256,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_dispatch_finish(
+        &self,
+        entry: &StoredDispatchFinish<'_>,
+    ) -> Result<(), StoreError> {
+        if self.read_only {
+            return Err(read_only_err());
+        }
+        self.conn.execute(
+            "UPDATE dispatch_log SET
+                status = ?2,
+                prompt_tokens = ?3,
+                completion_tokens = ?4,
+                total_tokens = ?5,
+                cost_known = ?6,
+                cost_unit = ?7,
+                cost_amount = ?8,
+                latency_ms = ?9,
+                error_code = ?10,
+                finished_at_ms = ?11,
+                empty_output = ?12,
+                failure_class = ?13,
+                failure_reason = ?14,
+                queue_wait_ms = ?15,
+                worktree_ms = ?16,
+                llm_wait_ms = ?17,
+                verify_ms = ?18,
+                teardown_ms = ?19,
+                redaction_hits = COALESCE(?20, redaction_hits),
+                redaction_categories = COALESCE(?21, redaction_categories),
+                routing_reason = COALESCE(?22, routing_reason),
+                routing_snapshot_sha256 = COALESCE(?23, routing_snapshot_sha256)
+             WHERE request_id = ?1",
+            params![
+                entry.request_id,
+                entry.status,
+                entry.prompt_tokens.map(|v| v as i64),
+                entry.completion_tokens.map(|v| v as i64),
+                entry.total_tokens.map(|v| v as i64),
+                if entry.cost_known { 1i64 } else { 0i64 },
+                entry.cost_unit,
+                entry.cost_amount.map(|v| v as i64),
+                entry.latency_ms as i64,
+                entry.error_code,
+                entry.finished_at_ms as i64,
+                if entry.empty_output { 1i64 } else { 0i64 },
+                entry.failure_class,
+                entry.failure_reason,
+                entry.timings.queue_wait_ms as i64,
+                entry.timings.worktree_ms as i64,
+                entry.timings.llm_wait_ms as i64,
+                entry.timings.verify_ms as i64,
+                entry.timings.teardown_ms as i64,
+                entry.redaction_hits.map(i64::from),
+                entry.redaction_categories,
+                entry.routing_reason,
+                entry.routing_snapshot_sha256,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_slot_ok(&self, slot_id: &str, now_ms: u64) -> Result<(), StoreError> {
+        if self.read_only {
+            return Err(read_only_err());
+        }
+        self.conn.execute(
+            "INSERT INTO slot_health (slot_id, consecutive_failures, cooldown_until_ms, last_error_code, last_ok_at_ms)
+             VALUES (?1, 0, 0, NULL, ?2)
+             ON CONFLICT(slot_id) DO UPDATE SET
+                consecutive_failures = 0,
+                cooldown_until_ms = 0,
+                last_error_code = NULL,
+                last_ok_at_ms = excluded.last_ok_at_ms",
+            params![slot_id, now_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_slot_failure(
+        &self,
+        slot_id: &str,
+        error_code: &str,
+        cooldown_until_ms: u64,
+        now_ms: u64,
+    ) -> Result<u32, StoreError> {
+        if self.read_only {
+            return Err(read_only_err());
+        }
+        let prev: Option<u32> = self
+            .conn
+            .query_row(
+                "SELECT consecutive_failures FROM slot_health WHERE slot_id = ?1",
+                params![slot_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let next = prev.unwrap_or(0).saturating_add(1);
+        self.conn.execute(
+            "INSERT INTO slot_health (slot_id, consecutive_failures, cooldown_until_ms, last_error_code, last_failed_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(slot_id) DO UPDATE SET
+                consecutive_failures = excluded.consecutive_failures,
+                cooldown_until_ms = excluded.cooldown_until_ms,
+                last_error_code = excluded.last_error_code,
+                last_failed_at_ms = excluded.last_failed_at_ms",
+            params![slot_id, next, cooldown_until_ms as i64, error_code, now_ms as i64],
+        )?;
+        Ok(next)
+    }
+
+    pub fn load_slot_health(&self) -> Result<BTreeMap<String, StoredSlotHealth>, StoreError> {
+        if !table_exists(&self.conn, "slot_health")? {
+            return Ok(BTreeMap::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT slot_id, consecutive_failures, cooldown_until_ms, last_error_code, last_ok_at_ms, last_failed_at_ms
+             FROM slot_health",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(StoredSlotHealth {
+                slot_id: row.get(0)?,
+                consecutive_failures: row.get(1)?,
+                cooldown_until_ms: row.get::<_, i64>(2)?.max(0) as u64,
+                last_error_code: row.get(3)?,
+                last_ok_at_ms: row.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
+                last_failed_at_ms: row.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as u64),
+            })
+        })?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let item = row?;
+            map.insert(item.slot_id.clone(), item);
+        }
+        Ok(map)
+    }
+
+    fn has_full_extended_dispatch_cols(&self) -> Result<bool, StoreError> {
+        Ok(table_has_column(&self.conn, "dispatch_log", "run_id")?
+            && table_has_column(&self.conn, "dispatch_log", "logical_task_id")?
+            && table_has_column(&self.conn, "dispatch_log", "failure_class")?
+            && table_has_column(&self.conn, "dispatch_log", "queue_wait_ms")?
+            && table_has_column(&self.conn, "dispatch_log", "routing_snapshot_sha256")?)
+    }
+
+    pub fn recent_dispatches(&self, limit: usize) -> Result<Vec<StoredDispatchRow>, StoreError> {
+        if !table_exists(&self.conn, "dispatch_log")? {
+            return Ok(Vec::new());
+        }
+        if self.has_full_extended_dispatch_cols()? {
+            let sql = format!(
+                "SELECT {EXTENDED_SELECT_COLS} FROM dispatch_log ORDER BY id DESC LIMIT ?1"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![limit.max(1) as i64], map_extended_dispatch_row)?;
+            return rows.collect::<Result<Vec<_>, _>>().map_err(Into::into);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT request_id, backend_kind, slot_id, family, model, cost_tier, status,
+                    prompt_tokens, completion_tokens, total_tokens, cost_known, cost_unit,
+                    cost_amount, latency_ms, error_code, created_at_ms, finished_at_ms
+             FROM dispatch_log
+             ORDER BY id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.max(1) as i64], map_legacy_dispatch_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Query all sanitized dispatch rows linked to `run_id` (safe read-only on legacy DBs).
+    pub fn query_dispatch_logs_for_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<StoredDispatchRow>, StoreError> {
+        if !table_exists(&self.conn, "dispatch_log")? || !self.has_full_extended_dispatch_cols()? {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {EXTENDED_SELECT_COLS} FROM dispatch_log WHERE run_id = ?1 ORDER BY id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![run_id], map_extended_dispatch_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Aggregate retries, failures, empty receipts, stage timings, and known/unknown costs for
+    /// one `logical_task_id` ("single successful delivery cost"). Safe in read-only mode.
+    pub fn summarize_logical_task_cost(
+        &self,
+        logical_task_id: &str,
+    ) -> Result<LogicalTaskDeliveryCost, StoreError> {
+        let mut summary = LogicalTaskDeliveryCost {
+            logical_task_id: logical_task_id.to_string(),
+            ..LogicalTaskDeliveryCost::default()
+        };
+        if !table_exists(&self.conn, "dispatch_log")? || !self.has_full_extended_dispatch_cols()? {
+            return Ok(summary);
+        }
+        let sql = format!(
+            "SELECT {EXTENDED_SELECT_COLS} FROM dispatch_log WHERE logical_task_id = ?1 ORDER BY id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![logical_task_id], map_extended_dispatch_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        for row in rows {
+            summary.total_attempts = summary.total_attempts.saturating_add(1);
+            summary.timings.add(&row.timings);
+            summary.total_tokens = summary
+                .total_tokens
+                .saturating_add(row.total_tokens.unwrap_or(0));
+            if row.status == "completed" && !row.empty_output {
+                summary.completed_attempts = summary.completed_attempts.saturating_add(1);
+                summary.delivered_successfully = true;
+            }
+            if row.empty_output || row.status == "empty_output" {
+                summary.empty_receipts = summary.empty_receipts.saturating_add(1);
+            }
+            if row.failure_reason.as_deref() == Some("l0_rejected") || row.status == "blocked_l0" {
+                summary.l0_rejections = summary.l0_rejections.saturating_add(1);
+            }
+            if row.failure_reason.as_deref() == Some("verify_failed") {
+                summary.verify_failures = summary.verify_failures.saturating_add(1);
+            }
+            match row.failure_class.as_deref() {
+                Some("capability") => {
+                    summary.capability_failures = summary.capability_failures.saturating_add(1);
+                }
+                Some("transient") => {
+                    summary.transient_failures = summary.transient_failures.saturating_add(1);
+                }
+                _ => {}
+            }
+            if row.cost_known
+                && let (Some(unit), Some(amount)) = (row.cost_unit, row.cost_amount)
+            {
+                *summary.known_cost_by_unit.entry(unit).or_insert(0) = summary
+                    .known_cost_by_unit
+                    .get(&unit)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(amount);
+            } else if row.status != "blocked_l0" {
+                summary.unknown_cost_attempts = summary.unknown_cost_attempts.saturating_add(1);
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Load up to `window_per_slot` recent terminal observations per slot for online routing.
+    /// Excludes `running` and `blocked_l0` (pre-send local secret blocks are not slot failures).
+    pub fn load_slot_observations(
+        &self,
+        window_per_slot: usize,
+        since_ms: Option<u64>,
+    ) -> Result<BTreeMap<String, Vec<StoredSlotObservation>>, StoreError> {
+        if !table_exists(&self.conn, "dispatch_log")? {
+            return Ok(BTreeMap::new());
+        }
+        let has_empty = table_has_column(&self.conn, "dispatch_log", "empty_output")?;
+        let has_fc = table_has_column(&self.conn, "dispatch_log", "failure_class")?;
+        let cap = window_per_slot.max(1);
+        let since_i64 = since_ms.unwrap_or(0) as i64;
+        let sql = if has_empty && has_fc {
+            "SELECT slot_id, status, empty_output, cost_known, latency_ms, error_code,
+                    failure_class, failure_reason, created_at_ms
+             FROM dispatch_log
+             WHERE status NOT IN ('running', 'blocked_l0', 'cancelled')
+               AND created_at_ms >= ?1
+             ORDER BY id DESC"
+        } else if has_empty {
+            "SELECT slot_id, status, empty_output, cost_known, latency_ms, error_code,
+                    NULL, NULL, created_at_ms
+             FROM dispatch_log
+             WHERE status NOT IN ('running', 'blocked_l0', 'cancelled')
+               AND created_at_ms >= ?1
+             ORDER BY id DESC"
+        } else {
+            "SELECT slot_id, status, 0, cost_known, latency_ms, error_code,
+                    NULL, NULL, created_at_ms
+             FROM dispatch_log
+             WHERE status NOT IN ('running', 'blocked_l0', 'cancelled')
+               AND created_at_ms >= ?1
+             ORDER BY id DESC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![since_i64], |r| {
+            Ok(StoredSlotObservation {
+                slot_id: r.get(0)?,
+                status: r.get(1)?,
+                empty_output: r.get::<_, i64>(2)? != 0,
+                cost_known: r.get::<_, i64>(3)? != 0,
+                latency_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                error_code: r.get(5)?,
+                failure_class: r.get(6)?,
+                failure_reason: r.get(7)?,
+                created_at_ms: r.get::<_, i64>(8)?.max(0) as u64,
+            })
+        })?;
+        let mut grouped: BTreeMap<String, Vec<StoredSlotObservation>> = BTreeMap::new();
+        for row in rows {
+            let obs = row?;
+            let bucket = grouped.entry(obs.slot_id.clone()).or_default();
+            if bucket.len() < cap {
+                bucket.push(obs);
+            }
+        }
+        Ok(grouped)
+    }
+
+    pub fn pool_summary_counts(&self) -> Result<StoredLedgerSummary, StoreError> {
+        if !table_exists(&self.conn, "dispatch_log")? {
+            return Ok(StoredLedgerSummary::default());
+        }
+        let has_empty = table_has_column(&self.conn, "dispatch_log", "empty_output")?;
+        let has_fc = table_has_column(&self.conn, "dispatch_log", "failure_class")?;
+        let sql = if has_empty && has_fc {
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN status = 'completed' AND empty_output = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status IN ('failed','timeout','cancelled','empty_output') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(COALESCE(total_tokens, 0)), 0),
+                COALESCE(SUM(CASE WHEN empty_output != 0 OR status = 'empty_output' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'blocked_l0' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN failure_class = 'capability' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN failure_class = 'transient' THEN 1 ELSE 0 END), 0)
+             FROM dispatch_log"
+        } else {
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status IN ('failed','timeout','cancelled') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(COALESCE(total_tokens, 0)), 0),
+                0,
+                0,
+                0,
+                0
+             FROM dispatch_log"
+        };
+        let row = self.conn.query_row(sql, [], |r| {
+            Ok(StoredLedgerSummary {
+                total_dispatches: r.get::<_, i64>(0)?.max(0) as u64,
+                completed: r.get::<_, i64>(1)?.max(0) as u64,
+                failed: r.get::<_, i64>(2)?.max(0) as u64,
+                running: r.get::<_, i64>(3)?.max(0) as u64,
+                total_tokens: r.get::<_, i64>(4)?.max(0) as u64,
+                empty_outputs: r.get::<_, i64>(5)?.max(0) as u64,
+                blocked_l0: r.get::<_, i64>(6)?.max(0) as u64,
+                capability_failures: r.get::<_, i64>(7)?.max(0) as u64,
+                transient_failures: r.get::<_, i64>(8)?.max(0) as u64,
+            })
+        })?;
+        Ok(row)
+    }
+}
+
+fn map_extended_dispatch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredDispatchRow> {
+    Ok(StoredDispatchRow {
+        request_id: row.get(0)?,
+        backend_kind: row.get(1)?,
+        slot_id: row.get(2)?,
+        family: row.get(3)?,
+        model: row.get(4)?,
+        cost_tier: row.get(5)?,
+        status: row.get(6)?,
+        prompt_tokens: row.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+        completion_tokens: row.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
+        total_tokens: row.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u64),
+        cost_known: row.get::<_, i64>(10)? != 0,
+        cost_unit: row.get(11)?,
+        cost_amount: row.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
+        latency_ms: row.get::<_, i64>(13)?.max(0) as u64,
+        error_code: row.get(14)?,
+        created_at_ms: row.get::<_, i64>(15)?.max(0) as u64,
+        finished_at_ms: row.get::<_, Option<i64>>(16)?.map(|v| v.max(0) as u64),
+        run_id: row.get(17)?,
+        logical_task_id: row.get(18)?,
+        task_id: row.get(19)?,
+        attempt_id: row.get(20)?,
+        reservation_id: row.get(21)?,
+        empty_output: row.get::<_, i64>(22)? != 0,
+        failure_class: row.get(23)?,
+        failure_reason: row.get(24)?,
+        timings: StageTimings {
+            queue_wait_ms: row.get::<_, i64>(25)?.max(0) as u64,
+            worktree_ms: row.get::<_, i64>(26)?.max(0) as u64,
+            llm_wait_ms: row.get::<_, i64>(27)?.max(0) as u64,
+            verify_ms: row.get::<_, i64>(28)?.max(0) as u64,
+            teardown_ms: row.get::<_, i64>(29)?.max(0) as u64,
+        },
+        prefix_hash: row.get(30)?,
+        prefix_bytes: row.get::<_, i64>(31)?.max(0) as u64,
+        redaction_hits: row.get::<_, i64>(32)?.max(0) as u32,
+        redaction_categories: row.get(33)?,
+        routing_reason: row.get(34)?,
+        routing_snapshot_sha256: row.get(35)?,
+    })
+}
+
+fn map_legacy_dispatch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredDispatchRow> {
+    Ok(StoredDispatchRow {
+        request_id: row.get(0)?,
+        backend_kind: row.get(1)?,
+        slot_id: row.get(2)?,
+        family: row.get(3)?,
+        model: row.get(4)?,
+        cost_tier: row.get(5)?,
+        status: row.get(6)?,
+        prompt_tokens: row.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+        completion_tokens: row.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
+        total_tokens: row.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u64),
+        cost_known: row.get::<_, i64>(10)? != 0,
+        cost_unit: row.get(11)?,
+        cost_amount: row.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
+        latency_ms: row.get::<_, i64>(13)?.max(0) as u64,
+        error_code: row.get(14)?,
+        created_at_ms: row.get::<_, i64>(15)?.max(0) as u64,
+        finished_at_ms: row.get::<_, Option<i64>>(16)?.map(|v| v.max(0) as u64),
+        run_id: None,
+        logical_task_id: None,
+        task_id: None,
+        attempt_id: None,
+        reservation_id: None,
+        empty_output: false,
+        failure_class: None,
+        failure_reason: None,
+        timings: StageTimings::default(),
+        prefix_hash: None,
+        prefix_bytes: 0,
+        redaction_hits: 0,
+        redaction_categories: None,
+        routing_reason: None,
+        routing_snapshot_sha256: None,
+    })
+}
+
+fn read_only_err() -> StoreError {
+    StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+        Some("store opened read-only".into()),
+    ))
+}

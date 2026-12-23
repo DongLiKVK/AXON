@@ -55,6 +55,8 @@ fn is_excluded_path(rel_norm: &str, custom_excludes: &[String]) -> bool {
         || lower.starts_with(".git/")
         || lower == "node_modules"
         || lower.starts_with("node_modules/")
+        || lower == "target"
+        || lower.starts_with("target/")
         || lower.starts_with("test/")
         || lower.starts_with("tests/")
         || lower.contains("/test/")
@@ -73,12 +75,13 @@ fn is_excluded_path(rel_norm: &str, custom_excludes: &[String]) -> bool {
     })
 }
 
-fn is_indexable_js(rel_norm: &str) -> bool {
+fn is_indexable_source(rel_norm: &str) -> bool {
     let lower = rel_norm.to_ascii_lowercase();
     lower.ends_with(".js")
         || lower.ends_with(".mjs")
         || lower.ends_with(".cjs")
         || lower.ends_with(".jsx")
+        || lower.ends_with(".rs")
 }
 
 impl RepoIndex {
@@ -245,7 +248,7 @@ fn sync_walk(
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
-        if name == ".git" || name == "node_modules" {
+        if name == ".git" || name == "node_modules" || name == "target" {
             continue;
         }
         let path = entry.path();
@@ -274,7 +277,7 @@ fn sync_walk(
         }
         if meta.is_dir() {
             sync_walk(index, canon_root, &path, excludes, seen_paths, stats)?;
-        } else if meta.is_file() && is_indexable_js(&rel) {
+        } else if meta.is_file() && is_indexable_source(&rel) {
             if validate_relative_path(&rel).is_err() {
                 stats.excluded += 1;
                 continue;
