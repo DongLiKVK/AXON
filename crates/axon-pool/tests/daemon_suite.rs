@@ -728,6 +728,23 @@ fn daemon_mcp_streamable_http_handshake_and_schemas() {
     for tool in tools {
         assert!(!tool["description"].as_str().unwrap_or("").is_empty());
         assert_eq!(tool["inputSchema"]["type"], "object");
+        let name = tool["name"].as_str().unwrap();
+        let ann = &tool["annotations"];
+        match name {
+            "axon_status" | "axon_job_status" | "axon_read_output" => {
+                assert_eq!(ann["readOnlyHint"], true, "{name}");
+                assert_eq!(ann["destructiveHint"], false, "{name}");
+                assert_eq!(ann["idempotentHint"], true, "{name}");
+                assert_eq!(ann["openWorldHint"], false, "{name}");
+            }
+            "axon_dispatch" => {
+                assert_eq!(ann["readOnlyHint"], false, "{name}");
+                assert_eq!(ann["destructiveHint"], false, "{name}");
+                assert_eq!(ann["idempotentHint"], false, "{name}");
+                assert_eq!(ann["openWorldHint"], true, "{name}");
+            }
+            other => panic!("unexpected daemon tool {other}"),
+        }
     }
 
     // 4. GET /mcp and DELETE /mcp return 405 Method Not Allowed with Allow: POST

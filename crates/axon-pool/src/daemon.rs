@@ -558,6 +558,12 @@ fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
                                     "description": "Optional workspace root path."
                                 }
                             }
+                        },
+                        "annotations": {
+                            "readOnlyHint": true,
+                            "destructiveHint": false,
+                            "idempotentHint": true,
+                            "openWorldHint": false
                         }
                     },
                     {
@@ -578,6 +584,12 @@ fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
                                 "family": { "type": "string" }
                             },
                             "required": ["prompt"]
+                        },
+                        "annotations": {
+                            "readOnlyHint": false,
+                            "destructiveHint": false,
+                            "idempotentHint": false,
+                            "openWorldHint": true
                         }
                     },
                     {
@@ -589,6 +601,12 @@ fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
                                 "jobId": { "type": "string", "minLength": 1 }
                             },
                             "required": ["jobId"]
+                        },
+                        "annotations": {
+                            "readOnlyHint": true,
+                            "destructiveHint": false,
+                            "idempotentHint": true,
+                            "openWorldHint": false
                         }
                     },
                     {
@@ -602,6 +620,12 @@ fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
                                 "limit": { "type": "integer", "minimum": 1, "maximum": 65536, "default": 16000 }
                             },
                             "required": ["handle"]
+                        },
+                        "annotations": {
+                            "readOnlyHint": true,
+                            "destructiveHint": false,
+                            "idempotentHint": true,
+                            "openWorldHint": false
                         }
                     }
                 ]

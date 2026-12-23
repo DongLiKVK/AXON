@@ -63,9 +63,8 @@ fn assert_handshake(resps: &[Value]) {
     assert_eq!(resps[1]["id"], 2);
     assert!(resps[1].get("error").is_none() && resps[1].get("result").is_some());
     assert_eq!(resps[2]["id"], 3);
-    let tools: Vec<&str> = resps[2]["result"]["tools"]
-        .as_array()
-        .unwrap()
+    let tool_items = resps[2]["result"]["tools"].as_array().unwrap();
+    let tools: Vec<&str> = tool_items
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
@@ -77,6 +76,23 @@ fn assert_handshake(resps: &[Value]) {
         "axon_phase",
     ] {
         assert!(tools.contains(&name), "missing tool {name}: {tools:?}");
+    }
+    for tool in tool_items {
+        let name = tool["name"].as_str().unwrap();
+        let ann = &tool["annotations"];
+        match name {
+            "axon_status" | "axon_scan" | "axon_job_status" => {
+                assert_eq!(ann["readOnlyHint"], true, "{name}");
+                assert_eq!(ann["destructiveHint"], false, "{name}");
+                assert_eq!(ann["openWorldHint"], false, "{name}");
+            }
+            "axon_dispatch" | "axon_phase" => {
+                assert_eq!(ann["readOnlyHint"], false, "{name}");
+                assert_eq!(ann["destructiveHint"], false, "{name}");
+                assert_eq!(ann["openWorldHint"], true, "{name}");
+            }
+            other => panic!("unexpected tool {other}"),
+        }
     }
 }
 
@@ -197,6 +213,8 @@ fn worker_can_scan_but_cannot_delegate() {
     let tools = replies[2]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["name"], "axon_scan");
+    assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+    assert_eq!(tools[0]["annotations"]["openWorldHint"], false);
     assert_eq!(replies[3]["error"]["code"], -32602);
 }
 
