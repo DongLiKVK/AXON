@@ -8,6 +8,7 @@ members = [
     "crates/axon-bench",
     "crates/axon-provider",
     "crates/axon-router",
+    "crates/axon-pool",
     "crates/axon-context",
     "crates/axon-swarm",
     "crates/axon-monty",
@@ -27,6 +28,7 @@ axon-store = { path = "crates/axon-store" }
 axon-bench = { path = "crates/axon-bench" }
 axon-provider = { path = "crates/axon-provider" }
 axon-router = { path = "crates/axon-router" }
+axon-pool = { path = "crates/axon-pool" }
 axon-context = { path = "crates/axon-context" }
 axon-swarm = { path = "crates/axon-swarm" }
 

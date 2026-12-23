@@ -210,6 +210,7 @@ dependencies = [
  "axon-bench",
  "axon-context",
  "axon-core",
+ "axon-pool",
  "axon-provider",
  "axon-router",
  "axon-sandbox",
@@ -262,6 +263,23 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "axon-pool"
+version = "0.2.0-rc.1"
+dependencies = [
+ "axon-provider",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "uuid",
+ "webpki-root-certs",
 ]
 
 [[package]]
@@ -2711,6 +2729,7 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",

@@ -5,6 +5,7 @@
 #[cfg(windows)]
 mod governed;
 mod harness;
+mod pool_cmd;
 mod recovery;
 mod setup;
 use std::path::PathBuf;
@@ -127,6 +128,11 @@ enum Commands {
     Route {
         #[command(subcommand)]
         action: RouteAction,
+    },
+    /// Pure-Rust compute pool configuration, status, legacy import, and dispatch.
+    Pool {
+        #[command(subcommand)]
+        action: pool_cmd::PoolAction,
     },
     /// Tree-sitter context pruning and dynamic fallback evaluation commands.
     Context {
@@ -325,7 +331,14 @@ impl Commands {
             }
             | Context { .. } => Operation::GeneratedCode,
             Demo { .. } => Operation::GeneratedCode,
-            Recover { .. } => Operation::TrustedTool,
+            Recover { .. }
+            | Pool {
+                action:
+                    pool_cmd::PoolAction::ImportLegacy { .. } | pool_cmd::PoolAction::Dispatch { .. },
+            } => Operation::TrustedTool,
+            Pool {
+                action: pool_cmd::PoolAction::Status { .. },
+            } => Operation::ReadOnly,
             Compare { .. } | Soak { .. } => Operation::Swarm,
             Swarm { action } => match action {
                 SwarmAction::Preview { .. } | SwarmAction::Status { .. } => Operation::ReadOnly,
@@ -782,6 +795,14 @@ fn main() -> ExitCode {
                         ExitCode::FAILURE
                     }
                 }
+            }
+        },
+        Commands::Pool { action } => match pool_cmd::run(action) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(err) => {
+                eprintln!("axon pool error: {err}");
+                ExitCode::FAILURE
             }
         },
         Commands::Context { action } => match action {
