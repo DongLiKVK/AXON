@@ -165,3 +165,78 @@ test('interruption after rename recovers pending, confirmed selection survives',
   assert.throws(() => trial(other, ...pair(), () => false))
   assert.equal(pointer(other).current, next)
 })
+
+test('delivery gain with protected timeout is vetoed', () => {
+  const [a, b] = pair()
+  b.tasks[0].status = 'timeout'
+  const result = select(a, b)
+  assert.deepEqual(result.qualified, [1, 2])
+  assert.equal(result.decision, 'keep')
+  assert.equal(result.selected, old)
+  assert.match(result.reasons.join(), /protected task lost t0/)
+})
+
+test('missing replay/evidence and mixed real vs simulated data are inconclusive', () => {
+  for (const change of [
+    b => { b.tasks[0].replayOk = false },
+    b => { b.tasks[1].evidenceComplete = false },
+    b => { b.evidenceComplete = false },
+    b => { b.dataKind = 'simulated' },
+    b => { b.dataKind = 'invalid' },
+  ]) {
+    const [a, b] = pair()
+    change(b)
+    const result = select(a, b)
+    assert.equal(result.decision, 'inconclusive')
+    assert.equal(result.blocked, true)
+    assert.equal(result.selected, old)
+  }
+  const [a, b] = pair()
+  a.dataKind = 'real'
+  b.dataKind = 'simulated'
+  const mixed = select(a, b)
+  assert.equal(mixed.decision, 'inconclusive')
+  assert.equal(mixed.blocked, true)
+  assert.match(mixed.reasons.join(), /mismatched dataKind/)
+
+  b.dataKind = 'real'
+  assert.equal(select(a, b).decision, 'promote')
+})
+
+test('duplicate execution keeps incumbent and refuses overwriting an existing trial', t => {
+  const [a, b] = pair()
+  const same = select(a, structuredClone(a))
+  assert.equal(same.decision, 'keep')
+  assert.equal(same.selected, old)
+  assert.match(same.reasons.join(), /same version/)
+
+  const dir = directory(t)
+  trial(dir, a, b, () => false)
+  assert.equal(pointer(dir).current, old)
+  assert.throws(() => trial(dir, a, b, () => true))
+  assert.deepEqual(pointer(dir), { previous: old, current: old, pending: false })
+})
+
+test('interrupted rollback recovers cleanly and allows promoting a subsequent candidate', t => {
+  const dir = directory(t)
+  const [a, b] = pair()
+  assert.throws(() => trial(dir, a, b, () => { throw Error('promotion crash') }), /promotion crash/)
+  assert.equal(pointer(dir).pending, true)
+  assert.equal(pointer(dir).current, next)
+
+  assert.throws(() => recover(dir, () => { throw Error('rollback write crash') }), /rollback write crash/)
+  assert.equal(pointer(dir).pending, true)
+  assert.equal(pointer(dir).current, next)
+
+  assert.deepEqual(recover(dir), { previous: old, current: old, pending: false })
+  assert.deepEqual(recover(dir), { previous: old, current: old, pending: false })
+
+  const v2 = 'c'.repeat(64)
+  const c = structuredClone(b)
+  c.version = v2
+  c.selection = 'v2-fixed'
+  const dir2 = directory(t)
+  const promoted = trial(dir2, a, c, () => true)
+  assert.deepEqual(promoted, { previous: old, current: v2, pending: false })
+  assert.deepEqual(recover(dir2), { previous: old, current: v2, pending: false })
+})

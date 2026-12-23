@@ -41,10 +41,22 @@ function invalid(report) {
     if (!natural(row.cost) || ('costKnown' in row && row.costKnown !== true)) {
       return 'unknown cost ' + row.id
     }
+    if ('replayOk' in row && row.replayOk !== true) {
+      return 'unverified replay ' + row.id
+    }
+    if ('evidenceComplete' in row && row.evidenceComplete !== true) {
+      return 'missing evidence ' + row.id
+    }
     spent += row.cost
   }
   if (!natural(totalCost) || spent !== totalCost ||
       ('costKnown' in report && report.costKnown !== true)) return 'unreconciled costs'
+  if ('evidenceComplete' in report && report.evidenceComplete !== true) {
+    return 'missing report evidence'
+  }
+  if ('dataKind' in report && report.dataKind !== 'real' && report.dataKind !== 'simulated') {
+    return 'invalid dataKind'
+  }
   if (manifestHash(tasks) !== c.manifestSha256) return 'task manifest mismatch'
 }
 
@@ -69,6 +81,10 @@ export function select(previous, candidate) {
   })
   if (!issues.length && !isDeepStrictEqual(previous.conditions, candidate.conditions)) {
     issues.push('comparison conditions differ')
+  }
+  if (!issues.length && ('dataKind' in previous || 'dataKind' in candidate) &&
+      previous.dataKind !== candidate.dataKind) {
+    issues.push('mismatched dataKind')
   }
   if (!issues.length && previous.version === candidate.version &&
       previous.selection !== candidate.selection) issues.push('ambiguous version identity')
@@ -120,13 +136,13 @@ function publish(dir, state, beforeRename) {
   return state
 }
 
-export function recover(dir) {
+export function recover(dir, beforeRename) {
   const state = JSON.parse(readFileSync(join(dir, 'pointer.json'), 'utf8'))
   if (!sha(state.current) || !sha(state.previous) || typeof state.pending !== 'boolean') {
     throw Error('invalid trial pointer')
   }
   if (!state.pending) return state
-  return publish(dir, { ...state, current: state.previous, pending: false })
+  return publish(dir, { ...state, current: state.previous, pending: false }, beforeRename)
 }
 
 // Only use a new, caller-owned directory. A thrown interruption leaves a
