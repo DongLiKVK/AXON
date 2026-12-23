@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/axon-core",
     "crates/axon-security",
+    "crates/axon-sandbox",
     "crates/axon-store",
     "crates/axon-bench",
     "crates/axon-provider",
