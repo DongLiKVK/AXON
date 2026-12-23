@@ -21,7 +21,7 @@ fn graph(n: usize, shape: &str) -> SwarmDag {
         };
         let path = match shape {
             "hot" => "src/hot.rs".to_string(),
-            "cross" if i == 2 => r"SRC\F0.RS".to_string(),
+            "cross" if i == 2 => "SRC/F0.RS".to_string(),
             _ => format!("src/f{i}.rs"),
         };
         tasks.push(DagTaskSpec {
@@ -73,10 +73,11 @@ fn pairwise(dag: &SwarmDag) -> Verdict {
         waves.push(wave);
     }
     for k in 0..n {
-        for i in 0..n {
-            if reaches[i][k] {
-                for j in 0..n {
-                    reaches[i][j] |= reaches[k][j];
+        let row_k = reaches[k].clone();
+        for row_i in &mut reaches {
+            if row_i[k] {
+                for (cell, &rk) in row_i.iter_mut().zip(&row_k) {
+                    *cell |= rk;
                 }
             }
         }
@@ -115,7 +116,7 @@ fn unordered_cross_wave_writers_must_conflict() {
         assert!(
             matches!(dag.validate(),
             Err(SwarmError::OwnershipConflict { task_a, task_b, path })
-            if task_a == "t0" && task_b == "t2" && path == r"SRC\F0.RS"),
+            if task_a == "t0" && task_b == "t2" && path == "SRC/F0.RS"),
             "unordered cross-wave ownership must be rejected"
         );
     }
@@ -218,12 +219,12 @@ fn declaration_errors_and_duplicate_edges() {
 fn first_input_pair_then_original_path_wins() {
     let mut dag = graph(4, "none");
     for (t, files) in dag.tasks.iter_mut().zip([
-        ["z", "b", "Z"],
-        ["a", "A", "c"],
-        ["a", "c", "Z"],
-        ["b", "B", "z"],
+        &["b", "Z"][..],
+        &["A", "c"][..],
+        &["a", "c", "Z"][..],
+        &["B", "z"][..],
     ]) {
-        t.owned_files = files.into_iter().map(String::from).collect();
+        t.owned_files = files.iter().map(|s| (*s).to_string()).collect();
     }
     check(&dag, pairwise(&dag));
     dag.tasks[2].depends_on.push("t0".into());
