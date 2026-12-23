@@ -234,12 +234,17 @@ pub fn spawn_daemon(
     opts: DaemonOptions,
     scheduler: Arc<PoolScheduler>,
 ) -> Result<DaemonHandle, PoolError> {
+    let probe_on_start = opts.probe_on_start;
     let (listener, meta, state) = prepare_daemon(opts, scheduler)?;
     let addr = listener.local_addr()?;
     let meta_path = runtime_meta_path(&state.state_dir, addr.port());
     let control_token = meta.control_token.clone();
     let shutdown = Arc::clone(&state.shutdown);
     let meta_path_bg = meta_path.clone();
+
+    if probe_on_start {
+        spawn_startup_probe(&state);
+    }
 
     let handle = thread::Builder::new()
         .name(format!("axon-daemon-{}", addr.port()))
@@ -260,11 +265,25 @@ pub fn spawn_daemon(
 
 /// Serve the daemon synchronously on the current thread until `POST /shutdown` or error.
 pub fn serve_daemon(opts: DaemonOptions, scheduler: Arc<PoolScheduler>) -> Result<(), PoolError> {
+    let probe_on_start = opts.probe_on_start;
     let (listener, meta, state) = prepare_daemon(opts.clone(), scheduler)?;
     let meta_path = runtime_meta_path(&opts.state_dir, meta.port);
+    if probe_on_start {
+        spawn_startup_probe(&state);
+    }
     run_accept_loop(listener, state);
     let _ = fs::remove_file(&meta_path);
     Ok(())
+}
+
+fn spawn_startup_probe(state: &Arc<DaemonState>) {
+    let scheduler_bg = Arc::clone(&state.scheduler);
+    let shutdown_bg = Arc::clone(&state.shutdown);
+    let _ = thread::Builder::new()
+        .name("axon-daemon-startup-probe".into())
+        .spawn(move || {
+            let _ = scheduler_bg.probe_cli_if_needed(true, &shutdown_bg);
+        });
 }
 
 fn prepare_daemon(
@@ -280,10 +299,6 @@ fn prepare_daemon(
         .map_err(|e| PoolError::Daemon(format!("failed to bind {bind_host}:{}: {e}", opts.port)))?;
     let bound_addr = listener.local_addr()?;
     let bound_port = bound_addr.port();
-
-    if opts.probe_on_start {
-        let _ = scheduler.probe_cli_if_needed(true, &AtomicBool::new(false));
-    }
 
     let control_token = Uuid::new_v4().simple().to_string();
     let writer_enabled = opts.allow_writer || scheduler.config().policy.allow_external_writer;
@@ -463,6 +478,15 @@ fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) {
             // Wake listener.incoming() immediately after sending the response.
             let _ = TcpStream::connect_timeout(&state.bind_addr, Duration::from_secs(1));
         }
+        ("GET" | "DELETE", "/mcp") => {
+            send_json_response_with_headers(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                "Allow: POST\r\n",
+                &json!({"ok": false, "error": "method not allowed"}),
+            );
+        }
         ("POST", "/mcp") => {
             if let Some(expected) = state.mcp_token.as_deref()
                 && !check_bearer_header(&req.headers, expected)
@@ -475,8 +499,10 @@ fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) {
                 );
                 return;
             }
-            let resp = handle_mcp_request(&req.body, &state);
-            send_json_response(&mut stream, 200, "OK", &resp);
+            match handle_mcp_request(&req.body, &state) {
+                Some(resp) => send_json_response(&mut stream, 200, "OK", &resp),
+                None => send_empty_response(&mut stream, 202, "Accepted"),
+            }
         }
         _ => {
             send_json_response(
@@ -489,20 +515,23 @@ fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) {
     }
 }
 
-fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Value {
+fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
     let req: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
-        Err(_) => return rpc_error(&Value::Null, -32700, "Parse error"),
+        Err(_) => return Some(rpc_error(&Value::Null, -32700, "Parse error")),
     };
-    let id = req.get("id").cloned().unwrap_or(Value::Null);
-    if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return rpc_error(&id, -32600, "Invalid JSON-RPC request");
-    }
     let Some(method) = req.get("method").and_then(Value::as_str) else {
-        return rpc_error(&id, -32600, "Missing method");
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        return Some(rpc_error(&id, -32600, "Missing method"));
     };
+    if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        return Some(rpc_error(&id, -32600, "Invalid JSON-RPC request"));
+    }
+    // JSON-RPC 2.0 notifications omit `id` and receive HTTP 202 Accepted with an empty body.
+    let id = req.get("id").cloned()?;
     let params = req.get("params").unwrap_or(&Value::Null);
-    match method {
+    let resp = match method {
         "initialize" => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -518,16 +547,69 @@ fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Value {
             "id": id,
             "result": {
                 "tools": [
-                    { "name": "axon_status", "description": "Inspect pure-Rust compute pool readiness." },
-                    { "name": "axon_dispatch", "description": "Dispatch a readonly or isolated-worktree writer job." },
-                    { "name": "axon_job_status", "description": "Poll an async pool job receipt." },
-                    { "name": "axon_read_output", "description": "Read a UTF-16 paginated full output handle." }
+                    {
+                        "name": "axon_status",
+                        "description": "Inspect pure-Rust compute pool readiness.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "workspaceKey": {
+                                    "type": "string",
+                                    "description": "Optional workspace root path."
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "name": "axon_dispatch",
+                        "description": "Dispatch a readonly or isolated-worktree writer job.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "workspaceKey": { "type": "string" },
+                                "prompt": { "type": "string", "minLength": 1 },
+                                "role": { "type": "string", "enum": ["readonly", "writer"], "default": "readonly" },
+                                "maxCostTier": { "type": "string", "enum": ["free_pool", "paid_low", "paid_mid", "paid_high"], "default": "free_pool" },
+                                "async": { "type": "boolean", "default": true },
+                                "ownedFiles": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 },
+                                "isolation": { "type": "string", "enum": ["worktree"], "default": "worktree" },
+                                "keepWorktree": { "type": "boolean", "default": true },
+                                "model": { "type": "string" },
+                                "family": { "type": "string" }
+                            },
+                            "required": ["prompt"]
+                        }
+                    },
+                    {
+                        "name": "axon_job_status",
+                        "description": "Poll an async pool job receipt.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "jobId": { "type": "string", "minLength": 1 }
+                            },
+                            "required": ["jobId"]
+                        }
+                    },
+                    {
+                        "name": "axon_read_output",
+                        "description": "Read a UTF-16 paginated full output handle.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "handle": { "type": "string", "minLength": 1 },
+                                "offset": { "type": "integer", "minimum": 0, "default": 0 },
+                                "limit": { "type": "integer", "minimum": 1, "maximum": 65536, "default": 16000 }
+                            },
+                            "required": ["handle"]
+                        }
+                    }
                 ]
             }
         }),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
-                return rpc_error(&id, -32602, "Expected tool name");
+                return Some(rpc_error(&id, -32602, "Expected tool name"));
             };
             let args = params.get("arguments").unwrap_or(&Value::Null);
             let payload = match name {
@@ -554,7 +636,8 @@ fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Value {
             })
         }
         _ => rpc_error(&id, -32601, "Method not found"),
-    }
+    };
+    Some(resp)
 }
 
 fn tool_status(state: &DaemonState) -> Result<Value, String> {
@@ -1115,15 +1198,35 @@ fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn send_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: &Value) {
+    send_json_response_with_headers(stream, status, reason, "", body);
+}
+
+fn send_json_response_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    extra_headers: &str,
+    body: &Value,
+) {
     let payload = serde_json::to_vec(body).unwrap_or_else(|_| br#"{"ok":false}"#.to_vec());
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(&payload);
     let _ = stream.flush();
     // Graceful half-close + drain prevents Winsock RST (os error 10054).
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut drain = [0u8; 256];
+    while stream.read(&mut drain).is_ok_and(|n| n > 0) {}
+}
+
+fn send_empty_response(stream: &mut TcpStream, status: u16, reason: &str) {
+    let header =
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.flush();
     let _ = stream.shutdown(Shutdown::Write);
     let mut drain = [0u8; 256];
     while stream.read(&mut drain).is_ok_and(|n| n > 0) {}

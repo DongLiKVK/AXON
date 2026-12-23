@@ -613,3 +613,134 @@ fn daemon_utf16_output_pagination_reassembles_exact_text() {
     assert_eq!(joined, expected);
     handle.stop();
 }
+
+fn http_raw_req(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> (u16, String, Vec<u8>) {
+    use std::net::TcpStream;
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let payload = body
+        .map(|v| serde_json::to_vec(v).unwrap())
+        .unwrap_or_default();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    if !payload.is_empty() {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    if !payload.is_empty() {
+        stream.write_all(&payload).unwrap();
+    }
+    stream.flush().unwrap();
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).unwrap();
+    let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let header_block = std::str::from_utf8(&resp[..split]).unwrap().to_string();
+    let code: u16 = header_block
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (code, header_block, resp[split + 4..].to_vec())
+}
+
+#[test]
+fn daemon_mcp_streamable_http_handshake_and_schemas() {
+    let tmp = TempDir::new().unwrap();
+    let ledger = PoolLedger::open(&tmp.path().join("pool.db")).unwrap();
+    let scheduler = Arc::new(PoolScheduler::new(PoolConfig::default(), ledger).unwrap());
+    let handle = spawn_daemon(
+        make_daemon_opts(tmp.path(), false, DEFAULT_INLINE_UTF16_LIMIT, None),
+        scheduler,
+    )
+    .unwrap();
+    let port = handle.port();
+
+    // 1. initialize returns serverInfo
+    let (init_code, _, init_body) = http_raw_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25" }
+        })),
+    );
+    assert_eq!(init_code, 200);
+    let init_json: Value = serde_json::from_slice(&init_body).unwrap();
+    assert_eq!(
+        init_json["result"]["serverInfo"]["name"],
+        "axon-pool-daemon"
+    );
+
+    // 2. notifications/initialized (no id) returns 202 Accepted with empty body
+    let (notif_code, _, notif_body) = http_raw_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })),
+    );
+    assert_eq!(notif_code, 202);
+    assert!(notif_body.is_empty());
+
+    // 3. tools/list returns 4 tools with complete object inputSchema
+    let (list_code, _, list_body) = http_raw_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        })),
+    );
+    assert_eq!(list_code, 200);
+    let list_json: Value = serde_json::from_slice(&list_body).unwrap();
+    let tools = list_json["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 4);
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "axon_status",
+            "axon_dispatch",
+            "axon_job_status",
+            "axon_read_output"
+        ]
+    );
+    for tool in tools {
+        assert!(!tool["description"].as_str().unwrap_or("").is_empty());
+        assert_eq!(tool["inputSchema"]["type"], "object");
+    }
+
+    // 4. GET /mcp and DELETE /mcp return 405 Method Not Allowed with Allow: POST
+    for method in ["GET", "DELETE"] {
+        let (code, headers, _) = http_raw_req(port, method, "/mcp", None);
+        assert_eq!(code, 405, "{method} /mcp expected 405");
+        assert!(
+            headers
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("Allow: POST")),
+            "missing Allow: POST for {method}: {headers}"
+        );
+    }
+
+    handle.stop();
+}
