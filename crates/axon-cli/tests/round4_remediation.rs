@@ -602,7 +602,11 @@ fn round4_http_billing_provenance_blocks_candidate_body_fallback() {
 
 // The trusted test driver coordinates through each verifier’s disposable scratch
 // directory. Guest code never needs write access to the repository or the DB.
-fn wait_for_gate(tmp: &Path, mut child: Option<&mut std::process::Child>) -> std::path::PathBuf {
+fn wait_for_gate(
+    tmp: &Path,
+    exclude: Option<&Path>,
+    mut child: Option<&mut std::process::Child>,
+) -> std::path::PathBuf {
     let stop = Instant::now() + Duration::from_secs(45);
     while Instant::now() < stop {
         let mut roots = vec![tmp.to_owned()];
@@ -620,10 +624,14 @@ fn wait_for_gate(tmp: &Path, mut child: Option<&mut std::process::Child>) -> std
                 continue;
             };
             for entry in entries.flatten() {
+                let path = entry.path();
+                if exclude.is_some_and(|prev| prev == path) {
+                    continue;
+                }
                 if entry.file_name().to_string_lossy().starts_with("gate-")
-                    && !entry.path().join("go").exists()
+                    && !path.join("go").exists()
                 {
-                    return entry.path();
+                    return path;
                 }
             }
         }
@@ -713,9 +721,9 @@ fn round4_rollback_refusal_never_reports_rolled_back_for_run_or_route() {
                 .spawn()
                 .unwrap();
 
-            let first = wait_for_gate(tmp.path(), Some(&mut child));
+            let first = wait_for_gate(tmp.path(), None, Some(&mut child));
             fs::write(first.join("go"), "").unwrap();
-            let second = wait_for_gate(tmp.path(), Some(&mut child));
+            let second = wait_for_gate(tmp.path(), Some(&first), Some(&mut child));
             let merged = git(&repo, &["rev-parse", "HEAD"]);
             assert_ne!(merged, base);
             if label == "edit" {
@@ -823,9 +831,9 @@ fn spawn_stop_after_merge(
         .spawn()
         .unwrap();
 
-    let first = wait_for_gate(tmp, Some(&mut child));
+    let first = wait_for_gate(tmp, None, Some(&mut child));
     fs::write(first.join("go"), "").unwrap();
-    let second = wait_for_gate(tmp, Some(&mut child));
+    let second = wait_for_gate(tmp, Some(&first), Some(&mut child));
     let merged = git(repo, &["rev-parse", "HEAD"]);
     assert_ne!(merged, base, "{mode}: merge must apply before kill");
     let _ = child.kill();
@@ -978,8 +986,9 @@ fn round4_stop_after_merge_recovery_is_honest_and_idempotent() {
 
         // Re-verify delivers cleanly.
         let root = tmp.path().to_owned();
-        let release =
-            thread::spawn(move || fs::write(wait_for_gate(&root, None).join("go"), "").unwrap());
+        let release = thread::spawn(move || {
+            fs::write(wait_for_gate(&root, None, None).join("go"), "").unwrap()
+        });
         let (ok_rv, r_rv) = run_json_allow_fail(
             &[
                 "recover",
