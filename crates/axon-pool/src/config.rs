@@ -186,6 +186,8 @@ pub struct EndpointConfig {
     #[serde(default)]
     pub supports_tools: bool,
     #[serde(default)]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default)]
     pub headers: BTreeMap<String, String>,
 }
 
@@ -202,6 +204,8 @@ pub struct CliAccountConfig {
     pub rank: i32,
     #[serde(default = "default_isolation")]
     pub isolation: String,
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
 }
 
 /// Root configuration document stored at `~/.axon-rs/pool.toml`.
@@ -284,6 +288,11 @@ impl PoolConfig {
                     "endpoint `{id}` timeout_ms must be >= 50"
                 )));
             }
+            if ep.max_output_tokens == Some(0) {
+                return Err(PoolError::InvalidConfig(format!(
+                    "endpoint `{id}` max_output_tokens must be >= 1"
+                )));
+            }
             validate_endpoint_url(&ep.base_url, ep.allow_private_network)
                 .map_err(|msg| PoolError::InvalidConfig(format!("endpoint `{id}`: {msg}")))?;
             if let Some(env_name) = &ep.api_key_env {
@@ -312,6 +321,11 @@ impl PoolConfig {
             if acc.model.trim().is_empty() {
                 return Err(PoolError::InvalidConfig(format!(
                     "cli account `{name}` model must not be empty"
+                )));
+            }
+            if acc.max_output_tokens == Some(0) {
+                return Err(PoolError::InvalidConfig(format!(
+                    "cli account `{name}` max_output_tokens must be >= 1"
                 )));
             }
         }

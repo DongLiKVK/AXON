@@ -19,6 +19,9 @@ fn doctor_reports_limitations_without_creating_state() {
     let value: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["vmBackendImplemented"], false);
     assert_eq!(value["sandboxLaunchTested"], false);
+    assert_eq!(value["l0CommandGuard"]["ok"], true);
+    assert!(value["l0CommandGuard"]["blockedProbes"].as_u64().unwrap() >= 6);
+    assert!(value["l0CommandGuard"]["allowedProbes"].as_u64().unwrap() >= 5);
     let ops = value["operations"].as_array().unwrap();
     let status = |name: &str| &ops.iter().find(|d| d["operation"] == name).unwrap()["status"];
     assert_eq!(status("readOnly"), "available");

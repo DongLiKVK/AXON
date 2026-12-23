@@ -207,7 +207,9 @@ CREATE TABLE IF NOT EXISTS dispatch_log (
     redaction_hits INTEGER NOT NULL DEFAULT 0,
     redaction_categories TEXT,
     routing_reason TEXT,
-    routing_snapshot_sha256 TEXT
+    routing_snapshot_sha256 TEXT,
+    cached_prompt_tokens INTEGER,
+    finish_reason TEXT
 );
 
 CREATE TABLE IF NOT EXISTS slot_health (
@@ -240,6 +242,8 @@ const DISPATCH_LOG_ADDITIVE_COLS: &[(&str, &str)] = &[
     ("redaction_categories", "TEXT"),
     ("routing_reason", "TEXT"),
     ("routing_snapshot_sha256", "TEXT"),
+    ("cached_prompt_tokens", "INTEGER"),
+    ("finish_reason", "TEXT"),
 ];
 
 pub fn configure_wal(conn: &Connection) -> Result<(), StoreError> {

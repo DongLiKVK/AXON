@@ -89,6 +89,8 @@ pub struct StoredDispatchFinish<'a> {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+    pub cached_prompt_tokens: Option<u64>,
+    pub finish_reason: Option<&'a str>,
     pub cost_known: bool,
     pub cost_unit: Option<&'a str>,
     pub cost_amount: Option<u64>,
@@ -168,6 +170,10 @@ pub struct StoredDispatchRow {
     pub routing_reason: Option<String>,
     #[serde(default)]
     pub routing_snapshot_sha256: Option<String>,
+    #[serde(default)]
+    pub cached_prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub finish_reason: Option<String>,
 }
 
 /// Compact observation row fed into `axon-router` online slot profiling.
@@ -187,6 +193,17 @@ pub struct StoredSlotObservation {
     pub created_at_ms: u64,
 }
 
+/// Three-segment token usage breakdown keeping unknown cache splits explicit (never coerced to 0).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsageBreakdown {
+    pub uncached_prompt_tokens: Option<u64>,
+    pub cached_prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub known_cache_split_rows: u64,
+    pub unknown_cache_split_rows: u64,
+}
+
 /// Aggregated cost and retry roll-up for one `logical_task_id` ("cost per successful delivery").
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -203,6 +220,8 @@ pub struct LogicalTaskDeliveryCost {
     pub unknown_cost_attempts: u64,
     pub timings: StageTimings,
     pub total_tokens: u64,
+    #[serde(default)]
+    pub token_breakdown: TokenUsageBreakdown,
     pub delivered_successfully: bool,
 }
 
@@ -218,11 +237,21 @@ pub struct StoredLedgerSummary {
     #[serde(default)]
     pub empty_outputs: u64,
     #[serde(default)]
+    pub truncated_outputs: u64,
+    #[serde(default)]
     pub blocked_l0: u64,
     #[serde(default)]
     pub capability_failures: u64,
     #[serde(default)]
     pub transient_failures: u64,
+    #[serde(default)]
+    pub uncached_prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub cached_prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub completion_tokens: Option<u64>,
+    #[serde(default)]
+    pub token_breakdown: TokenUsageBreakdown,
 }
 
 const EXTENDED_SELECT_COLS: &str =
@@ -338,7 +367,9 @@ impl SqliteStore {
                 redaction_hits = COALESCE(?20, redaction_hits),
                 redaction_categories = COALESCE(?21, redaction_categories),
                 routing_reason = COALESCE(?22, routing_reason),
-                routing_snapshot_sha256 = COALESCE(?23, routing_snapshot_sha256)
+                routing_snapshot_sha256 = COALESCE(?23, routing_snapshot_sha256),
+                cached_prompt_tokens = ?24,
+                finish_reason = ?25
              WHERE request_id = ?1",
             params![
                 entry.request_id,
@@ -364,6 +395,8 @@ impl SqliteStore {
                 entry.redaction_categories,
                 entry.routing_reason,
                 entry.routing_snapshot_sha256,
+                entry.cached_prompt_tokens.map(|v| v as i64),
+                entry.finish_reason,
             ],
         )?;
         Ok(())
@@ -452,14 +485,29 @@ impl SqliteStore {
             && table_has_column(&self.conn, "dispatch_log", "routing_snapshot_sha256")?)
     }
 
+    fn dispatch_log_cache_finish_select(&self) -> Result<String, StoreError> {
+        let cached_expr = if table_has_column(&self.conn, "dispatch_log", "cached_prompt_tokens")? {
+            "cached_prompt_tokens"
+        } else {
+            "NULL"
+        };
+        let finish_expr = if table_has_column(&self.conn, "dispatch_log", "finish_reason")? {
+            "finish_reason"
+        } else {
+            "NULL"
+        };
+        Ok(format!(
+            "{EXTENDED_SELECT_COLS}, {cached_expr}, {finish_expr}"
+        ))
+    }
+
     pub fn recent_dispatches(&self, limit: usize) -> Result<Vec<StoredDispatchRow>, StoreError> {
         if !table_exists(&self.conn, "dispatch_log")? {
             return Ok(Vec::new());
         }
         if self.has_full_extended_dispatch_cols()? {
-            let sql = format!(
-                "SELECT {EXTENDED_SELECT_COLS} FROM dispatch_log ORDER BY id DESC LIMIT ?1"
-            );
+            let cols = self.dispatch_log_cache_finish_select()?;
+            let sql = format!("SELECT {cols} FROM dispatch_log ORDER BY id DESC LIMIT ?1");
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(params![limit.max(1) as i64], map_extended_dispatch_row)?;
             return rows.collect::<Result<Vec<_>, _>>().map_err(Into::into);
@@ -484,9 +532,8 @@ impl SqliteStore {
         if !table_exists(&self.conn, "dispatch_log")? || !self.has_full_extended_dispatch_cols()? {
             return Ok(Vec::new());
         }
-        let sql = format!(
-            "SELECT {EXTENDED_SELECT_COLS} FROM dispatch_log WHERE run_id = ?1 ORDER BY id ASC"
-        );
+        let cols = self.dispatch_log_cache_finish_select()?;
+        let sql = format!("SELECT {cols} FROM dispatch_log WHERE run_id = ?1 ORDER BY id ASC");
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![run_id], map_extended_dispatch_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -505,9 +552,9 @@ impl SqliteStore {
         if !table_exists(&self.conn, "dispatch_log")? || !self.has_full_extended_dispatch_cols()? {
             return Ok(summary);
         }
-        let sql = format!(
-            "SELECT {EXTENDED_SELECT_COLS} FROM dispatch_log WHERE logical_task_id = ?1 ORDER BY id ASC"
-        );
+        let cols = self.dispatch_log_cache_finish_select()?;
+        let sql =
+            format!("SELECT {cols} FROM dispatch_log WHERE logical_task_id = ?1 ORDER BY id ASC");
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(params![logical_task_id], map_extended_dispatch_row)?
@@ -518,6 +565,33 @@ impl SqliteStore {
             summary.total_tokens = summary
                 .total_tokens
                 .saturating_add(row.total_tokens.unwrap_or(0));
+            if let (Some(prompt), Some(cached)) = (row.prompt_tokens, row.cached_prompt_tokens) {
+                let uncached = prompt.saturating_sub(cached);
+                let bd = &mut summary.token_breakdown;
+                bd.uncached_prompt_tokens = Some(
+                    bd.uncached_prompt_tokens
+                        .unwrap_or(0)
+                        .saturating_add(uncached),
+                );
+                bd.cached_prompt_tokens =
+                    Some(bd.cached_prompt_tokens.unwrap_or(0).saturating_add(cached));
+                bd.known_cache_split_rows = bd.known_cache_split_rows.saturating_add(1);
+            } else {
+                summary.token_breakdown.unknown_cache_split_rows = summary
+                    .token_breakdown
+                    .unknown_cache_split_rows
+                    .saturating_add(1);
+                if let Some(cached) = row.cached_prompt_tokens {
+                    let bd = &mut summary.token_breakdown;
+                    bd.cached_prompt_tokens =
+                        Some(bd.cached_prompt_tokens.unwrap_or(0).saturating_add(cached));
+                }
+            }
+            if let Some(completion) = row.completion_tokens {
+                let bd = &mut summary.token_breakdown;
+                bd.completion_tokens =
+                    Some(bd.completion_tokens.unwrap_or(0).saturating_add(completion));
+            }
             if row.status == "completed" && !row.empty_output {
                 summary.completed_attempts = summary.completed_attempts.saturating_add(1);
                 summary.delivered_successfully = true;
@@ -623,32 +697,64 @@ impl SqliteStore {
         }
         let has_empty = table_has_column(&self.conn, "dispatch_log", "empty_output")?;
         let has_fc = table_has_column(&self.conn, "dispatch_log", "failure_class")?;
-        let sql = if has_empty && has_fc {
-            "SELECT
-                COUNT(*),
-                COALESCE(SUM(CASE WHEN status = 'completed' AND empty_output = 0 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status IN ('failed','timeout','cancelled','empty_output') THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(COALESCE(total_tokens, 0)), 0),
-                COALESCE(SUM(CASE WHEN empty_output != 0 OR status = 'empty_output' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'blocked_l0' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN failure_class = 'capability' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN failure_class = 'transient' THEN 1 ELSE 0 END), 0)
-             FROM dispatch_log"
+        let has_cached = table_has_column(&self.conn, "dispatch_log", "cached_prompt_tokens")?;
+        let (completed_expr, failed_expr, empty_expr, trunc_expr, blocked_expr, cap_expr, tr_expr) =
+            if has_empty && has_fc {
+                (
+                    "COALESCE(SUM(CASE WHEN status = 'completed' AND empty_output = 0 THEN 1 ELSE 0 END), 0)",
+                    "COALESCE(SUM(CASE WHEN status IN ('failed','timeout','cancelled','empty_output','truncated') THEN 1 ELSE 0 END), 0)",
+                    "COALESCE(SUM(CASE WHEN empty_output != 0 OR status = 'empty_output' THEN 1 ELSE 0 END), 0)",
+                    "COALESCE(SUM(CASE WHEN status = 'truncated' THEN 1 ELSE 0 END), 0)",
+                    "COALESCE(SUM(CASE WHEN status = 'blocked_l0' THEN 1 ELSE 0 END), 0)",
+                    "COALESCE(SUM(CASE WHEN failure_class = 'capability' THEN 1 ELSE 0 END), 0)",
+                    "COALESCE(SUM(CASE WHEN failure_class = 'transient' THEN 1 ELSE 0 END), 0)",
+                )
+            } else {
+                (
+                    "COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0)",
+                    "COALESCE(SUM(CASE WHEN status IN ('failed','timeout','cancelled','truncated') THEN 1 ELSE 0 END), 0)",
+                    "0",
+                    "COALESCE(SUM(CASE WHEN status = 'truncated' THEN 1 ELSE 0 END), 0)",
+                    "0",
+                    "0",
+                    "0",
+                )
+            };
+        let (uncached_expr, cached_expr, known_split_expr, unknown_split_expr) = if has_cached {
+            (
+                "CASE WHEN COALESCE(SUM(CASE WHEN prompt_tokens IS NOT NULL AND cached_prompt_tokens IS NOT NULL THEN 1 ELSE 0 END), 0) > 0 THEN SUM(CASE WHEN prompt_tokens IS NOT NULL AND cached_prompt_tokens IS NOT NULL THEN (CASE WHEN prompt_tokens >= cached_prompt_tokens THEN prompt_tokens - cached_prompt_tokens ELSE 0 END) ELSE 0 END) ELSE NULL END",
+                "CASE WHEN COUNT(cached_prompt_tokens) > 0 THEN SUM(cached_prompt_tokens) ELSE NULL END",
+                "COALESCE(SUM(CASE WHEN prompt_tokens IS NOT NULL AND cached_prompt_tokens IS NOT NULL THEN 1 ELSE 0 END), 0)",
+                "COALESCE(SUM(CASE WHEN prompt_tokens IS NULL OR cached_prompt_tokens IS NULL THEN 1 ELSE 0 END), 0)",
+            )
         } else {
+            ("NULL", "NULL", "0", "COUNT(*)")
+        };
+        let sql = format!(
             "SELECT
                 COUNT(*),
-                COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status IN ('failed','timeout','cancelled') THEN 1 ELSE 0 END), 0),
+                {completed_expr},
+                {failed_expr},
                 COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(COALESCE(total_tokens, 0)), 0),
-                0,
-                0,
-                0,
-                0
+                {empty_expr},
+                {trunc_expr},
+                {blocked_expr},
+                {cap_expr},
+                {tr_expr},
+                {uncached_expr},
+                {cached_expr},
+                CASE WHEN COUNT(completion_tokens) > 0 THEN SUM(completion_tokens) ELSE NULL END,
+                {known_split_expr},
+                {unknown_split_expr}
              FROM dispatch_log"
-        };
-        let row = self.conn.query_row(sql, [], |r| {
+        );
+        let row = self.conn.query_row(&sql, [], |r| {
+            let uncached_prompt_tokens = r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64);
+            let cached_prompt_tokens = r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64);
+            let completion_tokens = r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64);
+            let known_cache_split_rows = r.get::<_, i64>(13)?.max(0) as u64;
+            let unknown_cache_split_rows = r.get::<_, i64>(14)?.max(0) as u64;
             Ok(StoredLedgerSummary {
                 total_dispatches: r.get::<_, i64>(0)?.max(0) as u64,
                 completed: r.get::<_, i64>(1)?.max(0) as u64,
@@ -656,9 +762,20 @@ impl SqliteStore {
                 running: r.get::<_, i64>(3)?.max(0) as u64,
                 total_tokens: r.get::<_, i64>(4)?.max(0) as u64,
                 empty_outputs: r.get::<_, i64>(5)?.max(0) as u64,
-                blocked_l0: r.get::<_, i64>(6)?.max(0) as u64,
-                capability_failures: r.get::<_, i64>(7)?.max(0) as u64,
-                transient_failures: r.get::<_, i64>(8)?.max(0) as u64,
+                truncated_outputs: r.get::<_, i64>(6)?.max(0) as u64,
+                blocked_l0: r.get::<_, i64>(7)?.max(0) as u64,
+                capability_failures: r.get::<_, i64>(8)?.max(0) as u64,
+                transient_failures: r.get::<_, i64>(9)?.max(0) as u64,
+                uncached_prompt_tokens,
+                cached_prompt_tokens,
+                completion_tokens,
+                token_breakdown: TokenUsageBreakdown {
+                    uncached_prompt_tokens,
+                    cached_prompt_tokens,
+                    completion_tokens,
+                    known_cache_split_rows,
+                    unknown_cache_split_rows,
+                },
             })
         })?;
         Ok(row)
@@ -705,6 +822,8 @@ fn map_extended_dispatch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Stored
         redaction_categories: row.get(33)?,
         routing_reason: row.get(34)?,
         routing_snapshot_sha256: row.get(35)?,
+        cached_prompt_tokens: row.get::<_, Option<i64>>(36)?.map(|v| v.max(0) as u64),
+        finish_reason: row.get(37)?,
     })
 }
 
@@ -742,6 +861,8 @@ fn map_legacy_dispatch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredDi
         redaction_categories: None,
         routing_reason: None,
         routing_snapshot_sha256: None,
+        cached_prompt_tokens: None,
+        finish_reason: None,
     })
 }
 

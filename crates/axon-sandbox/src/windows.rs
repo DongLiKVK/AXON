@@ -5,13 +5,58 @@ use std::{
     mem::size_of,
     os::windows::{
         ffi::OsStrExt,
+        fs::MetadataExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::ExitStatusExt,
     },
     path::Path,
     process::ExitStatus,
     ptr::{null, null_mut},
+    time::Instant,
 };
+
+/// Default upper bound on directory entries traversed before invoking recursive ACL updates.
+pub const DEFAULT_ACL_PRECHECK_MAX_ENTRIES: usize = 20_000;
+
+/// Bounded precheck and timing metrics captured for one Windows LPAC ACL grant call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AclGrantMetrics {
+    pub scanned_entries: usize,
+    pub acl_grant_ms: u64,
+    pub writable: bool,
+}
+
+/// Iterative, reparse-point-safe entry count check that fails fast without leaking paths.
+pub(crate) fn check_acl_target_size(dir: &Path, max_entries: usize) -> io::Result<usize> {
+    let root_meta = std::fs::symlink_metadata(dir)?;
+    if !root_meta.is_dir() || root_meta.file_attributes() & 0x400 != 0 {
+        return Err(io::Error::other(
+            "sandbox ACL precheck requires a regular directory target",
+        ));
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    let mut count = 0usize;
+    while let Some(current) = stack.pop() {
+        for entry in std::fs::read_dir(&current)? {
+            let entry = entry?;
+            count = count.saturating_add(1);
+            if count > max_entries {
+                return Err(io::Error::other(format!(
+                    "sandbox ACL precheck rejected directory exceeding {max_entries} entries; narrow grant boundary to minimal worktree or allowlisted subtree"
+                )));
+            }
+            let ft = entry.file_type()?;
+            if ft.is_dir() && !ft.is_symlink() {
+                let path = entry.path();
+                let md = std::fs::symlink_metadata(&path)?;
+                if md.file_attributes() & 0x400 == 0 {
+                    stack.push(path);
+                }
+            }
+        }
+    }
+    Ok(count)
+}
 use windows_sys::Win32::{
     Foundation::*,
     Security::{
@@ -165,7 +210,17 @@ impl Identity {
     }
 
     // Only used on new, empty, Axon-owned directories before any guest is started.
-    pub(crate) fn grant(&self, dir: &Path, writable: bool) -> io::Result<()> {
+    pub(crate) fn grant(&self, dir: &Path, writable: bool) -> io::Result<AclGrantMetrics> {
+        self.grant_with_limit(dir, writable, DEFAULT_ACL_PRECHECK_MAX_ENTRIES)
+    }
+
+    pub(crate) fn grant_with_limit(
+        &self,
+        dir: &Path,
+        writable: bool,
+        max_entries: usize,
+    ) -> io::Result<AclGrantMetrics> {
+        let scanned_entries = check_acl_target_size(dir, max_entries)?;
         let path = wide(dir.as_os_str())?;
         let mut old = null_mut();
         let mut sd = null_mut();
@@ -180,6 +235,7 @@ impl Identity {
                 ..Default::default()
             },
         };
+        let acl_grant_ms;
         // SAFETY: path and SID outlive all calls. The original ACL belongs to sd.
         // The new ACL and both descriptors are released only after applying them.
         unsafe {
@@ -196,6 +252,7 @@ impl Identity {
             let _sd = Local(sd);
             winerr(SetEntriesInAclW(1, &access, old, &mut acl))?;
             let _acl = Local(acl.cast());
+            let acl_t0 = Instant::now();
             winerr(SetNamedSecurityInfoW(
                 path.as_ptr(),
                 SE_FILE_OBJECT,
@@ -239,8 +296,13 @@ impl Identity {
                     sacl,
                 ))?;
             }
+            acl_grant_ms = acl_t0.elapsed().as_millis() as u64;
         }
-        Ok(())
+        Ok(AclGrantMetrics {
+            scanned_entries,
+            acl_grant_ms,
+            writable,
+        })
     }
 }
 
@@ -955,5 +1017,39 @@ pub(crate) fn launch(
             stdout: Some(stdout),
             stderr: Some(stderr),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acl_precheck_fails_fast_without_leaking_path_and_records_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret_dir = dir.path().join("sensitive_root_marker");
+        std::fs::create_dir(&secret_dir).unwrap();
+        for i in 0..6 {
+            std::fs::write(secret_dir.join(format!("f{i}.txt")), "x").unwrap();
+        }
+        let err = check_acl_target_size(&secret_dir, 4).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("exceeding 4 entries"), "{msg}");
+        assert!(
+            !msg.contains("sensitive_root_marker"),
+            "error leaked directory path: {msg}"
+        );
+
+        let small = dir.path().join("small_ok");
+        std::fs::create_dir(&small).unwrap();
+        std::fs::write(small.join("a.txt"), "ok").unwrap();
+        let id = Identity::new().unwrap();
+        let m_ro = id.grant_with_limit(&small, false, 10).unwrap();
+        assert_eq!(m_ro.scanned_entries, 1);
+        assert!(!m_ro.writable);
+        let m_rw = id.grant_with_limit(&small, true, 10).unwrap();
+        assert_eq!(m_rw.scanned_entries, 1);
+        assert!(m_rw.writable);
+        let _ = m_ro.acl_grant_ms + m_rw.acl_grant_ms;
     }
 }

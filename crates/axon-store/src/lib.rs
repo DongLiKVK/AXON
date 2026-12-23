@@ -11,7 +11,7 @@ pub use error::StoreError;
 pub use pool_ledger::{
     DispatchFailureClass, LogicalTaskDeliveryCost, StageTimings, StoredDispatchFinish,
     StoredDispatchRow, StoredDispatchStart, StoredLedgerSummary, StoredSlotHealth,
-    StoredSlotObservation,
+    StoredSlotObservation, TokenUsageBreakdown,
 };
 pub use scheduler::{
     LeaseHandle, QueueStatus, QueueTaskRow, ReclaimReport, RecoveryDiagnosis,

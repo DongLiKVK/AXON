@@ -219,6 +219,11 @@ pub fn import_legacy_preferences(
                     .get("supportsTools")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                max_output_tokens: obj
+                    .get("maxOutputTokens")
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v >= 1 && v <= u32::MAX as u64)
+                    .map(|v| v as u32),
                 headers,
             });
         }
@@ -259,6 +264,11 @@ pub fn import_legacy_preferences(
                     .and_then(Value::as_str)
                     .unwrap_or("worktree")
                     .to_owned(),
+                max_output_tokens: obj
+                    .get("maxOutputTokens")
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v >= 1 && v <= u32::MAX as u64)
+                    .map(|v| v as u32),
             });
         }
     }

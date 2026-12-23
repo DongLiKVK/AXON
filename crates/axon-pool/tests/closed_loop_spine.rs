@@ -75,6 +75,7 @@ fn make_endpoint(id: &str, url: &str, rank: i32) -> EndpointConfig {
         timeout_ms: 5_000,
         allow_private_network: false,
         supports_tools: false,
+        max_output_tokens: None,
         headers: Default::default(),
     }
 }
@@ -520,6 +521,7 @@ process.exit(1);
             model: "gemini-4-neon-low".into(),
             rank: 1,
             isolation: "worktree".into(),
+            max_output_tokens: None,
         }],
         cli_dispatch_script: Some(script.to_string_lossy().into_owned()),
         policy: PoolPolicy {

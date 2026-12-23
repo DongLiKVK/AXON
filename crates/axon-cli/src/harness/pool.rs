@@ -174,12 +174,19 @@ pub(super) fn classify_error_status(message: &str) -> TerminalStatus {
 pub(super) fn sanitize_usage(usage: Option<&Value>) -> Option<Value> {
     let obj = usage?.as_object()?;
     let prompt_tokens = obj.get("promptTokens").cloned().unwrap_or(Value::Null);
+    let cached_prompt_tokens = obj
+        .get("cachedPromptTokens")
+        .cloned()
+        .unwrap_or(Value::Null);
     let completion_tokens = obj.get("completionTokens").cloned().unwrap_or(Value::Null);
     let total_tokens = obj.get("totalTokens").cloned().unwrap_or(Value::Null);
+    let usage_known = obj.get("usageKnown").cloned().unwrap_or(Value::Null);
     Some(json!({
         "promptTokens": prompt_tokens,
+        "cachedPromptTokens": cached_prompt_tokens,
         "completionTokens": completion_tokens,
         "totalTokens": total_tokens,
+        "usageKnown": usage_known,
         "costKnown": false,
     }))
 }
@@ -538,6 +545,14 @@ impl Pool {
     }
 
     fn dispatch(&mut self, task: Task) -> Result<String, String> {
+        self.dispatch_with_hints(task, &phase::DispatchHints::default())
+    }
+
+    fn dispatch_with_hints(
+        &mut self,
+        task: Task,
+        hints: &phase::DispatchHints,
+    ) -> Result<String, String> {
         if task.prompt.trim().is_empty() {
             return Err("Supply 1 to 6144 UTF-8 bytes of nonblank task context.".into());
         }
@@ -635,7 +650,13 @@ impl Pool {
         }
         if let Some(pool) = &mut self.native {
             return pool
-                .submit(prompt, evidence_lines, owned)
+                .submit_with_exclusions(
+                    prompt,
+                    evidence_lines,
+                    owned,
+                    &hints.exclude_models,
+                    &hints.exclude_families,
+                )
                 .map(|receipt| receipt.to_string());
         }
         let port = self
@@ -663,7 +684,24 @@ impl Pool {
             args["enableTools"] = json!(true);
             args["selfContained"] = json!(false);
         }
-        let receipt = transport::call(port, "axon_dispatch", args)?;
+        let has_exclusions = !hints.exclude_slots.is_empty()
+            || !hints.exclude_models.is_empty()
+            || !hints.exclude_families.is_empty();
+        let mut constrained_args = args.clone();
+        if !hints.exclude_slots.is_empty() {
+            constrained_args["excludeSlots"] = json!(hints.exclude_slots);
+        }
+        if !hints.exclude_models.is_empty() {
+            constrained_args["excludeModels"] = json!(hints.exclude_models);
+        }
+        if !hints.exclude_families.is_empty() {
+            constrained_args["excludeFamilies"] = json!(hints.exclude_families);
+        }
+        let receipt = match transport::call(port, "axon_dispatch", constrained_args) {
+            Ok(r) => r,
+            Err(_) if has_exclusions && !writer => transport::call(port, "axon_dispatch", args)?,
+            Err(e) => return Err(e),
+        };
         let id = receipt["jobId"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -686,9 +724,12 @@ impl Pool {
     fn dispatch_and_poll(
         &mut self,
         task: Task,
+        hints: &phase::DispatchHints,
         label: &str,
     ) -> std::result::Result<Value, phase::AttemptError> {
-        let submitted = self.dispatch(task).map_err(classify_phase_error)?;
+        let submitted = self
+            .dispatch_with_hints(task, hints)
+            .map_err(classify_phase_error)?;
         let submitted: Value = serde_json::from_str(&submitted)
             .map_err(|_| phase::AttemptError::Fatal("invalid dispatch receipt".into()))?;
         let job_id = submitted
@@ -751,6 +792,7 @@ impl Pool {
                                 files: task.files.clone(),
                                 model: task.model.clone(),
                             },
+                            &phase::DispatchHints::default(),
                             &format!("loop task `{}`", task.task_id),
                         )
                     },
@@ -821,12 +863,12 @@ impl Pool {
         };
         let raw_plan =
             serde_json::to_value(plan).map_err(|_| "cannot encode phase plan".to_string())?;
-        let report = phase::run_phase_with_mode(
+        let report = phase::run_phase_with_hints(
             &root,
             writer_enabled,
             native_writer_enabled,
             raw_plan,
-            |task, _attempt, prompt| {
+            |task, _attempt, prompt, hints| {
                 let role = match task.role {
                     phase::Role::Readonly => Role::Readonly,
                     phase::Role::Writer => Role::Writer,
@@ -840,6 +882,7 @@ impl Pool {
                         files: task.files.clone(),
                         model: task.model.clone(),
                     },
+                    hints,
                     &format!("phase task `{}`", task.task_id),
                 )
             },
@@ -1029,6 +1072,29 @@ impl Pool {
                 .get("reason")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            let model_out = r.get("model").and_then(Value::as_str).map(str::to_owned);
+            let slot_out = r.get("slotId").and_then(Value::as_str).map(str::to_owned);
+            let family_out = r.get("family").and_then(Value::as_str).map(str::to_owned);
+            let finish_reason_out = r
+                .get("finishReason")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let safe_usage = sanitize_usage(r.get("usage"));
+            if let Some(m) = model_out.as_deref() {
+                report["model"] = json!(m);
+            }
+            if let Some(s) = slot_out.as_deref() {
+                report["slotId"] = json!(s);
+            }
+            if let Some(f) = family_out.as_deref() {
+                report["family"] = json!(f);
+            }
+            if let Some(fr) = finish_reason_out.as_deref() {
+                report["finishReason"] = json!(fr);
+            }
+            if let Some(u) = safe_usage.as_ref() {
+                report["usage"] = u.clone();
+            }
             report["output"] = json!(text);
             report["truncated"] = json!(false);
             self.terminal.annotate_fresh(&mut report);
@@ -1041,8 +1107,8 @@ impl Pool {
                 output_chars: Some(text.chars().count()),
                 truncated: Some(false),
                 reason,
-                model: None,
-                usage: None,
+                model: model_out,
+                usage: safe_usage,
                 worktree_path,
                 owned_files: owned_out,
                 changed_files: None,

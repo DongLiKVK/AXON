@@ -162,6 +162,7 @@ fn ep(id: &str, url: &str, tier: CostTier, rank: i32) -> EndpointConfig {
         timeout_ms: 5_000,
         allow_private_network: false,
         supports_tools: false,
+        max_output_tokens: None,
         headers: Default::default(),
     }
 }

@@ -42,7 +42,10 @@ fn phase_task_schema() -> Value {
             "query": {"type":"string", "maxLength":256},
             "costTier": {"type":"string", "enum":["free_pool"], "default":"free_pool"},
             "maxRetries": {"type":"integer", "minimum":0, "maximum":2},
-            "model": {"type":"string", "minLength":1, "maxLength":128}
+            "model": {"type":"string", "minLength":1, "maxLength":128},
+            "reviewDistinctFrom": {"type":"array", "items":{"type":"string", "maxLength":80}, "maxItems":32},
+            "requireDistinctFamily": {"type":"boolean", "default":false},
+            "compactReceipt": {"type":"boolean", "default":false}
         },
         "required":["taskId","prompt"],
         "additionalProperties":false
@@ -177,7 +180,9 @@ pub(super) fn tools(writer: bool) -> Value {
                             "properties": {
                                 "tasks":{"type":"array", "minItems":1, "maxItems":32, "items":phase_task_schema()},
                                 "maxCostTier":{"type":"string", "enum":["free_pool"], "default":"free_pool"},
-                                "maxRetries":{"type":"integer", "minimum":0, "maximum":2}
+                                "maxRetries":{"type":"integer", "minimum":0, "maximum":2},
+                                "stopConditions":{"type":"array", "maxItems":16, "items":{"type":"string", "minLength":1, "maxLength":512}},
+                                "maxTotalTokens":{"type":"integer", "minimum":1}
                             },
                             "required":["tasks"],
                             "additionalProperties":false
@@ -194,7 +199,9 @@ pub(super) fn tools(writer: bool) -> Value {
                                 "maxCostTier":{"type":"string", "enum":["free_pool"], "default":"free_pool"},
                                 "maxRetries":{"type":"integer", "minimum":0, "maximum":2, "default":1},
                                 "plannerModel":{"type":"string", "minLength":1, "maxLength":128},
-                                "workerModel":{"type":"string", "minLength":1, "maxLength":128}
+                                "workerModel":{"type":"string", "minLength":1, "maxLength":128},
+                                "stopConditions":{"type":"array", "maxItems":16, "items":{"type":"string", "minLength":1, "maxLength":512}},
+                                "maxTotalTokens":{"type":"integer", "minimum":1}
                             },
                             "required":["goal","acceptanceCriteria"],
                             "additionalProperties":false

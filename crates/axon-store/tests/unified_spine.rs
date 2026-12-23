@@ -187,6 +187,8 @@ fn legacy_18_col_pool_db_migrates_additively_without_losing_rows() {
             prompt_tokens: Some(5),
             completion_tokens: Some(7),
             total_tokens: Some(12),
+            cached_prompt_tokens: None,
+            finish_reason: None,
             cost_known: true,
             cost_unit: Some("pool_logical_units"),
             cost_amount: Some(3),
@@ -310,6 +312,8 @@ fn logical_task_cost_rollup_and_replay_rejects_zero_settled_unknown_cost() {
             prompt_tokens: Some(10),
             completion_tokens: Some(0),
             total_tokens: Some(10),
+            cached_prompt_tokens: None,
+            finish_reason: None,
             cost_known: true,
             cost_unit: Some("pool_logical_units"),
             cost_amount: Some(2),
@@ -414,6 +418,8 @@ fn logical_task_cost_rollup_and_replay_rejects_zero_settled_unknown_cost() {
             prompt_tokens: None,
             completion_tokens: None,
             total_tokens: None,
+            cached_prompt_tokens: None,
+            finish_reason: None,
             cost_known: false,
             cost_unit: None,
             cost_amount: None,
@@ -489,4 +495,220 @@ fn logical_task_cost_rollup_and_replay_rejects_zero_settled_unknown_cost() {
         "expected unknown-cost zero-settlement rejection, got: {:?}",
         rv.mismatches
     );
+}
+
+#[test]
+fn v020_rc1_36col_db_opens_readonly_and_new_db_aggregates_three_segment_tokens() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("v020_rc1.db");
+
+    // Simulate a v0.2.0-rc.1 database with 36-col dispatch_log (no cached_prompt_tokens or finish_reason).
+    {
+        let mut store = SqliteStore::open(&db_path).unwrap();
+        store
+            .execute_command(
+                "run_rc1",
+                Some("init-rc1"),
+                1_000,
+                Command::InitializeRun {
+                    budgets: vec![BudgetUnitSpec {
+                        unit: "pool_logical_units".into(),
+                        is_real_currency: false,
+                        initial: 100,
+                    }],
+                },
+            )
+            .unwrap();
+        store
+            .execute_command(
+                "run_rc1",
+                Some("task-rc1"),
+                1_050,
+                Command::CreateTask {
+                    task_id: "t1".into(),
+                    title: "RC1 task".into(),
+                },
+            )
+            .unwrap();
+        store.checkpoint_wal().unwrap();
+    }
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE dispatch_log;
+             CREATE TABLE dispatch_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_id TEXT NOT NULL UNIQUE,
+                backend_kind TEXT NOT NULL,
+                slot_id TEXT NOT NULL,
+                family TEXT NOT NULL,
+                model TEXT NOT NULL,
+                cost_tier TEXT NOT NULL,
+                status TEXT NOT NULL,
+                prompt_tokens INTEGER,
+                completion_tokens INTEGER,
+                total_tokens INTEGER,
+                cost_known INTEGER NOT NULL DEFAULT 0,
+                cost_unit TEXT,
+                cost_amount INTEGER,
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                error_code TEXT,
+                created_at_ms INTEGER NOT NULL,
+                finished_at_ms INTEGER,
+                run_id TEXT,
+                logical_task_id TEXT,
+                task_id TEXT,
+                attempt_id TEXT,
+                reservation_id TEXT,
+                empty_output INTEGER NOT NULL DEFAULT 0,
+                failure_class TEXT,
+                failure_reason TEXT,
+                queue_wait_ms INTEGER NOT NULL DEFAULT 0,
+                worktree_ms INTEGER NOT NULL DEFAULT 0,
+                llm_wait_ms INTEGER NOT NULL DEFAULT 0,
+                verify_ms INTEGER NOT NULL DEFAULT 0,
+                teardown_ms INTEGER NOT NULL DEFAULT 0,
+                prefix_hash TEXT,
+                prefix_bytes INTEGER NOT NULL DEFAULT 0,
+                redaction_hits INTEGER NOT NULL DEFAULT 0,
+                redaction_categories TEXT,
+                routing_reason TEXT,
+                routing_snapshot_sha256 TEXT
+            );
+            INSERT INTO dispatch_log (
+                request_id, backend_kind, slot_id, family, model, cost_tier, status,
+                prompt_tokens, completion_tokens, total_tokens, cost_known, latency_ms,
+                created_at_ms, finished_at_ms, run_id, logical_task_id
+            ) VALUES (
+                'rc1_row', 'openai_compat', 's1', 'openai', 'm', 'free_pool', 'completed',
+                100, 20, 120, 0, 15, 1_100, 1_115, 'run_rc1', 'lt_rc1'
+            );",
+        )
+        .unwrap();
+    }
+
+    // Strict read-only open BEFORE migration must succeed with zero errors and keep cache split unknown.
+    {
+        let ro = SqliteStore::open_read_only(&db_path).unwrap();
+        let rows = ro.recent_dispatches(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cached_prompt_tokens, None);
+        assert_eq!(rows[0].finish_reason, None);
+        let sum = ro.pool_summary_counts().unwrap();
+        assert_eq!(sum.total_dispatches, 1);
+        assert_eq!(sum.uncached_prompt_tokens, None);
+        assert_eq!(sum.cached_prompt_tokens, None);
+        assert_eq!(sum.completion_tokens, Some(20));
+        assert_eq!(sum.token_breakdown.known_cache_split_rows, 0);
+        assert_eq!(sum.token_breakdown.unknown_cache_split_rows, 1);
+        let rv = ro.replay_verify("run_rc1").unwrap();
+        assert!(rv.ok, "mismatches: {:?}", rv.mismatches);
+    }
+
+    // Opening RW migrates additively and persists cached_prompt_tokens + finish_reason.
+    {
+        let rw = SqliteStore::open(&db_path).unwrap();
+        for (req_id, prompt, cached, completion, finish_reason, status) in [
+            (
+                "cache_known_1",
+                Some(120),
+                Some(80),
+                Some(25),
+                Some("stop"),
+                "completed",
+            ),
+            (
+                "cache_known_2",
+                Some(90),
+                Some(60),
+                Some(15),
+                Some("length"),
+                "truncated",
+            ),
+            (
+                "cache_unknown",
+                Some(50),
+                None,
+                Some(10),
+                Some("stop"),
+                "completed",
+            ),
+        ] {
+            rw.record_dispatch_start(&StoredDispatchStart {
+                request_id: req_id,
+                backend_kind: "openai_compat",
+                slot_id: "s1",
+                family: "openai",
+                model: "m",
+                cost_tier: "free_pool",
+                created_at_ms: 2_000,
+                run_id: None,
+                logical_task_id: Some("lt_3seg"),
+                task_id: None,
+                attempt_id: None,
+                reservation_id: None,
+                prefix_hash: None,
+                prefix_bytes: 0,
+                redaction_hits: 0,
+                redaction_categories: None,
+                routing_reason: None,
+                routing_snapshot_sha256: None,
+            })
+            .unwrap();
+            rw.record_dispatch_finish(&StoredDispatchFinish {
+                request_id: req_id,
+                status,
+                prompt_tokens: prompt,
+                completion_tokens: completion,
+                total_tokens: prompt.zip(completion).map(|(p, c)| p + c),
+                cached_prompt_tokens: cached,
+                finish_reason,
+                cost_known: false,
+                cost_unit: None,
+                cost_amount: None,
+                latency_ms: 10,
+                error_code: None,
+                finished_at_ms: 2_010,
+                empty_output: false,
+                failure_class: (status == "truncated")
+                    .then_some(DispatchFailureClass::Capability.as_str()),
+                failure_reason: (status == "truncated").then_some("output_truncated"),
+                timings: StageTimings::default(),
+                redaction_hits: None,
+                redaction_categories: None,
+                routing_reason: None,
+                routing_snapshot_sha256: None,
+            })
+            .unwrap();
+        }
+        rw.checkpoint_wal().unwrap();
+    }
+
+    let ro_after = SqliteStore::open_read_only(&db_path).unwrap();
+    let sum = ro_after.pool_summary_counts().unwrap();
+    assert_eq!(sum.total_dispatches, 4);
+    assert_eq!(sum.completed, 3);
+    assert_eq!(sum.failed, 1);
+    assert_eq!(sum.truncated_outputs, 1);
+    // Only cache_known_1 (120-80=40) and cache_known_2 (90-60=30) contribute to uncached_prompt_tokens.
+    assert_eq!(sum.uncached_prompt_tokens, Some(70));
+    assert_eq!(sum.cached_prompt_tokens, Some(140));
+    assert_eq!(sum.completion_tokens, Some(70));
+    assert_eq!(sum.token_breakdown.known_cache_split_rows, 2);
+    assert_eq!(sum.token_breakdown.unknown_cache_split_rows, 2);
+
+    let lt = ro_after.summarize_logical_task_cost("lt_3seg").unwrap();
+    assert_eq!(lt.token_breakdown.uncached_prompt_tokens, Some(70));
+    assert_eq!(lt.token_breakdown.cached_prompt_tokens, Some(140));
+    assert_eq!(lt.token_breakdown.completion_tokens, Some(50));
+    assert_eq!(lt.token_breakdown.known_cache_split_rows, 2);
+    assert_eq!(lt.token_breakdown.unknown_cache_split_rows, 1);
+
+    let latest = ro_after.recent_dispatches(10).unwrap();
+    let trunc = latest
+        .iter()
+        .find(|r| r.request_id == "cache_known_2")
+        .unwrap();
+    assert_eq!(trunc.cached_prompt_tokens, Some(60));
+    assert_eq!(trunc.finish_reason.as_deref(), Some("length"));
 }

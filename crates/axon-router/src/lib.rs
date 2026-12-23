@@ -9,8 +9,9 @@ pub use engine::{DispatchGuard, compare_strategies, evaluate_strategy};
 pub use fixture::{builtin_default_policy, builtin_offline_trace};
 pub use online::{
     FailureClass, OnlineBudgetContext, OnlineCostTier, OnlineRoutingDecision, OnlineRoutingPolicy,
-    OnlineSlotCandidate, RankedSlotDecision, SlotHealthSnapshot, SlotObservationSample,
-    SlotProfile, SlotRoutingAction, build_slot_profile, rank_online_slots,
+    OnlineSlotCandidate, RankedSlotDecision, SkippedSlotDecision, SlotHealthSnapshot,
+    SlotObservationSample, SlotProfile, SlotRoutingAction, apply_output_limit_gate,
+    build_slot_profile, rank_online_slots, rank_online_slots_with_output_limit,
 };
 pub use types::{
     AttemptTrace, ComparisonReport, OfflineModelTrace, OfflineTraceDataset, RouterError,

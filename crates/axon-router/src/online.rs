@@ -133,6 +133,24 @@ pub struct SlotProfile {
     pub consecutive_failures: u32,
     pub exploration_protected: bool,
     pub capability_demoted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+}
+
+impl SlotProfile {
+    /// Attach an optional configured output token ceiling to this slot profile.
+    pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u32>) -> Self {
+        self.max_output_tokens = max_output_tokens;
+        self
+    }
+}
+
+/// Candidate skipped during routing evaluation with its explicit skip reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedSlotDecision {
+    pub slot_id: String,
+    pub skip_reason: String,
 }
 
 /// Candidate handed into [`rank_online_slots`].
@@ -182,6 +200,8 @@ pub struct OnlineRoutingDecision {
     pub effective_ceiling: OnlineCostTier,
     pub ranked: Vec<RankedSlotDecision>,
     pub excluded_by_cost_tier: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedSlotDecision>,
     pub escalation_allowed: bool,
     pub escalation_reason: Option<String>,
     pub snapshot_sha256: String,
@@ -289,7 +309,50 @@ pub fn build_slot_profile(
         consecutive_failures: health.consecutive_failures,
         exploration_protected,
         capability_demoted,
+        max_output_tokens: None,
     }
+}
+
+/// Filter candidates whose configured `max_output_tokens` is strictly below `requested_output_tokens`.
+pub fn apply_output_limit_gate(
+    candidates: &mut [OnlineSlotCandidate],
+    requested_output_tokens: Option<u32>,
+) {
+    let Some(requested) = requested_output_tokens else {
+        return;
+    };
+    for c in candidates {
+        if c.eligible_now
+            && c.profile
+                .max_output_tokens
+                .is_some_and(|cap| cap < requested)
+        {
+            c.eligible_now = false;
+            c.skip_reason = Some("output_limit_exceeded".into());
+        }
+    }
+}
+
+/// Rank eligible slots after applying the hard `max_output_tokens` gate.
+pub fn rank_online_slots_with_output_limit(
+    candidates: &[OnlineSlotCandidate],
+    req_max_tier: OnlineCostTier,
+    policy_max_tier: OnlineCostTier,
+    budget_ctx: Option<&OnlineBudgetContext>,
+    total_pool_dispatches: u64,
+    policy: &OnlineRoutingPolicy,
+    requested_output_tokens: Option<u32>,
+) -> OnlineRoutingDecision {
+    let mut gated = candidates.to_vec();
+    apply_output_limit_gate(&mut gated, requested_output_tokens);
+    rank_online_slots(
+        &gated,
+        req_max_tier,
+        policy_max_tier,
+        budget_ctx,
+        total_pool_dispatches,
+        policy,
+    )
 }
 
 /// Rank eligible slots deterministically while enforcing hard `maxCostTier` ceilings,
@@ -304,6 +367,7 @@ pub fn rank_online_slots(
 ) -> OnlineRoutingDecision {
     let effective_ceiling = req_max_tier.min(policy_max_tier);
     let mut excluded_by_cost_tier = Vec::new();
+    let mut skipped = Vec::new();
     let mut free_eligible = Vec::new();
     let mut paid_eligible = Vec::new();
 
@@ -313,6 +377,17 @@ pub fn rank_online_slots(
             continue;
         }
         if !c.eligible_now || c.profile.in_cooldown {
+            let reason = c.skip_reason.clone().unwrap_or_else(|| {
+                if c.profile.in_cooldown {
+                    "cooldown".into()
+                } else {
+                    "ineligible".into()
+                }
+            });
+            skipped.push(SkippedSlotDecision {
+                slot_id: c.profile.slot_id.clone(),
+                skip_reason: reason,
+            });
             continue;
         }
         if c.profile.cost_tier == OnlineCostTier::FreePool {
@@ -322,6 +397,7 @@ pub fn rank_online_slots(
         }
     }
     excluded_by_cost_tier.sort();
+    skipped.sort_by(|a, b| a.slot_id.cmp(&b.slot_id));
 
     let mut ranked_free: Vec<(i64, i32, String, RankedSlotDecision)> = free_eligible
         .iter()
@@ -517,6 +593,7 @@ pub fn rank_online_slots(
         effective_ceiling,
         ranked,
         excluded_by_cost_tier,
+        skipped,
         escalation_allowed,
         escalation_reason,
         snapshot_sha256,

@@ -1,7 +1,12 @@
 //! Trusted execution requirements. Only the host chooses an operation. Untrusted
 //! inputs may raise its minimum, but may never supply capabilities or select a backend.
+pub mod l0_command;
 pub mod l0_preflight;
 pub mod l0_redact;
+
+pub use l0_command::{
+    CommandGuardDecision, CommandGuardSelfCheck, check_git_args, check_shell_command,
+};
 
 use serde::{Deserialize, Serialize};
 use std::{io, str::FromStr};
@@ -170,6 +175,7 @@ pub struct Report {
     pub host: Host,
     pub vm_backend_implemented: bool,
     pub sandbox_launch_tested: bool,
+    pub l0_command_guard: CommandGuardSelfCheck,
     pub operations: Vec<Decision>,
 }
 
@@ -194,6 +200,7 @@ fn report(host: Host) -> Report {
         host,
         vm_backend_implemented: false,
         sandbox_launch_tested: false,
+        l0_command_guard: l0_command::self_check(),
         operations,
     }
 }

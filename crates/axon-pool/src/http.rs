@@ -393,19 +393,27 @@ pub fn post_openai_chat(
     })
 }
 
-fn extract_usage(val: Option<&Value>) -> UsageReport {
+pub fn extract_usage(val: Option<&Value>) -> UsageReport {
     let Some(u) = val.and_then(Value::as_object) else {
         return UsageReport::unknown("upstream omitted usage");
     };
-    let prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64);
-    let completion_tokens = u.get("completion_tokens").and_then(Value::as_u64);
-    let total_tokens = u.get("total_tokens").and_then(Value::as_u64);
     let cached_tokens = u
         .get("prompt_tokens_details")
         .and_then(|d| d.get("cached_tokens"))
-        .and_then(Value::as_u64);
-    let usage_known =
-        prompt_tokens.is_some() || completion_tokens.is_some() || total_tokens.is_some();
+        .and_then(Value::as_u64)
+        .or_else(|| u.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+        .or_else(|| u.get("cache_read_input_tokens").and_then(Value::as_u64));
+    let prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64).or_else(|| {
+        let miss = u.get("prompt_cache_miss_tokens").and_then(Value::as_u64)?;
+        let hit = cached_tokens?;
+        Some(miss.saturating_add(hit))
+    });
+    let completion_tokens = u.get("completion_tokens").and_then(Value::as_u64);
+    let total_tokens = u.get("total_tokens").and_then(Value::as_u64);
+    let usage_known = prompt_tokens.is_some()
+        || completion_tokens.is_some()
+        || cached_tokens.is_some()
+        || total_tokens.is_some();
     let cost = match (
         u.get("cost_unit")
             .and_then(Value::as_str)
@@ -634,5 +642,85 @@ mod tests {
 
         assert!(parse_endpoint_url("ftp://example.com").is_err());
         assert!(parse_endpoint_url("https://user:pass@example.com").is_err());
+    }
+
+    #[test]
+    fn extract_usage_supports_openai_deepseek_anthropic_and_preserves_unknowns() {
+        let omitted = extract_usage(None);
+        assert!(!omitted.usage_known);
+        assert_eq!(omitted.prompt_tokens, None);
+        assert_eq!(omitted.cached_tokens, None);
+        assert_eq!(omitted.completion_tokens, None);
+
+        // OpenAI style
+        let openai = json!({
+            "prompt_tokens": 120,
+            "completion_tokens": 30,
+            "total_tokens": 150,
+            "prompt_tokens_details": { "cached_tokens": 80 }
+        });
+        let u_oai = extract_usage(Some(&openai));
+        assert!(u_oai.usage_known);
+        assert_eq!(u_oai.prompt_tokens, Some(120));
+        assert_eq!(u_oai.cached_tokens, Some(80));
+        assert_eq!(u_oai.completion_tokens, Some(30));
+        assert_eq!(u_oai.total_tokens, Some(150));
+
+        // DeepSeek style with prompt_tokens omitted -> derived from hit + miss
+        let ds_derived = json!({
+            "prompt_cache_hit_tokens": 64,
+            "prompt_cache_miss_tokens": 36,
+            "completion_tokens": 12
+        });
+        let u_ds = extract_usage(Some(&ds_derived));
+        assert!(u_ds.usage_known);
+        assert_eq!(u_ds.prompt_tokens, Some(100));
+        assert_eq!(u_ds.cached_tokens, Some(64));
+        assert_eq!(u_ds.completion_tokens, Some(12));
+        assert_eq!(u_ds.total_tokens, None);
+
+        // DeepSeek explicit prompt_tokens takes precedence over miss+hit derivation
+        let ds_explicit = json!({
+            "prompt_tokens": 105,
+            "prompt_cache_hit_tokens": 60,
+            "prompt_cache_miss_tokens": 30
+        });
+        let u_ds_exp = extract_usage(Some(&ds_explicit));
+        assert_eq!(u_ds_exp.prompt_tokens, Some(105));
+        assert_eq!(u_ds_exp.cached_tokens, Some(60));
+
+        // Anthropic-compatible gateway style
+        let anth = json!({
+            "prompt_tokens": 200,
+            "cache_read_input_tokens": 150,
+            "completion_tokens": 50
+        });
+        let u_anth = extract_usage(Some(&anth));
+        assert_eq!(u_anth.prompt_tokens, Some(200));
+        assert_eq!(u_anth.cached_tokens, Some(150));
+        assert_eq!(u_anth.completion_tokens, Some(50));
+
+        // Priority: prompt_tokens_details.cached_tokens beats DeepSeek & Anthropic fields
+        let mixed = json!({
+            "prompt_tokens": 100,
+            "prompt_tokens_details": { "cached_tokens": 40 },
+            "prompt_cache_hit_tokens": 50,
+            "cache_read_input_tokens": 60
+        });
+        assert_eq!(extract_usage(Some(&mixed)).cached_tokens, Some(40));
+
+        // Partial/missing fields must never coerce unknowns to 0
+        let miss_only = json!({ "prompt_cache_miss_tokens": 25 });
+        let u_miss = extract_usage(Some(&miss_only));
+        assert!(!u_miss.usage_known);
+        assert_eq!(u_miss.prompt_tokens, None);
+        assert_eq!(u_miss.cached_tokens, None);
+
+        let hit_only = json!({ "prompt_cache_hit_tokens": 10 });
+        let u_hit = extract_usage(Some(&hit_only));
+        assert!(u_hit.usage_known);
+        assert_eq!(u_hit.prompt_tokens, None);
+        assert_eq!(u_hit.cached_tokens, Some(10));
+        assert_eq!(u_hit.completion_tokens, None);
     }
 }

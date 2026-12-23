@@ -5,8 +5,8 @@ mod cargo_tools;
 pub mod platform;
 mod windows;
 pub use windows::{
-    Child, Usage, bind_fleet, bind_swarm, fleet_usage, single_link, stop_fleet, stop_swarm,
-    swarm_usage,
+    AclGrantMetrics, Child, DEFAULT_ACL_PRECHECK_MAX_ENTRIES, Usage, bind_fleet, bind_swarm,
+    fleet_usage, single_link, stop_fleet, stop_swarm, swarm_usage,
 };
 
 use std::{
@@ -51,6 +51,7 @@ pub struct Sandbox {
     exe: PathBuf,
     cargo: bool,
     env: Vec<u16>,
+    acl_grants: Vec<AclGrantMetrics>,
 }
 
 fn executable(name: &OsStr) -> io::Result<PathBuf> {
@@ -146,12 +147,12 @@ impl Sandbox {
         let dir = tempfile::Builder::new().prefix("axon-lpac-").tempdir()?;
         let id = windows::Identity::new()?;
         let root = dir.path();
-        id.grant(root, false)?;
+        let mut acl_grants = vec![id.grant(root, false)?];
         let cwd = root.join("source");
         mirror(source, &cwd)?;
         let scratch = root.join("scratch");
         fs::create_dir(&scratch)?;
-        id.grant(&scratch, true)?;
+        acl_grants.push(id.grant(&scratch, true)?);
         fs::create_dir_all(scratch.join(id.temp_subdir()))?;
         let system = PathBuf::from(
             env::var_os("SystemRoot").ok_or_else(|| io::Error::other("missing SystemRoot"))?,
@@ -219,7 +220,18 @@ impl Sandbox {
             exe,
             cargo: node.is_none(),
             env: block,
+            acl_grants,
         })
+    }
+
+    /// Diagnostic ACL precheck and `SetNamedSecurityInfoW` duration metrics for this sandbox.
+    pub fn acl_grants(&self) -> &[AclGrantMetrics] {
+        &self.acl_grants
+    }
+
+    /// Total time spent inside `SetNamedSecurityInfoW` across this sandbox's ACL grants.
+    pub fn total_acl_grant_ms(&self) -> u64 {
+        self.acl_grants.iter().map(|g| g.acl_grant_ms).sum()
     }
 
     pub fn spawn(&self, cmd: &mut Command) -> io::Result<Child> {

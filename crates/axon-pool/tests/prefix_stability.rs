@@ -84,6 +84,7 @@ fn pool_dispatches_persist_stable_prefix_hash_and_wire_system_prefix_across_retr
             timeout_ms: 5_000,
             allow_private_network: false,
             supports_tools: false,
+            max_output_tokens: None,
             headers: Default::default(),
         }],
         ..PoolConfig::default()

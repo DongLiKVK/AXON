@@ -12,7 +12,9 @@ use axon_store::{
     StoredSlotHealth, StoredSlotObservation,
 };
 
-pub use axon_store::{DispatchFailureClass, LogicalTaskDeliveryCost, StageTimings};
+pub use axon_store::{
+    DispatchFailureClass, LogicalTaskDeliveryCost, StageTimings, TokenUsageBreakdown,
+};
 
 use crate::PoolError;
 
@@ -80,6 +82,8 @@ pub struct DispatchFinish<'a> {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+    pub cached_prompt_tokens: Option<u64>,
+    pub finish_reason: Option<&'a str>,
     pub cost_known: bool,
     pub cost_unit: Option<&'a str>,
     pub cost_amount: Option<u64>,
@@ -109,6 +113,8 @@ impl<'a> DispatchFinish<'a> {
             prompt_tokens: None,
             completion_tokens: None,
             total_tokens: None,
+            cached_prompt_tokens: None,
+            finish_reason: None,
             cost_known: false,
             cost_unit: None,
             cost_amount: None,
@@ -201,6 +207,8 @@ impl PoolLedger {
             prompt_tokens: entry.prompt_tokens,
             completion_tokens: entry.completion_tokens,
             total_tokens: entry.total_tokens,
+            cached_prompt_tokens: entry.cached_prompt_tokens,
+            finish_reason: entry.finish_reason,
             cost_known: entry.cost_known,
             cost_unit: entry.cost_unit,
             cost_amount: entry.cost_amount,

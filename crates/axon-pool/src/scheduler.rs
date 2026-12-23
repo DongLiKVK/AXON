@@ -100,6 +100,11 @@ pub struct DispatchRequest {
     pub required_capabilities: Vec<String>,
     pub max_cost_tier: CostTier,
     pub max_tokens: Option<u32>,
+    pub min_output_tokens: Option<u32>,
+    pub allow_truncated: bool,
+    pub exclude_slots: Vec<String>,
+    pub exclude_models: Vec<String>,
+    pub exclude_families: Vec<String>,
     pub timeout_ms: Option<u64>,
     pub logical_task_id: Option<String>,
     pub budget: Option<DispatchBudgetSpec>,
@@ -118,6 +123,11 @@ impl DispatchRequest {
             required_capabilities: Vec::new(),
             max_cost_tier,
             max_tokens: None,
+            min_output_tokens: None,
+            allow_truncated: false,
+            exclude_slots: Vec::new(),
+            exclude_models: Vec::new(),
+            exclude_families: Vec::new(),
             timeout_ms: None,
             logical_task_id: None,
             budget: None,
@@ -147,9 +157,23 @@ impl DispatchRequest {
             required_capabilities: Vec::new(),
             max_cost_tier,
             max_tokens: None,
+            min_output_tokens: None,
+            allow_truncated: false,
+            exclude_slots: Vec::new(),
+            exclude_models: Vec::new(),
+            exclude_families: Vec::new(),
             timeout_ms: None,
             logical_task_id: None,
             budget: None,
+        }
+    }
+
+    /// Effective minimum output token requirement derived from `max_tokens` and `min_output_tokens`.
+    pub fn required_output_tokens(&self) -> Option<u32> {
+        match (self.max_tokens, self.min_output_tokens) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
         }
     }
 
@@ -256,6 +280,8 @@ pub struct EndpointSlotStatus {
     pub eligible_under_policy: bool,
     pub skip_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<SlotProfile>,
 }
 
@@ -275,6 +301,8 @@ pub struct CliSlotStatus {
     pub min_remaining: Option<f64>,
     pub models_count: usize,
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<SlotProfile>,
 }
@@ -503,7 +531,8 @@ impl PoolScheduler {
                 &hs,
                 now_ms,
                 &self.online_policy,
-            );
+            )
+            .with_max_output_tokens(ep.max_output_tokens);
             cands.push(OnlineSlotCandidate {
                 profile,
                 eligible_now: skip.is_none(),
@@ -700,7 +729,8 @@ impl PoolScheduler {
                 &to_health_snapshot(health.get(&ep.id)),
                 now_ms,
                 &self.online_policy,
-            );
+            )
+            .with_max_output_tokens(ep.max_output_tokens);
             cands.push(OnlineSlotCandidate {
                 profile,
                 eligible_now: skip.is_none(),
@@ -718,7 +748,9 @@ impl PoolScheduler {
         if self.cli_driver.is_available() {
             for acc in &self.config.cli_accounts {
                 let slot_id = format!("cli:{}", acc.account);
-                let eligible = self.cli_account_eligible(acc, &health, &probes_snapshot, now_ms);
+                let cli_skip =
+                    self.cli_skip_reason_for(acc, req, &health, &probes_snapshot, now_ms);
+                let eligible = cli_skip.is_none();
                 cli_by_id.insert(slot_id.clone(), acc);
                 let profile = build_slot_profile(
                     &slot_id,
@@ -728,11 +760,12 @@ impl PoolScheduler {
                     &to_health_snapshot(health.get(&slot_id)),
                     now_ms,
                     &self.online_policy,
-                );
+                )
+                .with_max_output_tokens(acc.max_output_tokens);
                 cands.push(OnlineSlotCandidate {
                     profile,
                     eligible_now: eligible,
-                    skip_reason: (!eligible).then(|| "ineligible".into()),
+                    skip_reason: cli_skip,
                 });
                 if !eligible {
                     continue;
@@ -1414,7 +1447,8 @@ impl PoolScheduler {
                 &hs,
                 now_ms,
                 &self.online_policy,
-            );
+            )
+            .with_max_output_tokens(ep.max_output_tokens);
             online_cands.push(OnlineSlotCandidate {
                 profile: profile.clone(),
                 eligible_now: eligible,
@@ -1441,6 +1475,7 @@ impl PoolScheduler {
                 cooldown_until_ms: slot_health.map_or(0, |h| h.cooldown_until_ms),
                 eligible_under_policy: eligible,
                 skip_reason,
+                max_output_tokens: ep.max_output_tokens,
                 profile: Some(profile),
             });
         }
@@ -1499,7 +1534,8 @@ impl PoolScheduler {
                 &to_health_snapshot(slot_health),
                 now_ms,
                 &self.online_policy,
-            );
+            )
+            .with_max_output_tokens(acc.max_output_tokens);
             cli_accounts.push(CliSlotStatus {
                 account: acc.account.clone(),
                 display_name: acc.display_name.clone(),
@@ -1515,6 +1551,7 @@ impl PoolScheduler {
                 last_error: probe
                     .and_then(|p| p.error.clone())
                     .or_else(|| slot_health.and_then(|h| h.last_error_code.clone())),
+                max_output_tokens: acc.max_output_tokens,
                 profile: Some(cli_profile),
             });
         }
@@ -1625,6 +1662,8 @@ impl PoolScheduler {
                 prompt_tokens: None,
                 completion_tokens: None,
                 total_tokens: None,
+                cached_prompt_tokens: None,
+                finish_reason: None,
                 cost_known: false,
                 cost_unit: None,
                 cost_amount: None,
@@ -1746,6 +1785,8 @@ impl PoolScheduler {
                         prompt_tokens: res.usage.prompt_tokens,
                         completion_tokens: res.usage.completion_tokens,
                         total_tokens: res.usage.total_tokens,
+                        cached_prompt_tokens: res.usage.cached_tokens,
+                        finish_reason: Some(res.finish_reason.as_str()),
                         cost_known,
                         cost_unit,
                         cost_amount,
@@ -1797,6 +1838,55 @@ impl PoolScheduler {
                         slot_id: ep.id.clone(),
                     });
                 }
+                if res.finish_reason.eq_ignore_ascii_case("length") && !req.allow_truncated {
+                    // Fail-closed: truncated output is a capability failure, never a success or
+                    // transient cooldown trigger, so online routing demotes short-output slots.
+                    let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = ledger.record_finish(&DispatchFinish {
+                        request_id: &attempt_id,
+                        status: "truncated",
+                        prompt_tokens: res.usage.prompt_tokens,
+                        completion_tokens: res.usage.completion_tokens,
+                        total_tokens: res.usage.total_tokens,
+                        cached_prompt_tokens: res.usage.cached_tokens,
+                        finish_reason: Some(res.finish_reason.as_str()),
+                        cost_known,
+                        cost_unit,
+                        cost_amount,
+                        latency_ms: res.latency_ms,
+                        error_code: Some("output_truncated"),
+                        finished_at_ms: finish_ms,
+                        empty_output: false,
+                        failure_class: Some(DispatchFailureClass::Capability.as_str()),
+                        failure_reason: Some("output_truncated"),
+                        timings,
+                        redaction_hits: None,
+                        redaction_categories: None,
+                        routing_reason: route_reason_opt,
+                        routing_snapshot_sha256: route_snap_opt,
+                    });
+                    if let Some(ref ka) = kernel_attempt {
+                        let summary = if route_event_tag.is_empty() {
+                            "output truncated (finish_reason=length)".to_string()
+                        } else {
+                            format!("output truncated (finish_reason=length) {route_event_tag}")
+                        };
+                        let _ = finalize_kernel_attempt(
+                            &mut ledger,
+                            ka,
+                            ExecutionStatus::Failed,
+                            cost_unit,
+                            cost_amount,
+                            &summary,
+                            finish_ms,
+                        );
+                    }
+                    drop(ledger);
+                    drop(slot_permit);
+                    return Err(PoolError::OutputTruncated {
+                        slot_id: ep.id.clone(),
+                    });
+                }
 
                 guards.breaker.record_success();
                 let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
@@ -1806,6 +1896,8 @@ impl PoolScheduler {
                     prompt_tokens: res.usage.prompt_tokens,
                     completion_tokens: res.usage.completion_tokens,
                     total_tokens: res.usage.total_tokens,
+                    cached_prompt_tokens: res.usage.cached_tokens,
+                    finish_reason: Some(res.finish_reason.as_str()),
                     cost_known,
                     cost_unit,
                     cost_amount,
@@ -1877,6 +1969,8 @@ impl PoolScheduler {
                         prompt_tokens: None,
                         completion_tokens: None,
                         total_tokens: None,
+                        cached_prompt_tokens: None,
+                        finish_reason: None,
                         cost_known: false,
                         cost_unit: None,
                         cost_amount: None,
@@ -2415,6 +2509,55 @@ impl PoolScheduler {
         true
     }
 
+    fn cli_skip_reason_for(
+        &self,
+        acc: &CliAccountConfig,
+        req: &DispatchRequest,
+        health: &BTreeMap<String, SlotHealth>,
+        probes: &BTreeMap<String, CliAccountProbe>,
+        now_ms: u64,
+    ) -> Option<String> {
+        if !self.cli_account_eligible(acc, health, probes, now_ms) {
+            return Some("ineligible".into());
+        }
+        let slot_id = format!("cli:{}", acc.account);
+        if req
+            .exclude_slots
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&slot_id) || s.eq_ignore_ascii_case(&acc.account))
+        {
+            return Some("excluded_slot".into());
+        }
+        let probe = probes.get(&acc.account);
+        let budget_state = probe
+            .map(|p| p.budget_state)
+            .unwrap_or(CliBudgetState::Unknown);
+        let live_models = probe.map(|p| p.models.as_slice()).unwrap_or(&[]);
+        let preferred = req.model.as_deref().unwrap_or(&acc.model);
+        let effective_model = pick_effective_cli_model(preferred, live_models, budget_state, false);
+        if req
+            .exclude_models
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(&effective_model) || m.eq_ignore_ascii_case(&acc.model))
+        {
+            return Some("excluded_model".into());
+        }
+        if req
+            .exclude_families
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case("gemini"))
+        {
+            return Some("excluded_family".into());
+        }
+        if let (Some(req_out), Some(slot_max)) =
+            (req.required_output_tokens(), acc.max_output_tokens)
+            && slot_max < req_out
+        {
+            return Some("output_limit_exceeded".into());
+        }
+        None
+    }
+
     fn skip_reason_for(
         &self,
         ep: &EndpointConfig,
@@ -2432,6 +2575,34 @@ impl PoolScheduler {
                 ep.cost_tier.as_str(),
                 ceiling.as_str()
             ));
+        }
+        if req
+            .exclude_slots
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&ep.id))
+        {
+            return Some("excluded_slot".into());
+        }
+        let effective_model = req.model.as_deref().unwrap_or(&ep.model);
+        if req
+            .exclude_models
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(effective_model))
+        {
+            return Some("excluded_model".into());
+        }
+        if req
+            .exclude_families
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(&ep.family))
+        {
+            return Some("excluded_family".into());
+        }
+        if let (Some(req_out), Some(slot_max)) =
+            (req.required_output_tokens(), ep.max_output_tokens)
+            && slot_max < req_out
+        {
+            return Some("output_limit_exceeded".into());
         }
         if let Some(fam) = req.family.as_deref()
             && !ep.family.eq_ignore_ascii_case(fam)
@@ -2700,6 +2871,13 @@ fn classify_error(
             DispatchFailureClass::Capability,
             "empty_receipt",
         ),
+        PoolError::OutputTruncated { .. } => (
+            "truncated",
+            "output_truncated".into(),
+            false,
+            DispatchFailureClass::Capability,
+            "output_truncated",
+        ),
         PoolError::L0SecretBlocked { .. } => (
             "blocked_l0",
             "l0_secret_blocked".into(),
@@ -2812,7 +2990,9 @@ fn map_observations(
             let failure_class = match o.failure_class.as_deref() {
                 Some("capability") => Some(FailureClass::Capability),
                 Some("transient") => Some(FailureClass::Transient),
-                _ if o.empty_output || o.status == "empty_output" => Some(FailureClass::Capability),
+                _ if o.empty_output || o.status == "empty_output" || o.status == "truncated" => {
+                    Some(FailureClass::Capability)
+                }
                 _ if o.status == "failed" || o.status == "timeout" => Some(FailureClass::Transient),
                 _ => None,
             };

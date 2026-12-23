@@ -97,11 +97,23 @@ impl NativePool {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn submit(
+        &mut self,
+        prompt: String,
+        evidence_lines: Option<HashSet<String>>,
+        owned: Vec<String>,
+    ) -> Result<Value, String> {
+        self.submit_with_exclusions(prompt, evidence_lines, owned, &[], &[])
+    }
+
+    pub(super) fn submit_with_exclusions(
         &mut self,
         mut prompt: String,
         evidence_lines: Option<HashSet<String>>,
         owned: Vec<String>,
+        exclude_models: &[String],
+        exclude_families: &[String],
     ) -> Result<Value, String> {
         if prompt.trim().is_empty() {
             return Err("prompt must not be empty".to_string());
@@ -109,7 +121,15 @@ impl NativePool {
         let count = self.slots.len();
         let index = (0..count)
             .map(|offset| (self.next + offset) % count)
-            .find(|&i| self.slots[i].active.is_none())
+            .find(|&i| {
+                self.slots[i].active.is_none()
+                    && !model_is_excluded(&self.slots[i].model, exclude_models, exclude_families)
+            })
+            .or_else(|| {
+                (0..count)
+                    .map(|offset| (self.next + offset) % count)
+                    .find(|&i| self.slots[i].active.is_none())
+            })
             .ok_or_else(|| "no idle native slot available".to_string())?;
         let plan = if owned.is_empty() {
             None
@@ -167,6 +187,7 @@ impl NativePool {
         Ok(json!({
             "jobId": job_id,
             "status": "submitted",
+            "slotId": format!("native:{port}"),
             "model": model,
         }))
     }
@@ -189,6 +210,8 @@ impl NativePool {
         }
 
         let model = self.slots[slot_index].model.clone();
+        let port = self.slots[slot_index].port;
+        let slot_id = format!("native:{port}");
         let job = self.slots[slot_index]
             .active
             .take()
@@ -233,6 +256,7 @@ impl NativePool {
         if !job.owned.is_empty() {
             let mut report = payload;
             report["jobId"] = json!(job.id);
+            report["slotId"] = json!(slot_id);
             report["model"] = json!(model);
             let output_text = report.get("output").and_then(Value::as_str);
             let changed_files = report
@@ -314,6 +338,7 @@ impl NativePool {
             "jobId": job.id,
             "status": "completed",
             "verified": false,
+            "slotId": slot_id,
             "model": model,
             "output": output,
             "usage": usage,
@@ -349,6 +374,32 @@ impl NativePool {
         self.terminal.insert(record, Instant::now());
         Ok(report)
     }
+}
+
+fn model_is_excluded(model: &str, exclude_models: &[String], exclude_families: &[String]) -> bool {
+    if exclude_models.iter().any(|m| m.eq_ignore_ascii_case(model)) {
+        return true;
+    }
+    if exclude_families.is_empty() {
+        return false;
+    }
+    let lower = model.to_ascii_lowercase();
+    let fam = if lower.starts_with("gpt-")
+        || lower.starts_with("o1-")
+        || lower.starts_with("o3-")
+        || lower.starts_with("o4-")
+    {
+        Some("openai")
+    } else if lower.starts_with("claude-") {
+        Some("anthropic")
+    } else if lower.starts_with("gemini-") {
+        Some("gemini")
+    } else if lower.starts_with("deepseek-") {
+        Some("deepseek")
+    } else {
+        None
+    };
+    fam.is_some_and(|f| exclude_families.iter().any(|ex| ex.eq_ignore_ascii_case(f)))
 }
 
 fn parse_slot_spec(raw: &str) -> Result<(u16, String), String> {

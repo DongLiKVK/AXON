@@ -602,7 +602,13 @@ fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
                                 "isolation": { "type": "string", "enum": ["worktree"], "default": "worktree" },
                                 "keepWorktree": { "type": "boolean", "default": true },
                                 "model": { "type": "string" },
-                                "family": { "type": "string" }
+                                "family": { "type": "string" },
+                                "maxTokens": { "type": "integer", "minimum": 1 },
+                                "minOutputTokens": { "type": "integer", "minimum": 1 },
+                                "allowTruncated": { "type": "boolean", "default": false },
+                                "excludeSlots": { "type": "array", "items": { "type": "string" } },
+                                "excludeModels": { "type": "array", "items": { "type": "string" } },
+                                "excludeFamilies": { "type": "array", "items": { "type": "string" } }
                             },
                             "required": ["prompt"]
                         },
@@ -742,6 +748,36 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
         .get("family")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let max_tokens = args
+        .get("maxTokens")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v >= 1);
+    let min_output_tokens = args
+        .get("minOutputTokens")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v >= 1);
+    let allow_truncated = args
+        .get("allowTruncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let str_vec = |key: &str| -> Vec<String> {
+        args.get(key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let exclude_slots = str_vec("excludeSlots");
+    let exclude_models = str_vec("excludeModels");
+    let exclude_families = str_vec("excludeFamilies");
     let is_async = args.get("async").and_then(Value::as_bool).unwrap_or(true);
     let job_id = format!("job_{}", &Uuid::new_v4().simple().to_string()[..16]);
 
@@ -763,6 +799,12 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
             req.request_id = job_id.clone();
             req.model = model;
             req.family = family;
+            req.max_tokens = max_tokens;
+            req.min_output_tokens = min_output_tokens;
+            req.allow_truncated = allow_truncated;
+            req.exclude_slots = exclude_slots;
+            req.exclude_models = exclude_models;
+            req.exclude_families = exclude_families;
             req.logical_task_id = Some(format!("ltask_{job_id}"));
             req.budget = Some(DispatchBudgetSpec::logical_default(&job_id));
 
@@ -793,8 +835,18 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                                 "attemptId": receipt.attempt_id,
                                 "reservationId": receipt.reservation_id,
                                 "slotId": receipt.slot_id,
+                                "family": receipt.family,
                                 "model": receipt.model,
                                 "costTier": receipt.cost_tier.as_str(),
+                                "finishReason": receipt.finish_reason,
+                                "usage": {
+                                    "promptTokens": receipt.usage.prompt_tokens,
+                                    "cachedPromptTokens": receipt.usage.cached_tokens,
+                                    "completionTokens": receipt.usage.completion_tokens,
+                                    "totalTokens": receipt.usage.total_tokens,
+                                    "usageKnown": receipt.usage.usage_known,
+                                    "costKnown": matches!(receipt.usage.cost, axon_provider::CostVisibility::Known { .. }),
+                                },
                                 "latencyMs": receipt.latency_ms,
                                 "prefixHash": receipt.prefix_hash,
                                 "prefixBytes": receipt.prefix_bytes,
@@ -958,8 +1010,18 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                             "attemptId": receipt.attempt_id,
                             "reservationId": receipt.reservation_id,
                             "slotId": receipt.slot_id,
+                            "family": receipt.family,
                             "model": receipt.model,
                             "costTier": receipt.cost_tier.as_str(),
+                            "finishReason": receipt.finish_reason,
+                            "usage": {
+                                "promptTokens": receipt.usage.prompt_tokens,
+                                "cachedPromptTokens": receipt.usage.cached_tokens,
+                                "completionTokens": receipt.usage.completion_tokens,
+                                "totalTokens": receipt.usage.total_tokens,
+                                "usageKnown": receipt.usage.usage_known,
+                                "costKnown": matches!(receipt.usage.cost, axon_provider::CostVisibility::Known { .. }),
+                            },
                             "latencyMs": receipt.latency_ms,
                             "redactionHits": receipt.redaction_hits,
                             "fullText": full_text,

@@ -463,6 +463,16 @@ fn main() -> ExitCode {
                         item.required, item.operation, item.status, item.reason
                     );
                 }
+                println!(
+                    "L0 git command guard self-check: {} (blocked={}, allowed={})",
+                    if report.l0_command_guard.ok {
+                        "ok"
+                    } else {
+                        "failed"
+                    },
+                    report.l0_command_guard.blocked_probes,
+                    report.l0_command_guard.allowed_probes
+                );
             }
             ExitCode::SUCCESS
         }

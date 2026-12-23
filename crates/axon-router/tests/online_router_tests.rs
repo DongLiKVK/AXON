@@ -208,3 +208,68 @@ fn hard_free_pool_ceiling_and_budget_gated_escalation_and_determinism() {
     assert_eq!(d_ok_1.compact_event_tag, d_ok_2.compact_event_tag);
     assert_eq!(d_ok_1.snapshot_sha256.len(), 64);
 }
+
+#[test]
+fn output_limit_gate_skips_short_slots_and_records_skip_reason() {
+    let policy = OnlineRoutingPolicy::default();
+    let health = SlotHealthSnapshot::default();
+    let cands = vec![
+        OnlineSlotCandidate {
+            profile: build_slot_profile(
+                "short-8k",
+                OnlineCostTier::FreePool,
+                0,
+                &[ok_sample(5, false, 1)],
+                &health,
+                100,
+                &policy,
+            )
+            .with_max_output_tokens(Some(8_000)),
+            eligible_now: true,
+            skip_reason: None,
+        },
+        OnlineSlotCandidate {
+            profile: build_slot_profile(
+                "long-32k",
+                OnlineCostTier::FreePool,
+                10,
+                &[ok_sample(5, false, 1)],
+                &health,
+                100,
+                &policy,
+            )
+            .with_max_output_tokens(Some(32_000)),
+            eligible_now: true,
+            skip_reason: None,
+        },
+        OnlineSlotCandidate {
+            profile: build_slot_profile(
+                "unset-cap",
+                OnlineCostTier::FreePool,
+                20,
+                &[ok_sample(5, false, 1)],
+                &health,
+                100,
+                &policy,
+            ),
+            eligible_now: true,
+            skip_reason: None,
+        },
+    ];
+
+    let dec = axon_router::rank_online_slots_with_output_limit(
+        &cands,
+        OnlineCostTier::FreePool,
+        OnlineCostTier::FreePool,
+        None,
+        1,
+        &policy,
+        Some(16_000),
+    );
+    assert!(dec.ranked.iter().all(|r| r.slot_id != "short-8k"));
+    assert_eq!(dec.ranked[0].slot_id, "long-32k");
+    assert_eq!(dec.ranked[1].slot_id, "unset-cap");
+    assert_eq!(dec.skipped.len(), 1);
+    assert_eq!(dec.skipped[0].slot_id, "short-8k");
+    assert_eq!(dec.skipped[0].skip_reason, "output_limit_exceeded");
+}

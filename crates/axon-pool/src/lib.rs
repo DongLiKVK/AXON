@@ -35,6 +35,7 @@ pub use http::{
 pub use ledger::{
     DispatchFailureClass, DispatchFinish, DispatchLogEntry, DispatchStart, LedgerSummary,
     LogicalTaskDeliveryCost, PoolLedger, SlotHealth, SlotObservation, StageTimings,
+    TokenUsageBreakdown,
 };
 pub use legacy_import::{ImportSummary, import_legacy_preferences};
 pub use scheduler::{
@@ -89,6 +90,9 @@ pub enum PoolError {
 
     #[error("empty output received from slot `{slot_id}`")]
     EmptyOutput { slot_id: String },
+
+    #[error("output truncated by slot `{slot_id}` (finish_reason=length)")]
+    OutputTruncated { slot_id: String },
 
     #[error("outbound payload blocked by L0 secret guard ({hit_count} hit(s): {categories:?})")]
     L0SecretBlocked {

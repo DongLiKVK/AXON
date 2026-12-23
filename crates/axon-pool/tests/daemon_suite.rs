@@ -239,6 +239,7 @@ fn daemon_http_health_status_auth_and_shutdown() {
             model: "gemini-4-neon-low".into(),
             rank: 0,
             isolation: "worktree".into(),
+            max_output_tokens: None,
         }],
         ..PoolConfig::default()
     };
@@ -357,6 +358,7 @@ fn daemon_mcp_readonly_failover_and_cost_cap() {
                 timeout_ms: 3_000,
                 allow_private_network: false,
                 supports_tools: false,
+                max_output_tokens: None,
                 headers: BTreeMap::new(),
             },
             EndpointConfig {
@@ -375,6 +377,7 @@ fn daemon_mcp_readonly_failover_and_cost_cap() {
                 timeout_ms: 3_000,
                 allow_private_network: false,
                 supports_tools: false,
+                max_output_tokens: None,
                 headers: BTreeMap::new(),
             },
         ],
@@ -385,6 +388,7 @@ fn daemon_mcp_readonly_failover_and_cost_cap() {
             model: "gemini-4-neon-low".into(),
             rank: 1,
             isolation: "worktree".into(),
+            max_output_tokens: None,
         }],
         ..PoolConfig::default()
     };
@@ -450,6 +454,7 @@ fn daemon_mcp_writer_worktree_and_scope_enforcement() {
             model: "auto".into(),
             rank: 0,
             isolation: "worktree".into(),
+            max_output_tokens: None,
         }],
         ..PoolConfig::default()
     };
@@ -563,6 +568,7 @@ fn daemon_utf16_output_pagination_reassembles_exact_text() {
             model: "gemini-4-neon-low".into(),
             rank: 0,
             isolation: "worktree".into(),
+            max_output_tokens: None,
         }],
         ..PoolConfig::default()
     };
