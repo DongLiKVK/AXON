@@ -86,9 +86,9 @@ impl SwarmDag {
             return Err(SwarmError::EmptyDag);
         }
 
-        let mut by_id: BTreeMap<String, &DagTaskSpec> = BTreeMap::new();
+        let mut by_id = BTreeMap::new();
         let mut seen_ids_ci: BTreeSet<String> = BTreeSet::new();
-        for t in &self.tasks {
+        for (i, t) in self.tasks.iter().enumerate() {
             let id = &t.task_id;
             if id.trim().is_empty() {
                 return Err(SwarmError::Invariant("task_id must not be empty".into()));
@@ -105,7 +105,7 @@ impl SwarmDag {
             if !seen_ids_ci.insert(norm_ci(id)) {
                 return Err(SwarmError::DuplicateTask(id.clone()));
             }
-            by_id.insert(id.clone(), t);
+            by_id.insert(id.as_str(), i);
             if t.owned_files.is_empty() {
                 return Err(SwarmError::EmptyOwnedFiles {
                     task_id: id.clone(),
@@ -132,19 +132,21 @@ impl SwarmDag {
         }
 
         // Build adjacency + in-degree maps.
+        let mut parents = vec![Vec::new(); self.tasks.len()];
         let mut indeg: BTreeMap<String, usize> = BTreeMap::new();
         let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for t in &self.tasks {
+        for (i, t) in self.tasks.iter().enumerate() {
             indeg.entry(t.task_id.clone()).or_insert(0);
             let mut seen_deps = BTreeSet::new();
             for dep in &t.depends_on {
-                if !by_id.contains_key(dep) {
+                let Some(&parent) = by_id.get(dep.as_str()) else {
                     return Err(SwarmError::MissingDependency {
                         task_id: t.task_id.clone(),
                         dependency: dep.clone(),
                     });
-                }
-                if seen_deps.insert(dep) {
+                };
+                if seen_deps.insert(parent) {
+                    parents[i].push(parent);
                     *indeg.entry(t.task_id.clone()).or_insert(0) += 1;
                     dependents
                         .entry(dep.clone())
@@ -168,7 +170,7 @@ impl SwarmDag {
             wave.sort();
             let mut next_ready = Vec::new();
             for id in &wave {
-                visited_order.push(id.clone());
+                visited_order.push(by_id[id.as_str()]);
                 if let Some(children) = dependents.get(id) {
                     for c in children {
                         if let Some(d) = indeg.get_mut(c) {
@@ -193,43 +195,83 @@ impl SwarmDag {
             return Err(SwarmError::CycleDetected { tasks: remaining });
         }
 
-        // Compute transitive ancestor sets in topological order.
-        let mut ancestors: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for id in &visited_order {
-            let mut set = BTreeSet::new();
-            for dep in &by_id[id].depends_on {
-                set.insert(dep.clone());
-                if let Some(dep_anc) = ancestors.get(dep) {
-                    set.extend(dep_anc.iter().cloned());
-                }
-            }
-            ancestors.insert(id.clone(), set);
-        }
-
-        // Reject overlapping owned_files between any pair of potentially concurrent tasks.
-        for i in 0..self.tasks.len() {
-            for j in (i + 1)..self.tasks.len() {
-                let a = &self.tasks[i];
-                let b = &self.tasks[j];
-                let ordered = ancestors[&a.task_id].contains(&b.task_id)
-                    || ancestors[&b.task_id].contains(&a.task_id);
-                if ordered {
-                    continue;
-                }
-                let a_norm: BTreeSet<String> = a.owned_files.iter().map(|s| norm_ci(s)).collect();
-                for bf in &b.owned_files {
-                    if a_norm.contains(&norm_ci(bf)) {
-                        return Err(SwarmError::OwnershipConflict {
-                            task_a: a.task_id.clone(),
-                            task_b: b.task_id.clone(),
-                            path: bf.clone(),
-                        });
-                    }
-                }
-            }
-        }
-
+        self.validate_ownership(&visited_order, &parents)?;
         Ok(waves)
+    }
+
+    fn validate_ownership(
+        &self,
+        order: &[usize],
+        parents: &[Vec<usize>],
+    ) -> Result<(), SwarmError> {
+        // Preserve the first spelling in each task's BTreeSet for diagnostics.
+        let mut owners: BTreeMap<String, Vec<(usize, &str)>> = BTreeMap::new();
+        for (i, task) in self.tasks.iter().enumerate() {
+            for file in &task.owned_files {
+                let group = owners.entry(norm_ci(file)).or_default();
+                if group.last().is_none_or(|&(last, _)| last != i) {
+                    group.push((i, file));
+                }
+            }
+        }
+
+        // Borrow the suffixes instead of materializing every pair on a hot path.
+        let mut later = BTreeMap::new();
+        for group in owners.values() {
+            for pos in 1..group.len() {
+                let i = group[pos - 1].0;
+                later.entry(i).or_insert_with(Vec::new).push(&group[pos..]);
+            }
+        }
+        let sources: Vec<_> = later.into_iter().collect();
+        if sources.is_empty() {
+            return Ok(());
+        }
+
+        // Each bit represents one earlier input owner. Propagate in separate
+        // directions so siblings never become ordered via a common ancestor.
+        let mut ancestors = vec![0u64; order.len()];
+        let mut descendants = vec![0u64; order.len()];
+        for batch in sources.chunks(u64::BITS as usize) {
+            ancestors.fill(0);
+            descendants.fill(0);
+            for (bit, (i, _)) in batch.iter().enumerate() {
+                ancestors[*i] = 1 << bit;
+                descendants[*i] = 1 << bit;
+            }
+            for &child in order {
+                for &parent in &parents[child] {
+                    ancestors[child] |= ancestors[parent];
+                }
+            }
+            for &child in order.iter().rev() {
+                for &parent in &parents[child] {
+                    descendants[parent] |= descendants[child];
+                }
+            }
+
+            // Sources are in input order. For each path only the first
+            // unordered later owner can win the original (i, j, raw path) tie.
+            for (bit, (i, groups)) in batch.iter().enumerate() {
+                let conflict = groups
+                    .iter()
+                    .filter_map(|group| {
+                        group
+                            .iter()
+                            .copied()
+                            .find(|&(j, _)| (ancestors[j] | descendants[j]) & (1 << bit) == 0)
+                    })
+                    .min();
+                if let Some((j, path)) = conflict {
+                    return Err(SwarmError::OwnershipConflict {
+                        task_a: self.tasks[*i].task_id.clone(),
+                        task_b: self.tasks[j].task_id.clone(),
+                        path: path.to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 }
 
