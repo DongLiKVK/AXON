@@ -411,6 +411,8 @@ struct Task {
     query: String,
     #[serde(default)]
     files: Vec<String>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -650,6 +652,9 @@ impl Pool {
         }
         let mut args = json!({"workspaceKey":self.root,"prompt":prompt,"role":"readonly",
             "maxCostTier":"free_pool","async":true,"selfContained":true,"enableTools":false});
+        if let Some(model) = task.model.as_deref().filter(|m| !m.trim().is_empty()) {
+            args["model"] = json!(model);
+        }
         if writer {
             args["role"] = json!("writer");
             args["ownedFiles"] = json!(owned);
@@ -678,6 +683,47 @@ impl Pool {
         Ok(json!({"jobId":id,"status":"submitted","next":"Poll axon_job_status. Submission is not verification."}).to_string())
     }
 
+    fn dispatch_and_poll(
+        &mut self,
+        task: Task,
+        label: &str,
+    ) -> std::result::Result<Value, phase::AttemptError> {
+        let submitted = self.dispatch(task).map_err(classify_phase_error)?;
+        let submitted: Value = serde_json::from_str(&submitted)
+            .map_err(|_| phase::AttemptError::Fatal("invalid dispatch receipt".into()))?;
+        let job_id = submitted
+            .get("jobId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                phase::AttemptError::Fatal("dispatch receipt is missing jobId".into())
+            })?;
+        let deadline = Instant::now() + PHASE_TASK_TIMEOUT;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(phase::AttemptError::Fatal(format!(
+                    "{label} timed out while polling job `{job_id}`. The job may still be active. Poll axon_job_status with this jobId."
+                )));
+            }
+            let receipt = self.poll(job_id).map_err(|error| {
+                if self.native.is_some() {
+                    phase::AttemptError::Retryable(error)
+                } else {
+                    classify_phase_error(error)
+                }
+            })?;
+            let receipt: Value = serde_json::from_str(&receipt)
+                .map_err(|_| phase::AttemptError::Fatal("invalid job status receipt".into()))?;
+            if !matches!(
+                receipt.get("status").and_then(Value::as_str),
+                Some("running" | "queued" | "pending")
+            ) {
+                return Ok(receipt);
+            }
+            thread::sleep(PHASE_POLL_INTERVAL);
+        }
+    }
+
     fn phase(&mut self, args: Value) -> Result<String, String> {
         let root = self.root.clone();
         let writer_enabled =
@@ -685,6 +731,33 @@ impl Pool {
         let request = phase::parse_request(args)?;
         let native_writer_enabled = self.native.as_ref().is_some_and(NativePool::writer_enabled);
         let (plan, planning_mode, planner_job_id) = match request {
+            phase::PhaseRequest::Loop(loop_req) => {
+                let report = phase::run_loop_with_mode(
+                    &root,
+                    writer_enabled,
+                    native_writer_enabled,
+                    &loop_req,
+                    |task, _lap, prompt| {
+                        let role = match task.role {
+                            phase::Role::Readonly => Role::Readonly,
+                            phase::Role::Writer => Role::Writer,
+                        };
+                        self.dispatch_and_poll(
+                            Task {
+                                prompt: prompt.to_owned(),
+                                role,
+                                owned_files: task.owned_files.clone(),
+                                query: task.query.clone(),
+                                files: task.files.clone(),
+                                model: task.model.clone(),
+                            },
+                            &format!("loop task `{}`", task.task_id),
+                        )
+                    },
+                )?;
+                return serde_json::to_string(&report)
+                    .map_err(|_| "cannot encode loop report".into());
+            }
             phase::PhaseRequest::Plan(plan) => (plan, "provided", None),
             phase::PhaseRequest::Goal(goal) => {
                 let prompt = phase::planner_prompt(&root, &goal, writer_enabled)
@@ -695,6 +768,7 @@ impl Pool {
                     owned_files: Vec::new(),
                     query: String::new(),
                     files: Vec::new(),
+                    model: goal.planner_model.clone(),
                 })?;
                 let submitted: Value = serde_json::from_str(&submitted)
                     .map_err(|_| "planner returned an invalid dispatch receipt".to_string())?;
@@ -757,50 +831,17 @@ impl Pool {
                     phase::Role::Readonly => Role::Readonly,
                     phase::Role::Writer => Role::Writer,
                 };
-                let submitted = self
-                    .dispatch(Task {
+                self.dispatch_and_poll(
+                    Task {
                         prompt: prompt.to_owned(),
                         role,
                         owned_files: task.owned_files.clone(),
                         query: task.query.clone(),
                         files: task.files.clone(),
-                    })
-                    .map_err(classify_phase_error)?;
-                let submitted: Value = serde_json::from_str(&submitted)
-                    .map_err(|_| phase::AttemptError::Fatal("invalid dispatch receipt".into()))?;
-                let job_id = submitted
-                    .get("jobId")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.trim().is_empty())
-                    .ok_or_else(|| {
-                        phase::AttemptError::Fatal("dispatch receipt is missing jobId".into())
-                    })?;
-                let deadline = Instant::now() + PHASE_TASK_TIMEOUT;
-                loop {
-                    if Instant::now() >= deadline {
-                        return Err(phase::AttemptError::Fatal(format!(
-                            "phase task `{}` timed out while polling job `{job_id}`. The job may still be active. Poll axon_job_status with this jobId.",
-                            task.task_id
-                        )));
-                    }
-                    let receipt = self.poll(job_id).map_err(|error| {
-                        if self.native.is_some() {
-                            phase::AttemptError::Retryable(error)
-                        } else {
-                            classify_phase_error(error)
-                        }
-                    })?;
-                    let receipt: Value = serde_json::from_str(&receipt).map_err(|_| {
-                        phase::AttemptError::Fatal("invalid job status receipt".into())
-                    })?;
-                    if !matches!(
-                        receipt.get("status").and_then(Value::as_str),
-                        Some("running" | "queued" | "pending")
-                    ) {
-                        return Ok(receipt);
-                    }
-                    thread::sleep(PHASE_POLL_INTERVAL);
-                }
+                        model: task.model.clone(),
+                    },
+                    &format!("phase task `{}`", task.task_id),
+                )
             },
         )?;
         let mut report =

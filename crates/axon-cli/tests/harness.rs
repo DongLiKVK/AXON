@@ -90,6 +90,13 @@ fn assert_handshake(resps: &[Value]) {
                 assert_eq!(ann["readOnlyHint"], false, "{name}");
                 assert_eq!(ann["destructiveHint"], false, "{name}");
                 assert_eq!(ann["openWorldHint"], true, "{name}");
+                if name == "axon_phase" {
+                    let alts = tool["inputSchema"]["oneOf"].as_array().unwrap();
+                    assert_eq!(alts.len(), 3, "axon_phase must expose tasks/plan/loop");
+                    assert_eq!(alts[2]["properties"]["mode"]["enum"], json!(["loop"]));
+                    assert_eq!(alts[2]["properties"]["maxLaps"]["minimum"], 1);
+                    assert_eq!(alts[2]["properties"]["maxLaps"]["maximum"], 5);
+                }
             }
             other => panic!("unexpected tool {other}"),
         }

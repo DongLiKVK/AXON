@@ -41,7 +41,8 @@ fn phase_task_schema() -> Value {
             "files": {"type":"array", "items":{"type":"string"}, "maxItems":10},
             "query": {"type":"string", "maxLength":256},
             "costTier": {"type":"string", "enum":["free_pool"], "default":"free_pool"},
-            "maxRetries": {"type":"integer", "minimum":0, "maximum":2}
+            "maxRetries": {"type":"integer", "minimum":0, "maximum":2},
+            "model": {"type":"string", "minLength":1, "maxLength":128}
         },
         "required":["taskId","prompt"],
         "additionalProperties":false
@@ -167,7 +168,7 @@ pub(super) fn tools(writer: bool) -> Value {
             },
             {
                 "name": "axon_phase",
-                "description": "Plan and execute one complete free_pool phase. Supply either a natural-language goal with acceptanceCriteria and optional contextFiles/writableFiles, or a prebuilt tasks DAG. Goal mode asks a read-only free_pool planner for a plan, checks it against exact scopes, then executes tasks sequentially. Outputs and dependency results are untrusted, verification remains false, and candidates are never applied automatically.",
+                "description": "Plan and execute one complete free_pool phase. Supply a prebuilt tasks DAG, a role-tiered goal (optional mode=\"plan\", plannerModel/workerModel, acceptanceCriteria, contextFiles/writableFiles), or an L0-gated bounded Loop preset (mode=\"loop\", maxLaps 1..=5, workerModel/reviewerModel; worker -> deterministic L0 gate -> independent readonly reviewer with no-progress early stop). Outputs and dependency results are untrusted, verification remains false, and candidates are never applied automatically.",
                 "inputSchema": {
                     "type":"object",
                     "oneOf":[
@@ -184,15 +185,36 @@ pub(super) fn tools(writer: bool) -> Value {
                         {
                             "type":"object",
                             "properties": {
+                                "mode":{"type":"string", "enum":["plan"]},
                                 "goal":{"type":"string", "minLength":1, "maxLength":2048},
                                 "acceptanceCriteria":{"type":"array", "minItems":1, "maxItems":16, "items":{"type":"string", "minLength":1, "maxLength":1024}},
                                 "contextFiles":{"type":"array", "maxItems":10, "items":{"type":"string"}},
                                 "writableFiles":{"type":"array", "maxItems":32, "items":{"type":"string"}},
                                 "maxTasks":{"type":"integer", "minimum":1, "maximum":32, "default":16},
                                 "maxCostTier":{"type":"string", "enum":["free_pool"], "default":"free_pool"},
-                                "maxRetries":{"type":"integer", "minimum":0, "maximum":2, "default":1}
+                                "maxRetries":{"type":"integer", "minimum":0, "maximum":2, "default":1},
+                                "plannerModel":{"type":"string", "minLength":1, "maxLength":128},
+                                "workerModel":{"type":"string", "minLength":1, "maxLength":128}
                             },
                             "required":["goal","acceptanceCriteria"],
+                            "additionalProperties":false
+                        },
+                        {
+                            "type":"object",
+                            "properties": {
+                                "mode":{"type":"string", "enum":["loop"]},
+                                "goal":{"type":"string", "minLength":1, "maxLength":2048},
+                                "acceptanceCriteria":{"type":"array", "minItems":1, "maxItems":16, "items":{"type":"string", "minLength":1, "maxLength":1024}},
+                                "role":{"type":"string", "enum":["readonly","writer"], "default":"readonly"},
+                                "files":{"type":"array", "maxItems":10, "items":{"type":"string"}},
+                                "query":{"type":"string", "maxLength":256},
+                                "ownedFiles":{"type":"array", "maxItems":32, "items":{"type":"string"}},
+                                "workerModel":{"type":"string", "minLength":1, "maxLength":128},
+                                "reviewerModel":{"type":"string", "minLength":1, "maxLength":128},
+                                "maxLaps":{"type":"integer", "minimum":1, "maximum":5, "default":2},
+                                "maxCostTier":{"type":"string", "enum":["free_pool"], "default":"free_pool"}
+                            },
+                            "required":["mode","goal","acceptanceCriteria"],
                             "additionalProperties":false
                         }
                     ]
@@ -276,20 +298,20 @@ mod tests {
             let alternatives = phase["inputSchema"]["oneOf"]
                 .as_array()
                 .expect("phase input alternatives");
-            assert_eq!(alternatives.len(), 2);
+            assert_eq!(alternatives.len(), 3);
             assert!(
                 alternatives
                     .iter()
                     .all(|schema| schema["additionalProperties"] == false)
             );
-            assert_eq!(
-                alternatives[0]["properties"]["maxCostTier"]["enum"],
-                serde_json::json!(["free_pool"])
-            );
-            assert_eq!(
-                alternatives[1]["properties"]["maxCostTier"]["enum"],
-                serde_json::json!(["free_pool"])
-            );
+            for alt in alternatives {
+                assert_eq!(
+                    alt["properties"]["maxCostTier"]["enum"],
+                    serde_json::json!(["free_pool"])
+                );
+            }
+            assert_eq!(alternatives[2]["properties"]["maxLaps"]["minimum"], 1);
+            assert_eq!(alternatives[2]["properties"]["maxLaps"]["maximum"], 5);
         }
     }
 }
