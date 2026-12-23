@@ -47,6 +47,7 @@ impl SwarmControl for DefaultControl {}
 
 // A permit covers the entire worker (Git operations, verification and cleanup).
 // Reductions drain running work. Poll even when every running test is blocked.
+#[cfg(test)]
 fn bounded<T: Send>(
     n: usize,
     control: &dyn SwarmControl,
@@ -234,6 +235,399 @@ struct ReservedWave<'a> {
 }
 
 impl ReservedWave<'_> {
+    fn dispatch_one(
+        &self,
+        idx: usize,
+        store: &mut SqliteStore,
+        current_state: &mut axon_core::KernelState,
+        next_ts: &mut impl FnMut() -> u64,
+    ) -> Result<(), SwarmError> {
+        let prefix = if self.index.is_some() {
+            "disp"
+        } else {
+            "dispatch"
+        };
+        let tid = &self.workers[idx].task.task_id;
+        let out = store.execute_command(
+            self.run_id,
+            Some(&format!("{prefix}-{tid}")),
+            next_ts(),
+            Command::DispatchAttempt {
+                task_id: tid.clone(),
+                attempt_id: format!("att-{tid}"),
+                reservation_id: format!("res-{tid}"),
+                baseline_commit: self.baseline.to_owned(),
+            },
+        )?;
+        *current_state = out.state;
+        Ok(())
+    }
+
+    fn create_worktrees(
+        &self,
+        repo: &Path,
+        parent: &Path,
+    ) -> Result<Vec<(PathBuf, String, SwarmWorktreeOwnership)>, SwarmError> {
+        // Serialize worktree creation to avoid index.lock races. Do not start
+        // edits until every worker has a stamped, isolated worktree.
+        let mut paths = Vec::with_capacity(self.workers.len());
+        for w in self.workers {
+            let tid = &w.task.task_id;
+            let branch = match self.index {
+                None => format!("axon-swarm/{}/{tid}", self.run_id),
+                Some(i) => format!("axon-dag/{}/w{i}/{tid}", self.run_id),
+            };
+            let dir = parent.join(format!("wt-{tid}"));
+            match create_owned_worktree(repo, &dir, &branch, self.baseline, self.run_id, tid) {
+                Ok(owner) => paths.push((dir, branch, owner)),
+                Err(err) => {
+                    cleanup_worktrees(repo, &paths);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    fn run_single_worker(
+        &self,
+        idx: usize,
+        dir: &Path,
+        branch: &str,
+        control: &dyn SwarmControl,
+        cfg: &BenchConfig,
+    ) -> Result<PreparedWorker, SwarmError> {
+        let w = self.workers[idx];
+        crate::guard::write_edits(dir, w)?;
+        if is_dirty_tracked(dir)? {
+            let tid = &w.task.task_id;
+            let message = match self.index {
+                None => format!("swarm({tid}): candidate edits"),
+                Some(i) => format!("dag(w{i}/{tid}): edits"),
+            };
+            commit_all(dir, &message)?;
+        }
+        let changed_files = capture_changed_files(dir, self.baseline, "HEAD")?;
+        // Reject through the normal failed-attempt path so dispatched holds settle.
+        let candidate_err = if changed_files.is_empty() && !w.task.owned_files.is_empty() {
+            Some(format!(
+                "task {}: empty Git diff against wave baseline; writer changed no files",
+                w.task.task_id
+            ))
+        } else {
+            verify_diff_within_ownership(&w.task.task_id, &changed_files, &w.task.owned_files)
+                .err()
+                .map(|e| e.to_string())
+        };
+        let verify_outcome = control.verify(&w.task.task_id, dir, &w.unit_tests, cfg)?;
+        Ok(PreparedWorker {
+            idx,
+            branch: branch.to_owned(),
+            changed_files,
+            verify_outcome,
+            candidate_err,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_aborted_wave(
+        &self,
+        repo: &Path,
+        patch_dir: &Path,
+        store: &mut SqliteStore,
+        current_state: &mut axon_core::KernelState,
+        budget_unit: &str,
+        next_ts: &mut impl FnMut() -> u64,
+        dispatched: &[bool],
+        outcomes: &[Option<Result<PreparedWorker, String>>],
+    ) {
+        let (fin_prefix, ver_prefix) = if self.index.is_some() {
+            ("fin", "ver")
+        } else {
+            ("finish", "verify")
+        };
+
+        // 1. Release reservations for tasks that were never dispatched.
+        for (idx, w) in self.workers.iter().enumerate() {
+            if !dispatched[idx] {
+                let res_id = format!("res-{}", w.task.task_id);
+                if let Ok(out) = store.execute_command(
+                    self.run_id,
+                    Some(&format!("rel-{res_id}")),
+                    next_ts(),
+                    Command::ReleaseBudget {
+                        reservation_id: res_id,
+                        reason: "wave aborted before task dispatch".into(),
+                    },
+                ) {
+                    *current_state = out.state;
+                }
+            }
+        }
+
+        // 2. Hold unknown/errored dispatched tasks as UnknownPending (never zero-settle).
+        for (idx, w) in self.workers.iter().enumerate() {
+            if dispatched[idx] && !matches!(&outcomes[idx], Some(Ok(_))) {
+                let res_id = format!("res-{}", w.task.task_id);
+                let reason = match &outcomes[idx] {
+                    Some(Err(msg)) => format!("wave aborted after dispatch: {msg}"),
+                    _ => "wave aborted with unknown worker outcome".into(),
+                };
+                if let Ok(out) = store.execute_command(
+                    self.run_id,
+                    Some(&format!("unk-{res_id}")),
+                    next_ts(),
+                    Command::MarkBudgetUnknown {
+                        reservation_id: res_id,
+                        reason,
+                    },
+                ) {
+                    *current_state = out.state;
+                }
+            }
+        }
+
+        // 3. Record actual execution/verification status and settle completed peers (no merge).
+        let mut completed: Vec<&PreparedWorker> = outcomes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, o)| {
+                if dispatched[idx] {
+                    o.as_ref().and_then(|r| r.as_ref().ok())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for p in &completed {
+            let w = self.workers[p.idx];
+            let tid = &w.task.task_id;
+            let aid = format!("att-{tid}");
+            if !p.changed_files.is_empty() {
+                let _ = fs::create_dir_all(patch_dir);
+                let patch_name = match self.index {
+                    None => format!("{tid}.abort.patch"),
+                    Some(i) => format!("w{i}-{tid}.abort.patch"),
+                };
+                let _ = preserve_patch(repo, self.baseline, &p.branch, &patch_dir.join(patch_name));
+            }
+            let exec_status = if p.candidate_err.is_some() {
+                ExecutionStatus::Failed
+            } else {
+                ExecutionStatus::Succeeded
+            };
+            if let Ok(out) = store.execute_command(
+                self.run_id,
+                Some(&format!("{fin_prefix}-{tid}")),
+                next_ts(),
+                Command::FinishExecution {
+                    task_id: tid.clone(),
+                    attempt_id: aid.clone(),
+                    status: exec_status,
+                    summary: p
+                        .candidate_err
+                        .clone()
+                        .unwrap_or_else(|| "wave aborted before merge".into()),
+                },
+            ) {
+                *current_state = out.state;
+            }
+            if exec_status == ExecutionStatus::Succeeded {
+                let pre_ok = outcome_passed(&p.verify_outcome);
+                if let Ok(vout) = store.execute_command(
+                    self.run_id,
+                    Some(&format!("{ver_prefix}-{tid}")),
+                    next_ts(),
+                    Command::RecordVerification {
+                        task_id: tid.clone(),
+                        attempt_id: aid,
+                        status: if pre_ok {
+                            VerificationStatus::Passed
+                        } else {
+                            VerificationStatus::Failed
+                        },
+                        exit_code: p.verify_outcome.exit_code,
+                        tests_run: p.verify_outcome.tests_run,
+                        tests_failed: p.verify_outcome.tests_failed,
+                        summary: "isolated worktree verification (not merged due to wave abort)"
+                            .into(),
+                    },
+                ) {
+                    *current_state = vout.state;
+                }
+            }
+        }
+        // Settle refunding/within-reserve workers first so surplus returns to available.
+        completed.sort_by_key(|p| {
+            let w = self.workers[p.idx];
+            u8::from(w.actual_cost > w.task.reserve_amount)
+        });
+        for p in completed {
+            let w = self.workers[p.idx];
+            let res_id = format!("res-{}", w.task.task_id);
+            let _ = settle_or_mark_unknown(
+                store,
+                self.run_id,
+                &res_id,
+                budget_unit,
+                w.task.reserve_amount,
+                w.actual_cost,
+                "wave aborted before merge",
+                next_ts,
+                current_state,
+            );
+        }
+
+        // 4. Persist checkpoint and WAL before returning the abort error.
+        let _ = store.save_checkpoint(self.run_id, next_ts());
+        let _ = store.checkpoint_wal();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_and_dispatch(
+        &self,
+        repo: &Path,
+        parent: &Path,
+        patch_dir: &Path,
+        store: &mut SqliteStore,
+        current_state: &mut axon_core::KernelState,
+        budget_unit: &str,
+        next_ts: &mut impl FnMut() -> u64,
+        control: &dyn SwarmControl,
+        cfg: &BenchConfig,
+    ) -> Result<Vec<PreparedWorker>, SwarmError> {
+        let n = self.workers.len();
+        let mut dispatched = vec![false; n];
+        let mut outcomes: Vec<Option<Result<PreparedWorker, String>>> =
+            (0..n).map(|_| None).collect();
+
+        let paths = match self.create_worktrees(repo, parent) {
+            Ok(p) => p,
+            Err(err) => {
+                self.reconcile_aborted_wave(
+                    repo,
+                    patch_dir,
+                    store,
+                    current_state,
+                    budget_unit,
+                    next_ts,
+                    &dispatched,
+                    &outcomes,
+                );
+                return Err(err);
+            }
+        };
+
+        let mut abort_err: Option<SwarmError> = None;
+        let mut next = 0usize;
+        let mut completed = 0usize;
+        thread::scope(|scope| {
+            let mut threads = Vec::new();
+            while (abort_err.is_none() && completed < n) || !threads.is_empty() {
+                if abort_err.is_none() {
+                    match control.parallelism() {
+                        Ok(cap) if (1..=32).contains(&cap) => {
+                            while abort_err.is_none() && next < n && threads.len() < cap {
+                                let idx = next;
+                                if let Err(err) =
+                                    self.dispatch_one(idx, store, current_state, next_ts)
+                                {
+                                    abort_err = Some(err);
+                                    break;
+                                }
+                                dispatched[idx] = true;
+                                next += 1;
+                                let (dir, branch, _) = &paths[idx];
+                                let dir_ref = dir.as_path();
+                                let branch_ref = branch.as_str();
+                                match thread::Builder::new().spawn_scoped(scope, move || {
+                                    self.run_single_worker(idx, dir_ref, branch_ref, control, cfg)
+                                }) {
+                                    Ok(h) => {
+                                        threads.push((idx, h));
+                                        if let Err(err) = control.activity(threads.len(), 1) {
+                                            abort_err.get_or_insert(err);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        outcomes[idx] = Some(Err(format!(
+                                            "failed to spawn worker thread: {err}"
+                                        )));
+                                        abort_err = Some(SwarmError::Io(err));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            abort_err = Some(SwarmError::Invariant("invalid worker cap".into()));
+                        }
+                        Err(err) => {
+                            abort_err = Some(err);
+                        }
+                    }
+                }
+                if let Some(i) = threads.iter().position(|(_, h)| h.is_finished()) {
+                    let (idx, h) = threads.swap_remove(i);
+                    let joined = h
+                        .join()
+                        .unwrap_or_else(|_| Err(SwarmError::Invariant("worker panicked".into())));
+                    if abort_err.is_none()
+                        && let Err(err) = control.activity(threads.len(), 0)
+                    {
+                        abort_err.get_or_insert(err);
+                    }
+                    match joined {
+                        Ok(prepared) => outcomes[idx] = Some(Ok(prepared)),
+                        Err(err) => {
+                            outcomes[idx] = Some(Err(err.to_string()));
+                            abort_err.get_or_insert(err);
+                        }
+                    }
+                    completed += 1;
+                } else if !threads.is_empty() {
+                    thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        });
+
+        // Worktrees are always cleaned after every scoped worker has exited.
+        cleanup_worktrees(repo, &paths);
+
+        if let Some(err) = abort_err {
+            self.reconcile_aborted_wave(
+                repo,
+                patch_dir,
+                store,
+                current_state,
+                budget_unit,
+                next_ts,
+                &dispatched,
+                &outcomes,
+            );
+            return Err(err);
+        }
+
+        let mut prepared = Vec::with_capacity(n);
+        for item in outcomes {
+            match item {
+                Some(Ok(p)) => prepared.push(p),
+                Some(Err(msg)) => {
+                    return Err(SwarmError::Invariant(format!(
+                        "worker failed without abort error: {msg}"
+                    )));
+                }
+                None => {
+                    return Err(SwarmError::Invariant(
+                        "worker missing outcome after wave completion".into(),
+                    ));
+                }
+            }
+        }
+        prepared.sort_unstable_by_key(|p| p.idx);
+        Ok(prepared)
+    }
+
+    #[cfg(test)]
     fn dispatch(
         &self,
         store: &mut SqliteStore,
@@ -282,6 +676,7 @@ impl ReservedWave<'_> {
         Ok(())
     }
 
+    #[cfg(test)]
     fn prepare(
         &self,
         repo: &Path,
@@ -289,56 +684,10 @@ impl ReservedWave<'_> {
         control: &dyn SwarmControl,
         cfg: &BenchConfig,
     ) -> Result<Vec<PreparedWorker>, SwarmError> {
-        // Serialize worktree creation to avoid index.lock races. Do not start
-        // edits until every worker has a stamped, isolated worktree.
-        let mut paths = Vec::with_capacity(self.workers.len());
-        for w in self.workers {
-            let tid = &w.task.task_id;
-            let branch = match self.index {
-                None => format!("axon-swarm/{}/{tid}", self.run_id),
-                Some(i) => format!("axon-dag/{}/w{i}/{tid}", self.run_id),
-            };
-            let dir = parent.join(format!("wt-{tid}"));
-            match create_owned_worktree(repo, &dir, &branch, self.baseline, self.run_id, tid) {
-                Ok(owner) => paths.push((dir, branch, owner)),
-                Err(err) => {
-                    cleanup_worktrees(repo, &paths);
-                    return Err(err);
-                }
-            }
-        }
+        let paths = self.create_worktrees(repo, parent)?;
         let prepared = bounded(self.workers.len(), control, |idx| {
-            let w = self.workers[idx];
             let (dir, branch, _) = &paths[idx];
-            crate::guard::write_edits(dir, w)?;
-            if is_dirty_tracked(dir)? {
-                let tid = &w.task.task_id;
-                let message = match self.index {
-                    None => format!("swarm({tid}): candidate edits"),
-                    Some(i) => format!("dag(w{i}/{tid}): edits"),
-                };
-                commit_all(dir, &message)?;
-            }
-            let changed_files = capture_changed_files(dir, self.baseline, "HEAD")?;
-            // Reject through the normal failed-attempt path so dispatched holds settle.
-            let candidate_err = if changed_files.is_empty() && !w.task.owned_files.is_empty() {
-                Some(format!(
-                    "task {}: empty Git diff against wave baseline; writer changed no files",
-                    w.task.task_id
-                ))
-            } else {
-                verify_diff_within_ownership(&w.task.task_id, &changed_files, &w.task.owned_files)
-                    .err()
-                    .map(|e| e.to_string())
-            };
-            let verify_outcome = control.verify(&w.task.task_id, dir, &w.unit_tests, cfg)?;
-            Ok(PreparedWorker {
-                idx,
-                branch: branch.clone(),
-                changed_files,
-                verify_outcome,
-                candidate_err,
-            })
+            self.run_single_worker(idx, dir, branch, control, cfg)
         });
         // bounded joins scoped workers even on cancellation. Clean up before
         // propagating any worker or control-plane error.
@@ -533,10 +882,19 @@ pub fn run_swarm_wave(
         baseline: &pre_swarm_head,
         index: None,
     };
-    wave.dispatch(&mut store, &mut current_state, &mut next_ts)?;
     let wt_parent = TempDir::new()?;
     let cfg = BenchConfig::default();
-    let prepared = wave.prepare(repo_dir, wt_parent.path(), &DefaultControl, &cfg)?;
+    let prepared = wave.prepare_and_dispatch(
+        repo_dir,
+        wt_parent.path(),
+        patch_dir,
+        &mut store,
+        &mut current_state,
+        budget_unit,
+        &mut next_ts,
+        &DefaultControl,
+        &cfg,
+    )?;
 
     let available = current_state
         .budgets
@@ -1701,9 +2059,18 @@ pub fn run_controlled_dag(
             baseline: &wave_start_head,
             index: Some(wave_idx),
         };
-        wave.dispatch(&mut store, &mut current_state, &mut next_ts)?;
         let wt_parent = TempDir::new()?;
-        let prepared = wave.prepare(repo_dir, wt_parent.path(), control, &cfg)?;
+        let prepared = wave.prepare_and_dispatch(
+            repo_dir,
+            wt_parent.path(),
+            patch_dir,
+            &mut store,
+            &mut current_state,
+            budget_unit,
+            &mut next_ts,
+            control,
+            &cfg,
+        )?;
 
         let available = current_state
             .budgets
