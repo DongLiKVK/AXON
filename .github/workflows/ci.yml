@@ -89,6 +89,74 @@ jobs:
           cargo clippy --manifest-path axon-client-foundation/Cargo.toml --workspace --all-targets --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Align NUL device DACL for LPAC Cargo tests
+        shell: pwsh
+        run: |
+          # Windows 11 Desktop grants S-1-15-2-2 (ALL RESTRICTED APPLICATION PACKAGES)
+          # read/write on \\.\NUL; Windows Server 2025 omits it, causing Cargo inside
+          # strict LPAC to fail spawning rustc -vV with Access Denied on child stdin.
+          $ErrorActionPreference = 'Stop'
+          $cs = @'
+          using System;
+          using System.Runtime.InteropServices;
+          using Microsoft.Win32.SafeHandles;
+          public static class NullDaclAligner {
+              [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
+              [DllImport("advapi32.dll", SetLastError = true)]
+              static extern uint GetSecurityInfo(IntPtr handle, int objType, uint info, out IntPtr owner, out IntPtr group, out IntPtr dacl, out IntPtr sacl, out IntPtr sd);
+              [DllImport("advapi32.dll", SetLastError = true)]
+              static extern uint SetSecurityInfo(IntPtr handle, int objType, uint info, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+              [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern bool ConvertSecurityDescriptorToStringSecurityDescriptorW(IntPtr sd, uint rev, uint info, out IntPtr str, out uint len);
+              [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint rev, out IntPtr sd, out uint size);
+              [DllImport("advapi32.dll", SetLastError = true)]
+              static extern bool GetSecurityDescriptorDacl(IntPtr sd, out bool present, out IntPtr dacl, out bool defaulted);
+              [DllImport("kernel32.dll")]
+              static extern IntPtr LocalFree(IntPtr h);
+              static string ReadSddl(SafeFileHandle h) {
+                  uint rc = GetSecurityInfo(h.DangerousGetHandle(), 6, 4, out _, out _, out _, out _, out IntPtr sd);
+                  if (rc != 0) throw new Exception("GetSecurityInfo failed: " + rc);
+                  try {
+                      if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, 4, out IntPtr s, out _))
+                          throw new Exception("ConvertSecurityDescriptorToStringSecurityDescriptorW failed: " + Marshal.GetLastWin32Error());
+                      try { return Marshal.PtrToStringUni(s); } finally { LocalFree(s); }
+                  } finally { LocalFree(sd); }
+              }
+              public static void Align() {
+                  const string ace = "(A;;0x1201bf;;;S-1-15-2-2)";
+                  using var hRead = CreateFileW(@"\\.\NUL", 0x00020000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+                  if (hRead.IsInvalid) throw new Exception("CreateFileW(READ_CONTROL) failed: " + Marshal.GetLastWin32Error());
+                  string before = ReadSddl(hRead);
+                  Console.WriteLine("NUL_SDDL_BEFORE=" + before);
+                  if (before.Contains("S-1-15-2-2", StringComparison.Ordinal)) {
+                      Console.WriteLine("NUL_SDDL_AFTER=" + before);
+                      return;
+                  }
+                  if (!before.StartsWith("D:", StringComparison.Ordinal)) {
+                      throw new Exception("Unexpected NUL SDDL: " + before);
+                  }
+                  string target = before + ace;
+                  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(target, 1, out IntPtr sd2, out _))
+                      throw new Exception("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: " + Marshal.GetLastWin32Error());
+                  try {
+                      if (!GetSecurityDescriptorDacl(sd2, out bool present, out IntPtr dacl, out _) || !present || dacl == IntPtr.Zero)
+                          throw new Exception("GetSecurityDescriptorDacl failed");
+                      using var hWrite = CreateFileW(@"\\.\NUL", 0x00060000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+                      if (hWrite.IsInvalid) throw new Exception("CreateFileW(READ_CONTROL|WRITE_DAC) failed: " + Marshal.GetLastWin32Error());
+                      uint rc = SetSecurityInfo(hWrite.DangerousGetHandle(), 6, 4, IntPtr.Zero, IntPtr.Zero, dacl, IntPtr.Zero);
+                      if (rc != 0) throw new Exception("SetSecurityInfo failed: " + rc);
+                      Console.WriteLine("NUL_SDDL_AFTER=" + ReadSddl(hWrite));
+                  } finally {
+                      LocalFree(sd2);
+                  }
+              }
+          }
+          '@
+          Add-Type -TypeDefinition $cs
+          [NullDaclAligner]::Align()
+
       - name: Run root workspace Rust tests
         shell: pwsh
         run: |
