@@ -1,4 +1,5 @@
 /target/
+.axon-worktrees/
 .local/
 *.db
 *.db-wal

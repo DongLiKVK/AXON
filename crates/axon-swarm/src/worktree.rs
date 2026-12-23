@@ -2,17 +2,35 @@
 //! and non-destructive targeted rollback.
 
 use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
-use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::thread;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::dag::{SwarmError, norm_ci};
+
+use crate::git_support::{
+    self, GitError, MergeReceipt, RepoMergeLock, effective_refusal_patch_path, git_bytes,
+    has_in_progress_git_op, list_commit_changes, load_merge_receipt, merge_receipt_path,
+    normalize_fs_path, remove_empty_parents, resolve_commit, write_merge_receipt,
+};
+pub use crate::git_support::{HeadIdentity, WorkspaceIdentity};
+
+impl From<GitError> for SwarmError {
+    fn from(value: GitError) -> Self {
+        match value {
+            GitError::Io(err) => Self::Io(err),
+            GitError::GitFailed { args, stderr } => Self::GitFailed { args, stderr },
+            GitError::LockTimeout(path) => Self::Invariant(format!(
+                "timed out acquiring swarm merge lock {}",
+                path.display()
+            )),
+            GitError::Receipt(e) => Self::Invariant(format!("serialize merge receipt: {e}")),
+        }
+    }
+}
 
 const WORKTREE_OWNER_STAMP: &str = "axon-worktree-owner.json";
 
@@ -34,83 +52,8 @@ pub enum SwarmMergeOutcome {
     },
 }
 
-struct SwarmMergeLock {
-    path: PathBuf,
-}
-
-impl SwarmMergeLock {
-    fn acquire(repo_dir: &Path) -> Result<Self, SwarmError> {
-        let lock_path = git_dir_path(repo_dir)?.join("axon-merge.lock");
-        if let Some(parent) = lock_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        for _ in 0..100 {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(_) => return Ok(Self { path: lock_path }),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Err(e) => return Err(SwarmError::Io(e)),
-            }
-        }
-        Err(SwarmError::Invariant(format!(
-            "timed out acquiring swarm merge lock {}",
-            lock_path.display()
-        )))
-    }
-}
-
-impl Drop for SwarmMergeLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
 pub(crate) fn git(repo_dir: &Path, args: &[&str]) -> Result<String, SwarmError> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(repo_dir)
-        .output()?;
-    if !out.status.success() {
-        return Err(SwarmError::GitFailed {
-            args: args.join(" "),
-            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        });
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-fn git_bytes(repo_dir: &Path, args: &[&str]) -> Result<Vec<u8>, SwarmError> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(repo_dir)
-        .output()?;
-    if !out.status.success() {
-        return Err(SwarmError::GitFailed {
-            args: args.join(" "),
-            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        });
-    }
-    Ok(out.stdout)
-}
-
-fn git_dir_path(repo_dir: &Path) -> Result<PathBuf, SwarmError> {
-    let raw = git(repo_dir, &["rev-parse", "--git-dir"])?;
-    let p = PathBuf::from(raw);
-    if p.is_absolute() {
-        Ok(p)
-    } else {
-        Ok(repo_dir.join(p))
-    }
-}
-
-fn resolve_commit(repo_dir: &Path, rev: &str) -> Result<String, SwarmError> {
-    let spec = format!("{rev}^{{commit}}");
-    git(repo_dir, &["rev-parse", "--verify", &spec])
+    git_support::git(repo_dir, args).map_err(Into::into)
 }
 
 fn paths_overlap(a: &str, b: &str) -> bool {
@@ -119,242 +62,9 @@ fn paths_overlap(a: &str, b: &str) -> bool {
     ac == bc || ac.starts_with(&format!("{bc}/")) || bc.starts_with(&format!("{ac}/"))
 }
 
-/// Captured identity of `HEAD` (symbolic branch ref or detached commit) plus its resolved SHA.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum HeadIdentity {
-    Symbolic { ref_name: String, commit: String },
-    Detached { commit: String },
-}
-
-impl HeadIdentity {
-    pub fn commit(&self) -> &str {
-        match self {
-            Self::Symbolic { commit, .. } | Self::Detached { commit } => commit,
-        }
-    }
-
-    pub fn describe(&self) -> String {
-        match self {
-            Self::Symbolic { ref_name, commit } => format!("{ref_name}@{commit}"),
-            Self::Detached { commit } => format!("DETACHED@{commit}"),
-        }
-    }
-
-    pub fn matches_target_ref(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Symbolic { ref_name: a, .. }, Self::Symbolic { ref_name: b, .. }) => a == b,
-            (Self::Detached { .. }, Self::Detached { .. }) => true,
-            _ => false,
-        }
-    }
-
-    pub fn with_commit(&self, commit: String) -> Self {
-        match self {
-            Self::Symbolic { ref_name, .. } => Self::Symbolic {
-                ref_name: ref_name.clone(),
-                commit,
-            },
-            Self::Detached { .. } => Self::Detached { commit },
-        }
-    }
-}
-
-/// Complete identity of a repository worktree and its checked-out ref/commit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceIdentity {
-    pub repo_common_dir: PathBuf,
-    pub worktree_root: PathBuf,
-    pub git_dir: PathBuf,
-    pub head: HeadIdentity,
-}
-
-impl WorkspaceIdentity {
-    pub fn matches_location_and_ref(&self, other: &Self) -> bool {
-        self.repo_common_dir == other.repo_common_dir
-            && self.worktree_root == other.worktree_root
-            && self.git_dir == other.git_dir
-            && self.head.matches_target_ref(&other.head)
-    }
-
-    pub fn with_commit(&self, commit: String) -> Self {
-        Self {
-            repo_common_dir: self.repo_common_dir.clone(),
-            worktree_root: self.worktree_root.clone(),
-            git_dir: self.git_dir.clone(),
-            head: self.head.with_commit(commit),
-        }
-    }
-
-    pub fn describe(&self) -> String {
-        format!(
-            "worktree={} common={} head={}",
-            self.worktree_root.display(),
-            self.repo_common_dir.display(),
-            self.head.describe()
-        )
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct MergeReceipt {
-    repo_common_dir: PathBuf,
-    worktree_root: PathBuf,
-    git_dir: PathBuf,
-    baseline_commit: String,
-    merged_commit: String,
-    target_head: HeadIdentity,
-}
-
-fn normalize_fs_path(path: &Path) -> String {
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut s = resolved.to_string_lossy().replace('\\', "/");
-    if let Some(rest) = s.strip_prefix("//?/UNC/") {
-        s = format!("//{rest}");
-    } else if let Some(rest) = s.strip_prefix("//?/unc/") {
-        s = format!("//{rest}");
-    } else if let Some(rest) = s.strip_prefix("//?/") {
-        s = rest.to_string();
-    }
-    let trimmed = s.trim_end_matches('/');
-    if cfg!(windows) {
-        trimmed.to_ascii_lowercase()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn clean_display_path(path: PathBuf) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path
-    }
-}
-
-fn canonicalize_git_path(repo_dir: &Path, raw: &str) -> Result<PathBuf, SwarmError> {
-    let p = PathBuf::from(raw);
-    let abs = if p.is_absolute() { p } else { repo_dir.join(p) };
-    Ok(clean_display_path(fs::canonicalize(abs)?))
-}
-
 /// Capture canonical repository, worktree, git-dir, branch/detached, and commit identity.
 pub fn capture_workspace_identity(repo_dir: &Path) -> Result<WorkspaceIdentity, SwarmError> {
-    let common_raw = git(repo_dir, &["rev-parse", "--git-common-dir"])?;
-    let toplevel_raw = git(repo_dir, &["rev-parse", "--show-toplevel"])?;
-    let git_dir_raw = git(repo_dir, &["rev-parse", "--git-dir"])?;
-    let head = read_head_identity(repo_dir)?;
-    Ok(WorkspaceIdentity {
-        repo_common_dir: canonicalize_git_path(repo_dir, &common_raw)?,
-        worktree_root: canonicalize_git_path(repo_dir, &toplevel_raw)?,
-        git_dir: canonicalize_git_path(repo_dir, &git_dir_raw)?,
-        head,
-    })
-}
-
-fn merge_receipt_path(git_dir: &Path, merged_commit: &str) -> PathBuf {
-    git_dir
-        .join("axon-recovery")
-        .join("merge-receipts")
-        .join(format!("{merged_commit}.json"))
-}
-
-fn write_merge_receipt(receipt: &MergeReceipt) -> Result<(), SwarmError> {
-    let path = merge_receipt_path(&receipt.git_dir, &receipt.merged_commit);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(receipt)
-        .map_err(|e| SwarmError::Invariant(format!("serialize merge receipt: {e}")))?;
-    fs::write(&path, json)?;
-    Ok(())
-}
-
-fn load_merge_receipt(git_dir: &Path, merged_commit: &str) -> Result<Option<MergeReceipt>, String> {
-    let path = merge_receipt_path(git_dir, merged_commit);
-    if !path.exists() {
-        return Ok(None);
-    }
-    let raw = fs::read_to_string(&path)
-        .map_err(|e| format!("failed to read merge receipt {}: {e}", path.display()))?;
-    let receipt: MergeReceipt = serde_json::from_str(&raw)
-        .map_err(|e| format!("corrupt merge receipt {}: {e}", path.display()))?;
-    Ok(Some(receipt))
-}
-
-fn read_head_identity(repo_dir: &Path) -> Result<HeadIdentity, SwarmError> {
-    let commit = head_commit(repo_dir)?;
-    let sym_out = Command::new("git")
-        .args(["symbolic-ref", "-q", "HEAD"])
-        .current_dir(repo_dir)
-        .output()?;
-    if sym_out.status.success() {
-        let ref_name = String::from_utf8_lossy(&sym_out.stdout).trim().to_string();
-        if !ref_name.is_empty() {
-            return Ok(HeadIdentity::Symbolic { ref_name, commit });
-        }
-    }
-    Ok(HeadIdentity::Detached { commit })
-}
-
-fn parse_single_tree_entry(raw: &[u8]) -> Option<(String, String)> {
-    let text = String::from_utf8_lossy(raw);
-    let entry = text.split('\0').find(|s| !s.is_empty())?;
-    let (meta, _) = entry.split_once('\t')?;
-    let mut parts = meta.split_whitespace();
-    let mode = parts.next()?.to_string();
-    let _kind = parts.next()?;
-    let oid = parts.next()?.to_string();
-    Some((mode, oid))
-}
-
-fn parse_single_index_entry(raw: &[u8]) -> Result<Option<(String, String)>, SwarmError> {
-    let entries: Vec<&[u8]> = raw.split(|&b| b == 0).filter(|s| !s.is_empty()).collect();
-    if entries.is_empty() {
-        return Ok(None);
-    }
-    if entries.len() > 1 {
-        return Err(SwarmError::GitFailed {
-            args: "ls-files --stage".into(),
-            stderr: "multiple index entries (unmerged or ambiguous path)".into(),
-        });
-    }
-    let line = String::from_utf8_lossy(entries[0]);
-    let (meta, _) = line.split_once('\t').ok_or_else(|| SwarmError::GitFailed {
-        args: "ls-files --stage".into(),
-        stderr: format!("malformed stage entry: {line}"),
-    })?;
-    let mut parts = meta.split_whitespace();
-    let mode = parts.next().unwrap_or("").to_string();
-    let oid = parts.next().unwrap_or("").to_string();
-    let stage = parts.next().unwrap_or("");
-    if stage != "0" {
-        return Ok(None);
-    }
-    Ok(Some((mode, oid)))
-}
-
-fn has_non_dir_ancestor(repo_dir: &Path, rel: &str) -> bool {
-    let mut cur = repo_dir.to_path_buf();
-    let comps: Vec<Component<'_>> = Path::new(rel).components().collect();
-    if comps.len() <= 1 {
-        return false;
-    }
-    for comp in &comps[..comps.len() - 1] {
-        cur.push(comp);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => return true,
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => return false,
-            Err(_) => return true,
-        }
-    }
-    false
+    git_support::capture_workspace_identity(repo_dir).map_err(Into::into)
 }
 
 fn verify_target_paths_clean_for_commit(
@@ -364,163 +74,22 @@ fn verify_target_paths_clean_for_commit(
     is_rollback: bool,
 ) -> Result<Vec<String>, SwarmError> {
     let dirty = capture_tracked_dirty_files(repo_dir)?;
-    let mut conflicts = Vec::new();
-    for (status, path) in changes {
-        if dirty.iter().any(|d| paths_overlap(path, d)) {
-            conflicts.push(path.clone());
-            continue;
-        }
-        let expected_absent = if is_rollback {
-            *status == 'D'
-        } else {
-            *status == 'A'
-        };
-        let abs = repo_dir.join(path);
-        if expected_absent {
-            match fs::symlink_metadata(&abs) {
-                Ok(_) => {
-                    conflicts.push(path.clone());
-                    continue;
-                }
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(_) => {
-                    conflicts.push(path.clone());
-                    continue;
-                }
-            }
-            if has_non_dir_ancestor(repo_dir, path) {
-                conflicts.push(path.clone());
-                continue;
-            }
-            let idx_raw = git_bytes(repo_dir, &["ls-files", "--stage", "-z", "--", path])?;
-            if !idx_raw.is_empty() {
-                conflicts.push(path.clone());
-            }
-            continue;
-        }
-
-        let tree_raw = git_bytes(repo_dir, &["ls-tree", "-z", commit_sha, "--", path])?;
-        let Some((tree_mode, tree_oid)) = parse_single_tree_entry(&tree_raw) else {
-            conflicts.push(path.clone());
-            continue;
-        };
-        let idx_raw = git_bytes(repo_dir, &["ls-files", "--stage", "-z", "--", path])?;
-        let idx_ok = match parse_single_index_entry(&idx_raw) {
-            Ok(Some((m, oid))) => m == tree_mode && oid == tree_oid,
-            _ => false,
-        };
-        if !idx_ok {
-            conflicts.push(path.clone());
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&abs) else {
-            conflicts.push(path.clone());
-            continue;
-        };
-        if tree_mode == "120000" {
-            if !meta.file_type().is_symlink() {
-                conflicts.push(path.clone());
-                continue;
-            }
-            let target_str = fs::read_link(&abs)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let blob = git_bytes(repo_dir, &["cat-file", "blob", &tree_oid]).unwrap_or_default();
-            if target_str.as_bytes() != blob.as_slice() {
-                conflicts.push(path.clone());
-            }
-        } else {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                conflicts.push(path.clone());
-                continue;
-            }
-            let disk_oid = git(repo_dir, &["hash-object", "--", path]).unwrap_or_default();
-            if disk_oid != tree_oid {
-                conflicts.push(path.clone());
-            }
-        }
-    }
-    Ok(conflicts)
-}
-
-fn has_in_progress_git_op(repo_dir: &Path) -> Result<Option<&'static str>, SwarmError> {
-    let git_dir = git_dir_path(repo_dir)?;
-    for (marker, label) in [
-        ("MERGE_HEAD", "merge"),
-        ("REBASE_HEAD", "rebase"),
-        ("CHERRY_PICK_HEAD", "cherry-pick"),
-        ("REVERT_HEAD", "revert"),
-    ] {
-        if git_dir.join(marker).exists() {
-            return Ok(Some(label));
-        }
-    }
-    let unmerged = git_bytes(repo_dir, &["ls-files", "-u", "-z"])?;
-    if !unmerged.is_empty() {
-        return Ok(Some("unmerged-index"));
-    }
-    Ok(None)
-}
-
-fn list_commit_changes(
-    repo_dir: &Path,
-    from_sha: &str,
-    to_sha: &str,
-) -> Result<Vec<(char, String)>, SwarmError> {
-    let raw = git_bytes(
+    git_support::verify_target_paths_clean_for_commit(
         repo_dir,
-        &[
-            "diff-tree",
-            "-r",
-            "--name-status",
-            "--no-renames",
-            "-z",
-            from_sha,
-            to_sha,
-        ],
-    )?;
-    let tokens: Vec<&[u8]> = raw.split(|&b| b == 0).filter(|t| !t.is_empty()).collect();
-    let mut changes = Vec::new();
-    let mut i = 0;
-    while i + 1 < tokens.len() {
-        let status_str = String::from_utf8_lossy(tokens[i]);
-        let path_str = String::from_utf8_lossy(tokens[i + 1]).replace('\\', "/");
-        i += 2;
-        let status = if status_str.chars().count() == 1 {
-            status_str.chars().next().unwrap_or('?')
-        } else {
-            '?'
-        };
-        changes.push((status, path_str));
-    }
-    Ok(changes)
-}
-
-fn remove_empty_parents(repo_dir: &Path, rel: &str) {
-    let mut parent = Path::new(rel).parent();
-    while let Some(rel_parent) = parent {
-        if rel_parent.as_os_str().is_empty()
-            || rel_parent
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_)))
-        {
-            break;
-        }
-        let abs = repo_dir.join(rel_parent);
-        if fs::remove_dir(&abs).is_err() {
-            break;
-        }
-        parent = rel_parent.parent();
-    }
+        commit_sha,
+        changes,
+        is_rollback,
+        |path| dirty.iter().any(|d| paths_overlap(path, d)),
+    )
+    .map_err(Into::into)
 }
 
 pub(crate) fn head_commit(repo_dir: &Path) -> Result<String, SwarmError> {
-    git(repo_dir, &["rev-parse", "HEAD"])
+    git_support::head_commit(repo_dir).map_err(Into::into)
 }
 
 pub(crate) fn is_dirty_tracked(repo_dir: &Path) -> Result<bool, SwarmError> {
-    let out = git(repo_dir, &["status", "--porcelain"])?;
-    Ok(!out.is_empty())
+    git_support::is_dirty_tracked(repo_dir).map_err(Into::into)
 }
 
 pub(crate) fn init_temp_git_repo(repo_dir: &Path) -> Result<(), SwarmError> {
@@ -535,9 +104,7 @@ pub(crate) fn init_temp_git_repo(repo_dir: &Path) -> Result<(), SwarmError> {
 }
 
 pub(crate) fn commit_all(repo_dir: &Path, msg: &str) -> Result<String, SwarmError> {
-    git(repo_dir, &["add", "-A"])?;
-    git(repo_dir, &["commit", "-m", msg])?;
-    head_commit(repo_dir)
+    git_support::commit_all(repo_dir, msg).map_err(Into::into)
 }
 
 /// Ownership stamp tying a swarm worker thread to the exact Git worktree instance it created.
@@ -560,12 +127,7 @@ pub(crate) fn create_worktree(
     branch: &str,
     base_commit: &str,
 ) -> Result<(), SwarmError> {
-    let wt = wt_dir.to_string_lossy();
-    git(
-        repo_dir,
-        &["worktree", "add", "-b", branch, wt.as_ref(), base_commit],
-    )?;
-    Ok(())
+    git_support::create_worktree(repo_dir, wt_dir, branch, base_commit).map_err(Into::into)
 }
 
 /// Create a swarm worker worktree stamped with ownership metadata in its private Git admin dir.
@@ -798,31 +360,6 @@ pub(crate) fn check_no_user_edit_overlap(
     }
 }
 
-fn effective_refusal_patch_path(repo_dir: &Path, patch_path: &Path) -> PathBuf {
-    let parent = patch_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let inside_worktree = match (
-        repo_dir.canonicalize(),
-        parent.canonicalize(),
-        git_dir_path(repo_dir).and_then(|g| Ok(g.canonicalize()?)),
-    ) {
-        (Ok(repo_c), Ok(parent_c), Ok(git_c)) => {
-            parent_c.starts_with(&repo_c) && !parent_c.starts_with(&git_c)
-        }
-        (Ok(repo_c), Ok(parent_c), Err(_)) => parent_c.starts_with(&repo_c),
-        _ => false,
-    };
-    if inside_worktree && let Ok(git_dir) = git_dir_path(repo_dir) {
-        let name = patch_path
-            .file_name()
-            .unwrap_or_else(|| std::ffi::OsStr::new("refused.patch"));
-        return git_dir.join("axon-recovery").join(name);
-    }
-    patch_path.to_path_buf()
-}
-
 /// Export binary diff patch for `base_commit..branch` into `patch_path`.
 pub(crate) fn preserve_patch(
     repo_dir: &Path,
@@ -908,7 +445,7 @@ fn merge_branch_safely_inner(
     commit_msg: &str,
     pre_cas_hook: Option<&dyn Fn(&Path)>,
 ) -> Result<SwarmMergeOutcome, SwarmError> {
-    let _lock = SwarmMergeLock::acquire(repo_dir)?;
+    let _lock = RepoMergeLock::acquire(repo_dir)?;
     let expected_sha = resolve_commit(repo_dir, expected_head)?;
     let branch_sha = resolve_commit(repo_dir, branch)?;
 
@@ -1195,7 +732,7 @@ fn targeted_rollback_inner(
     expected_merged_head: &str,
     applied_owned_files: &BTreeSet<String>,
 ) -> Result<(), SwarmError> {
-    let _lock = SwarmMergeLock::acquire(repo_dir)?;
+    let _lock = RepoMergeLock::acquire(repo_dir)?;
     let baseline_sha = resolve_commit(repo_dir, pre_swarm_head)?;
     let merged_sha = resolve_commit(repo_dir, expected_merged_head)?;
     let current_ws = capture_workspace_identity(repo_dir)?;

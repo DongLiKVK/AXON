@@ -4,6 +4,44 @@ Deterministic, multi-process-isolated Rust runtime for AXON (`v0.2.0-rc.1` offli
 
 [Core · AGPL-3.0-only](LICENSE) · [SDK and examples · MIT](#license) · [Brand](TRADEMARK.md) · [Commercial licensing](COMMERCIAL.md) · [Contributing](CONTRIBUTING.md)
 
+## Axon Setup (主控规则配置)
+
+**中文**
+
+在可信终端中运行 `axon setup`，然后打开终端输出的本地一次性地址。选择 `Codex`、`DSH` 或 `Antigravity` 并明确同意后，Axon 才会写入该宿主的用户级规则。选择暂不启用会保留原配置。如需撤销，请重新运行 `axon setup` 并重载宿主。使用 `Antigravity` 时，可能还需启用规则插件。如需接入 MCP，请另在可信项目中运行 `axon mcp --workspace . --config`。将生成的配置加入宿主后再重新连接。启用规则不授予外发、付费或项目文件写入权限。
+
+**English**
+
+Run `axon setup` in a trusted terminal, then open the local one-time URL shown in the output. Orchestrator rules are enabled only after you select `Codex`, `DSH`, or `Antigravity` and explicitly consent. Skipping or declining leaves your settings intact. To revoke, re-run `axon setup` and reload your host. With `Antigravity`, you may also need to enable the rules plugin. To connect MCP, separately run `axon mcp --workspace . --config` in a trusted project. Add the generated configuration to your host and reconnect. Enabling rules grants no permission to send project data, spend money, or edit project files.
+
+## Connect your coding agent to Axon
+
+[中文接入与验收指南](docs/HARNESS.zh-CN.md)
+
+Run this at the root of a trusted project with the Rust binary on your PATH. Supply the port and model ID of a trusted, free local chat service. For local scans alone, omit `--free-model`.
+
+```sh
+axon mcp --workspace . --free-model 8080/local-model --config
+```
+
+Merge the generated `mcpServers.axon` entry into the host's MCP settings. For hosts with another settings format, use the same executable and argument list as a stdio server. Use a distinct project configuration per workspace. The command records absolute paths and never edits client settings. Restart the connection after changes.
+
+Connecting to MCP alone leaves the host workflow unchanged. After you approve lead mode for this host and reload its rules, the host defines acceptance criteria and reviews Axon evidence, diffs and test results. Delegation depends on the configured capabilities and your separate data permissions. The external bridge enforces `free_pool` on its own dispatches. A host controls its own tools and may ignore or cache server instructions.
+
+- **Existing sessions** can reload the connection or use a host lifecycle hook. A host that accepts `hookSpecificOutput.additionalContext` can invoke `axon mcp --workspace . --hook` on `SessionStart` and `UserPromptSubmit` with a single JSON event on stdin. The hook returns guidance only. For a rules-only host, use `--instructions` to print it. The MCP server must still be connected.
+- **Native Rust pool** accepts up to eight distinct `--free-model PORT/MODEL` slots per connection. Read-only work uses `127.0.0.1:<port>/v1/chat/completions`. Add `--native-writer` to permit strict, file-scoped candidate generation in a retained Git worktree from a clean baseline. You provide the model service and verify its pricing and data handling. Idle slots indicate capacity only. The server sends no bridge token, starts no model, and never falls back to a different pool. Cost remains unknown.
+- **Offline use** is available by omitting both pool options. The built-in `axon_scan` lists files or returns bounded local excerpts. No model runs in this mode. To use an existing Axon pool instead, select `--pool-port 4770` with its trusted loopback port and provide `AXON_MCP_TOKEN` via the server's protected environment if required.
+- **Disclosure** depends on the chosen pool. A dispatch sends your task and any selected `query` or `files` excerpts to workers. Review sensitive workspaces before enabling delegation. Filename exclusions cannot detect embedded secrets. Use a trusted, stable directory without concurrent path replacement. The local scanner is outside the generated-code sandbox.
+- **Writing** is opt-in. Use `--native-writer` for the local Rust pool or `--allow-writer` for an external pool that supports isolated Git worktrees. Native candidate generation requires a clean Git baseline. Each writer needs explicit, disjoint `ownedFiles`. Candidates stay separate for review and are never applied automatically. Configure child hosts with `--worker` instead of a pool, or set `AXON_WORKER=1` in their server environment. They expose only local scanning.
+- **Independent verification** starts with the returned evidence. Poll submitted jobs over the same connection and retain their results. Reconnecting reapplies policy and starts a fresh job namespace. Empty output fails. A completed result still reports `verified: false`. This interface never applies candidates automatically.
+- **Whole phases** can be sent to `axon_phase` as a goal with `acceptanceCriteria`, selected `contextFiles`, and exact `writableFiles`. Rust first requests a read-only `free_pool` plan, validates its DAG and scope, then dispatches tasks in dependency order. A caller may also supply a prepared `tasks` graph. The report contains the plan and each task outcome. Nothing is verified or automatically merged.
+
+### Collaboration topology
+
+Add `--board-dir <existing-private-directory>` when generating the MCP entry. Each connection gets a local, self-contained HTML/SVG board, with its location printed to stderr. The board tracks scans, dispatches and polls. It refreshes every five seconds until a graceful disconnect. It excludes prompts, paths, code and results. Open the file locally in a browser. Rust renders the view without JavaScript or a Node.js service.
+
+To draw dependencies from a `SwarmDag`, run `axon topology --plan plan.json > topology.html`. An optional `--report report.json` adds matching `SwarmDagReport` outcomes. Exported plans show task IDs and titles. Use UTF-8 output redirection and check the exit code. See [the examples and migration limits](docs/HARNESS.zh-CN.md).
+
 ## Workspace Crates (Rust 2024)
 
 | Crate | Purpose |
@@ -143,7 +181,9 @@ cargo clippy -p axon-monty --all-targets --features monty-experimental --locked 
 cargo test -p axon-monty --features monty-experimental --locked -- --nocapture
 ```
 
-## External Corpus Verification (`w4_23` and `base100`)
+## Optional Legacy Corpus Import (`w4_23` and `base100`)
+
+The old JavaScript checkout is not a Cargo build, Rust runtime, or default offline-test dependency. This optional import procedure reads two frozen corpus files from the specified Git revision so the acceptance scripts can test those external datasets. Built-in Rust fixtures and normal project operation remain available without that checkout. `START-HERE.md` is a historical workstation handoff and is not part of the build.
 
 Extract fixed JSON corpus blobs into `<INPUT_DIR>` as `base100.json` and `multi.json`:
 

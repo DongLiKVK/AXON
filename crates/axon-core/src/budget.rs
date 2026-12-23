@@ -19,6 +19,29 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Pure preflight for a single reservation. The ledger remains authoritative
+/// if its balance changes between the decision and the settlement command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettlementHold<'a> {
+    Unknown(&'a str),
+    Overrun { actual: u64, capacity: u64 },
+}
+
+/// Unknown usage is never a zero-cost settlement. Equality at the cap is allowed.
+pub fn decide_settlement(
+    reserved: u64,
+    available: u64,
+    actual: Result<u64, &str>,
+) -> Result<u64, SettlementHold<'_>> {
+    let actual = actual.map_err(SettlementHold::Unknown)?;
+    let capacity = reserved.saturating_add(available);
+    if actual > capacity {
+        Err(SettlementHold::Overrun { actual, capacity })
+    } else {
+        Ok(actual)
+    }
+}
+
 /// Specification for initializing a budget account in one explicit unit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -301,5 +324,28 @@ impl BudgetAccount {
         self.available = new_available;
         self.reserved = new_reserved;
         self.verify_conservation()
+    }
+}
+
+#[cfg(test)]
+mod settlement_tests {
+    use super::{SettlementHold::*, decide_settlement};
+
+    #[test]
+    fn only_confirmed_costs_within_capacity_can_settle() {
+        assert_eq!(
+            decide_settlement(25, 75, Err("missing")),
+            Err(Unknown("missing"))
+        );
+        assert_eq!(decide_settlement(25, 75, Ok(0)), Ok(0));
+        assert_eq!(decide_settlement(25, 75, Ok(100)), Ok(100));
+        assert_eq!(
+            decide_settlement(25, 75, Ok(101)),
+            Err(Overrun {
+                actual: 101,
+                capacity: 100
+            })
+        );
+        assert_eq!(decide_settlement(u64::MAX, 1, Ok(u64::MAX)), Ok(u64::MAX));
     }
 }

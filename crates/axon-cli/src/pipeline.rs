@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use axon_bench::{BenchConfig, RunOutcome, run_task_variant, validate_relative_path};
+use axon_core::budget::{SettlementHold, decide_settlement};
 use axon_core::{
     BudgetUnitSpec, Command, DeliveryStatus, ExecutionStatus, MergeStatus, VerificationStatus,
     sha256_hex,
@@ -473,6 +474,42 @@ fn validate_loopback_url(url: &str) -> Result<(), PipelineError> {
     Ok(())
 }
 
+struct InitializedPipelineProvider {
+    provider: Box<dyn Provider>,
+    script_hash: Option<String>,
+    source_kind: ProviderSourceKind,
+    cost_mode: CostProvenanceMode,
+}
+
+fn init_pipeline_provider(
+    source: &PipelineProviderSource,
+) -> Result<InitializedPipelineProvider, PipelineError> {
+    match source {
+        PipelineProviderSource::ScriptPath(path) => {
+            let bytes = fs::read(path)?;
+            let script_hash = sha256_hex(&bytes);
+            let spec: ScriptedProviderSpec = serde_json::from_slice(&bytes)?;
+            let p = ScriptedMockProvider::new(spec)?;
+            Ok(InitializedPipelineProvider {
+                provider: Box::new(p),
+                script_hash: Some(script_hash),
+                source_kind: ProviderSourceKind::Mock,
+                cost_mode: CostProvenanceMode::LocalScriptFixture,
+            })
+        }
+        PipelineProviderSource::LoopbackUrl(url) => {
+            validate_loopback_url(url)?;
+            let p = LegacyAxonAdapter::new_mock_protocol_client(url.clone());
+            Ok(InitializedPipelineProvider {
+                provider: Box::new(p),
+                script_hash: None,
+                source_kind: ProviderSourceKind::Mock,
+                cost_mode: CostProvenanceMode::UpstreamUsageOnly,
+            })
+        }
+    }
+}
+
 /// Execute the full offline task execution pipeline against `opts`.
 pub fn run_task_pipeline(opts: &PipelineOptions) -> Result<PipelineReport, PipelineError> {
     run_task_pipeline_with_hook(opts, None)
@@ -490,35 +527,12 @@ pub fn run_task_pipeline_with_hook(
     let (test_ci, allow_ci) = task.validate()?;
     task.verifier.check_security(task.minimum_security)?;
 
-    let (provider_box, provider_script_hash, source_kind, cost_mode): (
-        Box<dyn Provider>,
-        Option<String>,
-        ProviderSourceKind,
-        CostProvenanceMode,
-    ) = match &opts.provider {
-        PipelineProviderSource::ScriptPath(path) => {
-            let bytes = fs::read(path)?;
-            let hash = sha256_hex(&bytes);
-            let spec: ScriptedProviderSpec = serde_json::from_slice(&bytes)?;
-            let p = ScriptedMockProvider::new(spec)?;
-            (
-                Box::new(p),
-                Some(hash),
-                ProviderSourceKind::Mock,
-                CostProvenanceMode::LocalScriptFixture,
-            )
-        }
-        PipelineProviderSource::LoopbackUrl(url) => {
-            validate_loopback_url(url)?;
-            let p = LegacyAxonAdapter::new_mock_protocol_client(url.clone());
-            (
-                Box::new(p),
-                None,
-                ProviderSourceKind::Mock,
-                CostProvenanceMode::UpstreamUsageOnly,
-            )
-        }
-    };
+    let InitializedPipelineProvider {
+        provider: provider_box,
+        script_hash: provider_script_hash,
+        source_kind,
+        cost_mode,
+    } = init_pipeline_provider(&opts.provider)?;
 
     let baseline_ws = capture_workspace_identity(&opts.repo_dir)?;
     let baseline_commit = baseline_ws.head.commit().to_string();
@@ -778,14 +792,7 @@ pub fn run_task_pipeline_with_hook(
         let resp = match invoke_res {
             Ok(r) => r,
             Err(err) => {
-                if let Some(cleanup_rec) = wt_guard.cleanup() {
-                    let _ = store.merge_queue_payload_json(
-                        &run_id,
-                        &task.task_id,
-                        &serde_json::json!({ "worktreeCleanup": cleanup_rec }),
-                        wall_now_ms(),
-                    );
-                }
+                record_worktree_cleanup(wt_guard, &mut store, &run_id, &task.task_id);
                 let msg = format!("provider error on attempt {attempt_num}: {err}");
                 errors.push(msg.clone());
                 let exec_status = if matches!(err, ProviderError::Timeout) {
@@ -865,20 +872,23 @@ pub fn run_task_pipeline_with_hook(
             }
         };
 
-        let payload: CandidatePayload = match serde_json::from_str(&resp.text) {
-            Ok(p) => p,
-            Err(e) => {
-                if let Some(cleanup_rec) = wt_guard.cleanup() {
-                    let _ = store.merge_queue_payload_json(
-                        &run_id,
-                        &task.task_id,
-                        &serde_json::json!({ "worktreeCleanup": cleanup_rec }),
-                        wall_now_ms(),
-                    );
-                }
-                let msg = format!("invalid candidate payload JSON on attempt {attempt_num}: {e}");
-                errors.push(msg.clone());
-                let _ = store.execute_command(
+        let (payload, edited_files) = match prepare_candidate(
+            &resp.text,
+            &wt_dir,
+            &test_ci,
+            allow_ci.as_ref(),
+            attempt_num,
+        )? {
+            CandidateCheck::Ready(payload, paths) => (payload, paths),
+            CandidateCheck::Rejected {
+                message,
+                kind,
+                payload,
+                edited_files,
+            } => {
+                record_worktree_cleanup(wt_guard, &mut store, &run_id, &task.task_id);
+                errors.push(message.clone());
+                store.execute_command(
                     &run_id,
                     idem_key(&format!("finish-{attempt_num}")).as_deref(),
                     next_ts(),
@@ -886,41 +896,38 @@ pub fn run_task_pipeline_with_hook(
                         task_id: task.task_id.clone(),
                         attempt_id: att_id.clone(),
                         status: ExecutionStatus::Failed,
-                        summary: msg.clone(),
+                        summary: message.clone(),
                     },
                 )?;
-                let parse_cost = resolve_attempt_cost(
+                let cost = resolve_attempt_cost(
                     cost_mode,
                     &task.budget_unit,
                     &resp.usage,
-                    None,
-                    false,
-                    None,
+                    payload.as_ref().and_then(|p| p.actual_cost),
+                    payload.as_ref().is_some_and(|p| p.mark_unknown),
+                    payload.as_ref().and_then(|p| p.unknown_reason.as_deref()),
                 );
+                let (key, note) = match kind {
+                    Rejection::Malformed => ("parse-err", "invalid candidate payload JSON"),
+                    Rejection::Forbidden => ("edit-err", "rejected candidate edits"),
+                    Rejection::NoChange => ("noop", "no-op candidate edit"),
+                };
                 let (settled, held_unknown, _) = finalize_attempt_budget(
                     &mut store,
                     &run_id,
                     &res_id,
                     &task.budget_unit,
                     task.reserve_per_attempt,
-                    &parse_cost,
-                    "invalid candidate payload JSON",
+                    &cost,
+                    note,
                     &mut next_ts,
                     &mut errors,
                     &mut current_state,
-                    idem_key(&format!("settle-parse-err-{attempt_num}")).as_deref(),
-                    idem_key(&format!("unknown-parse-err-{attempt_num}")).as_deref(),
+                    idem_key(&format!("settle-{key}-{attempt_num}")).as_deref(),
+                    idem_key(&format!("unknown-{key}-{attempt_num}")).as_deref(),
                 )?;
-                let _ = store.complete_leased_task(
-                    &lease,
-                    if held_unknown.is_some() {
-                        QueueStatus::ReconciliationPending
-                    } else {
-                        QueueStatus::Failed
-                    },
-                    Some(&msg),
-                    wall_now_ms(),
-                );
+                let queue = kind.queue_status(held_unknown, attempt_num, task.max_attempts);
+                let _ = store.complete_leased_task(&lease, queue, Some(&message), wall_now_ms());
                 attempt_reports.push(PipelineAttemptReport {
                     attempt_id: att_id,
                     attempt_number: attempt_num,
@@ -929,170 +936,19 @@ pub fn run_task_pipeline_with_hook(
                     reserved: task.reserve_per_attempt,
                     settled,
                     held_unknown,
-                    edited_files: Vec::new(),
+                    edited_files,
                     execution_status: ExecutionStatus::Failed,
                     verification_status: VerificationStatus::NotRun,
                     verification: None,
-                    error: Some(msg),
+                    error: Some(message),
                 });
+                if queue == QueueStatus::Queued {
+                    store.save_checkpoint(&run_id, next_ts())?;
+                    continue;
+                }
                 break;
             }
         };
-
-        let edited_files: Vec<String> = payload.edits.0.iter().map(|(k, _)| k.clone()).collect();
-        if let Err(err_msg) =
-            safe_write_worktree_edits(&wt_dir, &payload.edits.0, &test_ci, allow_ci.as_ref())
-        {
-            if let Some(cleanup_rec) = wt_guard.cleanup() {
-                let _ = store.merge_queue_payload_json(
-                    &run_id,
-                    &task.task_id,
-                    &serde_json::json!({ "worktreeCleanup": cleanup_rec }),
-                    wall_now_ms(),
-                );
-            }
-            errors.push(err_msg.clone());
-            let _ = store.execute_command(
-                &run_id,
-                idem_key(&format!("finish-{attempt_num}")).as_deref(),
-                next_ts(),
-                Command::FinishExecution {
-                    task_id: task.task_id.clone(),
-                    attempt_id: att_id.clone(),
-                    status: ExecutionStatus::Failed,
-                    summary: err_msg.clone(),
-                },
-            )?;
-            let edit_cost = resolve_attempt_cost(
-                cost_mode,
-                &task.budget_unit,
-                &resp.usage,
-                payload.actual_cost,
-                payload.mark_unknown,
-                payload.unknown_reason.as_deref(),
-            );
-            let (settled, held_unknown, _) = finalize_attempt_budget(
-                &mut store,
-                &run_id,
-                &res_id,
-                &task.budget_unit,
-                task.reserve_per_attempt,
-                &edit_cost,
-                "rejected candidate edits",
-                &mut next_ts,
-                &mut errors,
-                &mut current_state,
-                idem_key(&format!("settle-edit-err-{attempt_num}")).as_deref(),
-                idem_key(&format!("unknown-edit-err-{attempt_num}")).as_deref(),
-            )?;
-            let _ = store.complete_leased_task(
-                &lease,
-                if held_unknown.is_some() {
-                    QueueStatus::ReconciliationPending
-                } else {
-                    QueueStatus::Failed
-                },
-                Some(&err_msg),
-                wall_now_ms(),
-            );
-            attempt_reports.push(PipelineAttemptReport {
-                attempt_id: att_id,
-                attempt_number: attempt_num,
-                branch,
-                source_kind: resp.source_kind,
-                reserved: task.reserve_per_attempt,
-                settled,
-                held_unknown,
-                edited_files,
-                execution_status: ExecutionStatus::Failed,
-                verification_status: VerificationStatus::NotRun,
-                verification: None,
-                error: Some(err_msg),
-            });
-            break;
-        }
-
-        if !is_dirty_tracked(&wt_dir)? {
-            if let Some(cleanup_rec) = wt_guard.cleanup() {
-                let _ = store.merge_queue_payload_json(
-                    &run_id,
-                    &task.task_id,
-                    &serde_json::json!({ "worktreeCleanup": cleanup_rec }),
-                    wall_now_ms(),
-                );
-            }
-            let msg = format!(
-                "candidate edits produced no file changes (empty diff) on attempt {attempt_num}"
-            );
-            errors.push(msg.clone());
-            let _ = store.execute_command(
-                &run_id,
-                idem_key(&format!("finish-{attempt_num}")).as_deref(),
-                next_ts(),
-                Command::FinishExecution {
-                    task_id: task.task_id.clone(),
-                    attempt_id: att_id.clone(),
-                    status: ExecutionStatus::Failed,
-                    summary: msg.clone(),
-                },
-            )?;
-            let noop_cost = resolve_attempt_cost(
-                cost_mode,
-                &task.budget_unit,
-                &resp.usage,
-                payload.actual_cost,
-                payload.mark_unknown,
-                payload.unknown_reason.as_deref(),
-            );
-            let (settled, held_unknown, _) = finalize_attempt_budget(
-                &mut store,
-                &run_id,
-                &res_id,
-                &task.budget_unit,
-                task.reserve_per_attempt,
-                &noop_cost,
-                "no-op candidate edit",
-                &mut next_ts,
-                &mut errors,
-                &mut current_state,
-                idem_key(&format!("settle-noop-{attempt_num}")).as_deref(),
-                idem_key(&format!("unknown-noop-{attempt_num}")).as_deref(),
-            )?;
-            let stop_after = held_unknown.is_some();
-            let _ = store.complete_leased_task(
-                &lease,
-                if stop_after {
-                    QueueStatus::ReconciliationPending
-                } else if attempt_num < task.max_attempts {
-                    QueueStatus::Queued
-                } else {
-                    QueueStatus::Failed
-                },
-                Some(&msg),
-                wall_now_ms(),
-            );
-            attempt_reports.push(PipelineAttemptReport {
-                attempt_id: att_id,
-                attempt_number: attempt_num,
-                branch,
-                source_kind: resp.source_kind,
-                reserved: task.reserve_per_attempt,
-                settled,
-                held_unknown,
-                edited_files,
-                execution_status: ExecutionStatus::Failed,
-                verification_status: VerificationStatus::NotRun,
-                verification: None,
-                error: Some(msg),
-            });
-            if stop_after {
-                break;
-            }
-            if attempt_num < task.max_attempts {
-                let _ = store.save_checkpoint(&run_id, next_ts())?;
-            }
-            continue;
-        }
 
         let _ = commit_all(
             &wt_dir,
@@ -1102,14 +958,7 @@ pub fn run_task_pipeline_with_hook(
                 .unwrap_or("axon run candidate commit"),
         )?;
         let verify_res = task.verifier.run(&wt_dir, &task.test_files, &bench_cfg);
-        if let Some(cleanup_rec) = wt_guard.cleanup() {
-            let _ = store.merge_queue_payload_json(
-                &run_id,
-                &task.task_id,
-                &serde_json::json!({ "worktreeCleanup": cleanup_rec }),
-                wall_now_ms(),
-            );
-        }
+        record_worktree_cleanup(wt_guard, &mut store, &run_id, &task.task_id);
         if let Ok(renewed) = store.heartbeat_lease(&lease, wall_now_ms(), lease_ttl_ms) {
             lease = renewed;
         }
@@ -1124,26 +973,10 @@ pub fn run_task_pipeline_with_hook(
             payload.mark_unknown,
             payload.unknown_reason.as_deref(),
         );
-        let cost_amount = resolved_cost.confirmed_amount().unwrap_or(0);
-        let settleable_cap = current_state
-            .budgets
-            .get(&task.budget_unit)
-            .map_or(0, |b| b.available.saturating_add(task.reserve_per_attempt));
-        let budget_overrun_reason = match &resolved_cost {
-            ResolvedCost::Confirmed { amount, .. } if *amount > settleable_cap => Some(format!(
-                "budget overrun before merge: unit={}, reserved={}, actual={amount}, capacity={settleable_cap}",
-                task.budget_unit, task.reserve_per_attempt
-            )),
-            _ => None,
-        };
-        let settlement_invalid = matches!(resolved_cost, ResolvedCost::Unknown { .. })
-            || budget_overrun_reason.is_some();
-        let invalid_reason = budget_overrun_reason
-            .clone()
-            .or_else(|| match &resolved_cost {
-                ResolvedCost::Unknown { reason } => Some(reason.clone()),
-                ResolvedCost::Confirmed { .. } => None,
-            });
+        let decision = resolved_cost.pre_merge(
+            task.reserve_per_attempt,
+            current_state.budgets.get(&task.budget_unit),
+        );
 
         let _ = store.execute_command(
             &run_id,
@@ -1233,56 +1066,60 @@ pub fn run_task_pipeline_with_hook(
         }
 
         // Pre-merge budget gate: NEVER merge into the user repository when cost is unknown or exceeds available+reserved.
-        if settlement_invalid {
-            let reason = invalid_reason.clone().unwrap_or_else(|| {
-                format!(
-                    "settlement ambiguous or exceeds budget: cost={cost_amount}, reserved={}",
-                    task.reserve_per_attempt
-                )
-            });
-            fs::create_dir_all(&artifacts_dir)?;
-            let patch_dest = artifacts_dir.join(format!("{att_id}-settlement-blocked.patch"));
-            let _ = preserve_patch(&opts.repo_dir, &baseline_commit, &branch, &patch_dest);
-            let diag_dest =
-                artifacts_dir.join(format!("{att_id}-settlement-blocked.diagnostic.txt"));
-            let _ = fs::write(&diag_dest, &reason);
-            artifacts.push(patch_dest.display().to_string());
-            artifacts.push(diag_dest.display().to_string());
-            merge_report.patch_path = Some(patch_dest.display().to_string());
-            merge_report.diagnostic = Some(reason.clone());
-            errors.push(reason.clone());
-            let out = store.execute_command(
-                &run_id,
-                idem_key(&format!("unknown-{attempt_num}")).as_deref(),
-                next_ts(),
-                Command::MarkBudgetUnknown {
-                    reservation_id: res_id.clone(),
-                    reason: reason.clone(),
-                },
-            )?;
-            current_state = out.state;
-            let _ = store.complete_leased_task(
-                &lease,
-                QueueStatus::ReconciliationPending,
-                Some(&reason),
-                wall_now_ms(),
-            );
-            attempt_reports.push(PipelineAttemptReport {
-                attempt_id: att_id,
-                attempt_number: attempt_num,
-                branch,
-                source_kind: resp.source_kind,
-                reserved: task.reserve_per_attempt,
-                settled: None,
-                held_unknown: Some(task.reserve_per_attempt),
-                edited_files,
-                execution_status: ExecutionStatus::Succeeded,
-                verification_status: VerificationStatus::Passed,
-                verification: Some(outcome),
-                error: Some(reason),
-            });
-            break;
-        }
+        let cost_amount = match decision {
+            Ok(amount) => amount,
+            Err(hold) => {
+                let reason = match hold {
+                    SettlementHold::Unknown(reason) => reason.to_owned(),
+                    SettlementHold::Overrun { actual, capacity } => format!(
+                        "budget overrun before merge: unit={}, reserved={}, actual={actual}, capacity={capacity}",
+                        task.budget_unit, task.reserve_per_attempt
+                    ),
+                };
+                fs::create_dir_all(&artifacts_dir)?;
+                let patch_dest = artifacts_dir.join(format!("{att_id}-settlement-blocked.patch"));
+                let _ = preserve_patch(&opts.repo_dir, &baseline_commit, &branch, &patch_dest);
+                let diag_dest =
+                    artifacts_dir.join(format!("{att_id}-settlement-blocked.diagnostic.txt"));
+                let _ = fs::write(&diag_dest, &reason);
+                artifacts.push(patch_dest.display().to_string());
+                artifacts.push(diag_dest.display().to_string());
+                merge_report.patch_path = Some(patch_dest.display().to_string());
+                merge_report.diagnostic = Some(reason.clone());
+                errors.push(reason.clone());
+                let out = store.execute_command(
+                    &run_id,
+                    idem_key(&format!("unknown-{attempt_num}")).as_deref(),
+                    next_ts(),
+                    Command::MarkBudgetUnknown {
+                        reservation_id: res_id.clone(),
+                        reason: reason.clone(),
+                    },
+                )?;
+                current_state = out.state;
+                let _ = store.complete_leased_task(
+                    &lease,
+                    QueueStatus::ReconciliationPending,
+                    Some(&reason),
+                    wall_now_ms(),
+                );
+                attempt_reports.push(PipelineAttemptReport {
+                    attempt_id: att_id,
+                    attempt_number: attempt_num,
+                    branch,
+                    source_kind: resp.source_kind,
+                    reserved: task.reserve_per_attempt,
+                    settled: None,
+                    held_unknown: Some(task.reserve_per_attempt),
+                    edited_files,
+                    execution_status: ExecutionStatus::Succeeded,
+                    verification_status: VerificationStatus::Passed,
+                    verification: Some(outcome),
+                    error: Some(reason),
+                });
+                break;
+            }
+        };
 
         // Verification passed -> optional pre-merge hook -> baseline check -> CAS merge.
         if let Some(hook) = pre_merge_hook {
@@ -1343,27 +1180,18 @@ pub fn run_task_pipeline_with_hook(
             merge_report.status = MergeStatus::Drifted;
             merge_report.patch_path = Some(patch_dest.display().to_string());
             merge_report.diagnostic = Some(diag);
-            let (settled, held_unknown) = settle_or_unknown(
+            settle_failed_delivery(
                 &mut store,
                 &run_id,
                 &res_id,
                 &mut next_ts,
                 cost_amount,
-                task.reserve_per_attempt,
-                settlement_invalid,
-                invalid_reason.as_deref(),
-                &mut errors,
                 &mut current_state,
                 idem_key(&format!("settle-{attempt_num}")).as_deref(),
-                idem_key(&format!("unknown-{attempt_num}")).as_deref(),
             )?;
             let _ = store.complete_leased_task(
                 &lease,
-                if held_unknown.is_some() {
-                    QueueStatus::ReconciliationPending
-                } else {
-                    QueueStatus::Failed
-                },
+                QueueStatus::Failed,
                 merge_report.diagnostic.as_deref(),
                 wall_now_ms(),
             );
@@ -1373,8 +1201,8 @@ pub fn run_task_pipeline_with_hook(
                 branch,
                 source_kind: resp.source_kind,
                 reserved: task.reserve_per_attempt,
-                settled,
-                held_unknown,
+                settled: Some(cost_amount),
+                held_unknown: None,
                 edited_files,
                 execution_status: ExecutionStatus::Succeeded,
                 verification_status: VerificationStatus::Passed,
@@ -1536,27 +1364,18 @@ pub fn run_task_pipeline_with_hook(
                         }
                     }
                     errors.push("post-merge verification failed; delivery blocked".into());
-                    let (settled, held_unknown) = settle_or_unknown(
+                    settle_failed_delivery(
                         &mut store,
                         &run_id,
                         &res_id,
                         &mut next_ts,
                         cost_amount,
-                        task.reserve_per_attempt,
-                        settlement_invalid,
-                        invalid_reason.as_deref(),
-                        &mut errors,
                         &mut current_state,
                         idem_key(&format!("settle-{attempt_num}")).as_deref(),
-                        idem_key(&format!("unknown-{attempt_num}")).as_deref(),
                     )?;
                     let _ = store.complete_leased_task(
                         &lease,
-                        if held_unknown.is_some() {
-                            QueueStatus::ReconciliationPending
-                        } else {
-                            QueueStatus::Failed
-                        },
+                        QueueStatus::Failed,
                         merge_report.diagnostic.as_deref(),
                         wall_now_ms(),
                     );
@@ -1566,8 +1385,8 @@ pub fn run_task_pipeline_with_hook(
                         branch,
                         source_kind: resp.source_kind,
                         reserved: task.reserve_per_attempt,
-                        settled,
-                        held_unknown,
+                        settled: Some(cost_amount),
+                        held_unknown: None,
                         edited_files,
                         execution_status: ExecutionStatus::Succeeded,
                         verification_status: VerificationStatus::Passed,
@@ -1748,27 +1567,18 @@ pub fn run_task_pipeline_with_hook(
                         diagnostic: Some(diagnostic.clone()),
                     },
                 )?;
-                let (settled, held_unknown) = settle_or_unknown(
+                settle_failed_delivery(
                     &mut store,
                     &run_id,
                     &res_id,
                     &mut next_ts,
                     cost_amount,
-                    task.reserve_per_attempt,
-                    settlement_invalid,
-                    invalid_reason.as_deref(),
-                    &mut errors,
                     &mut current_state,
                     idem_key(&format!("settle-{attempt_num}")).as_deref(),
-                    idem_key(&format!("unknown-{attempt_num}")).as_deref(),
                 )?;
                 let _ = store.complete_leased_task(
                     &lease,
-                    if held_unknown.is_some() {
-                        QueueStatus::ReconciliationPending
-                    } else {
-                        QueueStatus::Failed
-                    },
+                    QueueStatus::Failed,
                     Some(&diagnostic),
                     wall_now_ms(),
                 );
@@ -1778,8 +1588,8 @@ pub fn run_task_pipeline_with_hook(
                     branch,
                     source_kind: resp.source_kind,
                     reserved: task.reserve_per_attempt,
-                    settled,
-                    held_unknown,
+                    settled: Some(cost_amount),
+                    held_unknown: None,
                     edited_files,
                     execution_status: ExecutionStatus::Succeeded,
                     verification_status: VerificationStatus::Passed,
@@ -1810,27 +1620,18 @@ pub fn run_task_pipeline_with_hook(
                         diagnostic: Some(diagnostic.clone()),
                     },
                 )?;
-                let (settled, held_unknown) = settle_or_unknown(
+                settle_failed_delivery(
                     &mut store,
                     &run_id,
                     &res_id,
                     &mut next_ts,
                     cost_amount,
-                    task.reserve_per_attempt,
-                    settlement_invalid,
-                    invalid_reason.as_deref(),
-                    &mut errors,
                     &mut current_state,
                     idem_key(&format!("settle-{attempt_num}")).as_deref(),
-                    idem_key(&format!("unknown-{attempt_num}")).as_deref(),
                 )?;
                 let _ = store.complete_leased_task(
                     &lease,
-                    if held_unknown.is_some() {
-                        QueueStatus::ReconciliationPending
-                    } else {
-                        QueueStatus::Failed
-                    },
+                    QueueStatus::Failed,
                     Some(&diagnostic),
                     wall_now_ms(),
                 );
@@ -1840,8 +1641,8 @@ pub fn run_task_pipeline_with_hook(
                     branch,
                     source_kind: resp.source_kind,
                     reserved: task.reserve_per_attempt,
-                    settled,
-                    held_unknown,
+                    settled: Some(cost_amount),
+                    held_unknown: None,
                     edited_files,
                     execution_status: ExecutionStatus::Succeeded,
                     verification_status: VerificationStatus::Passed,
@@ -1923,11 +1724,25 @@ pub enum ResolvedCost {
 }
 
 impl ResolvedCost {
-    pub fn confirmed_amount(&self) -> Option<u64> {
+    fn pre_merge(
+        &self,
+        reserved: u64,
+        account: Option<&axon_core::BudgetAccount>,
+    ) -> Result<u64, SettlementHold<'_>> {
+        // A missing account has no pre-merge capacity, even for the reservation.
+        let (reserved, available) = account.map_or((0, 0), |b| (reserved, b.available));
+        decide_settlement(reserved, available, self.usage())
+    }
+
+    fn usage(&self) -> Result<u64, &str> {
         match self {
-            Self::Confirmed { amount, .. } => Some(*amount),
-            Self::Unknown { .. } => None,
+            Self::Confirmed { amount, .. } => Ok(*amount),
+            Self::Unknown { reason } => Err(reason),
         }
+    }
+
+    pub fn confirmed_amount(&self) -> Option<u64> {
+        self.usage().ok()
     }
 
     pub fn is_known(&self) -> bool {
@@ -2024,124 +1839,164 @@ pub fn finalize_attempt_budget(
         .budgets
         .get(budget_unit)
         .map_or(0, |b| b.available);
-    let cap = reserved.saturating_add(available);
-
-    match cost {
-        ResolvedCost::Confirmed { amount, source } if *amount <= cap => {
+    let (usage, note) = match cost {
+        ResolvedCost::Confirmed { amount, source } => {
+            (Ok(*amount), Some(format!("{note} ({source})")))
+        }
+        ResolvedCost::Unknown { reason } => (Err(reason.as_str()), None),
+    };
+    let reason = match decide_settlement(reserved, available, usage) {
+        Ok(amount) => {
             match store.execute_command(
                 run_id,
                 settle_key,
                 next_ts(),
                 Command::SettleBudget {
                     reservation_id: res_id.to_string(),
-                    actual_amount: *amount,
-                    note: Some(format!("{note} ({source})")),
+                    actual_amount: amount,
+                    note,
                 },
             ) {
                 Ok(out) => {
                     *current_state = out.state;
-                    Ok((Some(*amount), None, None))
+                    return Ok((Some(amount), None, None));
                 }
                 Err(axon_store::StoreError::Core(
                     err @ axon_core::CoreError::BudgetOverrun { .. },
-                )) => {
-                    let reason = err.to_string();
-                    errors.push(reason.clone());
-                    let out = store.execute_command(
-                        run_id,
-                        unknown_key,
-                        next_ts(),
-                        Command::MarkBudgetUnknown {
-                            reservation_id: res_id.to_string(),
-                            reason: reason.clone(),
-                        },
-                    )?;
-                    *current_state = out.state;
-                    Ok((None, Some(reserved), Some(reason)))
-                }
-                Err(e) => Err(PipelineError::Store(e)),
+                )) => err.to_string(),
+                Err(e) => return Err(PipelineError::Store(e)),
             }
         }
-        ResolvedCost::Confirmed { amount, .. } => {
-            let reason = format!(
-                "budget overrun in unit {budget_unit}: reserved {reserved}, actual {amount}, available {available}"
-            );
-            errors.push(reason.clone());
-            let out = store.execute_command(
-                run_id,
-                unknown_key,
-                next_ts(),
-                Command::MarkBudgetUnknown {
-                    reservation_id: res_id.to_string(),
-                    reason: reason.clone(),
-                },
-            )?;
-            *current_state = out.state;
-            Ok((None, Some(reserved), Some(reason)))
-        }
-        ResolvedCost::Unknown { reason } => {
-            let msg = reason.clone();
-            errors.push(msg.clone());
-            let out = store.execute_command(
-                run_id,
-                unknown_key,
-                next_ts(),
-                Command::MarkBudgetUnknown {
-                    reservation_id: res_id.to_string(),
-                    reason: msg.clone(),
-                },
-            )?;
-            *current_state = out.state;
-            Ok((None, Some(reserved), Some(msg)))
-        }
-    }
+        Err(SettlementHold::Overrun { actual, .. }) => format!(
+            "budget overrun in unit {budget_unit}: reserved {reserved}, actual {actual}, available {available}"
+        ),
+        Err(SettlementHold::Unknown(reason)) => reason.to_owned(),
+    };
+    errors.push(reason.clone());
+    let out = store.execute_command(
+        run_id,
+        unknown_key,
+        next_ts(),
+        Command::MarkBudgetUnknown {
+            reservation_id: res_id.to_string(),
+            reason: reason.clone(),
+        },
+    )?;
+    *current_state = out.state;
+    Ok((None, Some(reserved), Some(reason)))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn settle_or_unknown(
+// Only reachable after the pre-merge gate accepted a confirmed amount.
+// Preserve the original error propagation for failed delivery paths.
+fn settle_failed_delivery(
     store: &mut SqliteStore,
     run_id: &str,
     res_id: &str,
     next_ts: &mut impl FnMut() -> u64,
     cost_amount: u64,
-    reserved: u64,
-    settlement_invalid: bool,
-    unknown_reason: Option<&str>,
-    errors: &mut Vec<String>,
     current_state: &mut axon_core::KernelState,
     settle_key: Option<&str>,
-    unknown_key: Option<&str>,
-) -> Result<(Option<u64>, Option<u64>), PipelineError> {
-    if settlement_invalid {
-        let reason = unknown_reason.map(ToOwned::to_owned).unwrap_or_else(|| {
-            format!("settlement invalid: cost={cost_amount}, reserved={reserved}")
-        });
-        errors.push(reason.clone());
-        let out = store.execute_command(
+) -> Result<(), PipelineError> {
+    let out = store.execute_command(
+        run_id,
+        settle_key,
+        next_ts(),
+        Command::SettleBudget {
+            reservation_id: res_id.to_string(),
+            actual_amount: cost_amount,
+            note: Some("pipeline logical cost".into()),
+        },
+    )?;
+    *current_state = out.state;
+    Ok(())
+}
+
+fn record_worktree_cleanup(
+    guard: WorktreeGuard<'_>,
+    store: &mut SqliteStore,
+    run_id: &str,
+    task_id: &str,
+) {
+    if let Some(record) = guard.cleanup() {
+        let _ = store.merge_queue_payload_json(
             run_id,
-            unknown_key,
-            next_ts(),
-            Command::MarkBudgetUnknown {
-                reservation_id: res_id.to_string(),
-                reason,
-            },
-        )?;
-        *current_state = out.state;
-        Ok((None, Some(reserved)))
-    } else {
-        let out = store.execute_command(
-            run_id,
-            settle_key,
-            next_ts(),
-            Command::SettleBudget {
-                reservation_id: res_id.to_string(),
-                actual_amount: cost_amount,
-                note: Some("pipeline logical cost".into()),
-            },
-        )?;
-        *current_state = out.state;
-        Ok((Some(cost_amount), None))
+            task_id,
+            &serde_json::json!({ "worktreeCleanup": record }),
+            wall_now_ms(),
+        );
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rejection {
+    Malformed,
+    Forbidden,
+    NoChange,
+}
+
+impl Rejection {
+    fn queue_status(self, held_unknown: Option<u64>, attempt: u32, limit: u32) -> QueueStatus {
+        if held_unknown.is_some() {
+            QueueStatus::ReconciliationPending
+        } else if self == Self::NoChange && attempt < limit {
+            QueueStatus::Queued
+        } else {
+            QueueStatus::Failed
+        }
+    }
+}
+
+#[derive(Debug)]
+enum CandidateCheck {
+    Ready(CandidatePayload, Vec<String>),
+    Rejected {
+        kind: Rejection,
+        message: String,
+        // Only a parsed payload can provide local fixture billing information.
+        payload: Option<CandidatePayload>,
+        edited_files: Vec<String>,
+    },
+}
+
+fn prepare_candidate(
+    text: &str,
+    wt_dir: &Path,
+    tests: &BTreeSet<String>,
+    allowed: Option<&BTreeSet<String>>,
+    attempt: u32,
+) -> Result<CandidateCheck, GitOpError> {
+    let payload: CandidatePayload = match serde_json::from_str(text) {
+        Ok(payload) => payload,
+        Err(e) => {
+            return Ok(CandidateCheck::Rejected {
+                kind: Rejection::Malformed,
+                message: format!("invalid candidate payload JSON on attempt {attempt}: {e}"),
+                payload: None,
+                edited_files: Vec::new(),
+            });
+        }
+    };
+    let edited_files = payload
+        .edits
+        .0
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect();
+    let (kind, message) = match safe_write_worktree_edits(wt_dir, &payload.edits.0, tests, allowed)
+    {
+        Err(err) => (Rejection::Forbidden, err),
+        Ok(()) if !is_dirty_tracked(wt_dir)? => (
+            Rejection::NoChange,
+            format!("candidate edits produced no file changes (empty diff) on attempt {attempt}"),
+        ),
+        Ok(()) => return Ok(CandidateCheck::Ready(payload, edited_files)),
+    };
+    Ok(CandidateCheck::Rejected {
+        kind,
+        message,
+        edited_files,
+        payload: Some(payload),
+    })
 }
 
 /// Strictly validate and apply candidate edits inside an isolated worktree.
@@ -2261,4 +2116,187 @@ pub fn run_dir_node_tests(
         }
     }
     Ok(run_task_variant(&code, &tests, cfg))
+}
+
+#[cfg(test)]
+mod settlement_tests {
+    use super::*;
+
+    #[test]
+    fn absent_account_has_zero_pre_merge_capacity() {
+        let confirmed = |amount| ResolvedCost::Confirmed {
+            amount,
+            source: "fixture",
+        };
+        assert_eq!(confirmed(0).pre_merge(30, None), Ok(0));
+        assert_eq!(
+            confirmed(1).pre_merge(30, None),
+            Err(SettlementHold::Overrun {
+                actual: 1,
+                capacity: 0
+            })
+        );
+    }
+
+    #[test]
+    fn failed_delivery_propagates_ledger_rejection_without_a_second_command() {
+        let dir = TempDir::new().unwrap();
+        let mut store = SqliteStore::open(dir.path().join("failed.db")).unwrap();
+        store
+            .execute_command(
+                "run",
+                None,
+                1,
+                Command::InitializeRun {
+                    budgets: vec![BudgetUnitSpec {
+                        unit: "u".into(),
+                        initial: 100,
+                        is_real_currency: false,
+                    }],
+                },
+            )
+            .unwrap();
+        store
+            .execute_command(
+                "run",
+                None,
+                2,
+                Command::CreateTask {
+                    task_id: "t".into(),
+                    title: "test".into(),
+                },
+            )
+            .unwrap();
+        let mut state = store
+            .execute_command(
+                "run",
+                None,
+                3,
+                Command::ReserveBudget {
+                    reservation_id: "r".into(),
+                    task_id: "t".into(),
+                    unit: "u".into(),
+                    amount: 30,
+                },
+            )
+            .unwrap()
+            .state;
+        let seq = state.last_seq;
+        let err = settle_failed_delivery(
+            &mut store,
+            "run",
+            "r",
+            &mut || 4,
+            101,
+            &mut state,
+            Some("settle"),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            PipelineError::Store(axon_store::StoreError::Core(
+                axon_core::CoreError::BudgetOverrun { .. }
+            ))
+        ));
+        let replay = store.replay_verify("run").unwrap();
+        assert!(replay.ok);
+        assert_eq!(replay.final_seq, seq);
+        assert_eq!(replay.budgets[0].reserved, 30);
+        assert_eq!(replay.budgets[0].unknown_held, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_provider_init_is_offline_and_distrusts_payload_cost() {
+        let initialized = init_pipeline_provider(&PipelineProviderSource::LoopbackUrl(
+            "http://127.0.0.1:0".into(),
+        ))
+        .expect("loopback initialization should succeed without network I/O");
+
+        assert!(initialized.script_hash.is_none());
+        assert_eq!(initialized.source_kind, ProviderSourceKind::Mock);
+        assert_eq!(initialized.provider.source_kind(), ProviderSourceKind::Mock);
+        assert_eq!(initialized.cost_mode, CostProvenanceMode::UpstreamUsageOnly);
+
+        let resolved = resolve_attempt_cost(
+            initialized.cost_mode,
+            DEFAULT_BUDGET_UNIT,
+            &UsageReport::unknown("upstream usage missing"),
+            Some(10),
+            false,
+            None,
+        );
+        assert!(!resolved.is_known());
+        assert_eq!(resolved.confirmed_amount(), None);
+        assert!(matches!(
+            resolved,
+            ResolvedCost::Unknown { ref reason }
+                if reason.contains("refusing untrusted candidate body actualCost=10")
+        ));
+    }
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::*;
+
+    #[test]
+    fn only_known_noops_with_attempts_left_are_retried() {
+        for kind in [
+            Rejection::Malformed,
+            Rejection::Forbidden,
+            Rejection::NoChange,
+        ] {
+            assert_eq!(
+                kind.queue_status(Some(0), 1, 2),
+                QueueStatus::ReconciliationPending
+            );
+            assert_eq!(kind.queue_status(None, 2, 2), QueueStatus::Failed);
+            let expected = if kind == Rejection::NoChange {
+                QueueStatus::Queued
+            } else {
+                QueueStatus::Failed
+            };
+            assert_eq!(kind.queue_status(None, 1, 2), expected);
+        }
+    }
+
+    #[test]
+    fn malformed_forbidden_and_noop_edits_keep_distinct_billing_inputs() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        crate::git_ops::init_temp_git_repo(dir).unwrap();
+        fs::write(dir.join("x.js"), "unchanged").unwrap();
+        commit_all(dir, "base").unwrap();
+        let protected = BTreeSet::from(["test.js".to_owned()]);
+        for (raw, expected, amount) in [
+            ("{", Rejection::Malformed, None),
+            (
+                r#"{"edits":{"test.js":"bad"},"actualCost":5}"#,
+                Rejection::Forbidden,
+                Some(5),
+            ),
+            (
+                r#"{"edits":{"x.js":"unchanged"},"actualCost":7}"#,
+                Rejection::NoChange,
+                Some(7),
+            ),
+        ] {
+            let CandidateCheck::Rejected { kind, payload, .. } =
+                prepare_candidate(raw, dir, &protected, None, 1).unwrap()
+            else {
+                panic!("expected rejection")
+            };
+            assert_eq!(kind, expected);
+            assert_eq!(payload.and_then(|p| p.actual_cost), amount);
+            assert!(!is_dirty_tracked(dir).unwrap());
+        }
+        let added =
+            prepare_candidate(r#"{"edits":{"new.js":"added"}}"#, dir, &protected, None, 1).unwrap();
+        assert!(matches!(added,CandidateCheck::Ready(_,files) if files==["new.js"]));
+    }
 }

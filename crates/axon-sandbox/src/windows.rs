@@ -374,6 +374,57 @@ fn inheritable(source: &impl AsRawHandle) -> io::Result<OwnedHandle> {
 // validators inherit membership. Closing the last handle also kills descendants.
 static SWARM: std::sync::OnceLock<OwnedHandle> = std::sync::OnceLock::new();
 
+// Dedicated CLI hosts join this outer Job before their private run Job.
+// The coordinator holds its file lock across open/create and assignment.
+static FLEET: std::sync::OnceLock<OwnedHandle> = std::sync::OnceLock::new();
+
+fn fleet_name(id: uuid::Uuid) -> io::Result<Vec<u16>> {
+    wide(OsStr::new(&format!("Global\\Axon.Fleet.{}", id.simple())))
+}
+
+/// Returns true for a nested CLI already accounted for by its ancestor.
+pub fn bind_fleet(id: uuid::Uuid, caps: crate::Limits) -> io::Result<bool> {
+    use windows_sys::Win32::System::SystemServices::JOB_OBJECT_ASSIGN_PROCESS;
+    let name = fleet_name(id)?;
+    let job = match open_job(&name, JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_QUERY) {
+        Ok(job) => job,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => create_job(caps, Some(&name))?,
+        Err(e) => return Err(e),
+    };
+    let raw = job.as_raw_handle();
+    let usage = job_usage(&job)?;
+    if usage.caps != caps {
+        return Err(io::Error::other("global job limits do not match policy"));
+    }
+    let mut inherited = 0;
+    // SAFETY: the owned handle and process pseudo-handle stay live throughout.
+    unsafe {
+        let process = GetCurrentProcess();
+        check(IsProcessInJob(process, raw, &mut inherited))?;
+        if inherited == 0 {
+            if usage.active >= caps.active_processes {
+                return Err(io::Error::other("global process limit reached"));
+            }
+            check(AssignProcessToJobObject(raw, process))
+                .map_err(|e| io::Error::other(format!("bind global job: {e}")))?;
+        }
+        member_of(process, raw)?;
+    }
+    FLEET
+        .set(job)
+        .map_err(|_| io::Error::other("global job already bound"))?;
+    Ok(inherited != 0)
+}
+
+pub fn fleet_usage(id: uuid::Uuid) -> io::Result<Usage> {
+    job_usage(&open_job(&fleet_name(id)?, JOB_OBJECT_QUERY)?)
+}
+
+pub fn stop_fleet(id: uuid::Uuid) -> io::Result<()> {
+    let job = open_job(&fleet_name(id)?, JOB_OBJECT_TERMINATE | JOB_OBJECT_QUERY)?;
+    terminate_and_wait(job)
+}
+
 fn swarm_name(id: uuid::Uuid) -> io::Result<Vec<u16>> {
     wide(OsStr::new(&format!("Global\\Axon.Swarm.{}", id.simple())))
 }
@@ -710,6 +761,9 @@ fn verify_process(
         check(IsProcessInJob(process, job, &mut member))?;
         if member == 0 {
             return Err(io::Error::other("sandbox job membership missing"));
+        }
+        if let Some(outer) = FLEET.get() {
+            member_of(process, outer.as_raw_handle())?;
         }
         if let Some(global) = SWARM.get() {
             member_of(process, global.as_raw_handle())?;

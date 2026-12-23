@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>让你的 AI 担任主控 · Axon</title>
+  <style>
+    :root {
+      --bg: #f6f4ef;
+      --surface: #fffefb;
+      --surface-subtle: #faf8f3;
+      --text: #18181b;
+      --text-muted: #52525b;
+      --text-soft: #71717a;
+      --border: #e5e1d8;
+      --border-strong: #cfc9bc;
+      --accent: #0e7490;
+      --accent-hover: #0c627a;
+      --accent-tint: #f0f9fb;
+      --accent-border: #67b7cb;
+      --code-bg: #f1eee7;
+      --danger-text: #7f1d1d;
+      --danger-border: #e2c5c5;
+      --danger-bg: #fdf6f6;
+      --radius: 12px;
+      --radius-sm: 8px;
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      -webkit-text-size-adjust: 100%;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", sans-serif;
+      font-size: 15px;
+      line-height: 1.6;
+      display: flex;
+      align-items: flex-start;
+      justify-content: center;
+      padding: 40px 20px 56px;
+    }
+
+    .panel {
+      width: 100%;
+      max-width: 620px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 32px;
+      box-shadow: 0 1px 2px rgba(24, 24, 27, 0.04), 0 8px 24px rgba(24, 24, 27, 0.03);
+    }
+
+    .eyebrow {
+      margin: 0 0 8px;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+    }
+
+    h1 {
+      margin: 0 0 12px;
+      font-size: 24px;
+      line-height: 1.3;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--text);
+    }
+
+    .lead {
+      margin: 0 0 24px;
+      color: var(--text-muted);
+      font-size: 14px;
+      line-height: 1.7;
+    }
+
+    fieldset {
+      margin: 0;
+      padding: 0;
+      border: 0;
+    }
+
+    legend {
+      width: 100%;
+      padding: 0 0 10px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .host-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .host-option {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+      padding: 14px 16px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      cursor: pointer;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .host-option:hover {
+      border-color: var(--border-strong);
+      background: var(--surface-subtle);
+    }
+
+    .host-option:has(input:checked) {
+      border-color: var(--accent);
+      background: var(--accent-tint);
+      box-shadow: inset 0 0 0 1px var(--accent);
+    }
+
+    .host-option:has(input:focus-visible) {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .host-option input[type="radio"] {
+      appearance: auto;
+      accent-color: var(--accent);
+      width: 16px;
+      height: 16px;
+      margin: 3px 0 0;
+      flex: 0 0 auto;
+      cursor: pointer;
+    }
+
+    .host-option input[type="radio"]:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .host-body {
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+
+    .host-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 6px 10px;
+      margin-bottom: 4px;
+    }
+
+    .host-name {
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .host-desc {
+      margin: 0;
+      font-size: 13px;
+      color: var(--text-muted);
+      line-height: 1.55;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      font-size: 12.5px;
+      background: var(--code-bg);
+      color: var(--text);
+      padding: 1px 5px;
+      border-radius: 4px;
+      word-break: break-all;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin-top: 24px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+    }
+
+    button {
+      appearance: none;
+      font: inherit;
+      font-size: 14px;
+      font-weight: 500;
+      line-height: 1.2;
+      padding: 10px 16px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    }
+
+    button:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+      border-color: var(--border-strong);
+    }
+
+    .btn-secondary:hover {
+      background: var(--surface-subtle);
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #ffffff;
+      border-color: var(--accent);
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    .btn-danger {
+      background: transparent;
+      color: var(--text-muted);
+      border-color: var(--border);
+      margin-left: auto;
+    }
+
+    .btn-danger:hover {
+      color: var(--danger-text);
+      border-color: var(--danger-border);
+      background: var(--danger-bg);
+    }
+
+    .hint {
+      margin: 14px 0 0;
+      font-size: 12.5px;
+      color: var(--text-soft);
+      line-height: 1.6;
+    }
+
+    details {
+      margin-top: 24px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+    }
+
+    summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      cursor: pointer;
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--text);
+      padding: 4px 0;
+      border-radius: 6px;
+    }
+
+    summary::-webkit-details-marker {
+      display: none;
+    }
+
+    summary::after {
+      content: "展开";
+      font-size: 12px;
+      font-weight: 400;
+      color: var(--accent);
+      flex: 0 0 auto;
+    }
+
+    details[open] summary::after {
+      content: "收起";
+    }
+
+    summary:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .details-body {
+      margin-top: 12px;
+      padding: 14px 16px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      color: var(--text-muted);
+      line-height: 1.65;
+    }
+
+    .details-body ul {
+      margin: 0;
+      padding-left: 18px;
+    }
+
+    .details-body li + li {
+      margin-top: 8px;
+    }
+
+    .cmd {
+      display: inline-block;
+      margin: 2px 0;
+    }
+
+    @media (max-width: 560px) {
+      body {
+        padding: 16px 12px 32px;
+      }
+
+      .panel {
+        padding: 22px 18px;
+      }
+
+      h1 {
+        font-size: 21px;
+      }
+
+      .actions {
+        flex-direction: column;
+        align-items: stretch;
+      }
+
+      button {
+        width: 100%;
+        padding: 11px 16px;
+      }
+
+      .btn-danger {
+        margin-left: 0;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="panel">
+    <p class="eyebrow">Axon Setup</p>
+    <h1>让你的 AI 担任主控</h1>
+    <p class="lead">
+      面对跨项目工程任务，宿主负责定目标、核验证据和测试，Axon 负责编排调查、开发和审查。本次仅安装所选宿主的当前用户规则，未授权项目文件写入、数据外发、付费或信任；关闭页面或点击取消将保持现状。
+    </p>
+
+    <form method="POST">
+      <fieldset>
+        <legend>选择要配置的宿主</legend>
+        <div class="host-list">
+          <label class="host-option">
+            <input type="radio" name="host" value="codex" required>
+            <span class="host-body">
+              <span class="host-header">
+                <span class="host-name">Codex</span>
+                <code>~/.codex/AGENTS.md</code>
+              </span>
+              <span class="host-desc">若设置了 <code>CODEX_HOME</code>，则写入该目录；同目录下 <code>AGENTS.override.md</code> 优先级更高。</span>
+            </span>
+          </label>
+
+          <label class="host-option">
+            <input type="radio" name="host" value="dsh" required>
+            <span class="host-body">
+              <span class="host-header">
+                <span class="host-name">DSH</span>
+                <code>~/.dsh/AGENTS.md</code>
+              </span>
+              <span class="host-desc">若设置了 <code>DSH_HOME</code>，则写入对应目录。</span>
+            </span>
+          </label>
+
+          <label class="host-option">
+            <input type="radio" name="host" value="antigravity" required>
+            <span class="host-body">
+              <span class="host-header">
+                <span class="host-name">反重力（Antigravity）</span>
+                <code>~/.gemini/config/plugins/axon-controller</code>
+              </span>
+              <span class="host-desc">作为独立插件写入目录内的 <code>plugin.json</code> 与 <code>rules/AGENTS.md</code>，不修改共享 <code>GEMINI.md</code>；安装后需在插件页手动启用。</span>
+            </span>
+          </label>
+        </div>
+      </fieldset>
+
+      <div class="actions">
+        <button type="submit" name="action" value="cancel" formnovalidate class="btn-secondary">暂不启用</button>
+        <button type="submit" name="action" value="enable" class="btn-primary">同意并启用</button>
+        <button type="submit" name="action" value="disable" class="btn-danger">撤销主控模式</button>
+      </div>
+
+      <p class="hint">本页面 10 分钟内有效；重新运行 <code>axon setup</code> 可随时撤销；变更后请重载宿主使其生效。</p>
+    </form>
+
+    <details>
+      <summary>项目 MCP 接入与本机模型说明</summary>
+      <div class="details-body">
+        <ul>
+          <li>请在可信项目目录运行 <code class="cmd">axon mcp --workspace . --config</code> 打印配置，再按对应客户端格式手动写入配置并重连。</li>
+          <li><code>--config</code> 是无值开关，绝不能在后面跟文件路径。</li>
+          <li>未配置模型池时仅支持本地扫描；如需接入另行授权的原生本机只读模型，可运行 <code class="cmd">axon mcp --workspace . --free-model 8080/local-model --config</code>（请替换为自己的地址、端口和模型；此命令仅输出配置，不代表已连接，请勿选用旧版服务）。</li>
+        </ul>
+      </div>
+    </details>
+  </main>
+</body>
+</html>

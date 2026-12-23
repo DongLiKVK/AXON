@@ -2,6 +2,7 @@
 //! parallel Git worktree isolation, baseline-drift protection, and targeted rollback.
 
 pub mod dag;
+pub mod git_support;
 mod guard;
 pub use guard::validate_candidate_path;
 pub mod orchestrator;

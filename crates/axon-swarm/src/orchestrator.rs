@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use axon_bench::{BenchConfig, RunOutcome, run_task_variant};
+use axon_core::budget::decide_settlement;
 use axon_core::{
     BudgetUnitSpec, Command, DeliveryStatus, ExecutionStatus, MergeStatus, VerificationStatus,
 };
@@ -137,7 +138,20 @@ struct PreparedWorker {
     branch: String,
     changed_files: Vec<String>,
     verify_outcome: RunOutcome,
-    ownership_err: Option<String>,
+    candidate_err: Option<String>,
+}
+
+fn outcome_passed(outcome: &RunOutcome) -> bool {
+    // Allow `tests_skipped > 0`: CLI Cargo test output reports `ignored` separately
+    // without counting them in `tests_run`, which is a normal passing path.
+    outcome.passed
+        && outcome.infra_error.is_none()
+        && outcome.exit_code == Some(0)
+        && outcome.tests_run > 0
+        && outcome.tests_passed == outcome.tests_run
+        && outcome.tests_failed == 0
+        && outcome.tests_cancelled == 0
+        && outcome.tests_todo == 0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -156,8 +170,7 @@ fn settle_or_mark_unknown(
         .budgets
         .get(budget_unit)
         .map_or(0, |b| b.available);
-    let cap = reserved.saturating_add(available);
-    if actual > cap {
+    if decide_settlement(reserved, available, Ok(actual)).is_err() {
         let reason = format!(
             "budget overrun for {res_id}: reserved={reserved}, actual={actual}, available={available}; holding reservation pending reconciliation"
         );
@@ -208,6 +221,155 @@ fn settle_or_mark_unknown(
 fn cleanup_worktrees(repo_dir: &Path, wt_paths: &[(PathBuf, String, SwarmWorktreeOwnership)]) {
     for (_, _, owner) in wt_paths {
         let _ = remove_owned_worktree(repo_dir, owner, true);
+    }
+}
+
+/// Operations that run only after the whole wave has been reserved.
+/// A single wave and a DAG wave use different branch names and event keys.
+struct ReservedWave<'a> {
+    workers: &'a [&'a WorkerSpec],
+    run_id: &'a str,
+    baseline: &'a str,
+    index: Option<usize>,
+}
+
+impl ReservedWave<'_> {
+    fn dispatch(
+        &self,
+        store: &mut SqliteStore,
+        current_state: &mut axon_core::KernelState,
+        next_ts: &mut impl FnMut() -> u64,
+    ) -> Result<(), SwarmError> {
+        let prefix = if self.index.is_some() {
+            "disp"
+        } else {
+            "dispatch"
+        };
+        for (idx, w) in self.workers.iter().enumerate() {
+            let tid = &w.task.task_id;
+            match store.execute_command(
+                self.run_id,
+                Some(&format!("{prefix}-{tid}")),
+                next_ts(),
+                Command::DispatchAttempt {
+                    task_id: tid.clone(),
+                    attempt_id: format!("att-{tid}"),
+                    reservation_id: format!("res-{tid}"),
+                    baseline_commit: self.baseline.to_owned(),
+                },
+            ) {
+                Ok(out) => *current_state = out.state,
+                Err(err) => {
+                    // Earlier attempts were dispatched and must retain their holds.
+                    for pending in &self.workers[idx..] {
+                        let undispatched_res = format!("res-{}", pending.task.task_id);
+                        let _ = store.execute_command(
+                            self.run_id,
+                            Some(&format!("rel-{undispatched_res}")),
+                            next_ts(),
+                            Command::ReleaseBudget {
+                                reservation_id: undispatched_res,
+                                reason: "wave dispatch aborted before execution".into(),
+                            },
+                        );
+                    }
+                    let _ = store.save_checkpoint(self.run_id, next_ts());
+                    let _ = store.checkpoint_wal();
+                    return Err(SwarmError::Store(err));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare(
+        &self,
+        repo: &Path,
+        parent: &Path,
+        control: &dyn SwarmControl,
+        cfg: &BenchConfig,
+    ) -> Result<Vec<PreparedWorker>, SwarmError> {
+        // Serialize worktree creation to avoid index.lock races. Do not start
+        // edits until every worker has a stamped, isolated worktree.
+        let mut paths = Vec::with_capacity(self.workers.len());
+        for w in self.workers {
+            let tid = &w.task.task_id;
+            let branch = match self.index {
+                None => format!("axon-swarm/{}/{tid}", self.run_id),
+                Some(i) => format!("axon-dag/{}/w{i}/{tid}", self.run_id),
+            };
+            let dir = parent.join(format!("wt-{tid}"));
+            match create_owned_worktree(repo, &dir, &branch, self.baseline, self.run_id, tid) {
+                Ok(owner) => paths.push((dir, branch, owner)),
+                Err(err) => {
+                    cleanup_worktrees(repo, &paths);
+                    return Err(err);
+                }
+            }
+        }
+        let prepared = bounded(self.workers.len(), control, |idx| {
+            let w = self.workers[idx];
+            let (dir, branch, _) = &paths[idx];
+            crate::guard::write_edits(dir, w)?;
+            if is_dirty_tracked(dir)? {
+                let tid = &w.task.task_id;
+                let message = match self.index {
+                    None => format!("swarm({tid}): candidate edits"),
+                    Some(i) => format!("dag(w{i}/{tid}): edits"),
+                };
+                commit_all(dir, &message)?;
+            }
+            let changed_files = capture_changed_files(dir, self.baseline, "HEAD")?;
+            // Reject through the normal failed-attempt path so dispatched holds settle.
+            let candidate_err = if changed_files.is_empty() && !w.task.owned_files.is_empty() {
+                Some(format!(
+                    "task {}: empty Git diff against wave baseline; writer changed no files",
+                    w.task.task_id
+                ))
+            } else {
+                verify_diff_within_ownership(&w.task.task_id, &changed_files, &w.task.owned_files)
+                    .err()
+                    .map(|e| e.to_string())
+            };
+            let verify_outcome = control.verify(&w.task.task_id, dir, &w.unit_tests, cfg)?;
+            Ok(PreparedWorker {
+                idx,
+                branch: branch.clone(),
+                changed_files,
+                verify_outcome,
+                candidate_err,
+            })
+        });
+        // bounded joins scoped workers even on cancellation. Clean up before
+        // propagating any worker or control-plane error.
+        cleanup_worktrees(repo, &paths);
+        prepared
+    }
+
+    fn cost(&self, available: u64) -> WaveCost {
+        let reserved = self
+            .workers
+            .iter()
+            .try_fold(0u64, |acc, w| acc.checked_add(w.task.reserve_amount));
+        WaveCost {
+            actual: self
+                .workers
+                .iter()
+                .try_fold(0u64, |acc, w| acc.checked_add(w.actual_cost)),
+            capacity: reserved.and_then(|sum| available.checked_add(sum)),
+        }
+    }
+}
+
+struct WaveCost {
+    actual: Option<u64>,
+    capacity: Option<u64>,
+}
+
+impl WaveCost {
+    // Overflow of either aggregate must block every merge in the wave.
+    fn overrun(&self) -> bool {
+        !matches!((self.actual,self.capacity),(Some(a),Some(c)) if a<=c)
     }
 }
 
@@ -364,114 +526,23 @@ pub fn run_swarm_wave(
             }
         }
     }
-    for (idx, w) in workers.iter().enumerate() {
-        let tid = &w.task.task_id;
-        let res_id = format!("res-{tid}");
-        match store.execute_command(
-            &run_id,
-            Some(&format!("dispatch-{tid}")),
-            next_ts(),
-            Command::DispatchAttempt {
-                task_id: tid.clone(),
-                attempt_id: format!("att-{tid}"),
-                reservation_id: res_id,
-                baseline_commit: pre_swarm_head.clone(),
-            },
-        ) {
-            Ok(out) => current_state = out.state,
-            Err(err) => {
-                for (_, undispatched_res) in reserved_ids.drain(idx..) {
-                    let _ = store.execute_command(
-                        &run_id,
-                        Some(&format!("rel-{undispatched_res}")),
-                        next_ts(),
-                        Command::ReleaseBudget {
-                            reservation_id: undispatched_res,
-                            reason: "wave dispatch aborted before execution".into(),
-                        },
-                    );
-                }
-                let _ = store.save_checkpoint(&run_id, next_ts());
-                let _ = store.checkpoint_wal();
-                return Err(SwarmError::Store(err));
-            }
-        }
-    }
-
-    // Create isolated worktrees sequentially (avoiding concurrent `.git/index.lock` races on `worktree add`),
-    // then edit + run `node --test` in parallel threads!
+    let worker_refs: Vec<_> = workers.iter().collect();
+    let wave = ReservedWave {
+        workers: &worker_refs,
+        run_id: &run_id,
+        baseline: &pre_swarm_head,
+        index: None,
+    };
+    wave.dispatch(&mut store, &mut current_state, &mut next_ts)?;
     let wt_parent = TempDir::new()?;
-    let mut wt_paths: Vec<(PathBuf, String, SwarmWorktreeOwnership)> =
-        Vec::with_capacity(workers.len());
-    for w in workers {
-        let branch = format!("axon-swarm/{}/{}", run_id, w.task.task_id);
-        let wt_dir = wt_parent.path().join(format!("wt-{}", w.task.task_id));
-        match create_owned_worktree(
-            repo_dir,
-            &wt_dir,
-            &branch,
-            &pre_swarm_head,
-            &run_id,
-            &w.task.task_id,
-        ) {
-            Ok(owner) => wt_paths.push((wt_dir, branch, owner)),
-            Err(err) => {
-                cleanup_worktrees(repo_dir, &wt_paths);
-                return Err(err);
-            }
-        }
-    }
-
     let cfg = BenchConfig::default();
-    let prepared_res: Result<Vec<PreparedWorker>, SwarmError> =
-        bounded(workers.len(), &DefaultControl, |idx| {
-            let w = &workers[idx];
-            let wt_dir = &wt_paths[idx].0;
-            let branch = &wt_paths[idx].1;
-            let base = &pre_swarm_head;
-            let cfg_ref = &cfg;
-            crate::guard::write_edits(wt_dir, w)?;
-            if is_dirty_tracked(wt_dir)? {
-                let _ = commit_all(
-                    wt_dir,
-                    &format!("swarm({}): candidate edits", w.task.task_id),
-                )?;
-            }
-            let changed_files = capture_changed_files(wt_dir, base, "HEAD")?;
-            let ownership_err =
-                verify_diff_within_ownership(&w.task.task_id, &changed_files, &w.task.owned_files)
-                    .err()
-                    .map(|e| e.to_string());
-            let verify_outcome = run_repo_tests(wt_dir, &w.unit_tests, cfg_ref)?;
-            Ok(PreparedWorker {
-                idx,
-                branch: branch.clone(),
-                changed_files,
-                verify_outcome,
-                ownership_err,
-            })
-        });
+    let prepared = wave.prepare(repo_dir, wt_parent.path(), &DefaultControl, &cfg)?;
 
-    cleanup_worktrees(repo_dir, &wt_paths);
-    let prepared = prepared_res?;
-
-    // Check total wave cost capacity BEFORE merging any worker into the user repository.
-    let wave_reserved_sum = workers
-        .iter()
-        .try_fold(0u64, |acc, w| acc.checked_add(w.task.reserve_amount));
-    let wave_actual_sum = workers
-        .iter()
-        .try_fold(0u64, |acc, w| acc.checked_add(w.actual_cost));
-    let avail_after_reserve = current_state
+    let available = current_state
         .budgets
         .get(budget_unit)
         .map_or(0, |b| b.available);
-    let wave_capacity = wave_reserved_sum.and_then(|r| avail_after_reserve.checked_add(r));
-    let wave_overrun = match (wave_actual_sum, wave_capacity) {
-        (Some(a), Some(c)) => a > c,
-        _ => true,
-    };
-    if wave_overrun {
+    if wave.cost(available).overrun() {
         fs::create_dir_all(patch_dir)?;
         let mut summaries = Vec::with_capacity(workers.len());
         for p in &prepared {
@@ -480,7 +551,7 @@ pub fn run_swarm_wave(
             let aid = format!("att-{tid}");
             let patch_path = patch_dir.join(format!("{tid}.overrun.patch"));
             let _ = preserve_patch(repo_dir, &pre_swarm_head, &p.branch, &patch_path);
-            let exec_status = if p.ownership_err.is_some() {
+            let exec_status = if p.candidate_err.is_some() {
                 ExecutionStatus::Failed
             } else {
                 ExecutionStatus::Succeeded
@@ -493,12 +564,14 @@ pub fn run_swarm_wave(
                     task_id: tid.clone(),
                     attempt_id: aid.clone(),
                     status: exec_status,
-                    summary: "wave aborted before merge due to budget overrun".into(),
+                    summary: p.candidate_err.clone().unwrap_or_else(|| {
+                        "wave aborted before merge due to budget overrun".into()
+                    }),
                 },
             )?;
             current_state = out.state;
             if exec_status == ExecutionStatus::Succeeded {
-                let pre_ok = p.verify_outcome.infra_error.is_none() && p.verify_outcome.passed;
+                let pre_ok = outcome_passed(&p.verify_outcome);
                 let vout = store.execute_command(
                     &run_id,
                     Some(&format!("verify-{tid}")),
@@ -542,18 +615,16 @@ pub fn run_swarm_wave(
                 &mut next_ts,
                 &mut current_state,
             )?;
-            let pre_ok = p.ownership_err.is_none()
-                && p.verify_outcome.infra_error.is_none()
-                && p.verify_outcome.passed;
+            let pre_ok = p.candidate_err.is_none() && outcome_passed(&p.verify_outcome);
             summaries.push(WorkerOutcomeSummary {
                 task_id: tid.clone(),
                 owned_files: w.task.owned_files.iter().cloned().collect(),
-                execution_status: if p.ownership_err.is_some() {
+                execution_status: if p.candidate_err.is_some() {
                     ExecutionStatus::Failed
                 } else {
                     ExecutionStatus::Succeeded
                 },
-                verification_status: if p.ownership_err.is_some() {
+                verification_status: if p.candidate_err.is_some() {
                     VerificationStatus::NotRun
                 } else if pre_ok {
                     VerificationStatus::Passed
@@ -613,7 +684,7 @@ pub fn run_swarm_wave(
         let aid = format!("att-{tid}");
         let res_id = format!("res-{tid}");
 
-        if let Some(err_msg) = &p.ownership_err {
+        if let Some(err_msg) = &p.candidate_err {
             any_failed_or_blocked = true;
             let patch_path = patch_dir.join(format!("{tid}.patch"));
             preserve_patch(repo_dir, &pre_swarm_head, &p.branch, &patch_path)?;
@@ -635,7 +706,7 @@ pub fn run_swarm_wave(
                 budget_unit,
                 w.task.reserve_amount,
                 w.actual_cost,
-                "ownership violation",
+                err_msg,
                 &mut next_ts,
                 &mut current_state,
             )?;
@@ -664,7 +735,7 @@ pub fn run_swarm_wave(
             },
         )?;
 
-        let pre_ver_status = if p.verify_outcome.infra_error.is_none() && p.verify_outcome.passed {
+        let pre_ver_status = if outcome_passed(&p.verify_outcome) {
             VerificationStatus::Passed
         } else {
             VerificationStatus::Failed
@@ -886,8 +957,11 @@ pub fn run_swarm_wave(
     let mut rolled_back = false;
     let mut post_merge_passed = false;
     if !applied_workers.is_empty() {
-        let pm = run_repo_tests(repo_dir, post_merge_tests, &cfg)?;
-        post_merge_passed = pm.infra_error.is_none() && pm.passed;
+        let (pm, pm_err_msg) = match run_repo_tests(repo_dir, post_merge_tests, &cfg) {
+            Ok(outcome) => (outcome, None),
+            Err(err) => (RunOutcome::default(), Some(err.to_string())),
+        };
+        post_merge_passed = pm_err_msg.is_none() && outcome_passed(&pm);
 
         if post_merge_passed && !any_failed_or_blocked {
             for (idx, _branch, _mc) in &applied_workers {
@@ -1051,7 +1125,7 @@ pub fn run_swarm_wave(
                 let _ = fs::write(
                     &diag_file,
                     format!(
-                        "wave rollback refused\nbaseline={pre_swarm_head}\nmerged={last_merged_commit}\nerr={rb_err_msg:?}\n"
+                        "wave rollback refused\nbaseline={pre_swarm_head}\nmerged={last_merged_commit}\npm_err={pm_err_msg:?}\nerr={rb_err_msg:?}\n"
                     ),
                 );
             }
@@ -1076,13 +1150,21 @@ pub fn run_swarm_wave(
                         exit_code: pm.exit_code,
                         tests_run: pm.tests_run,
                         tests_failed: pm.tests_failed,
-                        summary: if rb_ok {
-                            "post-merge regression triggered targeted rollback".into()
-                        } else {
-                            format!(
+                        summary: match (&pm_err_msg, rb_ok) {
+                            (Some(err), true) => format!(
+                                "post-merge verifier error triggered targeted rollback: {err}"
+                            ),
+                            (Some(err), false) => format!(
+                                "post-merge verifier error ({err}); rollback refused: {}",
+                                rb_err_msg.as_deref().unwrap_or("unknown error")
+                            ),
+                            (None, true) => {
+                                "post-merge regression triggered targeted rollback".into()
+                            }
+                            (None, false) => format!(
                                 "post-merge regression rollback refused: {}",
                                 rb_err_msg.as_deref().unwrap_or("unknown error")
-                            )
+                            ),
                         },
                     },
                 )?;
@@ -1097,9 +1179,12 @@ pub fn run_swarm_wave(
                             status: MergeStatus::RolledBack,
                             merged_commit: Some(mc.clone()),
                             patch_path: Some(pp.display().to_string()),
-                            diagnostic: Some(
-                                "targeted rollback restored swarm-owned files only".into(),
-                            ),
+                            diagnostic: Some(match &pm_err_msg {
+                                Some(err) => format!(
+                                    "targeted rollback restored swarm-owned files only after post-merge verifier error: {err}"
+                                ),
+                                None => "targeted rollback restored swarm-owned files only".into(),
+                            }),
                         },
                     )?;
                 }
@@ -1530,21 +1615,13 @@ pub fn run_controlled_dag(
                 "axon replay --db \"{}\" --run-id \"{run_id}\" --json",
                 db_path.display()
             ));
-            for w in &ready {
-                let tid = &w.task.task_id;
-                failed_or_blocked_ids.insert(tid.clone());
-                wave_outcomes.push(DagWorkerOutcome {
-                    task_id: tid.clone(),
-                    wave_index: wave_idx,
-                    status: DagWorkerStatus::Failed,
-                    owned_files: w.task.owned_files.iter().cloned().collect(),
-                    delivery_status: DeliveryStatus::Blocked,
-                    merge_status: MergeStatus::NotApplicable,
-                    patch_path: None,
-                    diagnostic: Some(diag.clone()),
-                    settled: 0,
-                });
-            }
+            record_unscheduled_failure(
+                &ready,
+                wave_idx,
+                &diag,
+                &mut failed_or_blocked_ids,
+                &mut wave_outcomes,
+            );
             wave_reports.push(WaveReport {
                 wave_index: wave_idx,
                 task_ids: task_ids.clone(),
@@ -1599,21 +1676,13 @@ pub fn run_controlled_dag(
         }
         if let Some(diag) = reserve_err {
             any_problem = true;
-            for w in &ready {
-                let tid = &w.task.task_id;
-                failed_or_blocked_ids.insert(tid.clone());
-                wave_outcomes.push(DagWorkerOutcome {
-                    task_id: tid.clone(),
-                    wave_index: wave_idx,
-                    status: DagWorkerStatus::Failed,
-                    owned_files: w.task.owned_files.iter().cloned().collect(),
-                    delivery_status: DeliveryStatus::Blocked,
-                    merge_status: MergeStatus::NotApplicable,
-                    patch_path: None,
-                    diagnostic: Some(diag.clone()),
-                    settled: 0,
-                });
-            }
+            record_unscheduled_failure(
+                &ready,
+                wave_idx,
+                &diag,
+                &mut failed_or_blocked_ids,
+                &mut wave_outcomes,
+            );
             wave_reports.push(WaveReport {
                 wave_index: wave_idx,
                 task_ids: task_ids.clone(),
@@ -1626,116 +1695,24 @@ pub fn run_controlled_dag(
             continue;
         }
 
-        // Dispatch ready workers only after the entire wave's budget is reserved.
-        for (idx, w) in ready.iter().enumerate() {
-            let tid = &w.task.task_id;
-            let res_id = format!("res-{tid}");
-            match store.execute_command(
-                &run_id,
-                Some(&format!("disp-{tid}")),
-                next_ts(),
-                Command::DispatchAttempt {
-                    task_id: tid.clone(),
-                    attempt_id: format!("att-{tid}"),
-                    reservation_id: res_id,
-                    baseline_commit: wave_start_head.clone(),
-                },
-            ) {
-                Ok(out) => current_state = out.state,
-                Err(err) => {
-                    for (_, undispatched_res) in reserved_ids.drain(idx..) {
-                        let _ = store.execute_command(
-                            &run_id,
-                            Some(&format!("rel-{undispatched_res}")),
-                            next_ts(),
-                            Command::ReleaseBudget {
-                                reservation_id: undispatched_res,
-                                reason: "wave dispatch aborted before execution".into(),
-                            },
-                        );
-                    }
-                    let _ = store.save_checkpoint(&run_id, next_ts());
-                    let _ = store.checkpoint_wal();
-                    return Err(SwarmError::Store(err));
-                }
-            }
-        }
-
+        let wave = ReservedWave {
+            workers: &ready,
+            run_id: &run_id,
+            baseline: &wave_start_head,
+            index: Some(wave_idx),
+        };
+        wave.dispatch(&mut store, &mut current_state, &mut next_ts)?;
         let wt_parent = TempDir::new()?;
-        let mut wt_paths: Vec<(PathBuf, String, SwarmWorktreeOwnership)> =
-            Vec::with_capacity(ready.len());
-        for w in &ready {
-            let branch = format!("axon-dag/{}/w{}/{}", run_id, wave_idx, w.task.task_id);
-            let wt_dir = wt_parent.path().join(format!("wt-{}", w.task.task_id));
-            match create_owned_worktree(
-                repo_dir,
-                &wt_dir,
-                &branch,
-                &wave_start_head,
-                &run_id,
-                &w.task.task_id,
-            ) {
-                Ok(owner) => wt_paths.push((wt_dir, branch, owner)),
-                Err(err) => {
-                    cleanup_worktrees(repo_dir, &wt_paths);
-                    return Err(err);
-                }
-            }
-        }
+        let prepared = wave.prepare(repo_dir, wt_parent.path(), control, &cfg)?;
 
-        let prepared_res: Result<Vec<PreparedWorker>, SwarmError> =
-            bounded(ready.len(), control, |idx| {
-                let w = &ready[idx];
-                let wt_dir = &wt_paths[idx].0;
-                let branch = &wt_paths[idx].1;
-                let base = &wave_start_head;
-                let cfg_ref = &cfg;
-                crate::guard::write_edits(wt_dir, w)?;
-                if is_dirty_tracked(wt_dir)? {
-                    let _ = commit_all(
-                        wt_dir,
-                        &format!("dag(w{wave_idx}/{}): edits", w.task.task_id),
-                    )?;
-                }
-                let changed_files = capture_changed_files(wt_dir, base, "HEAD")?;
-                let ownership_err = verify_diff_within_ownership(
-                    &w.task.task_id,
-                    &changed_files,
-                    &w.task.owned_files,
-                )
-                .err()
-                .map(|e| e.to_string());
-                let verify_outcome =
-                    control.verify(&w.task.task_id, wt_dir, &w.unit_tests, cfg_ref)?;
-                Ok(PreparedWorker {
-                    idx,
-                    branch: branch.clone(),
-                    changed_files,
-                    verify_outcome,
-                    ownership_err,
-                })
-            });
-
-        cleanup_worktrees(repo_dir, &wt_paths);
-        let prepared = prepared_res?;
-
-        // Check total wave settlement capacity BEFORE merging any worker into the repository.
-        let wave_reserved_sum = ready
-            .iter()
-            .try_fold(0u64, |acc, w| acc.checked_add(w.task.reserve_amount));
-        let wave_actual_sum = ready
-            .iter()
-            .try_fold(0u64, |acc, w| acc.checked_add(w.actual_cost));
-        let avail_after_reserve = current_state
+        let available = current_state
             .budgets
             .get(budget_unit)
             .map_or(0, |b| b.available);
-        let wave_capacity = wave_reserved_sum.and_then(|r| avail_after_reserve.checked_add(r));
-        let wave_overrun = match (wave_actual_sum, wave_capacity) {
-            (Some(a), Some(c)) => a > c,
-            _ => true,
-        };
-        if wave_overrun {
+        let cost = wave.cost(available);
+        if cost.overrun() {
+            let wave_actual_sum = cost.actual;
+            let wave_capacity = cost.capacity;
             any_problem = true;
             for p in &prepared {
                 let w = ready[p.idx];
@@ -1753,7 +1730,7 @@ pub fn run_controlled_dag(
                 );
                 artifacts.push(patch_path.display().to_string());
                 artifacts.push(diag_path.display().to_string());
-                let exec_status = if p.ownership_err.is_some() {
+                let exec_status = if p.candidate_err.is_some() {
                     ExecutionStatus::Failed
                 } else {
                     ExecutionStatus::Succeeded
@@ -1766,12 +1743,14 @@ pub fn run_controlled_dag(
                         task_id: tid.clone(),
                         attempt_id: aid.clone(),
                         status: exec_status,
-                        summary: "wave aborted before merge due to budget overrun".into(),
+                        summary: p.candidate_err.clone().unwrap_or_else(|| {
+                            "wave aborted before merge due to budget overrun".into()
+                        }),
                     },
                 )?;
                 current_state = out.state;
                 if exec_status == ExecutionStatus::Succeeded {
-                    let pre_ok = p.verify_outcome.infra_error.is_none() && p.verify_outcome.passed;
+                    let pre_ok = outcome_passed(&p.verify_outcome);
                     let vout = store.execute_command(
                         &run_id,
                         Some(&format!("ver-{tid}")),
@@ -1835,7 +1814,7 @@ pub fn run_controlled_dag(
                             .display()
                             .to_string(),
                     ),
-                    diagnostic: unk_reason.or_else(|| {
+                    diagnostic: p.candidate_err.clone().or(unk_reason).or_else(|| {
                         Some("wave aborted before merge due to peer budget overrun".into())
                     }),
                     settled: settled_amt,
@@ -1866,7 +1845,7 @@ pub fn run_controlled_dag(
             let aid = format!("att-{tid}");
             let res_id = format!("res-{tid}");
 
-            if let Some(err_msg) = &p.ownership_err {
+            if let Some(err_msg) = &p.candidate_err {
                 wave_had_failure = true;
                 any_problem = true;
                 failed_or_blocked_ids.insert(tid.clone());
@@ -1894,7 +1873,7 @@ pub fn run_controlled_dag(
                     budget_unit,
                     w.task.reserve_amount,
                     w.actual_cost,
-                    "ownership violation",
+                    err_msg,
                     &mut next_ts,
                     &mut current_state,
                 )?;
@@ -1929,7 +1908,7 @@ pub fn run_controlled_dag(
                     summary: format!("changed {} file(s)", p.changed_files.len()),
                 },
             )?;
-            let pre_ok = p.verify_outcome.infra_error.is_none() && p.verify_outcome.passed;
+            let pre_ok = outcome_passed(&p.verify_outcome);
             store.execute_command(
                 &run_id,
                 Some(&format!("ver-{tid}")),
@@ -2198,8 +2177,12 @@ pub fn run_controlled_dag(
         let mut wave_pm_passed = None;
         let mut wave_rolled_back = false;
         if !applied.is_empty() {
-            let pm = control.verify("post-merge", repo_dir, post_merge_tests, &cfg)?;
-            let pm_ok = pm.infra_error.is_none() && pm.passed;
+            let (pm, pm_err_msg) =
+                match control.verify("post-merge", repo_dir, post_merge_tests, &cfg) {
+                    Ok(outcome) => (outcome, None),
+                    Err(err) => (RunOutcome::default(), Some(err.to_string())),
+                };
+            let pm_ok = pm_err_msg.is_none() && outcome_passed(&pm);
             wave_pm_passed = Some(pm_ok);
 
             if pm_ok && !wave_had_failure {
@@ -2372,7 +2355,7 @@ pub fn run_controlled_dag(
                 let _ = fs::write(
                     &diag_file,
                     format!(
-                        "wave={wave_idx} start={wave_start_head} merged={last_wave_commit} pm_ok={pm_ok} rb_ok={rb_ok} err={rb_err_msg:?}\n"
+                        "wave={wave_idx} start={wave_start_head} merged={last_wave_commit} pm_ok={pm_ok} pm_err={pm_err_msg:?} rb_ok={rb_ok} err={rb_err_msg:?}\n"
                     ),
                 );
                 artifacts.push(diag_file.display().to_string());
@@ -2385,6 +2368,15 @@ pub fn run_controlled_dag(
                         diag_file.display()
                     ));
                 }
+
+                let worker_diag = match (&pm_err_msg, &rb_err_msg) {
+                    (Some(pm_err), Some(rb_err)) => Some(format!(
+                        "post-merge verifier error: {pm_err}; rollback error: {rb_err}"
+                    )),
+                    (Some(pm_err), None) => Some(format!("post-merge verifier error: {pm_err}")),
+                    (None, Some(rb_err)) => Some(rb_err.clone()),
+                    (None, None) => None,
+                };
 
                 for (idx, _, mc) in &applied {
                     let w = ready[*idx];
@@ -2408,7 +2400,10 @@ pub fn run_controlled_dag(
                             exit_code: pm.exit_code,
                             tests_run: pm.tests_run,
                             tests_failed: pm.tests_failed,
-                            summary: "dag wave post-merge regression".into(),
+                            summary: match &pm_err_msg {
+                                Some(err) => format!("dag wave post-merge verifier error: {err}"),
+                                None => "dag wave post-merge regression".into(),
+                            },
                         },
                     )?;
                     if rb_ok {
@@ -2422,7 +2417,12 @@ pub fn run_controlled_dag(
                                 status: MergeStatus::RolledBack,
                                 merged_commit: Some(mc.clone()),
                                 patch_path: Some(rp.display().to_string()),
-                                diagnostic: Some("non-destructive wave rollback".into()),
+                                diagnostic: Some(match &pm_err_msg {
+                                    Some(err) => format!(
+                                        "non-destructive wave rollback after post-merge verifier error: {err}"
+                                    ),
+                                    None => "non-destructive wave rollback".into(),
+                                }),
                             },
                         )?;
                     }
@@ -2467,7 +2467,7 @@ pub fn run_controlled_dag(
                             MergeStatus::Applied
                         },
                         patch_path: Some(rp.display().to_string()),
-                        diagnostic: rb_err_msg.clone(),
+                        diagnostic: worker_diag.clone(),
                         settled: settled_amt,
                     });
                 }
@@ -2493,36 +2493,12 @@ pub fn run_controlled_dag(
                 "axon replay --db \"{}\" --run-id \"{run_id}\" --json",
                 db_path.display()
             ));
-            for (rem_idx, rem_task_ids) in wave_plan.iter().enumerate().skip(wave_idx + 1) {
-                let pending_workers = rem_task_ids
-                    .iter()
-                    .map(|tid| {
-                        let w = worker_by_id[tid.as_str()];
-                        DagWorkerOutcome {
-                            task_id: tid.clone(),
-                            wave_index: rem_idx,
-                            status: DagWorkerStatus::InterruptedPending,
-                            owned_files: w.task.owned_files.iter().cloned().collect(),
-                            delivery_status: DeliveryStatus::Pending,
-                            merge_status: MergeStatus::Pending,
-                            patch_path: None,
-                            diagnostic: Some(format!(
-                                "parent interrupted after wave {wave_idx}; not scheduled"
-                            )),
-                            settled: 0,
-                        }
-                    })
-                    .collect();
-                wave_reports.push(WaveReport {
-                    wave_index: rem_idx,
-                    task_ids: rem_task_ids.clone(),
-                    wave_start_head: current_head.clone(),
-                    wave_end_head: current_head.clone(),
-                    post_merge_passed: None,
-                    rolled_back: false,
-                    workers: pending_workers,
-                });
-            }
+            wave_reports.extend(interrupted_waves(
+                &wave_plan,
+                wave_idx,
+                &current_head,
+                &worker_by_id,
+            ));
             break;
         }
     }
@@ -2548,4 +2524,304 @@ pub fn run_controlled_dag(
         settled_budget: acct.settled,
         reserved_budget: acct.reserved,
     })
+}
+
+fn record_unscheduled_failure(
+    ready: &[&WorkerSpec],
+    wave_idx: usize,
+    diag: &str,
+    failed_or_blocked_ids: &mut BTreeSet<String>,
+    wave_outcomes: &mut Vec<DagWorkerOutcome>,
+) {
+    for w in ready {
+        let tid = &w.task.task_id;
+        failed_or_blocked_ids.insert(tid.clone());
+        wave_outcomes.push(DagWorkerOutcome {
+            task_id: tid.clone(),
+            wave_index: wave_idx,
+            status: DagWorkerStatus::Failed,
+            owned_files: w.task.owned_files.iter().cloned().collect(),
+            delivery_status: DeliveryStatus::Blocked,
+            merge_status: MergeStatus::NotApplicable,
+            patch_path: None,
+            diagnostic: Some(diag.to_owned()),
+            settled: 0,
+        });
+    }
+}
+
+fn interrupted_waves(
+    wave_plan: &[Vec<String>],
+    wave_idx: usize,
+    current_head: &str,
+    worker_by_id: &std::collections::BTreeMap<&str, &WorkerSpec>,
+) -> Vec<WaveReport> {
+    let mut wave_reports = Vec::new();
+    for (rem_idx, rem_task_ids) in wave_plan.iter().enumerate().skip(wave_idx + 1) {
+        let pending_workers = rem_task_ids
+            .iter()
+            .map(|tid| {
+                let w = worker_by_id[tid.as_str()];
+                DagWorkerOutcome {
+                    task_id: tid.clone(),
+                    wave_index: rem_idx,
+                    status: DagWorkerStatus::InterruptedPending,
+                    owned_files: w.task.owned_files.iter().cloned().collect(),
+                    delivery_status: DeliveryStatus::Pending,
+                    merge_status: MergeStatus::Pending,
+                    patch_path: None,
+                    diagnostic: Some(format!(
+                        "parent interrupted after wave {wave_idx}; not scheduled"
+                    )),
+                    settled: 0,
+                }
+            })
+            .collect();
+        wave_reports.push(WaveReport {
+            wave_index: rem_idx,
+            task_ids: rem_task_ids.clone(),
+            wave_start_head: current_head.to_owned(),
+            wave_end_head: current_head.to_owned(),
+            post_merge_passed: None,
+            rolled_back: false,
+            workers: pending_workers,
+        });
+    }
+    wave_reports
+}
+
+#[cfg(test)]
+mod wave_tests {
+    use super::*;
+
+    fn worker(id: &str, reserve_amount: u64, actual_cost: u64) -> WorkerSpec {
+        WorkerSpec {
+            task: DagTaskSpec {
+                task_id: id.into(),
+                title: id.into(),
+                depends_on: Vec::new(),
+                owned_files: BTreeSet::from([format!("{id}.js")]),
+                budget_unit: "units".into(),
+                reserve_amount,
+            },
+            edits: vec![(format!("{id}.js"), "changed".into())],
+            unit_tests: Vec::new(),
+            actual_cost,
+        }
+    }
+
+    #[test]
+    fn single_wave_rejects_empty_writer_and_settles_cost() {
+        let repo = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        let root = repo.path();
+        init_temp_git_repo(root).unwrap();
+        fs::write(root.join("base.js"), "base").unwrap();
+        let head = commit_all(root, "base").unwrap();
+        fs::write(root.join("base.js"), "user edit").unwrap();
+        let mut empty = worker("empty", 10, 3);
+        empty.edits.clear();
+        let report = run_swarm_wave(
+            root,
+            out.path(),
+            &out.path().join("run.db"),
+            20,
+            "units",
+            &[empty],
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(!report.ok);
+        assert_eq!(report.workers[0].execution_status, ExecutionStatus::Failed);
+        assert_eq!(report.workers[0].merge_status, MergeStatus::NotApplicable);
+        assert_eq!(report.final_head, head);
+        assert_eq!((report.reserved_budget, report.settled_budget), (0, 3));
+        assert_eq!(
+            fs::read_to_string(root.join("base.js")).unwrap(),
+            "user edit"
+        );
+    }
+
+    #[test]
+    fn dag_accepts_new_file_then_rejects_identical_rewrite() {
+        let repo = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        let root = repo.path();
+        init_temp_git_repo(root).unwrap();
+        fs::write(
+            root.join("check.test.js"),
+            "require('node:test')('ok', () => {});",
+        )
+        .unwrap();
+        commit_all(root, "base").unwrap();
+        let tests = vec!["check.test.js".to_string()];
+        let mut create = worker("create", 10, 3);
+        create.unit_tests = tests.clone();
+        let mut repeat = create.clone();
+        repeat.task.task_id = "repeat".into();
+        repeat.task.depends_on.push("create".into());
+        let report = run_swarm_dag(
+            root,
+            out.path(),
+            &out.path().join("run.db"),
+            30,
+            "units",
+            &[create, repeat],
+            &tests,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!report.ok && report.replay_ok);
+        assert_eq!(
+            report.waves[0].workers[0].status,
+            DagWorkerStatus::Delivered
+        );
+        let failed = &report.waves[1].workers[0];
+        assert_eq!(failed.status, DagWorkerStatus::Failed);
+        let reason = failed.diagnostic.as_deref().unwrap();
+        assert!(reason.contains("repeat") && reason.contains("empty Git diff"));
+        assert_eq!(report.final_head, report.waves[0].wave_end_head);
+        assert_eq!((report.reserved_budget, report.settled_budget), (0, 6));
+        assert_eq!(
+            fs::read_to_string(root.join("create.js")).unwrap(),
+            "changed"
+        );
+    }
+
+    #[test]
+    fn wave_capacity_includes_reservations_and_fails_closed_on_overflow() {
+        let a = worker("a", 15, 12);
+        let b = worker("b", 5, 15);
+        let mut wave = ReservedWave {
+            workers: &[&a, &b],
+            run_id: "run",
+            baseline: "base",
+            index: None,
+        };
+        assert!(!wave.cost(7).overrun());
+        assert!(wave.cost(6).overrun());
+        assert!(wave.cost(u64::MAX).overrun());
+        let huge = worker("big", 0, u64::MAX);
+        let overflow = [&a, &huge];
+        wave.workers = &overflow;
+        assert!(wave.cost(0).overrun());
+    }
+
+    #[test]
+    fn control_cancellation_removes_only_the_prepared_worktrees() {
+        struct Cancel;
+        impl SwarmControl for Cancel {
+            fn parallelism(&self) -> Result<usize, SwarmError> {
+                Err(SwarmError::Invariant("cancelled by test".into()))
+            }
+        }
+        let repo = TempDir::new().unwrap();
+        let root = repo.path();
+        init_temp_git_repo(root).unwrap();
+        fs::write(root.join("base.js"), "base").unwrap();
+        let head = commit_all(root, "base").unwrap();
+        fs::write(root.join("base.js"), "user edit").unwrap();
+        let list = || crate::worktree::git(root, &["worktree", "list", "--porcelain"]).unwrap();
+        let before = list();
+        let worker = worker("one", 1, 1);
+        let wave = ReservedWave {
+            workers: &[&worker],
+            run_id: "run",
+            baseline: &head,
+            index: Some(2),
+        };
+        let parent = TempDir::new().unwrap();
+        let result = wave.prepare(root, parent.path(), &Cancel, &BenchConfig::default());
+        assert!(matches!(result,Err(SwarmError::Invariant(msg)) if msg=="cancelled by test"));
+        assert_eq!(list(), before);
+        assert!(!parent.path().join("wt-one").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("base.js")).unwrap(),
+            "user edit"
+        );
+        assert_eq!(head_commit(root).unwrap(), head);
+    }
+
+    #[test]
+    fn dispatch_conflict_releases_only_the_undispatched_suffix() {
+        let dir = TempDir::new().unwrap();
+        let mut store = SqliteStore::open(dir.path().join("dispatch.db")).unwrap();
+        let mut ts = 0;
+        let mut tick = || {
+            ts += 1;
+            ts
+        };
+        let mut state = store
+            .execute_command(
+                "run",
+                None,
+                tick(),
+                Command::InitializeRun {
+                    budgets: vec![BudgetUnitSpec {
+                        unit: "units".into(),
+                        initial: 100,
+                        is_real_currency: false,
+                    }],
+                },
+            )
+            .unwrap()
+            .state;
+        let workers = [worker("a", 10, 1), worker("b", 20, 1), worker("c", 30, 1)];
+        for w in &workers {
+            let id = &w.task.task_id;
+            // Reusing the second dispatch key for another command forces the
+            // store to reject that dispatch after the first one succeeded.
+            let key = (id == "b").then_some("disp-b");
+            store
+                .execute_command(
+                    "run",
+                    key,
+                    tick(),
+                    Command::CreateTask {
+                        task_id: id.clone(),
+                        title: id.clone(),
+                    },
+                )
+                .unwrap();
+            state = store
+                .execute_command(
+                    "run",
+                    None,
+                    tick(),
+                    Command::ReserveBudget {
+                        reservation_id: format!("res-{id}"),
+                        task_id: id.clone(),
+                        unit: "units".into(),
+                        amount: w.task.reserve_amount,
+                    },
+                )
+                .unwrap()
+                .state;
+        }
+        let wave = ReservedWave {
+            workers: &workers.iter().collect::<Vec<_>>(),
+            run_id: "run",
+            baseline: "base",
+            index: Some(0),
+        };
+        let err = wave
+            .dispatch(&mut store, &mut state, &mut tick)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SwarmError::Store(axon_store::StoreError::IdempotencyConflict { .. })
+        ));
+        let replay = store.replay_verify("run").unwrap();
+        assert!(replay.ok);
+        assert_eq!(replay.budgets[0].reserved, 10);
+        assert_eq!(replay.budgets[0].available, 90);
+        let restored =
+            axon_core::replay_events(None, &store.load_events("run", 0).unwrap()).unwrap();
+        assert_eq!(restored.reservations["res-a"].status.label(), "active");
+        for id in ["res-b", "res-c"] {
+            assert_eq!(restored.reservations[id].status.label(), "released");
+        }
+    }
 }

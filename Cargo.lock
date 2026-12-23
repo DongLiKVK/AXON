@@ -272,14 +272,12 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
- "uuid",
 ]
 
 [[package]]
 name = "axon-router"
 version = "0.2.0-rc.1"
 dependencies = [
- "axon-core",
  "serde",
  "serde_json",
  "thiserror",
@@ -311,10 +309,8 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror",
- "uuid",
 ]
 
 [[package]]

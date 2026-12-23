@@ -2,7 +2,10 @@
 #![cfg(windows)]
 pub mod platform;
 mod windows;
-pub use windows::{Child, Usage, bind_swarm, single_link, stop_swarm, swarm_usage};
+pub use windows::{
+    Child, Usage, bind_fleet, bind_swarm, fleet_usage, single_link, stop_fleet, stop_swarm,
+    swarm_usage,
+};
 
 use std::{
     collections::BTreeMap,

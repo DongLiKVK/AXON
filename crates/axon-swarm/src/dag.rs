@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use axon_bench::validate_relative_path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -88,24 +87,47 @@ impl SwarmDag {
         }
 
         let mut by_id: BTreeMap<String, &DagTaskSpec> = BTreeMap::new();
+        let mut seen_ids_ci: BTreeSet<String> = BTreeSet::new();
         for t in &self.tasks {
-            if t.task_id.trim().is_empty() {
+            let id = &t.task_id;
+            if id.trim().is_empty() {
                 return Err(SwarmError::Invariant("task_id must not be empty".into()));
             }
-            if by_id.insert(t.task_id.clone(), t).is_some() {
-                return Err(SwarmError::DuplicateTask(t.task_id.clone()));
+            if id.len() > 80
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Err(SwarmError::Invariant(format!(
+                    "unsafe task_id `{id}`: must be 1..=80 ASCII alphanumeric, `-`, or `_` characters"
+                )));
             }
+            if !seen_ids_ci.insert(norm_ci(id)) {
+                return Err(SwarmError::DuplicateTask(id.clone()));
+            }
+            by_id.insert(id.clone(), t);
             if t.owned_files.is_empty() {
                 return Err(SwarmError::EmptyOwnedFiles {
-                    task_id: t.task_id.clone(),
+                    task_id: id.clone(),
                 });
             }
+            let mut seen_owned_ci: BTreeSet<String> = BTreeSet::new();
             for f in &t.owned_files {
-                validate_relative_path(f).map_err(|reason| SwarmError::InvalidOwnedPath {
-                    task_id: t.task_id.clone(),
+                crate::validate_candidate_path(f).map_err(|err| SwarmError::InvalidOwnedPath {
+                    task_id: id.clone(),
                     path: f.clone(),
-                    reason,
+                    reason: match err {
+                        SwarmError::Invariant(reason) => reason,
+                        other => other.to_string(),
+                    },
                 })?;
+                if !seen_owned_ci.insert(norm_ci(f)) {
+                    return Err(SwarmError::InvalidOwnedPath {
+                        task_id: id.clone(),
+                        path: f.clone(),
+                        reason: format!("duplicate case-insensitive owned path `{f}`"),
+                    });
+                }
             }
         }
 
@@ -235,4 +257,92 @@ pub fn verify_diff_within_ownership(
 
 pub(crate) fn norm_ci(raw: &str) -> String {
     raw.replace('\\', "/").to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_task(id: &str, deps: &[&str], owned: &[&str]) -> DagTaskSpec {
+        DagTaskSpec {
+            task_id: id.to_string(),
+            title: format!("task {id}"),
+            depends_on: deps.iter().map(|s| s.to_string()).collect(),
+            owned_files: owned.iter().map(|s| s.to_string()).collect(),
+            budget_unit: "tokens".to_string(),
+            reserve_amount: 100,
+        }
+    }
+
+    #[test]
+    fn rejects_case_insensitive_duplicate_task_ids() {
+        let dag = SwarmDag {
+            tasks: vec![
+                make_task("Task-Alpha", &[], &["src/a.rs"]),
+                make_task("task-alpha", &[], &["src/b.rs"]),
+            ],
+        };
+        assert!(matches!(
+            dag.validate(),
+            Err(SwarmError::DuplicateTask(id)) if id == "task-alpha"
+        ));
+    }
+
+    #[test]
+    fn rejects_task_id_with_spaces() {
+        let dag = SwarmDag {
+            tasks: vec![make_task("task 1", &[], &["src/a.rs"])],
+        };
+        assert!(matches!(dag.validate(), Err(SwarmError::Invariant(_))));
+    }
+
+    #[test]
+    fn rejects_protected_target_path() {
+        let dag = SwarmDag {
+            tasks: vec![make_task("t1", &[], &["target/debug/out.txt"])],
+        };
+        assert!(matches!(
+            dag.validate(),
+            Err(SwarmError::InvalidOwnedPath { task_id, path, .. })
+                if task_id == "t1" && path == "target/debug/out.txt"
+        ));
+    }
+
+    #[test]
+    fn rejects_case_insensitive_duplicate_owned_files_in_single_task() {
+        let dag = SwarmDag {
+            tasks: vec![make_task("t1", &[], &["src/Lib.rs", "src/lib.rs"])],
+        };
+        assert!(matches!(
+            dag.validate(),
+            Err(SwarmError::InvalidOwnedPath { task_id, .. }) if task_id == "t1"
+        ));
+    }
+
+    #[test]
+    fn rejects_concurrent_case_insensitive_ownership_conflict() {
+        let dag = SwarmDag {
+            tasks: vec![
+                make_task("t1", &[], &["src/Foo.rs"]),
+                make_task("t2", &[], &["src/foo.rs"]),
+            ],
+        };
+        assert!(matches!(
+            dag.validate(),
+            Err(SwarmError::OwnershipConflict { task_a, task_b, .. })
+                if task_a == "t1" && task_b == "t2"
+        ));
+    }
+
+    #[test]
+    fn allows_dependency_ordered_file_reuse() {
+        let dag = SwarmDag {
+            tasks: vec![
+                make_task("t1", &[], &["src/shared.rs"]),
+                make_task("t2", &["t1"], &["src/shared.rs"]),
+            ],
+        };
+        let waves = dag.validate().expect("ordered reuse should succeed");
+        assert_eq!(waves, vec![vec!["t1".to_string()], vec!["t2".to_string()]]);
+    }
 }
