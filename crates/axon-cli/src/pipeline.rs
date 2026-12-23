@@ -39,6 +39,7 @@ const DEFAULT_INITIAL_BUDGET: u64 = 100;
 const DEFAULT_RESERVE_PER_ATTEMPT: u64 = 30;
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 const DEFAULT_MODEL: &str = "mock-scripted";
+const MAX_CONSECUTIVE_SAME_SIGNATURE: u32 = 3;
 
 fn default_schema_version() -> u32 {
     1
@@ -107,6 +108,8 @@ pub struct TaskSpec {
     pub reserve_per_attempt: u64,
     #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
+    #[serde(default)]
+    pub min_tests_run: Option<u32>,
     #[serde(default = "default_model")]
     pub model: String,
 }
@@ -143,6 +146,11 @@ impl TaskSpec {
         if self.max_attempts == 0 {
             return Err(PipelineError::InvalidTaskSpec(
                 "maxAttempts must be >= 1".into(),
+            ));
+        }
+        if self.min_tests_run == Some(0) {
+            return Err(PipelineError::InvalidTaskSpec(
+                "minTestsRun, when specified, must be >= 1".into(),
             ));
         }
         if self.reserve_per_attempt == 0 {
@@ -685,6 +693,10 @@ pub fn run_task_pipeline_with_hook(
     let lease_ttl_ms = opts.timeout_ms.max(15_000).saturating_add(60_000);
     let worker_id = format!("run-pid-{}", std::process::id());
     let run_short: String = run_id.chars().take(12).collect();
+    let mut expected_min_tests: Option<u32> = task.min_tests_run;
+    let mut failed_patches: BTreeMap<String, String> = BTreeMap::new();
+    let mut last_failure_signature: Option<String> = None;
+    let mut consecutive_same_signature: u32 = 0;
 
     for attempt_num in 1..=task.max_attempts {
         let acct = &current_state.budgets[&task.budget_unit];
@@ -872,22 +884,47 @@ pub fn run_task_pipeline_with_hook(
             }
         };
 
-        let (payload, edited_files) = match prepare_candidate(
+        let (payload, edited_files, patch_sha256) = match prepare_candidate_with_history(
             &resp.text,
             &wt_dir,
             &test_ci,
             allow_ci.as_ref(),
             attempt_num,
+            &failed_patches,
         )? {
-            CandidateCheck::Ready(payload, paths) => (payload, paths),
+            CandidateCheck::Ready(payload, paths, patch_sha256) => (payload, paths, patch_sha256),
             CandidateCheck::Rejected {
-                message,
+                mut message,
                 kind,
                 payload,
                 edited_files,
+                patch_sha256,
+                failure_signature,
             } => {
                 record_worktree_cleanup(wt_guard, &mut store, &run_id, &task.task_id);
-                errors.push(message.clone());
+                let mut early_stopped = false;
+                if matches!(kind, Rejection::PreflightRetryable)
+                    && let (Some(sha), Some(sig)) =
+                        (patch_sha256.as_ref(), failure_signature.as_ref())
+                {
+                    failed_patches.insert(sha.clone(), sig.clone());
+                }
+                if matches!(
+                    kind,
+                    Rejection::DuplicateFailedPatch | Rejection::PreflightRetryable
+                ) && let Some(sig) = failure_signature.as_deref()
+                {
+                    early_stopped = record_failure_signature(
+                        sig,
+                        &mut last_failure_signature,
+                        &mut consecutive_same_signature,
+                    );
+                }
+                if early_stopped && attempt_num < task.max_attempts {
+                    message.push_str(&format!(
+                        "; early-stopped after {consecutive_same_signature} consecutive identical failures [early_stop_same_signature]"
+                    ));
+                }
                 store.execute_command(
                     &run_id,
                     idem_key(&format!("finish-{attempt_num}")).as_deref(),
@@ -912,6 +949,9 @@ pub fn run_task_pipeline_with_hook(
                     Rejection::Forbidden => ("edit-err", "rejected candidate edits"),
                     Rejection::NoChange => ("noop", "no-op candidate edit"),
                     Rejection::PreflightRetryable => ("l0-err", "L0 preflight rejected candidate"),
+                    Rejection::DuplicateFailedPatch => {
+                        ("dup-patch", "duplicate failed patch rejected before L1")
+                    }
                 };
                 let (settled, held_unknown, _) = finalize_attempt_budget(
                     &mut store,
@@ -927,7 +967,11 @@ pub fn run_task_pipeline_with_hook(
                     idem_key(&format!("settle-{key}-{attempt_num}")).as_deref(),
                     idem_key(&format!("unknown-{key}-{attempt_num}")).as_deref(),
                 )?;
-                let queue = kind.queue_status(held_unknown, attempt_num, task.max_attempts);
+                let queue =
+                    kind.queue_status(held_unknown, attempt_num, task.max_attempts, early_stopped);
+                if queue != QueueStatus::Queued {
+                    errors.push(message.clone());
+                }
                 let _ = store.complete_leased_task(&lease, queue, Some(&message), wall_now_ms());
                 attempt_reports.push(PipelineAttemptReport {
                     attempt_id: att_id,
@@ -963,7 +1007,16 @@ pub fn run_task_pipeline_with_hook(
         if let Ok(renewed) = store.heartbeat_lease(&lease, wall_now_ms(), lease_ttl_ms) {
             lease = renewed;
         }
-        let outcome = verify_res?;
+        let mut outcome = verify_res?;
+        let gate = task
+            .verifier
+            .evaluate_outcome("worktree", &outcome, expected_min_tests);
+        if outcome.infra_error.is_none() && outcome.tests_run > 0 {
+            expected_min_tests = Some(expected_min_tests.unwrap_or(0).max(outcome.tests_run));
+        }
+        if gate.test_count_regression {
+            outcome.passed = false;
+        }
         last_verification = Some(outcome.clone());
 
         let resolved_cost = resolve_attempt_cost(
@@ -994,11 +1047,7 @@ pub fn run_task_pipeline_with_hook(
             },
         )?;
 
-        let passed_clean = outcome.infra_error.is_none()
-            && outcome.passed
-            && outcome.exit_code == Some(0)
-            && outcome.tests_run > 0
-            && outcome.tests_failed == 0;
+        let passed_clean = gate.passed;
 
         let _ = store.execute_command(
             &run_id,
@@ -1015,11 +1064,18 @@ pub fn run_task_pipeline_with_hook(
                 exit_code: outcome.exit_code,
                 tests_run: outcome.tests_run,
                 tests_failed: outcome.tests_failed,
-                summary: task.verifier.summary("worktree", passed_clean, &outcome),
+                summary: task.verifier.summary_with_gate("worktree", &gate, &outcome),
             },
         )?;
 
         if !passed_clean {
+            let sig = verification_failure_signature(&outcome, &gate);
+            failed_patches.insert(patch_sha256, sig.clone());
+            let early_stopped = record_failure_signature(
+                &sig,
+                &mut last_failure_signature,
+                &mut consecutive_same_signature,
+            );
             let (settled, held_unknown, err_opt) = finalize_attempt_budget(
                 &mut store,
                 &run_id,
@@ -1034,15 +1090,30 @@ pub fn run_task_pipeline_with_hook(
                 idem_key(&format!("settle-{attempt_num}")).as_deref(),
                 idem_key(&format!("unknown-{attempt_num}")).as_deref(),
             )?;
-            let stop_after = held_unknown.is_some();
-            let next_q = if stop_after {
+            let mut attempt_err = err_opt;
+            if gate.test_count_regression && attempt_err.is_none() {
+                attempt_err = gate.diagnostic.clone();
+            }
+            if early_stopped && attempt_num < task.max_attempts {
+                let stop_msg = format!(
+                    "early-stopped after {consecutive_same_signature} consecutive identical failures [early_stop_same_signature]: {sig}"
+                );
+                errors.push(stop_msg.clone());
+                attempt_err = Some(match attempt_err {
+                    Some(prev) => format!("{prev}; {stop_msg}"),
+                    None => stop_msg,
+                });
+            }
+            let stop_after = held_unknown.is_some() || early_stopped;
+            let next_q = if held_unknown.is_some() {
                 QueueStatus::ReconciliationPending
-            } else if attempt_num < task.max_attempts {
+            } else if !early_stopped && attempt_num < task.max_attempts {
                 QueueStatus::Queued
             } else {
                 QueueStatus::Failed
             };
-            let _ = store.complete_leased_task(&lease, next_q, err_opt.as_deref(), wall_now_ms());
+            let _ =
+                store.complete_leased_task(&lease, next_q, attempt_err.as_deref(), wall_now_ms());
             attempt_reports.push(PipelineAttemptReport {
                 attempt_id: att_id,
                 attempt_number: attempt_num,
@@ -1055,7 +1126,7 @@ pub fn run_task_pipeline_with_hook(
                 execution_status: ExecutionStatus::Succeeded,
                 verification_status: VerificationStatus::Failed,
                 verification: Some(outcome),
-                error: err_opt,
+                error: attempt_err,
             });
             if stop_after {
                 break;
@@ -1264,15 +1335,17 @@ pub fn run_task_pipeline_with_hook(
                     wall_now_ms(),
                 );
 
-                let pm = task
+                let mut pm = task
                     .verifier
                     .run(&opts.repo_dir, &task.test_files, &bench_cfg)?;
+                let pm_gate = task
+                    .verifier
+                    .evaluate_outcome("post-merge", &pm, expected_min_tests);
+                if pm_gate.test_count_regression {
+                    pm.passed = false;
+                }
                 post_merge_verify = Some(pm.clone());
-                let pm_passed = pm.infra_error.is_none()
-                    && pm.passed
-                    && pm.exit_code == Some(0)
-                    && pm.tests_run > 0
-                    && pm.tests_failed == 0;
+                let pm_passed = pm_gate.passed;
 
                 let _ = store.execute_command(
                     &run_id,
@@ -1289,12 +1362,19 @@ pub fn run_task_pipeline_with_hook(
                         exit_code: pm.exit_code,
                         tests_run: pm.tests_run,
                         tests_failed: pm.tests_failed,
-                        summary: task.verifier.summary("post-merge", pm_passed, &pm),
+                        summary: task.verifier.summary_with_gate("post-merge", &pm_gate, &pm),
                     },
                 )?;
 
                 if !pm_passed {
                     let rb_dir = artifacts_dir.join(format!("rollback-{att_id}"));
+                    let pm_reason = if pm_gate.test_count_regression {
+                        pm_gate.diagnostic.clone().unwrap_or_else(|| {
+                            "post-merge verification failed [test_count_regression]".into()
+                        })
+                    } else {
+                        "post-merge verification failed".into()
+                    };
                     match rollback_merge_with_identity(
                         &opts.repo_dir,
                         &baseline_ws,
@@ -1312,7 +1392,7 @@ pub fn run_task_pipeline_with_hook(
                             merge_report.status = MergeStatus::RolledBack;
                             merge_report.rolled_back = true;
                             merge_report.diagnostic =
-                                Some("post-merge verification failed; rolled back cleanly".into());
+                                Some(format!("{pm_reason}; rolled back cleanly"));
                             let _ = store.execute_command(
                                 &run_id,
                                 idem_key(&format!("rollback-{attempt_num}")).as_deref(),
@@ -1343,7 +1423,7 @@ pub fn run_task_pipeline_with_hook(
                             if let Some(d) = refusal_diag.clone() {
                                 artifacts.push(d);
                             }
-                            let msg = format!("post-merge rollback refused: {e}");
+                            let msg = format!("{pm_reason}; post-merge rollback refused: {e}");
                             errors.push(msg.clone());
                             merge_report.status = MergeStatus::Applied;
                             merge_report.rolled_back = false;
@@ -1364,7 +1444,7 @@ pub fn run_task_pipeline_with_hook(
                             );
                         }
                     }
-                    errors.push("post-merge verification failed; delivery blocked".into());
+                    errors.push(format!("{pm_reason}; delivery blocked"));
                     settle_failed_delivery(
                         &mut store,
                         &run_id,
@@ -1668,10 +1748,14 @@ pub fn run_task_pipeline_with_hook(
         && final_acct.unknown_pending_count == 0;
 
     if !ok && errors.is_empty() {
-        errors.push(format!(
-            "pipeline did not reach delivered state (deliveryStatus={delivery_status:?}, replayOk={})",
-            replay.ok
-        ));
+        if let Some(last_err) = attempt_reports.iter().rev().find_map(|a| a.error.clone()) {
+            errors.push(last_err);
+        } else {
+            errors.push(format!(
+                "pipeline did not reach delivered state (deliveryStatus={delivery_status:?}, replayOk={})",
+                replay.ok
+            ));
+        }
     }
 
     Ok(PipelineReport {
@@ -1928,19 +2012,93 @@ fn record_worktree_cleanup(
     }
 }
 
+/// Compute a canonical order- and line-ending-independent SHA-256 digest for candidate edits.
+pub fn canonical_patch_sha256(edits: &[(String, String)]) -> String {
+    let mut normalized: Vec<(String, String)> = edits
+        .iter()
+        .map(|(raw_path, content)| {
+            let norm_path = axon_core::path::normalize_owned_path(raw_path)
+                .unwrap_or_else(|_| raw_path.replace('\\', "/"));
+            (norm_path, content.replace("\r\n", "\n"))
+        })
+        .collect();
+    normalized.sort();
+    let mut buf = Vec::new();
+    for (path, content) in normalized {
+        buf.extend_from_slice(&(path.len() as u64).to_le_bytes());
+        buf.extend_from_slice(path.as_bytes());
+        buf.extend_from_slice(&(content.len() as u64).to_le_bytes());
+        buf.extend_from_slice(content.as_bytes());
+    }
+    sha256_hex(&buf)
+}
+
+fn record_failure_signature(sig: &str, last_sig: &mut Option<String>, streak: &mut u32) -> bool {
+    if last_sig.as_deref() == Some(sig) {
+        *streak = streak.saturating_add(1);
+    } else {
+        *last_sig = Some(sig.to_string());
+        *streak = 1;
+    }
+    *streak >= MAX_CONSECUTIVE_SAME_SIGNATURE
+}
+
+fn verification_failure_signature(
+    outcome: &RunOutcome,
+    gate: &crate::verifier::VerificationGate,
+) -> String {
+    if gate.test_count_regression {
+        return format!(
+            "verify:test_count_regression:run={}:min={}",
+            outcome.tests_run, gate.expected_min_tests
+        );
+    }
+    let first_diag = outcome
+        .output_excerpt
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && (line.starts_with("not ok")
+                    || line.contains("AssertionError")
+                    || line.contains("Error:")
+                    || line.contains("panicked at")
+                    || line.contains("FAILED"))
+        })
+        .unwrap_or("");
+    let diag_hash = &sha256_hex(first_diag.as_bytes())[..12];
+    format!(
+        "verify:infra={:?}:exit={:?}:run={}:fail={}:diag={diag_hash}",
+        outcome.infra_error, outcome.exit_code, outcome.tests_run, outcome.tests_failed
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rejection {
     Malformed,
     Forbidden,
     NoChange,
     PreflightRetryable,
+    DuplicateFailedPatch,
 }
 
 impl Rejection {
-    fn queue_status(self, held_unknown: Option<u64>, attempt: u32, limit: u32) -> QueueStatus {
+    fn queue_status(
+        self,
+        held_unknown: Option<u64>,
+        attempt: u32,
+        limit: u32,
+        early_stopped: bool,
+    ) -> QueueStatus {
         if held_unknown.is_some() {
             QueueStatus::ReconciliationPending
-        } else if matches!(self, Self::NoChange | Self::PreflightRetryable) && attempt < limit {
+        } else if !early_stopped
+            && matches!(
+                self,
+                Self::NoChange | Self::PreflightRetryable | Self::DuplicateFailedPatch
+            )
+            && attempt < limit
+        {
             QueueStatus::Queued
         } else {
             QueueStatus::Failed
@@ -1950,22 +2108,37 @@ impl Rejection {
 
 #[derive(Debug)]
 enum CandidateCheck {
-    Ready(CandidatePayload, Vec<String>),
+    Ready(CandidatePayload, Vec<String>, String),
     Rejected {
         kind: Rejection,
         message: String,
         // Only a parsed payload can provide local fixture billing information.
         payload: Option<CandidatePayload>,
         edited_files: Vec<String>,
+        patch_sha256: Option<String>,
+        failure_signature: Option<String>,
     },
 }
 
+#[cfg(test)]
 fn prepare_candidate(
     text: &str,
     wt_dir: &Path,
     tests: &BTreeSet<String>,
     allowed: Option<&BTreeSet<String>>,
     attempt: u32,
+) -> Result<CandidateCheck, GitOpError> {
+    let empty = BTreeMap::new();
+    prepare_candidate_with_history(text, wt_dir, tests, allowed, attempt, &empty)
+}
+
+fn prepare_candidate_with_history(
+    text: &str,
+    wt_dir: &Path,
+    tests: &BTreeSet<String>,
+    allowed: Option<&BTreeSet<String>>,
+    attempt: u32,
+    failed_patches: &BTreeMap<String, String>,
 ) -> Result<CandidateCheck, GitOpError> {
     let payload: CandidatePayload = match serde_json::from_str(text) {
         Ok(payload) => payload,
@@ -1975,6 +2148,8 @@ fn prepare_candidate(
                 message: format!("invalid candidate payload JSON on attempt {attempt}: {e}"),
                 payload: None,
                 edited_files: Vec::new(),
+                patch_sha256: None,
+                failure_signature: None,
             });
         }
     };
@@ -1984,15 +2159,33 @@ fn prepare_candidate(
         .iter()
         .map(|(path, _)| path.clone())
         .collect();
+    let patch_sha256 = canonical_patch_sha256(&payload.edits.0);
+    if let Some(prev_sig) = failed_patches.get(&patch_sha256) {
+        return Ok(CandidateCheck::Rejected {
+            kind: Rejection::DuplicateFailedPatch,
+            message: format!(
+                "duplicate failed patch rejected before L1 sandbox [duplicate_failed_patch]: sha256={} previously failed with `{prev_sig}`",
+                &patch_sha256[..12]
+            ),
+            edited_files,
+            payload: Some(payload),
+            patch_sha256: Some(patch_sha256),
+            failure_signature: Some(prev_sig.clone()),
+        });
+    }
     // L0 deterministic diff preflight before writing files or entering L1 test sandboxes.
     if let Err((l0_kind, l0_msg)) =
         run_l0_diff_preflight_classified(wt_dir, &payload.edits.0, tests, allowed)
     {
+        let sig = (l0_kind == Rejection::PreflightRetryable)
+            .then(|| format!("l0:{}", &sha256_hex(l0_msg.as_bytes())[..12]));
         return Ok(CandidateCheck::Rejected {
             kind: l0_kind,
             message: l0_msg,
             edited_files,
             payload: Some(payload),
+            patch_sha256: Some(patch_sha256),
+            failure_signature: sig,
         });
     }
     let (kind, message) = match safe_write_worktree_edits(wt_dir, &payload.edits.0, tests, allowed)
@@ -2002,13 +2195,15 @@ fn prepare_candidate(
             Rejection::NoChange,
             format!("candidate edits produced no file changes (empty diff) on attempt {attempt}"),
         ),
-        Ok(()) => return Ok(CandidateCheck::Ready(payload, edited_files)),
+        Ok(()) => return Ok(CandidateCheck::Ready(payload, edited_files, patch_sha256)),
     };
     Ok(CandidateCheck::Rejected {
         kind,
         message,
         edited_files,
         payload: Some(payload),
+        patch_sha256: Some(patch_sha256),
+        failure_signature: None,
     })
 }
 
@@ -2060,29 +2255,36 @@ fn run_l0_diff_preflight_classified(
         &rules,
     );
     if !report.ok {
-        let kind = if report.issues.iter().any(|i| {
-            matches!(
-                i.code,
-                "out_of_scope"
-                    | "readonly_test_file"
-                    | "unsafe_path"
-                    | "duplicate_path"
-                    | "binary_nul"
-                    | "empty_edits"
-            )
-        }) {
+        let is_reward_tamper = report
+            .issues
+            .iter()
+            .any(|i| i.code.starts_with("reward_tamper_"));
+        let kind = if is_reward_tamper
+            || report.issues.iter().any(|i| {
+                matches!(
+                    i.code,
+                    "out_of_scope"
+                        | "readonly_test_file"
+                        | "unsafe_path"
+                        | "duplicate_path"
+                        | "binary_nul"
+                        | "empty_edits"
+                )
+            }) {
             Rejection::Forbidden
         } else if report.issues.iter().all(|i| i.code == "noop_edit") {
             Rejection::NoChange
         } else {
             Rejection::PreflightRetryable
         };
+        let tag = if is_reward_tamper {
+            "capability/reward_tamper"
+        } else {
+            "capability/l0_rejected"
+        };
         return Err((
             kind,
-            format!(
-                "L0 preflight rejected [capability/l0_rejected]: {}",
-                report.summary()
-            ),
+            format!("L0 preflight rejected [{tag}]: {}", report.summary()),
         ));
     }
     for (rel, content) in edits {
@@ -2353,19 +2555,74 @@ mod candidate_tests {
             Rejection::Malformed,
             Rejection::Forbidden,
             Rejection::NoChange,
+            Rejection::DuplicateFailedPatch,
         ] {
             assert_eq!(
-                kind.queue_status(Some(0), 1, 2),
+                kind.queue_status(Some(0), 1, 2, false),
                 QueueStatus::ReconciliationPending
             );
-            assert_eq!(kind.queue_status(None, 2, 2), QueueStatus::Failed);
-            let expected = if kind == Rejection::NoChange {
+            assert_eq!(kind.queue_status(None, 2, 2, false), QueueStatus::Failed);
+            assert_eq!(kind.queue_status(None, 1, 3, true), QueueStatus::Failed);
+            let expected = if matches!(kind, Rejection::NoChange | Rejection::DuplicateFailedPatch)
+            {
                 QueueStatus::Queued
             } else {
                 QueueStatus::Failed
             };
-            assert_eq!(kind.queue_status(None, 1, 2), expected);
+            assert_eq!(kind.queue_status(None, 1, 2, false), expected);
         }
+    }
+
+    #[test]
+    fn canonical_patch_hash_is_order_separator_and_crlf_invariant() {
+        let a = vec![
+            ("src/a.rs".to_string(), "fn a() {}\n".to_string()),
+            ("src/b.rs".to_string(), "fn b() {}\n".to_string()),
+        ];
+        let b = vec![
+            ("./src\\b.rs".to_string(), "fn b() {}\r\n".to_string()),
+            ("src\\a.rs".to_string(), "fn a() {}\r\n".to_string()),
+        ];
+        let c = vec![
+            ("src/a.rs".to_string(), "fn a() { 1 }\n".to_string()),
+            ("src/b.rs".to_string(), "fn b() {}\n".to_string()),
+        ];
+        assert_eq!(canonical_patch_sha256(&a), canonical_patch_sha256(&b));
+        assert_ne!(canonical_patch_sha256(&a), canonical_patch_sha256(&c));
+    }
+
+    #[test]
+    fn task_spec_min_tests_run_is_optional_and_rejects_zero() {
+        let legacy: TaskSpec = serde_json::from_value(serde_json::json!({
+            "taskId": "legacy",
+            "title": "Legacy",
+            "prompt": "Fix",
+            "testFiles": ["test/a.test.mjs"]
+        }))
+        .unwrap();
+        assert_eq!(legacy.min_tests_run, None);
+        assert!(legacy.validate().is_ok());
+
+        let valid: TaskSpec = serde_json::from_value(serde_json::json!({
+            "taskId": "strict-count",
+            "title": "Strict",
+            "prompt": "Fix",
+            "testFiles": ["test/a.test.mjs"],
+            "minTestsRun": 3
+        }))
+        .unwrap();
+        assert_eq!(valid.min_tests_run, Some(3));
+        assert!(valid.validate().is_ok());
+
+        let zero: TaskSpec = serde_json::from_value(serde_json::json!({
+            "taskId": "zero",
+            "title": "Zero",
+            "prompt": "Fix",
+            "testFiles": ["test/a.test.mjs"],
+            "minTestsRun": 0
+        }))
+        .unwrap();
+        assert!(zero.validate().is_err());
     }
 
     #[test]
@@ -2400,6 +2657,6 @@ mod candidate_tests {
         }
         let added =
             prepare_candidate(r#"{"edits":{"new.js":"added"}}"#, dir, &protected, None, 1).unwrap();
-        assert!(matches!(added,CandidateCheck::Ready(_,files) if files==["new.js"]));
+        assert!(matches!(added, CandidateCheck::Ready(_, files, _) if files == ["new.js"]));
     }
 }

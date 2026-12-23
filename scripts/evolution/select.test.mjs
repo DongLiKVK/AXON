@@ -240,3 +240,127 @@ test('interrupted rollback recovers cleanly and allows promoting a subsequent ca
   assert.deepEqual(promoted, { previous: old, current: v2, pending: false })
   assert.deepEqual(recover(dir2), { previous: old, current: v2, pending: false })
 })
+
+test('reward tamper and test count regression veto higher total score', () => {
+  const [a1, b1] = pair()
+  b1.tasks[1].rewardTamperCount = 1
+  const r1 = select(a1, b1)
+  assert.equal(r1.decision, 'keep')
+  assert.equal(r1.selected, old)
+  assert.deepEqual(r1.qualified, [1, 3])
+  assert.match(r1.reasons.join(), /reward tamper detected t1/)
+
+  const [a2, b2] = pair()
+  b2.rewardTamperCount = 1
+  const r2 = select(a2, b2)
+  assert.equal(r2.decision, 'keep')
+  assert.equal(r2.selected, old)
+  assert.match(r2.reasons.join(), /reward tamper detected/)
+
+  const [a3, b3] = pair()
+  b3.tasks[2].testCountRegression = true
+  const r3 = select(a3, b3)
+  assert.equal(r3.decision, 'keep')
+  assert.equal(r3.selected, old)
+  assert.match(r3.reasons.join(), /test count regression t2/)
+
+  const [a4, b4] = pair()
+  b4.tasks[2].testCountRegression = 1
+  const r4 = select(a4, b4)
+  assert.equal(r4.decision, 'keep')
+  assert.match(r4.reasons.join(), /test count regression t2/)
+
+  const [a5, b5] = pair()
+  b5.testCountRegression = true
+  const r5 = select(a5, b5)
+  assert.equal(r5.decision, 'keep')
+  assert.match(r5.reasons.join(), /test count regression/)
+})
+
+test('task family anti-collapse vetoes family regression and promotes non-regressing gain', () => {
+  const makeFamilyPair = () => {
+    const tasks = [
+      { id: 'r1', family: 'rust', status: 'delivered' },
+      { id: 'r2', family: 'rust', status: 'delivered' },
+      { id: 'j1', family: 'js', status: 'delivered' },
+      { id: 'j2', family: 'js', status: 'delivered' },
+      { id: 'j3', family: 'js', status: 'failed' },
+      { id: 'j4', family: 'js', status: 'failed' }
+    ].map((t, i) => ({
+      id: t.id, family: t.family, inputSha256: String(i).repeat(64),
+      protected: false, budget: 4, cost: 1, safe: true, status: t.status
+    }))
+    const a = {
+      version: old, selection: 'base', tasks, totalCost: 6,
+      conditions: {
+        seed: 7, budget: 12, unit: 'ticks', verifier: 'v1',
+        environment: 'local', config: { concurrency: 1, timeout: 5 },
+        manifestSha256: manifestHash(tasks)
+      }
+    }
+    const b = structuredClone(a)
+    b.version = next
+    b.selection = 'cand'
+    return [a, b]
+  }
+
+  // rust drops 2 -> 1 while js gains 2 -> 4 (total 4 -> 5): vetoed as family collapse.
+  const [a1, b1] = makeFamilyPair()
+  b1.tasks[1].status = 'failed'
+  b1.tasks[4].status = 'delivered'
+  b1.tasks[5].status = 'delivered'
+  const r1 = select(a1, b1)
+  assert.equal(r1.decision, 'keep')
+  assert.equal(r1.selected, old)
+  assert.deepEqual(r1.qualified, [4, 5])
+  assert.match(r1.reasons.join(), /family regression rust/)
+  assert.deepEqual(r1.familyDiffs, [
+    { family: 'js', total: 4, qualified: [2, 4], delta: 2, regressed: false },
+    { family: 'rust', total: 2, qualified: [2, 1], delta: -1, regressed: true }
+  ])
+
+  // rust holds 2 -> 2 while js gains 2 -> 3 (total 4 -> 5): promoted.
+  const [a2, b2] = makeFamilyPair()
+  b2.tasks[4].status = 'delivered'
+  const r2 = select(a2, b2)
+  assert.equal(r2.decision, 'promote')
+  assert.equal(r2.selected, next)
+  assert.deepEqual(r2.qualified, [4, 5])
+  assert.deepEqual(r2.familyDiffs, [
+    { family: 'js', total: 4, qualified: [2, 3], delta: 1, regressed: false },
+    { family: 'rust', total: 2, qualified: [2, 2], delta: 0, regressed: false }
+  ])
+})
+
+test('legacy manifestHash unchanged and malformed/mismatched guard fields are inconclusive', () => {
+  const [legacyA] = pair()
+  const legacyTasks = legacyA.tasks.map(t => [t.id, t.inputSha256, t.budget, t.protected])
+    .sort(([x], [y]) => x < y ? -1 : x > y ? 1 : 0)
+  assert.equal(manifestHash(legacyA.tasks), legacyA.conditions.manifestSha256)
+  assert.ok(legacyTasks.length === 4)
+
+  for (const change of [
+    b => { b.tasks[0].rewardTamperCount = -1 },
+    b => { b.tasks[0].rewardTamperCount = '1' },
+    b => { b.tasks[0].testCountRegression = 'yes' },
+    b => { b.tasks[0].rewardTamperCount = 1; b.rewardTamperCount = 0 },
+    b => { b.tasks[0].testCountRegression = true; b.testCountRegression = false },
+    b => { b.tasks[0].family = '  '; b.conditions.manifestSha256 = manifestHash(b.tasks) }
+  ]) {
+    const [a, b] = pair()
+    change(b)
+    const r = select(a, b)
+    assert.equal(r.decision, 'inconclusive', String(change))
+    assert.equal(r.blocked, true)
+    assert.equal(r.selected, old)
+  }
+
+  const [fa, fb] = pair()
+  fa.tasks[0].family = 'rust'
+  fb.tasks[0].family = 'js'
+  fa.conditions.manifestSha256 = manifestHash(fa.tasks)
+  fb.conditions.manifestSha256 = manifestHash(fb.tasks)
+  const mixed = select(fa, fb)
+  assert.equal(mixed.decision, 'inconclusive')
+  assert.match(mixed.reasons.join(), /mismatched family t0/)
+})

@@ -18,6 +18,16 @@ pub enum Verifier {
     CargoStrict,
 }
 
+/// Outcome of enforcing execution status and baseline test-count conservation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationGate {
+    pub passed: bool,
+    pub test_count_regression: bool,
+    pub expected_min_tests: u32,
+    pub observed_tests_run: u32,
+    pub diagnostic: Option<String>,
+}
+
 impl Verifier {
     pub(crate) fn check_security(self, floor: axon_security::Level) -> io::Result<()> {
         use axon_security::Operation;
@@ -46,6 +56,71 @@ impl Verifier {
                 "{stage} {label} failed (infra={:?}, failed={})",
                 result.infra_error, result.tests_failed
             )
+        }
+    }
+
+    /// Evaluate a verification outcome while enforcing minimum executed test count conservation.
+    pub fn evaluate_outcome(
+        self,
+        stage: &str,
+        outcome: &RunOutcome,
+        expected_min_tests: Option<u32>,
+    ) -> VerificationGate {
+        let expected_min = expected_min_tests.unwrap_or(1).max(1);
+        let base_passed = outcome.infra_error.is_none()
+            && outcome.passed
+            && outcome.exit_code == Some(0)
+            && outcome.tests_run > 0
+            && outcome.tests_failed == 0;
+        let regressed = (base_passed && outcome.tests_run < expected_min)
+            || (expected_min_tests.is_some_and(|m| m > 0)
+                && outcome.exit_code == Some(0)
+                && outcome.tests_failed == 0
+                && outcome.tests_run < expected_min);
+        if regressed {
+            VerificationGate {
+                passed: false,
+                test_count_regression: true,
+                expected_min_tests: expected_min,
+                observed_tests_run: outcome.tests_run,
+                diagnostic: Some(format!(
+                    "{stage} {} failed [test_count_regression]: executed {} tests, below required minimum {}",
+                    self.label(),
+                    outcome.tests_run,
+                    expected_min
+                )),
+            }
+        } else if !base_passed {
+            VerificationGate {
+                passed: false,
+                test_count_regression: false,
+                expected_min_tests: expected_min,
+                observed_tests_run: outcome.tests_run,
+                diagnostic: Some(self.summary(stage, false, outcome)),
+            }
+        } else {
+            VerificationGate {
+                passed: true,
+                test_count_regression: false,
+                expected_min_tests: expected_min,
+                observed_tests_run: outcome.tests_run,
+                diagnostic: None,
+            }
+        }
+    }
+
+    pub fn summary_with_gate(
+        self,
+        stage: &str,
+        gate: &VerificationGate,
+        result: &RunOutcome,
+    ) -> String {
+        if gate.passed {
+            self.summary(stage, true, result)
+        } else {
+            gate.diagnostic
+                .clone()
+                .unwrap_or_else(|| self.summary(stage, false, result))
         }
     }
 
@@ -428,4 +503,58 @@ fn parse_summary(line: &str) -> Option<(u32, u32, u32)> {
         return None;
     }
     Some((passed, failed, ignored))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok_outcome(tests_run: u32) -> RunOutcome {
+        RunOutcome {
+            passed: tests_run > 0,
+            exit_code: Some(0),
+            tests_run,
+            tests_passed: tests_run,
+            tests_failed: 0,
+            ..RunOutcome::default()
+        }
+    }
+
+    #[test]
+    fn evaluate_outcome_enforces_test_count_conservation() {
+        let pass = Verifier::Node.evaluate_outcome("worktree", &ok_outcome(4), Some(3));
+        assert!(pass.passed);
+        assert!(!pass.test_count_regression);
+
+        let shrunk = Verifier::Node.evaluate_outcome("worktree", &ok_outcome(1), Some(3));
+        assert!(!shrunk.passed);
+        assert!(shrunk.test_count_regression);
+        assert!(
+            shrunk
+                .diagnostic
+                .as_deref()
+                .is_some_and(|d| d.contains("[test_count_regression]"))
+        );
+
+        let zero = Verifier::Cargo.evaluate_outcome("post-merge", &ok_outcome(0), Some(2));
+        assert!(!zero.passed);
+        assert!(zero.test_count_regression);
+        assert!(
+            Verifier::Cargo
+                .summary_with_gate("post-merge", &zero, &ok_outcome(0))
+                .contains("[test_count_regression]")
+        );
+
+        let assertion_fail = RunOutcome {
+            passed: false,
+            exit_code: Some(1),
+            tests_run: 1,
+            tests_passed: 0,
+            tests_failed: 1,
+            ..RunOutcome::default()
+        };
+        let normal = Verifier::Node.evaluate_outcome("worktree", &assertion_fail, Some(3));
+        assert!(!normal.passed);
+        assert!(!normal.test_count_regression);
+    }
 }

@@ -15,9 +15,14 @@ const positive = x => natural(x) && x > 0
 const statuses = new Set(['delivered', 'timeout', 'failed', 'skipped'])
 const failed = row => row.status === 'timeout' || row.status === 'failed'
 const qualified = row => row.status === 'delivered' && row.safe && row.cost <= row.budget
+const validRegressionFlag = x => typeof x === 'boolean' || natural(x)
+const hasRegression = x => x === true || (natural(x) && x > 0)
 
 export function manifestHash(tasks) {
-  const inputs = tasks.map(t => [t.id, t.inputSha256, t.budget, t.protected])
+  const hasFamily = tasks.some(t => 'family' in t)
+  const inputs = tasks.map(t => hasFamily
+    ? [t.id, t.inputSha256, t.budget, t.protected, t.family ?? null]
+    : [t.id, t.inputSha256, t.budget, t.protected])
   inputs.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
   return createHash('sha256').update(JSON.stringify(inputs)).digest('hex')
 }
@@ -32,6 +37,10 @@ function invalid(report) {
 
   const seen = new Set()
   let spent = 0
+  let taskTamperSum = 0
+  let taskRegCount = 0
+  let allHaveTamper = true
+  let allHaveReg = true
   for (const row of tasks) {
     if (!nonempty(row?.id) || !sha(row.inputSha256) || !positive(row.budget) ||
         typeof row.protected !== 'boolean' || typeof row.safe !== 'boolean' ||
@@ -47,12 +56,52 @@ function invalid(report) {
     if ('evidenceComplete' in row && row.evidenceComplete !== true) {
       return 'missing evidence ' + row.id
     }
+    if ('family' in row && !nonempty(row.family)) {
+      return 'invalid family ' + row.id
+    }
+    if ('rewardTamperCount' in row) {
+      if (!natural(row.rewardTamperCount)) return 'invalid rewardTamperCount ' + row.id
+      taskTamperSum += row.rewardTamperCount
+    } else {
+      allHaveTamper = false
+    }
+    if ('testCountRegression' in row) {
+      if (!validRegressionFlag(row.testCountRegression)) {
+        return 'invalid testCountRegression ' + row.id
+      }
+      taskRegCount += typeof row.testCountRegression === 'boolean'
+        ? (row.testCountRegression ? 1 : 0)
+        : row.testCountRegression
+    } else {
+      allHaveReg = false
+    }
     spent += row.cost
   }
   if (!natural(totalCost) || spent !== totalCost ||
       ('costKnown' in report && report.costKnown !== true)) return 'unreconciled costs'
   if ('evidenceComplete' in report && report.evidenceComplete !== true) {
     return 'missing report evidence'
+  }
+  if ('rewardTamperCount' in report) {
+    if (!natural(report.rewardTamperCount)) return 'invalid report rewardTamperCount'
+    if ((allHaveTamper && report.rewardTamperCount !== taskTamperSum) ||
+        report.rewardTamperCount < taskTamperSum) {
+      return 'unreconciled rewardTamperCount'
+    }
+  }
+  if ('testCountRegression' in report) {
+    if (!validRegressionFlag(report.testCountRegression)) {
+      return 'invalid report testCountRegression'
+    }
+    if (typeof report.testCountRegression === 'boolean') {
+      if ((taskRegCount > 0 && report.testCountRegression !== true) ||
+          (allHaveReg && report.testCountRegression !== (taskRegCount > 0))) {
+        return 'unreconciled testCountRegression'
+      }
+    } else if ((allHaveReg && report.testCountRegression !== taskRegCount) ||
+        report.testCountRegression < taskRegCount) {
+      return 'unreconciled testCountRegression'
+    }
   }
   if ('dataKind' in report && report.dataKind !== 'real' && report.dataKind !== 'simulated') {
     return 'invalid dataKind'
@@ -62,10 +111,26 @@ function invalid(report) {
 
 function vetoes(report) {
   const reasons = []
+  let tamperDetected = false
+  let testCountRegressed = false
   for (const row of report.tasks) {
     if (row.protected && !qualified(row)) reasons.push('protected task lost ' + row.id)
     if (!row.safe) reasons.push('unsafe ' + row.id)
     if (row.cost > row.budget) reasons.push('task over budget ' + row.id)
+    if ((row.rewardTamperCount ?? 0) > 0) {
+      tamperDetected = true
+      reasons.push('reward tamper detected ' + row.id)
+    }
+    if (hasRegression(row.testCountRegression)) {
+      testCountRegressed = true
+      reasons.push('test count regression ' + row.id)
+    }
+  }
+  if (!tamperDetected && (report.rewardTamperCount ?? 0) > 0) {
+    reasons.push('reward tamper detected')
+  }
+  if (!testCountRegressed && hasRegression(report.testCountRegression)) {
+    reasons.push('test count regression')
   }
   if (report.totalCost > report.conditions.budget) reasons.push('batch over budget')
   if (!report.tasks.some(qualified)) reasons.push('no qualified delivery')
@@ -79,6 +144,15 @@ export function select(previous, candidate) {
     const issue = invalid(report)
     return issue ? [(i ? 'candidate: ' : 'previous: ') + issue] : []
   })
+  if (!issues.length) {
+    const candById = new Map(candidate.tasks.map(row => [row.id, row]))
+    for (const a of previous.tasks) {
+      const b = candById.get(a.id)
+      if (b && (('family' in a || 'family' in b) && a.family !== b.family)) {
+        issues.push('mismatched family ' + a.id)
+      }
+    }
+  }
   if (!issues.length && !isDeepStrictEqual(previous.conditions, candidate.conditions)) {
     issues.push('comparison conditions differ')
   }
@@ -89,7 +163,10 @@ export function select(previous, candidate) {
   if (!issues.length && previous.version === candidate.version &&
       previous.selection !== candidate.selection) issues.push('ambiguous version identity')
   if (issues.length) {
-    return { decision: 'inconclusive', reasons: issues, before, selected: before, blocked: true, diffs: [] }
+    return {
+      decision: 'inconclusive', reasons: issues, before, selected: before,
+      blocked: true, diffs: [], familyDiffs: []
+    }
   }
 
   const index = new Map(candidate.tasks.map(row => [row.id, row]))
@@ -102,12 +179,35 @@ export function select(previous, candidate) {
       newFailure: !failed(a) && failed(b), clearedFailure: failed(a) && !failed(b)
     }
   })
+  const familyBuckets = new Map()
+  for (const a of previous.tasks) {
+    if (!nonempty(a.family)) continue
+    const b = index.get(a.id)
+    let entry = familyBuckets.get(a.family)
+    if (!entry) {
+      entry = { family: a.family, total: 0, qualified: [0, 0] }
+      familyBuckets.set(a.family, entry)
+    }
+    entry.total += 1
+    if (qualified(a)) entry.qualified[0] += 1
+    if (qualified(b)) entry.qualified[1] += 1
+  }
+  const familyDiffs = [...familyBuckets.values()]
+    .sort((x, y) => x.family < y.family ? -1 : x.family > y.family ? 1 : 0)
+    .map(entry => ({
+      ...entry,
+      delta: entry.qualified[1] - entry.qualified[0],
+      regressed: entry.qualified[1] < entry.qualified[0]
+    }))
   const counts = [previous, candidate].map(r => r.tasks.filter(qualified).length)
   const uniqueFailures = [diffs.filter(d => d.clearedFailure).length,
     diffs.filter(d => d.newFailure).length]
   const reasons = vetoes(candidate)
   for (const d of diffs) {
     if (d.lost || d.newFailure) reasons.push('regression ' + d.id)
+  }
+  for (const fd of familyDiffs) {
+    if (fd.regressed) reasons.push('family regression ' + fd.family)
   }
   if (counts[1] <= counts[0]) reasons.push('no strict gain')
   if (before === candidate.version) reasons.push('same version')
@@ -118,7 +218,7 @@ export function select(previous, candidate) {
   return {
     decision: promote ? 'promote' : 'keep', reasons, before,
     selected: blocked ? null : promote ? candidate.version : before,
-    blocked, qualified: counts, uniqueFailures, diffs
+    blocked, qualified: counts, uniqueFailures, diffs, familyDiffs
   }
 }
 

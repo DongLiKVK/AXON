@@ -20,5 +20,9 @@ pub use index::{
     ContextError, FileIndex, ImportEdge, RepoIndex, SourceLanguage, SymbolDef, check_js_syntax,
 };
 pub use packer::{ContextMode, PackedContext, pack_context};
-pub use prefix::{FrozenPromptAssembly, assemble_frozen_prompt};
+pub use prefix::{
+    DEFAULT_MAX_NEGATIVE_ITEMS, DEFAULT_MAX_NEGATIVE_SUMMARY_BYTES, FrozenPromptAssembly,
+    NegativeAttemptNote, assemble_frozen_prompt, assemble_frozen_prompt_with_negatives,
+    format_negative_history_suffix,
+};
 pub use tools::{SymbolMatch, list_files, read_slice, search_symbol};

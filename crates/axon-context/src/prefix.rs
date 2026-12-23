@@ -9,6 +9,109 @@ use crate::cache::escape_fence_delimiters;
 use crate::index::sha256_hex;
 use crate::packer::PackedContext;
 
+pub const DEFAULT_MAX_NEGATIVE_ITEMS: usize = 3;
+pub const DEFAULT_MAX_NEGATIVE_SUMMARY_BYTES: usize = 240;
+
+/// Compact record of one previously falsified attempt appended to the mutable suffix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NegativeAttemptNote {
+    pub attempt_number: u32,
+    pub patch_sha256_short: String,
+    pub failure_stage: String,
+    pub failure_signature: String,
+    pub summary: String,
+}
+
+fn escape_negative_field(text: &str) -> String {
+    escape_fence_delimiters(text)
+        .replace("</prior_failed_attempts>", "&lt;/prior_failed_attempts&gt;")
+        .replace("<prior_failed_attempts>", "&lt;prior_failed_attempts&gt;")
+        .replace("</attempt>", "&lt;/attempt&gt;")
+        .replace("<attempt", "&lt;attempt")
+}
+
+fn sanitize_inline_field(text: &str) -> String {
+    escape_negative_field(&text.replace(['\r', '\n'], " "))
+        .trim()
+        .to_string()
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    if max_bytes == 0 {
+        return String::new();
+    }
+    if max_bytes <= 3 {
+        let mut end = max_bytes;
+        while !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        return trimmed[..end].to_string();
+    }
+    let mut end = max_bytes - 3;
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = trimmed[..end].to_string();
+    out.push_str("...");
+    out
+}
+
+/// Render at most the last `max_items` failed attempts as a fenced, UTF-8-safe suffix block.
+pub fn format_negative_history_suffix(
+    notes: &[NegativeAttemptNote],
+    max_items: usize,
+    max_summary_bytes: usize,
+) -> String {
+    if notes.is_empty() || max_items == 0 {
+        return String::new();
+    }
+    let start = notes.len().saturating_sub(max_items);
+    let mut out = String::from(
+        "<prior_failed_attempts>\nDo not repeat these previously falsified patches or failure signatures:\n",
+    );
+    for note in &notes[start..] {
+        let patch = sanitize_inline_field(&note.patch_sha256_short);
+        let stage = sanitize_inline_field(&note.failure_stage);
+        let sig = sanitize_inline_field(&note.failure_signature);
+        let escaped_summary = sanitize_inline_field(&note.summary);
+        let summary = truncate_utf8_bytes(&escaped_summary, max_summary_bytes);
+        out.push_str(&format!(
+            "- attempt={} patch={} stage={} sig={} summary={}\n",
+            note.attempt_number, patch, stage, sig, summary
+        ));
+    }
+    out.push_str("</prior_failed_attempts>");
+    out
+}
+
+/// Assemble a KV-Cache-stable prompt appending negative attempt history only to `mutable_suffix`.
+pub fn assemble_frozen_prompt_with_negatives(
+    system_constraints: &str,
+    packed: &PackedContext,
+    task_suffix: &str,
+    negatives: &[NegativeAttemptNote],
+) -> FrozenPromptAssembly {
+    let neg_block = format_negative_history_suffix(
+        negatives,
+        DEFAULT_MAX_NEGATIVE_ITEMS,
+        DEFAULT_MAX_NEGATIVE_SUMMARY_BYTES,
+    );
+    if neg_block.is_empty() {
+        return assemble_frozen_prompt(system_constraints, packed, task_suffix);
+    }
+    let combined_suffix = if task_suffix.trim().is_empty() {
+        neg_block
+    } else {
+        format!("{}\n\n{}", task_suffix.trim_end(), neg_block)
+    };
+    assemble_frozen_prompt(system_constraints, packed, &combined_suffix)
+}
+
 /// Frozen-prefix / mutable-suffix prompt assembly ready for KV-Cache-preserving dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
