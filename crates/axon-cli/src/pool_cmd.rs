@@ -18,6 +18,9 @@ pub(crate) enum PoolAction {
         config: Option<PathBuf>,
         #[arg(long)]
         db: Option<PathBuf>,
+        /// Live-probe CLI accounts via standalone dispatch.mjs.
+        #[arg(long)]
+        probe: bool,
         #[arg(long)]
         json: bool,
     },
@@ -56,7 +59,12 @@ pub(crate) enum PoolAction {
 
 pub(crate) fn run(action: PoolAction) -> Result<bool, String> {
     match action {
-        PoolAction::Status { config, db, json } => {
+        PoolAction::Status {
+            config,
+            db,
+            probe,
+            json,
+        } => {
             let cfg_path = config.unwrap_or_else(default_config_path);
             let db_path = db.unwrap_or_else(default_ledger_path);
             let cfg = if cfg_path.is_file() {
@@ -67,18 +75,22 @@ pub(crate) fn run(action: PoolAction) -> Result<bool, String> {
             let ledger =
                 PoolLedger::open(&db_path).map_err(|e| format!("{}: {e}", db_path.display()))?;
             let scheduler = PoolScheduler::new(cfg, ledger).map_err(|e| e.to_string())?;
-            let report = scheduler.status(wall_now_ms()).map_err(|e| e.to_string())?;
+            let report = scheduler
+                .status_with_probe(wall_now_ms(), probe)
+                .map_err(|e| e.to_string())?;
             if json {
                 super::print_json(&report);
             } else {
                 println!(
-                    "pool mode={} config={} max_cost_tier={} ready={} eligible_openai={} cli_accounts={} ledger_total={}",
+                    "pool mode={} config={} max_cost_tier={} ready={} eligible_openai={} eligible_cli_read={} eligible_cli_write={} script_found={} ledger_total={}",
                     report.mode,
                     cfg_path.display(),
                     report.max_cost_tier.as_str(),
                     report.ready_for_dispatch,
                     report.eligible_openai_slots,
-                    report.cli_accounts.len(),
+                    report.eligible_cli_readonly_slots,
+                    report.eligible_cli_writer_slots,
+                    report.cli_dispatch_script_found,
                     report.ledger.total_dispatches
                 );
             }

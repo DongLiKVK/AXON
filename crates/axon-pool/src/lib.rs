@@ -2,17 +2,32 @@
 //!
 //! Provides strict non-secret TOML configuration, read-only legacy `preferences.json` import,
 //! HTTP/1.1 + HTTPS (`rustls` + `ring` + `webpki-root-certs`) OpenAI-compatible completion client,
-//! SQLite WAL dispatch/health ledger, and a cost-capped, circuit-breaking scheduler.
+//! standalone `dispatch.mjs` multi-account CLI driver, isolated Git worktree management,
+//! SQLite WAL dispatch/health ledger, cost-capped circuit-breaking scheduler, and a loopback
+//! `axon daemon` speaking JSON-RPC 2.0 on `/mcp`.
 
+pub mod cli_driver;
 pub mod config;
+pub mod daemon;
 pub mod http;
 pub mod ledger;
 pub mod legacy_import;
 pub mod scheduler;
+pub mod worktree;
 
+pub use cli_driver::{
+    CLI_CONSERVE_THRESHOLD, CLI_RESERVE_THRESHOLD, CliAccountProbe, CliBudgetState, CliDriver,
+    CliDriverRunResult, is_blocked_human_error, resolve_dispatch_script, resolve_node_exe,
+    validate_cli_model, validate_cli_prompt,
+};
 pub use config::{
     CliAccountConfig, CostTier, EndpointConfig, PoolConfig, PoolPolicy, default_config_path,
     default_ledger_path, load_config, save_config,
+};
+pub use daemon::{
+    DEFAULT_DAEMON_PORT, DEFAULT_INLINE_UTF16_LIMIT, DaemonHandle, DaemonOptions,
+    DaemonRuntimeMeta, query_daemon_health, query_daemon_status, request_daemon_shutdown,
+    runtime_meta_path, serve_daemon, slice_utf16, spawn_daemon,
 };
 pub use http::{
     EndpointCallResult, ParsedUrl, build_tls_config, parse_endpoint_url, post_openai_chat,
@@ -25,6 +40,10 @@ pub use scheduler::{
     CliSlotStatus, DispatchReceipt, DispatchRequest, EndpointSlotStatus, PoolScheduler,
     PoolStatusReport, wall_now_ms,
 };
+pub use worktree::{
+    IsolatedWorktree, WorktreeChangeReport, dos_git_path, normalize_owned_path,
+    validate_owned_files,
+};
 
 use thiserror::Error;
 
@@ -35,6 +54,18 @@ use thiserror::Error;
 pub enum PoolError {
     #[error("invalid pool config: {0}")]
     InvalidConfig(String),
+
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+
+    #[error("cli driver error: {0}")]
+    CliDriver(String),
+
+    #[error("worktree error: {0}")]
+    Worktree(String),
+
+    #[error("daemon error: {0}")]
+    Daemon(String),
 
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),

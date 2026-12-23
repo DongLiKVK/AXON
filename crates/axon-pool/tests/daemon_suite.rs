@@ -1,0 +1,615 @@
+//! Offline integration tests for `cli_driver`, `worktree`, and pure-Rust `axon daemon`.
+//!
+//! Uses a temporary mock `dispatch.mjs` script, temporary loopback servers, and temporary Git repos.
+//! Zero external network traffic, zero real credentials, zero dependency on `dsh-axon`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use axon_pool::{
+    CliAccountConfig, CliBudgetState, CliDriver, CostTier, DEFAULT_INLINE_UTF16_LIMIT,
+    DaemonOptions, EndpointConfig, PoolConfig, PoolLedger, PoolPolicy, PoolScheduler,
+    query_daemon_health, query_daemon_status, resolve_node_exe, spawn_daemon,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn write_mock_dispatch_script(dir: &Path) -> PathBuf {
+    let script = dir.join("mock_dispatch.mjs");
+    let body = r#"
+import fs from 'node:fs';
+import path from 'node:path';
+
+const [action, account, model, workspace] = process.argv.slice(2);
+const readStdinJson = () => {
+  const raw = fs.readFileSync(0, 'utf8');
+  return raw.trim() ? JSON.parse(raw) : '';
+};
+
+if (action === 'report') {
+  const mode = process.env.MOCK_REPORT_MODE || 'normal';
+  if (mode === 'partial') {
+    const accounts = [
+      { account: 'md', ok: true, signedIn: true, remaining: { 'gemini-5h': 0.8, 'gemini-weekly': 0.7 }, models: ['gemini-4-neon-low', 'gemini-4-neon-medium'], budget: { state: 'normal' } },
+      { account: 'lido', ok: true, signedIn: true, remaining: { 'gemini-5h': 0.2, 'gemini-weekly': 0.5 }, models: ['gemini-4-neon-low', 'gemini-4-neon-medium'], budget: { state: 'conserve' } },
+      { account: 'jie', ok: false, signedIn: true, remaining: { 'gemini-5h': 0.05, 'gemini-weekly': 0.4 }, models: ['gemini-4-neon-low'], error: 'QUOTA_RESERVE', stage: 'usage', budget: { state: 'hold' } },
+      { account: 'authbad', ok: false, signedIn: false, error: 'AUTH_REQUIRED', stage: 'status' }
+    ];
+    process.stdout.write(JSON.stringify({ action: 'report', ok: false, accounts }) + '\n');
+    process.exit(1);
+  }
+  const accounts = [
+    { account: 'md', ok: true, signedIn: true, remaining: { 'gemini-5h': 0.9, 'gemini-weekly': 0.8 }, models: ['gemini-4-neon-low', 'gemini-4-neon-medium'], budget: { state: 'normal' } },
+    { account: 'lido', ok: true, signedIn: true, remaining: { 'gemini-5h': 0.6, 'gemini-weekly': 0.6 }, models: ['gemini-4-neon-low', 'gemini-4-neon-medium'], budget: { state: 'normal' } }
+  ];
+  process.stdout.write(JSON.stringify({ action: 'report', ok: true, accounts }) + '\n');
+  process.exit(0);
+}
+
+if (action === 'task') {
+  const prompt = readStdinJson();
+  if (prompt.includes('FORCE_LONG_UTF16')) {
+    const text = 'HEAD-' + '中文😀测试🚀'.repeat(12) + '-TAIL';
+    process.stdout.write(JSON.stringify({ ok: true, submitted: true, model, response: text, truncated: false, elapsedMs: 5 }) + '\n');
+    process.exit(0);
+  }
+  process.stdout.write(JSON.stringify({ ok: true, submitted: true, model, response: `CLI_OK:${account}:${model}`, truncated: false, elapsedMs: 4 }) + '\n');
+  process.exit(0);
+}
+
+if (action === 'write') {
+  const prompt = readStdinJson();
+  if (prompt.includes('OUT_OF_SCOPE')) {
+    fs.writeFileSync(path.join(workspace, 'outside.rs'), '// unauthorized\n');
+    process.stdout.write(JSON.stringify({ ok: true, submitted: true, model, response: 'wrote outside', toolCalls: 1, elapsedMs: 6 }) + '\n');
+    process.exit(0);
+  }
+  if (prompt.includes('NO_OP')) {
+    process.stdout.write(JSON.stringify({ ok: true, submitted: true, model, response: 'did nothing', toolCalls: 0, elapsedMs: 2 }) + '\n');
+    process.exit(0);
+  }
+  const target = path.join(workspace, 'src', 'lib.rs');
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, 'pub fn hello() -> i32 { 42 }\n');
+  process.stdout.write(JSON.stringify({ ok: true, submitted: true, model, response: `WROTE:${account}:${model}`, toolCalls: 1, elapsedMs: 7 }) + '\n');
+  process.exit(0);
+}
+
+process.stdout.write(JSON.stringify({ ok: false, error: 'BAD_REQUEST', submitted: false }) + '\n');
+process.exit(1);
+"#;
+    fs::write(&script, body).unwrap();
+    script
+}
+
+fn init_temp_git_repo(dir: &Path) {
+    let run = |args: &[&str]| {
+        let st = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.name", "Axon Test"]);
+    run(&["config", "user.email", "test@example.invalid"]);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("src/lib.rs"), "pub fn hello() -> i32 { 1 }\n").unwrap();
+    fs::write(dir.join("outside.rs"), "// untouched\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "--no-gpg-sign", "-qm", "initial"]);
+}
+
+fn http_req(
+    port: u16,
+    method: &str,
+    path: &str,
+    auth: Option<&str>,
+    body: Option<&Value>,
+) -> (u16, Value) {
+    use std::net::TcpStream;
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let payload = body
+        .map(|v| serde_json::to_vec(v).unwrap())
+        .unwrap_or_default();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    if !payload.is_empty() {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    if let Some(tok) = auth {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    if !payload.is_empty() {
+        stream.write_all(&payload).unwrap();
+    }
+    stream.flush().unwrap();
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).unwrap();
+    let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let status_line = std::str::from_utf8(&resp[..split])
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap();
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let json_body: Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+    (code, json_body)
+}
+
+fn mcp_call(port: u16, auth: Option<&str>, tool: &str, args: Value) -> (bool, Value) {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": "t1",
+        "method": "tools/call",
+        "params": { "name": tool, "arguments": args }
+    });
+    let (code, resp) = http_req(port, "POST", "/mcp", auth, Some(&body));
+    assert_eq!(code, 200);
+    let is_err = resp["result"]["isError"].as_bool().unwrap_or(true);
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    (is_err, serde_json::from_str(text).unwrap())
+}
+
+fn poll_job_done(port: u16, job_id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (is_err, val) = mcp_call(port, None, "axon_job_status", json!({"jobId": job_id}));
+        assert!(!is_err, "job status error: {val}");
+        let status = val["job"]["status"].as_str().unwrap();
+        if status != "running" {
+            return val["job"].clone();
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {job_id}");
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn make_daemon_opts(
+    tmp: &Path,
+    allow_writer: bool,
+    inline_utf16_limit: usize,
+    mcp_token: Option<String>,
+) -> DaemonOptions {
+    DaemonOptions {
+        host: "127.0.0.1".into(),
+        port: 0,
+        state_dir: tmp.join("state"),
+        worktree_dir: tmp.join("state").join("worktrees"),
+        config_path: tmp.join("pool.toml"),
+        db_path: tmp.join("pool.db"),
+        allow_writer,
+        probe_on_start: false,
+        inline_utf16_limit,
+        mcp_token,
+    }
+}
+
+#[test]
+fn cli_driver_parses_partial_failure_report_and_classifies_states() {
+    let tmp = TempDir::new().unwrap();
+    let script = write_mock_dispatch_script(tmp.path());
+    // Wrapper script forces MOCK_REPORT_MODE=partial cleanly without mutating process env.
+    let wrapper = tmp.path().join("partial_report.mjs");
+    fs::write(
+        &wrapper,
+        format!(
+            "import {{ pathToFileURL }} from 'node:url'; process.env.MOCK_REPORT_MODE='partial'; await import(pathToFileURL('{}').href);",
+            script.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    let driver = CliDriver::with_paths(resolve_node_exe(), Some(wrapper));
+    let probes = driver.probe_all(&AtomicBool::new(false)).unwrap();
+    assert_eq!(probes["md"].budget_state, CliBudgetState::Normal);
+    assert_eq!(probes["lido"].budget_state, CliBudgetState::Conserve);
+    assert_eq!(probes["jie"].budget_state, CliBudgetState::Hold);
+    assert_eq!(probes["authbad"].budget_state, CliBudgetState::BlockedHuman);
+}
+
+#[test]
+fn daemon_http_health_status_auth_and_shutdown() {
+    let tmp = TempDir::new().unwrap();
+    let script = write_mock_dispatch_script(tmp.path());
+    let cfg = PoolConfig {
+        cli_accounts: vec![CliAccountConfig {
+            account: "md".into(),
+            display_name: "Md".into(),
+            enabled: true,
+            model: "gemini-4-neon-low".into(),
+            rank: 0,
+            isolation: "worktree".into(),
+        }],
+        ..PoolConfig::default()
+    };
+    let ledger = PoolLedger::open(&tmp.path().join("pool.db")).unwrap();
+    let driver = CliDriver::with_paths(resolve_node_exe(), Some(script));
+    let scheduler = Arc::new(PoolScheduler::with_cli_driver(cfg, ledger, driver).unwrap());
+    let mcp_tok = "TEST_MCP_TOKEN_987654".to_string();
+    let handle = spawn_daemon(
+        make_daemon_opts(
+            tmp.path(),
+            false,
+            DEFAULT_INLINE_UTF16_LIMIT,
+            Some(mcp_tok.clone()),
+        ),
+        scheduler,
+    )
+    .unwrap();
+    let port = handle.port();
+
+    let health = query_daemon_health(port).unwrap();
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["mode"], "rust_daemon");
+    assert_eq!(health["writerEnabled"], false);
+
+    let status = query_daemon_status(port).unwrap();
+    assert_eq!(status["ok"], true);
+    assert!(!status.to_string().contains(handle.control_token()));
+    assert!(!status.to_string().contains(&mcp_tok));
+
+    // /mcp enforces bearer auth when AXON_MCP_TOKEN is configured.
+    let (code_unauth, _) = http_req(
+        port,
+        "POST",
+        "/mcp",
+        Some("WRONG_TOKEN"),
+        Some(&json!({"jsonrpc":"2.0","id":"1","method":"ping"})),
+    );
+    assert_eq!(code_unauth, 401);
+    let (code_ok, ping) = http_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&mcp_tok),
+        Some(&json!({"jsonrpc":"2.0","id":"1","method":"ping"})),
+    );
+    assert_eq!(code_ok, 200);
+    assert!(ping.get("result").is_some());
+
+    // /shutdown rejects missing/wrong token and stops cleanly with valid token.
+    let (code_bad_stop, _) = http_req(port, "POST", "/shutdown", Some("BAD"), Some(&json!({})));
+    assert_eq!(code_bad_stop, 401);
+    let (code_stop, stop_resp) = http_req(
+        port,
+        "POST",
+        "/shutdown",
+        Some(handle.control_token()),
+        Some(&json!({})),
+    );
+    assert_eq!(code_stop, 200);
+    assert_eq!(stop_resp["stopping"], true);
+    thread::sleep(Duration::from_millis(150));
+    assert!(query_daemon_health(port).is_err());
+    handle.stop();
+}
+
+#[test]
+fn daemon_mcp_readonly_failover_and_cost_cap() {
+    let tmp = TempDir::new().unwrap();
+    let script = write_mock_dispatch_script(tmp.path());
+
+    // Failing free OpenAI endpoint -> failover to CLI account; paid endpoint must never be hit.
+    let fail_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fail_port = fail_listener.local_addr().unwrap().port();
+    let fail_hits = Arc::new(AtomicUsize::new(0));
+    let fail_hits_bg = Arc::clone(&fail_hits);
+    let _fail_t = thread::spawn(move || {
+        if let Ok((mut s, _)) = fail_listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            fail_hits_bg.fetch_add(1, Ordering::AcqRel);
+            let body = r#"{"error":"rate_limit"}"#;
+            let resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            let mut d = [0u8; 64];
+            while s.read(&mut d).is_ok_and(|n| n > 0) {}
+        }
+    });
+    let paid_hits = Arc::new(AtomicUsize::new(0));
+
+    let cfg = PoolConfig {
+        policy: PoolPolicy {
+            max_cost_tier: CostTier::FreePool,
+            max_global_concurrency: 2,
+            max_cli_concurrency: 2,
+            ..PoolPolicy::default()
+        },
+        endpoints: vec![
+            EndpointConfig {
+                id: "free-fail".into(),
+                display_name: "Fail".into(),
+                enabled: true,
+                family: "openai".into(),
+                base_url: format!("http://127.0.0.1:{fail_port}"),
+                api_key_env: None,
+                model: "m".into(),
+                allowed_models: vec![],
+                cost_tier: CostTier::FreePool,
+                capabilities: vec![],
+                rank: 0,
+                max_concurrency: 1,
+                timeout_ms: 3_000,
+                allow_private_network: false,
+                supports_tools: false,
+                headers: BTreeMap::new(),
+            },
+            EndpointConfig {
+                id: "paid-blocked".into(),
+                display_name: "Paid".into(),
+                enabled: true,
+                family: "openai".into(),
+                base_url: "http://127.0.0.1:9".into(),
+                api_key_env: None,
+                model: "m".into(),
+                allowed_models: vec![],
+                cost_tier: CostTier::PaidLow,
+                capabilities: vec![],
+                rank: 0,
+                max_concurrency: 1,
+                timeout_ms: 3_000,
+                allow_private_network: false,
+                supports_tools: false,
+                headers: BTreeMap::new(),
+            },
+        ],
+        cli_accounts: vec![CliAccountConfig {
+            account: "md".into(),
+            display_name: "Md".into(),
+            enabled: true,
+            model: "gemini-4-neon-low".into(),
+            rank: 1,
+            isolation: "worktree".into(),
+        }],
+        ..PoolConfig::default()
+    };
+
+    let ledger = PoolLedger::open(&tmp.path().join("pool.db")).unwrap();
+    let driver = CliDriver::with_paths(resolve_node_exe(), Some(script));
+    let scheduler = Arc::new(PoolScheduler::with_cli_driver(cfg, ledger, driver).unwrap());
+    let handle = spawn_daemon(
+        make_daemon_opts(tmp.path(), false, DEFAULT_INLINE_UTF16_LIMIT, None),
+        scheduler,
+    )
+    .unwrap();
+    let port = handle.port();
+
+    let (is_err, st) = mcp_call(port, None, "axon_status", json!({}));
+    assert!(!is_err);
+    assert_eq!(st["pool"]["summary"]["readyForDispatch"], true);
+    assert!(st["pool"]["summary"]["freeReadonlyIdle"].as_u64().unwrap() >= 1);
+
+    // Explicitly requesting paid tier above ceiling must be rejected.
+    let (paid_err, _) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({"prompt": "hi", "role": "readonly", "maxCostTier": "paid_low"}),
+    );
+    assert!(paid_err);
+
+    // Free readonly dispatch fails over from 429 OpenAI endpoint to CLI md.
+    let (disp_err, disp) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({"prompt": "summarize", "role": "readonly", "maxCostTier": "free_pool", "async": true}),
+    );
+    assert!(!disp_err);
+    let job = poll_job_done(port, disp["jobId"].as_str().unwrap());
+    assert_eq!(job["status"], "completed");
+    assert_eq!(job["result"]["slotId"], "cli:md");
+    assert_eq!(fail_hits.load(Ordering::Acquire), 1);
+    assert_eq!(paid_hits.load(Ordering::Acquire), 0);
+    handle.stop();
+}
+
+#[test]
+fn daemon_mcp_writer_worktree_and_scope_enforcement() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_temp_git_repo(&repo);
+
+    let script = write_mock_dispatch_script(tmp.path());
+    let cfg = PoolConfig {
+        policy: PoolPolicy {
+            max_cost_tier: CostTier::FreePool,
+            allow_external_writer: true,
+            ..PoolPolicy::default()
+        },
+        cli_accounts: vec![CliAccountConfig {
+            account: "md".into(),
+            display_name: "Md".into(),
+            enabled: true,
+            model: "auto".into(),
+            rank: 0,
+            isolation: "worktree".into(),
+        }],
+        ..PoolConfig::default()
+    };
+    let ledger = PoolLedger::open(&tmp.path().join("pool.db")).unwrap();
+    let driver = CliDriver::with_paths(resolve_node_exe(), Some(script));
+    let scheduler = Arc::new(PoolScheduler::with_cli_driver(cfg, ledger, driver).unwrap());
+    let handle = spawn_daemon(
+        make_daemon_opts(tmp.path(), true, DEFAULT_INLINE_UTF16_LIMIT, None),
+        scheduler,
+    )
+    .unwrap();
+    let port = handle.port();
+
+    // 1. Valid edit inside ownedFiles retains isolated worktree, leaves main repo untouched.
+    let (e1, d1) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({
+            "workspaceKey": repo.display().to_string(),
+            "prompt": "update hello to return 42",
+            "role": "writer",
+            "ownedFiles": ["src/lib.rs"],
+            "isolation": "worktree",
+            "keepWorktree": true,
+            "async": true
+        }),
+    );
+    assert!(!e1, "dispatch failed: {d1}");
+    let j1 = poll_job_done(port, d1["jobId"].as_str().unwrap());
+    assert_eq!(j1["status"], "completed", "job1: {j1}");
+    let wt_path = PathBuf::from(j1["result"]["worktree"]["worktreePath"].as_str().unwrap());
+    assert_eq!(j1["result"]["worktree"]["ok"], true);
+    assert_eq!(j1["result"]["worktree"]["hasChanges"], true);
+    assert_eq!(
+        j1["result"]["worktree"]["changedFiles"],
+        json!(["src/lib.rs"])
+    );
+    assert_eq!(
+        fs::read_to_string(wt_path.join("src/lib.rs")).unwrap(),
+        "pub fn hello() -> i32 { 42 }\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/lib.rs")).unwrap(),
+        "pub fn hello() -> i32 { 1 }\n"
+    );
+
+    // 2. Out-of-scope edit fails and removes tainted worktree.
+    let (e2, d2) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({
+            "workspaceKey": repo.display().to_string(),
+            "prompt": "OUT_OF_SCOPE edit",
+            "role": "writer",
+            "ownedFiles": ["src/lib.rs"],
+            "isolation": "worktree",
+            "async": true
+        }),
+    );
+    assert!(!e2);
+    let j2 = poll_job_done(port, d2["jobId"].as_str().unwrap());
+    assert_eq!(j2["status"], "failed");
+    assert!(j2["error"].as_str().unwrap().contains("out-of-scope"));
+
+    // 3. No-op writer fails cleanly.
+    let (e3, d3) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({
+            "workspaceKey": repo.display().to_string(),
+            "prompt": "NO_OP edit",
+            "role": "writer",
+            "ownedFiles": ["src/lib.rs"],
+            "isolation": "worktree",
+            "async": true
+        }),
+    );
+    assert!(!e3);
+    let j3 = poll_job_done(port, d3["jobId"].as_str().unwrap());
+    assert_eq!(j3["status"], "failed");
+    assert!(j3["error"].as_str().unwrap().contains("no changes"));
+
+    // Only the 1 valid retained worktree should remain under worktrees/.
+    let wt_entries: Vec<_> = fs::read_dir(tmp.path().join("state").join("worktrees"))
+        .unwrap()
+        .collect();
+    assert_eq!(wt_entries.len(), 1, "expected only 1 retained worktree");
+
+    // Main repo working tree stays 100% clean.
+    let status = Command::new("git")
+        .current_dir(&repo)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(status.stdout.is_empty());
+    handle.stop();
+}
+
+#[test]
+fn daemon_utf16_output_pagination_reassembles_exact_text() {
+    let tmp = TempDir::new().unwrap();
+    let script = write_mock_dispatch_script(tmp.path());
+    let cfg = PoolConfig {
+        cli_accounts: vec![CliAccountConfig {
+            account: "md".into(),
+            display_name: "Md".into(),
+            enabled: true,
+            model: "gemini-4-neon-low".into(),
+            rank: 0,
+            isolation: "worktree".into(),
+        }],
+        ..PoolConfig::default()
+    };
+    let ledger = PoolLedger::open(&tmp.path().join("pool.db")).unwrap();
+    let driver = CliDriver::with_paths(resolve_node_exe(), Some(script));
+    let scheduler = Arc::new(PoolScheduler::with_cli_driver(cfg, ledger, driver).unwrap());
+    let handle = spawn_daemon(make_daemon_opts(tmp.path(), false, 19, None), scheduler).unwrap();
+    let port = handle.port();
+
+    let (e, disp) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({"prompt": "FORCE_LONG_UTF16", "role": "readonly", "async": true}),
+    );
+    assert!(!e);
+    let job = poll_job_done(port, disp["jobId"].as_str().unwrap());
+    assert_eq!(job["status"], "completed");
+    let res = &job["result"];
+    assert_eq!(res["fullTextTruncated"], true);
+
+    let expected = format!("HEAD-{}-TAIL", "中文😀测试🚀".repeat(12));
+    let expected_utf16 = expected.encode_utf16().count() as u64;
+    assert_eq!(res["fullTextChars"].as_u64(), Some(expected_utf16));
+    assert_eq!(res["output"]["totalChars"].as_u64(), Some(expected_utf16));
+    let out_handle = res["output"]["handle"].as_str().unwrap();
+
+    let mut offset = 0u64;
+    let mut joined = String::new();
+    let mut pages = 0;
+    loop {
+        let (pe, page) = mcp_call(
+            port,
+            None,
+            "axon_read_output",
+            json!({"handle": out_handle, "offset": offset, "limit": 17}),
+        );
+        assert!(!pe, "page error: {page}");
+        joined.push_str(page["chunk"].as_str().unwrap());
+        pages += 1;
+        if page["hasMore"] == false {
+            assert!(page["nextOffset"].is_null());
+            break;
+        }
+        offset = page["nextOffset"].as_u64().unwrap();
+    }
+    assert!(pages > 3);
+    assert_eq!(joined, expected);
+    handle.stop();
+}

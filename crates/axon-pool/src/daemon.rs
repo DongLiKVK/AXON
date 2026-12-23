@@ -1,0 +1,1250 @@
+//! Pure-Rust loopback HTTP/1.1 + JSON-RPC 2.0 daemon (`axon daemon`).
+//!
+//! Wire-compatible with `crates/axon-cli/src/harness/{pool,transport}.rs`:
+//! - `GET /health`
+//! - `GET /api/status`
+//! - `POST /shutdown` (requires `Authorization: Bearer <controlToken>`)
+//! - `POST /mcp` (optional `AXON_MCP_TOKEN` bearer auth):
+//!   `axon_status`, `axon_dispatch`, `axon_job_status`, `axon_read_output`
+//!
+//! Uses only `std::net::TcpListener` and OS threads (zero new dependencies, zero `unsafe`).
+
+use std::collections::{HashMap, VecDeque};
+use std::env;
+use std::fs;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tempfile::NamedTempFile;
+use uuid::Uuid;
+
+use crate::PoolError;
+use crate::config::CostTier;
+use crate::scheduler::{DispatchRequest, PoolScheduler, wall_now_ms};
+use crate::worktree::{IsolatedWorktree, paths_overlap, validate_owned_files};
+
+pub const DEFAULT_DAEMON_PORT: u16 = 4771;
+pub const DEFAULT_INLINE_UTF16_LIMIT: usize = 16_000;
+
+const MAX_HEADER_BYTES: usize = 32 * 1024;
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_OUTPUT_HANDLES: usize = 256;
+const MAX_JOB_RECORDS: usize = 512;
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Configuration for starting the pure-Rust loopback daemon.
+#[derive(Debug, Clone)]
+pub struct DaemonOptions {
+    pub host: String,
+    pub port: u16,
+    pub state_dir: PathBuf,
+    pub worktree_dir: PathBuf,
+    pub config_path: PathBuf,
+    pub db_path: PathBuf,
+    pub allow_writer: bool,
+    pub probe_on_start: bool,
+    pub inline_utf16_limit: usize,
+    pub mcp_token: Option<String>,
+}
+
+impl DaemonOptions {
+    pub fn default_state_dir() -> PathBuf {
+        env::var_os("USERPROFILE")
+            .or_else(|| env::var_os("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".axon-rs")
+    }
+}
+
+/// Metadata persisted atomically at `<state_dir>/daemon-<port>.json` while running.
+///
+/// Never printed by status APIs or logs because it contains the local `controlToken`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonRuntimeMeta {
+    pub pid: u32,
+    pub host: String,
+    pub port: u16,
+    pub started_at_ms: u64,
+    pub control_token: String,
+    pub config_path: String,
+    pub db_path: String,
+}
+
+/// Path to runtime metadata JSON for a given daemon port.
+pub fn runtime_meta_path(state_dir: &Path, port: u16) -> PathBuf {
+    state_dir.join(format!("daemon-{port}.json"))
+}
+
+/// In-process running daemon handle (primarily used by integration tests).
+#[derive(Debug)]
+pub struct DaemonHandle {
+    addr: SocketAddr,
+    control_token: String,
+    shutdown: Arc<AtomicBool>,
+    meta_path: PathBuf,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl DaemonHandle {
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    pub fn control_token(&self) -> &str {
+        &self.control_token
+    }
+
+    /// Trigger graceful shutdown and join the listener thread.
+    pub fn stop(mut self) {
+        self.trigger_stop();
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+
+    fn trigger_stop(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(2));
+        let _ = fs::remove_file(&self.meta_path);
+    }
+}
+
+impl Drop for DaemonHandle {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            self.trigger_stop();
+            if let Some(h) = self.thread.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DaemonState {
+    scheduler: Arc<PoolScheduler>,
+    writer_enabled: bool,
+    state_dir: PathBuf,
+    worktree_dir: PathBuf,
+    inline_utf16_limit: usize,
+    bind_addr: SocketAddr,
+    control_token: String,
+    mcp_token: Option<String>,
+    shutdown: Arc<AtomicBool>,
+    jobs: Mutex<JobStore>,
+    outputs: Mutex<OutputStore>,
+}
+
+#[derive(Debug)]
+struct DaemonJob {
+    job_id: String,
+    status: &'static str, // "running" | "completed" | "failed"
+    result: Option<Value>,
+    error: Option<String>,
+    workspace_root: Option<PathBuf>,
+    owned_files: Vec<String>,
+    finished_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+struct JobStore {
+    map: HashMap<String, DaemonJob>,
+    order: VecDeque<String>,
+}
+
+impl JobStore {
+    fn insert(&mut self, job: DaemonJob) {
+        let id = job.job_id.clone();
+        self.map.insert(id.clone(), job);
+        self.order.push_back(id);
+        while self.order.len() > MAX_JOB_RECORDS {
+            if let Some(oldest) = self.order.pop_front() {
+                let can_evict = self.map.get(&oldest).is_some_and(|j| j.status != "running");
+                if can_evict {
+                    self.map.remove(&oldest);
+                } else {
+                    self.order.push_back(oldest);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn has_active_overlap(&self, repo_root: &Path, candidate_owned: &[String]) -> bool {
+        for job in self.map.values() {
+            if job.status != "running" {
+                continue;
+            }
+            if job.workspace_root.as_deref() == Some(repo_root)
+                && job
+                    .owned_files
+                    .iter()
+                    .any(|existing| candidate_owned.iter().any(|c| paths_overlap(existing, c)))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn active_count(&self) -> usize {
+        self.map.values().filter(|j| j.status == "running").count()
+    }
+}
+
+#[derive(Debug, Default)]
+struct OutputStore {
+    map: HashMap<String, Arc<String>>,
+    order: VecDeque<String>,
+}
+
+impl OutputStore {
+    fn put(&mut self, text: String) -> String {
+        let id = format!("out_{}", &Uuid::new_v4().simple().to_string()[..16]);
+        self.map.insert(id.clone(), Arc::new(text));
+        self.order.push_back(id.clone());
+        while self.order.len() > MAX_OUTPUT_HANDLES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+        id
+    }
+
+    fn get(&self, handle: &str) -> Option<Arc<String>> {
+        self.map.get(handle).cloned()
+    }
+}
+
+/// Spawn the daemon on a background thread and return a handle with the bound address.
+pub fn spawn_daemon(
+    opts: DaemonOptions,
+    scheduler: Arc<PoolScheduler>,
+) -> Result<DaemonHandle, PoolError> {
+    let (listener, meta, state) = prepare_daemon(opts, scheduler)?;
+    let addr = listener.local_addr()?;
+    let meta_path = runtime_meta_path(&state.state_dir, addr.port());
+    let control_token = meta.control_token.clone();
+    let shutdown = Arc::clone(&state.shutdown);
+    let meta_path_bg = meta_path.clone();
+
+    let handle = thread::Builder::new()
+        .name(format!("axon-daemon-{}", addr.port()))
+        .spawn(move || {
+            run_accept_loop(listener, state);
+            let _ = fs::remove_file(&meta_path_bg);
+        })
+        .map_err(|e| PoolError::Daemon(format!("failed to spawn daemon thread: {e}")))?;
+
+    Ok(DaemonHandle {
+        addr,
+        control_token,
+        shutdown,
+        meta_path,
+        thread: Some(handle),
+    })
+}
+
+/// Serve the daemon synchronously on the current thread until `POST /shutdown` or error.
+pub fn serve_daemon(opts: DaemonOptions, scheduler: Arc<PoolScheduler>) -> Result<(), PoolError> {
+    let (listener, meta, state) = prepare_daemon(opts.clone(), scheduler)?;
+    let meta_path = runtime_meta_path(&opts.state_dir, meta.port);
+    run_accept_loop(listener, state);
+    let _ = fs::remove_file(&meta_path);
+    Ok(())
+}
+
+fn prepare_daemon(
+    opts: DaemonOptions,
+    scheduler: Arc<PoolScheduler>,
+) -> Result<(TcpListener, DaemonRuntimeMeta, Arc<DaemonState>), PoolError> {
+    validate_loopback_host(&opts.host)?;
+    fs::create_dir_all(&opts.state_dir)?;
+    fs::create_dir_all(&opts.worktree_dir)?;
+
+    let bind_host = opts.host.trim_start_matches('[').trim_end_matches(']');
+    let listener = TcpListener::bind((bind_host, opts.port))
+        .map_err(|e| PoolError::Daemon(format!("failed to bind {bind_host}:{}: {e}", opts.port)))?;
+    let bound_addr = listener.local_addr()?;
+    let bound_port = bound_addr.port();
+
+    if opts.probe_on_start {
+        let _ = scheduler.probe_cli_if_needed(true, &AtomicBool::new(false));
+    }
+
+    let control_token = Uuid::new_v4().simple().to_string();
+    let writer_enabled = opts.allow_writer || scheduler.config().policy.allow_external_writer;
+    let mcp_token = opts
+        .mcp_token
+        .or_else(|| env::var("AXON_MCP_TOKEN").ok())
+        .filter(|s| !s.is_empty());
+
+    let meta = DaemonRuntimeMeta {
+        pid: std::process::id(),
+        host: bind_host.to_string(),
+        port: bound_port,
+        started_at_ms: wall_now_ms(),
+        control_token: control_token.clone(),
+        config_path: opts.config_path.display().to_string(),
+        db_path: opts.db_path.display().to_string(),
+    };
+    write_runtime_meta(&runtime_meta_path(&opts.state_dir, bound_port), &meta)?;
+
+    let state = Arc::new(DaemonState {
+        scheduler,
+        writer_enabled,
+        state_dir: opts.state_dir,
+        worktree_dir: opts.worktree_dir,
+        inline_utf16_limit: opts.inline_utf16_limit.max(1),
+        bind_addr: bound_addr,
+        control_token,
+        mcp_token,
+        shutdown: Arc::new(AtomicBool::new(false)),
+        jobs: Mutex::new(JobStore::default()),
+        outputs: Mutex::new(OutputStore::default()),
+    });
+
+    Ok((listener, meta, state))
+}
+
+fn run_accept_loop(listener: TcpListener, state: Arc<DaemonState>) {
+    for incoming in listener.incoming() {
+        if state.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let Ok(stream) = incoming else {
+            continue;
+        };
+        let state_bg = Arc::clone(&state);
+        let _ = thread::spawn(move || {
+            handle_connection(stream, state_bg);
+        });
+    }
+}
+
+fn validate_loopback_host(raw: &str) -> Result<(), PoolError> {
+    let host = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host == "localhost" {
+        return Ok(());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && ip.is_loopback()
+    {
+        return Ok(());
+    }
+    Err(PoolError::Daemon(format!(
+        "daemon host `{raw}` must be a loopback address (127.0.0.1, ::1, or localhost)"
+    )))
+}
+
+fn write_runtime_meta(path: &Path, meta: &DaemonRuntimeMeta) -> Result<(), PoolError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let bytes = serde_json::to_vec_pretty(meta)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600));
+    }
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) {
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_nodelay(true);
+
+    let req = match read_http_request(&mut stream) {
+        Ok(Some(r)) => r,
+        Ok(None) => return,
+        Err(msg) => {
+            send_json_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                &json!({"ok": false, "error": msg}),
+            );
+            return;
+        }
+    };
+
+    let route_path = req.path.split('?').next().unwrap_or(&req.path);
+    match (req.method.as_str(), route_path) {
+        ("GET", "/health") => {
+            send_json_response(
+                &mut stream,
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "mode": "rust_daemon",
+                    "port": state.bind_addr.port(),
+                    "pid": std::process::id(),
+                    "writerEnabled": state.writer_enabled,
+                }),
+            );
+        }
+        ("GET", "/api/status") => match state.scheduler.status(wall_now_ms()) {
+            Ok(pool) => {
+                let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                send_json_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &json!({
+                        "ok": true,
+                        "mode": "rust_daemon",
+                        "port": state.bind_addr.port(),
+                        "pid": std::process::id(),
+                        "writerEnabled": state.writer_enabled,
+                        "activeJobs": jobs.active_count(),
+                        "totalJobs": jobs.map.len(),
+                        "pool": pool,
+                    }),
+                );
+            }
+            Err(e) => {
+                send_json_response(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &json!({"ok": false, "error": e.to_string()}),
+                );
+            }
+        },
+        ("POST", "/shutdown") => {
+            if !check_bearer_header(&req.headers, &state.control_token) {
+                send_json_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    &json!({"ok": false, "error": "invalid control token"}),
+                );
+                return;
+            }
+            state.shutdown.store(true, Ordering::Release);
+            send_json_response(
+                &mut stream,
+                200,
+                "OK",
+                &json!({"ok": true, "stopping": true}),
+            );
+            // Wake listener.incoming() immediately after sending the response.
+            let _ = TcpStream::connect_timeout(&state.bind_addr, Duration::from_secs(1));
+        }
+        ("POST", "/mcp") => {
+            if let Some(expected) = state.mcp_token.as_deref()
+                && !check_bearer_header(&req.headers, expected)
+            {
+                send_json_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    &json!({"ok": false, "error": "unauthorized"}),
+                );
+                return;
+            }
+            let resp = handle_mcp_request(&req.body, &state);
+            send_json_response(&mut stream, 200, "OK", &resp);
+        }
+        _ => {
+            send_json_response(
+                &mut stream,
+                404,
+                "Not Found",
+                &json!({"ok": false, "error": "route not found"}),
+            );
+        }
+    }
+}
+
+fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Value {
+    let req: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return rpc_error(&Value::Null, -32700, "Parse error"),
+    };
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return rpc_error(&id, -32600, "Invalid JSON-RPC request");
+    }
+    let Some(method) = req.get("method").and_then(Value::as_str) else {
+        return rpc_error(&id, -32600, "Missing method");
+    };
+    let params = req.get("params").unwrap_or(&Value::Null);
+    match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-11-25"),
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "axon-pool-daemon", "version": env!("CARGO_PKG_VERSION") }
+            }
+        }),
+        "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": [
+                    { "name": "axon_status", "description": "Inspect pure-Rust compute pool readiness." },
+                    { "name": "axon_dispatch", "description": "Dispatch a readonly or isolated-worktree writer job." },
+                    { "name": "axon_job_status", "description": "Poll an async pool job receipt." },
+                    { "name": "axon_read_output", "description": "Read a UTF-16 paginated full output handle." }
+                ]
+            }
+        }),
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return rpc_error(&id, -32602, "Expected tool name");
+            };
+            let args = params.get("arguments").unwrap_or(&Value::Null);
+            let payload = match name {
+                "axon_status" => tool_status(state),
+                "axon_dispatch" => tool_dispatch_arc(args, state),
+                "axon_job_status" => tool_job_status(args, state),
+                "axon_read_output" => tool_read_output(args, state),
+                _ => Err(format!("unknown tool `{name}`")),
+            };
+            let (is_error, json_val) = match payload {
+                Ok(v) => (false, v),
+                Err(msg) => (true, json!({"ok": false, "error": msg})),
+            };
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "isError": is_error,
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string(&json_val).unwrap_or_else(|_| r#"{"ok":false}"#.into())
+                    }]
+                }
+            })
+        }
+        _ => rpc_error(&id, -32601, "Method not found"),
+    }
+}
+
+fn tool_status(state: &DaemonState) -> Result<Value, String> {
+    let now_ms = wall_now_ms();
+    let pool = state.scheduler.status(now_ms).map_err(|e| e.to_string())?;
+    let (free_read, free_write) = state
+        .scheduler
+        .free_lane_counts(now_ms, state.writer_enabled)
+        .map_err(|e| e.to_string())?;
+    let ready = free_read > 0 || free_write > 0;
+    Ok(json!({
+        "ok": true,
+        "pool": {
+            "mode": "rust_daemon",
+            "summary": {
+                "readyForDispatch": ready,
+                "freeReadonlyIdle": free_read,
+                "freeWriterIdle": free_write,
+            },
+            "endpoints": pool.endpoints,
+            "cliAccounts": pool.cli_accounts,
+            "ledger": pool.ledger,
+        }
+    }))
+}
+
+fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, String> {
+    let prompt = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "missing non-empty prompt".to_string())?
+        .to_string();
+    let role = args
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("readonly")
+        .to_ascii_lowercase();
+    let tier_str = args
+        .get("maxCostTier")
+        .and_then(Value::as_str)
+        .unwrap_or("free_pool");
+    let requested_tier =
+        CostTier::parse(tier_str).ok_or_else(|| format!("invalid maxCostTier `{tier_str}`"))?;
+    if requested_tier > state.scheduler.config().policy.max_cost_tier {
+        return Err(format!(
+            "requested maxCostTier `{}` exceeds policy ceiling `{}`",
+            requested_tier.as_str(),
+            state.scheduler.config().policy.max_cost_tier.as_str()
+        ));
+    }
+    let model = args
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let family = args
+        .get("family")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let is_async = args.get("async").and_then(Value::as_bool).unwrap_or(true);
+    let job_id = format!("job_{}", &Uuid::new_v4().simple().to_string()[..16]);
+
+    match role.as_str() {
+        "readonly" => {
+            {
+                let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                jobs.insert(DaemonJob {
+                    job_id: job_id.clone(),
+                    status: "running",
+                    result: None,
+                    error: None,
+                    workspace_root: None,
+                    owned_files: Vec::new(),
+                    finished_at_ms: None,
+                });
+            }
+            let mut req = DispatchRequest::simple(prompt, requested_tier);
+            req.request_id = job_id.clone();
+            req.model = model;
+            req.family = family;
+
+            let run = {
+                let state_bg = Arc::clone(state);
+                let job_id_bg = job_id.clone();
+                move || {
+                    let cancel = AtomicBool::new(false);
+                    let outcome = state_bg.scheduler.dispatch_readonly(&req, &cancel);
+                    let mut jobs = state_bg.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(job) = jobs.map.get_mut(&job_id_bg) else {
+                        return;
+                    };
+                    job.finished_at_ms = Some(wall_now_ms());
+                    match outcome {
+                        Ok(receipt) => {
+                            let (full_text, total_utf16, truncated, handle) = store_and_truncate(
+                                &state_bg.outputs,
+                                receipt.text,
+                                state_bg.inline_utf16_limit,
+                            );
+                            job.status = "completed";
+                            job.result = Some(json!({
+                                "ok": true,
+                                "role": "readonly",
+                                "slotId": receipt.slot_id,
+                                "model": receipt.model,
+                                "costTier": receipt.cost_tier.as_str(),
+                                "latencyMs": receipt.latency_ms,
+                                "fullText": full_text,
+                                "fullTextChars": total_utf16,
+                                "fullTextTruncated": truncated,
+                                "output": {
+                                    "handle": handle,
+                                    "totalChars": total_utf16,
+                                }
+                            }));
+                        }
+                        Err(e) => {
+                            job.status = "failed";
+                            job.error = Some(e.to_string());
+                        }
+                    }
+                }
+            };
+
+            if is_async {
+                thread::spawn(run);
+                Ok(json!({"ok": true, "jobId": job_id, "status": "running"}))
+            } else {
+                run();
+                tool_job_status(&json!({"jobId": job_id}), state)
+            }
+        }
+        "writer" => {
+            if !state.writer_enabled {
+                return Err("writer lane is disabled on this daemon".into());
+            }
+            let isolation = args
+                .get("isolation")
+                .and_then(Value::as_str)
+                .unwrap_or("worktree");
+            if isolation != "worktree" {
+                return Err("writer tasks require isolation=worktree".into());
+            }
+            let workspace_raw = args
+                .get("workspaceKey")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "writer tasks require workspaceKey".to_string())?;
+            let repo_root = Path::new(workspace_raw)
+                .canonicalize()
+                .map_err(|_| "cannot resolve workspaceKey".to_string())?;
+            let owned_raw: Vec<String> = args
+                .get("ownedFiles")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let owned_files = validate_owned_files(&owned_raw).map_err(|e| e.to_string())?;
+            let keep_worktree = args
+                .get("keepWorktree")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+
+            {
+                let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                if jobs.has_active_overlap(&repo_root, &owned_files) {
+                    return Err("ownedFiles overlap with an active writer job".into());
+                }
+                jobs.insert(DaemonJob {
+                    job_id: job_id.clone(),
+                    status: "running",
+                    result: None,
+                    error: None,
+                    workspace_root: Some(repo_root.clone()),
+                    owned_files: owned_files.clone(),
+                    finished_at_ms: None,
+                });
+            }
+
+            let run = {
+                let state_bg = Arc::clone(state);
+                let job_id_bg = job_id.clone();
+                move || {
+                    let cancel = AtomicBool::new(false);
+                    let wt = match IsolatedWorktree::create(&repo_root, &state_bg.worktree_dir) {
+                        Ok(w) => w,
+                        Err(e) => {
+                            finish_failed(&state_bg, &job_id_bg, e.to_string());
+                            return;
+                        }
+                    };
+                    let call = state_bg.scheduler.dispatch_cli_writer(
+                        &job_id_bg,
+                        &prompt,
+                        wt.worktree_path(),
+                        model.as_deref(),
+                        None,
+                        &cancel,
+                    );
+                    let receipt = match call {
+                        Ok(r) => r,
+                        Err(e) => {
+                            wt.cleanup();
+                            finish_failed(&state_bg, &job_id_bg, e.to_string());
+                            return;
+                        }
+                    };
+                    let report = match wt.inspect_changes(&owned_files) {
+                        Ok(rep) => rep,
+                        Err(e) => {
+                            wt.cleanup();
+                            finish_failed(&state_bg, &job_id_bg, e.to_string());
+                            return;
+                        }
+                    };
+                    if !keep_worktree {
+                        wt.cleanup();
+                    }
+                    let (full_text, total_utf16, truncated, handle) = store_and_truncate(
+                        &state_bg.outputs,
+                        receipt.text,
+                        state_bg.inline_utf16_limit,
+                    );
+                    let mut jobs = state_bg.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(job) = jobs.map.get_mut(&job_id_bg) {
+                        job.finished_at_ms = Some(wall_now_ms());
+                        job.status = "completed";
+                        job.result = Some(json!({
+                            "ok": true,
+                            "role": "writer",
+                            "slotId": receipt.slot_id,
+                            "model": receipt.model,
+                            "costTier": receipt.cost_tier.as_str(),
+                            "latencyMs": receipt.latency_ms,
+                            "fullText": full_text,
+                            "fullTextChars": total_utf16,
+                            "fullTextTruncated": truncated,
+                            "output": {
+                                "handle": handle,
+                                "totalChars": total_utf16,
+                            },
+                            "worktree": report,
+                        }));
+                    }
+                }
+            };
+
+            if is_async {
+                thread::spawn(run);
+                Ok(json!({"ok": true, "jobId": job_id, "status": "running"}))
+            } else {
+                run();
+                tool_job_status(&json!({"jobId": job_id}), state)
+            }
+        }
+        other => Err(format!("unsupported role `{other}`")),
+    }
+}
+
+fn finish_failed(state: &DaemonState, job_id: &str, error: String) {
+    let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(job) = jobs.map.get_mut(job_id) {
+        job.status = "failed";
+        job.error = Some(error);
+        job.finished_at_ms = Some(wall_now_ms());
+    }
+}
+
+fn tool_job_status(args: &Value, state: &DaemonState) -> Result<Value, String> {
+    let job_id = args
+        .get("jobId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "missing jobId".to_string())?;
+    let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    let job = jobs
+        .map
+        .get(job_id)
+        .ok_or_else(|| format!("unknown jobId `{job_id}`"))?;
+    match job.status {
+        "running" => Ok(json!({
+            "ok": true,
+            "job": { "jobId": job.job_id, "status": "running" }
+        })),
+        "completed" => Ok(json!({
+            "ok": true,
+            "job": {
+                "jobId": job.job_id,
+                "status": "completed",
+                "result": job.result.clone().unwrap_or(Value::Null),
+            }
+        })),
+        _ => Ok(json!({
+            "ok": true,
+            "job": {
+                "jobId": job.job_id,
+                "status": "failed",
+                "error": job.error.clone().unwrap_or_else(|| "job failed".into()),
+            }
+        })),
+    }
+}
+
+fn tool_read_output(args: &Value, state: &DaemonState) -> Result<Value, String> {
+    let handle = args
+        .get("handle")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "missing handle".to_string())?;
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(16_000)
+        .clamp(1, 65_536);
+    let text = state
+        .outputs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(handle)
+        .ok_or_else(|| format!("unknown output handle `{handle}`"))?;
+    let (chunk, total_chars, has_more, next_offset) =
+        slice_utf16(&text, offset, limit).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "ok": true,
+        "handle": handle,
+        "offset": offset,
+        "totalChars": total_chars,
+        "hasMore": has_more,
+        "nextOffset": next_offset,
+        "chunk": chunk,
+    }))
+}
+
+fn store_and_truncate(
+    store: &Mutex<OutputStore>,
+    text: String,
+    inline_utf16_limit: usize,
+) -> (String, u64, bool, String) {
+    let total_utf16 = text.encode_utf16().count() as u64;
+    let (prefix, _, has_more, _) = slice_utf16(&text, 0, inline_utf16_limit as u64)
+        .unwrap_or_else(|_| (String::new(), total_utf16, false, None));
+    let handle = store.lock().unwrap_or_else(|e| e.into_inner()).put(text);
+    (prefix, total_utf16, has_more, handle)
+}
+
+/// Slice `text` strictly by UTF-16 code units without ever splitting a surrogate pair.
+pub fn slice_utf16(
+    text: &str,
+    offset: u64,
+    limit: u64,
+) -> Result<(String, u64, bool, Option<u64>), PoolError> {
+    if limit == 0 {
+        return Err(PoolError::InvalidRequest("limit must be >= 1".into()));
+    }
+    let total = text.encode_utf16().count() as u64;
+    if total == 0 || offset >= total {
+        return Err(PoolError::InvalidRequest(
+            "output offset is out of range".into(),
+        ));
+    }
+
+    let mut utf16_pos = 0u64;
+    let mut start_byte: Option<usize> = None;
+    let mut end_byte: usize = text.len();
+    let mut taken_utf16 = 0u64;
+
+    for (byte_idx, ch) in text.char_indices() {
+        let width = ch.len_utf16() as u64;
+        if start_byte.is_none() {
+            if utf16_pos == offset {
+                start_byte = Some(byte_idx);
+            } else if utf16_pos + width > offset {
+                return Err(PoolError::InvalidRequest(
+                    "offset splits a UTF-16 surrogate pair".into(),
+                ));
+            }
+        }
+        if start_byte.is_some() {
+            if taken_utf16 > 0 && taken_utf16 + width > limit {
+                end_byte = byte_idx;
+                break;
+            }
+            taken_utf16 += width;
+            end_byte = byte_idx + ch.len_utf8();
+        }
+        utf16_pos += width;
+    }
+
+    let start = start_byte
+        .ok_or_else(|| PoolError::InvalidRequest("output offset is out of range".into()))?;
+    let chunk = text[start..end_byte].to_string();
+    let next = offset + taken_utf16;
+    let has_more = next < total;
+    Ok((chunk, total, has_more, has_more.then_some(next)))
+}
+
+fn check_bearer_header(headers: &HashMap<String, String>, expected_token: &str) -> bool {
+    let Some(val) = headers.get("authorization") else {
+        return false;
+    };
+    let Some(tok) = val
+        .strip_prefix("Bearer ")
+        .or_else(|| val.strip_prefix("bearer "))
+    else {
+        return false;
+    };
+    constant_time_eq(tok.trim().as_bytes(), expected_token.as_bytes())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = (a.len() != b.len()) as u8;
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, String> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err("truncated HTTP headers".into());
+            }
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if buf.len() > MAX_HEADER_BYTES {
+                    return Err("HTTP headers exceed 32 KiB".into());
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err("failed reading HTTP headers".into()),
+        }
+    };
+
+    let header_text = std::str::from_utf8(&buf[..header_end - 4])
+        .map_err(|_| "HTTP headers are not valid UTF-8".to_string())?;
+    let mut lines = header_text.split("\r\n");
+    let req_line = lines
+        .next()
+        .ok_or_else(|| "empty request line".to_string())?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| "missing HTTP method".to_string())?
+        .to_ascii_uppercase();
+    let path = parts
+        .next()
+        .ok_or_else(|| "missing HTTP path".to_string())?
+        .to_string();
+
+    let mut headers = HashMap::new();
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        let Some((k, v)) = line.split_once(':') else {
+            return Err("malformed HTTP header".into());
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_string();
+        if key == "content-length" {
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| "invalid Content-Length".to_string())?;
+            if parsed > MAX_BODY_BYTES {
+                return Err("request body exceeds 4 MiB".into());
+            }
+            content_length = Some(parsed);
+        } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+            is_chunked = true;
+        }
+        headers.insert(key, val);
+    }
+
+    let mut body = buf[header_end..].to_vec();
+    if is_chunked {
+        while !body.windows(5).any(|w| w == b"0\r\n\r\n") {
+            let n = stream
+                .read(&mut chunk)
+                .map_err(|_| "failed reading chunked body".to_string())?;
+            if n == 0 {
+                return Err("truncated chunked body".into());
+            }
+            body.extend_from_slice(&chunk[..n]);
+            if body.len() > MAX_BODY_BYTES + 8192 {
+                return Err("chunked body exceeds limit".into());
+            }
+        }
+        body = decode_chunked(&body)?;
+    } else if let Some(len) = content_length {
+        while body.len() < len {
+            let n = stream
+                .read(&mut chunk)
+                .map_err(|_| "failed reading request body".to_string())?;
+            if n == 0 {
+                return Err("truncated request body".into());
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(len);
+    }
+
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    }))
+}
+
+fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let Some(rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err("invalid chunk header".into());
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel])
+            .map_err(|_| "non-UTF-8 chunk header".to_string())?;
+        let len = usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| "invalid chunk size".to_string())?;
+        pos += rel + 2;
+        if len == 0 {
+            return Ok(out);
+        }
+        if pos + len + 2 > raw.len() {
+            return Err("truncated chunk payload".into());
+        }
+        if out.len() + len > MAX_BODY_BYTES {
+            return Err("decoded chunked body exceeds 4 MiB".into());
+        }
+        out.extend_from_slice(&raw[pos..pos + len]);
+        pos += len;
+        if &raw[pos..pos + 2] != b"\r\n" {
+            return Err("invalid chunk terminator".into());
+        }
+        pos += 2;
+    }
+}
+
+fn send_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: &Value) {
+    let payload = serde_json::to_vec(body).unwrap_or_else(|_| br#"{"ok":false}"#.to_vec());
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(&payload);
+    let _ = stream.flush();
+    // Graceful half-close + drain prevents Winsock RST (os error 10054).
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut drain = [0u8; 256];
+    while stream.read(&mut drain).is_ok_and(|n| n > 0) {}
+}
+
+/// Query `GET /health` on `127.0.0.1:<port>`.
+pub fn query_daemon_health(port: u16) -> Result<Value, PoolError> {
+    loopback_http_json(port, "GET", "/health", None, None)
+}
+
+/// Query `GET /api/status` on `127.0.0.1:<port>`.
+pub fn query_daemon_status(port: u16) -> Result<Value, PoolError> {
+    loopback_http_json(port, "GET", "/api/status", None, None)
+}
+
+/// Request graceful `POST /shutdown` using the `controlToken` stored in `daemon-<port>.json`.
+pub fn request_daemon_shutdown(port: u16, state_dir: &Path) -> Result<Value, PoolError> {
+    let meta_path = runtime_meta_path(state_dir, port);
+    let raw = fs::read_to_string(&meta_path)
+        .map_err(|e| PoolError::Daemon(format!("cannot read daemon metadata: {e}")))?;
+    let meta: DaemonRuntimeMeta = serde_json::from_str(&raw)?;
+    loopback_http_json(
+        port,
+        "POST",
+        "/shutdown",
+        Some(&meta.control_token),
+        Some(&json!({})),
+    )
+}
+
+fn loopback_http_json(
+    port: u16,
+    method: &str,
+    path: &str,
+    bearer_token: Option<&str>,
+    body: Option<&Value>,
+) -> Result<Value, PoolError> {
+    let addr = ("127.0.0.1", port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| PoolError::Daemon("failed resolving loopback".into()))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .map_err(|e| PoolError::Daemon(format!("connect 127.0.0.1:{port}: {e}")))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let body_bytes = match body {
+        Some(v) => serde_json::to_vec(v)?,
+        None => Vec::new(),
+    };
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body_bytes.len()
+    );
+    if !body_bytes.is_empty() {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    if let Some(tok) = bearer_token {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes())?;
+    if !body_bytes.is_empty() {
+        stream.write_all(&body_bytes)?;
+    }
+    stream.flush()?;
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp)?;
+    let Some(split) = resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(PoolError::Daemon("invalid HTTP response".into()));
+    };
+    let status_line = std::str::from_utf8(&resp[..split])
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("");
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let parsed: Value = serde_json::from_slice(&resp[split + 4..])?;
+    if !(200..300).contains(&code) {
+        return Err(PoolError::Daemon(format!(
+            "daemon returned HTTP {code}: {}",
+            parsed
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("request rejected")
+        )));
+    }
+    Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_slicing_preserves_surrogate_pairs_and_cjk() {
+        let s = "A中😀B界🚀C";
+        let total = s.encode_utf16().count() as u64;
+        // 'A'(1) + '中'(1) + '😀'(2) + 'B'(1) + '界'(1) + '🚀'(2) + 'C'(1) = 9 UTF-16 units
+        assert_eq!(total, 9);
+
+        let mut reassembled = String::new();
+        let mut offset = 0u64;
+        loop {
+            let (chunk, tot, has_more, next) = slice_utf16(s, offset, 3).unwrap();
+            assert_eq!(tot, total);
+            assert!(!chunk.is_empty());
+            reassembled.push_str(&chunk);
+            if !has_more {
+                assert_eq!(next, None);
+                break;
+            }
+            offset = next.unwrap();
+        }
+        assert_eq!(reassembled, s);
+        // Offset 3 sits inside '😀' (units 2..4) and must be rejected.
+        assert!(slice_utf16(s, 3, 2).is_err());
+    }
+}

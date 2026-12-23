@@ -1,0 +1,284 @@
+//! Pure-Rust loopback daemon CLI subcommands (`axon daemon serve|start|status|stop`).
+
+use std::env;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use axon_pool::{
+    DEFAULT_DAEMON_PORT, DaemonOptions, PoolConfig, PoolLedger, PoolScheduler, default_config_path,
+    default_ledger_path, load_config, query_daemon_health, query_daemon_status,
+    request_daemon_shutdown, serve_daemon,
+};
+use clap::Subcommand;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DaemonAction {
+    /// Run the pure-Rust loopback daemon in the foreground.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = DEFAULT_DAEMON_PORT)]
+        port: u16,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long = "state-dir")]
+        state_dir: Option<PathBuf>,
+        #[arg(long = "worktree-dir")]
+        worktree_dir: Option<PathBuf>,
+        #[arg(long = "allow-writer")]
+        allow_writer: bool,
+        #[arg(long = "no-probe")]
+        no_probe: bool,
+    },
+    /// Start the pure-Rust loopback daemon detached in the background (idempotent if healthy).
+    Start {
+        #[arg(long, default_value_t = DEFAULT_DAEMON_PORT)]
+        port: u16,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long = "state-dir")]
+        state_dir: Option<PathBuf>,
+        #[arg(long = "worktree-dir")]
+        worktree_dir: Option<PathBuf>,
+        #[arg(long = "allow-writer")]
+        allow_writer: bool,
+        #[arg(long = "no-probe")]
+        no_probe: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Query health and sanitized pool status from the running daemon.
+    Status {
+        #[arg(long, default_value_t = DEFAULT_DAEMON_PORT)]
+        port: u16,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Gracefully stop the running daemon using its local control token.
+    Stop {
+        #[arg(long, default_value_t = DEFAULT_DAEMON_PORT)]
+        port: u16,
+        #[arg(long = "state-dir")]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+pub(crate) fn run(action: DaemonAction) -> Result<bool, String> {
+    match action {
+        DaemonAction::Serve {
+            host,
+            port,
+            config,
+            db,
+            state_dir,
+            worktree_dir,
+            allow_writer,
+            no_probe,
+        } => {
+            let state_dir = state_dir.unwrap_or_else(DaemonOptions::default_state_dir);
+            let worktree_dir = worktree_dir.unwrap_or_else(|| state_dir.join("worktrees"));
+            let cfg_path = config.unwrap_or_else(default_config_path);
+            let db_path = db.unwrap_or_else(default_ledger_path);
+            let cfg = if cfg_path.is_file() {
+                load_config(&cfg_path).map_err(|e| format!("{}: {e}", cfg_path.display()))?
+            } else {
+                PoolConfig::default()
+            };
+            let ledger =
+                PoolLedger::open(&db_path).map_err(|e| format!("{}: {e}", db_path.display()))?;
+            let scheduler = Arc::new(PoolScheduler::new(cfg, ledger).map_err(|e| e.to_string())?);
+            let opts = DaemonOptions {
+                host,
+                port,
+                state_dir,
+                worktree_dir,
+                config_path: cfg_path,
+                db_path,
+                allow_writer,
+                probe_on_start: !no_probe,
+                inline_utf16_limit: axon_pool::daemon::DEFAULT_INLINE_UTF16_LIMIT,
+                mcp_token: None,
+            };
+            serve_daemon(opts, scheduler).map_err(|e| e.to_string())?;
+            Ok(true)
+        }
+        DaemonAction::Start {
+            port,
+            config,
+            db,
+            state_dir,
+            worktree_dir,
+            allow_writer,
+            no_probe,
+            json,
+        } => {
+            if let Ok(health) = query_daemon_health(port) {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "alreadyRunning": true,
+                    "port": port,
+                    "mode": health.get("mode").cloned().unwrap_or(serde_json::json!("rust_daemon")),
+                    "pid": health.get("pid").cloned().unwrap_or(serde_json::Value::Null),
+                });
+                if json {
+                    super::print_json(&payload);
+                } else {
+                    println!("daemon already running on 127.0.0.1:{port}");
+                }
+                return Ok(true);
+            }
+
+            let exe = env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+            let mut cmd = Command::new(exe);
+            cmd.args(["daemon", "serve", "--host", "127.0.0.1", "--port"])
+                .arg(port.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(p) = config {
+                cmd.arg("--config").arg(p);
+            }
+            if let Some(p) = db {
+                cmd.arg("--db").arg(p);
+            }
+            if let Some(p) = state_dir {
+                cmd.arg("--state-dir").arg(p);
+            }
+            if let Some(p) = worktree_dir {
+                cmd.arg("--worktree-dir").arg(p);
+            }
+            if allow_writer {
+                cmd.arg("--allow-writer");
+            }
+            if no_probe {
+                cmd.arg("--no-probe");
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+            }
+            let child = cmd
+                .spawn()
+                .map_err(|e| format!("failed to spawn axon daemon: {e}"))?;
+            let child_pid = child.id();
+            drop(child);
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let health = loop {
+                if let Ok(h) = query_daemon_health(port) {
+                    break Some(h);
+                }
+                if Instant::now() >= deadline {
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(100));
+            };
+            let Some(health) = health else {
+                return Err(format!(
+                    "daemon did not become healthy on 127.0.0.1:{port} within 10s"
+                ));
+            };
+            let payload = serde_json::json!({
+                "ok": true,
+                "alreadyRunning": false,
+                "port": port,
+                "mode": health.get("mode").cloned().unwrap_or(serde_json::json!("rust_daemon")),
+                "pid": health.get("pid").cloned().unwrap_or(serde_json::json!(child_pid)),
+                "writerEnabled": health.get("writerEnabled").cloned().unwrap_or(serde_json::json!(allow_writer)),
+            });
+            if json {
+                super::print_json(&payload);
+            } else {
+                println!("daemon started on 127.0.0.1:{port} pid={child_pid} mode=rust_daemon");
+            }
+            Ok(true)
+        }
+        DaemonAction::Status { port, json } => match query_daemon_status(port) {
+            Ok(status) => {
+                let mut out = status;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("running".into(), serde_json::json!(true));
+                }
+                if json {
+                    super::print_json(&out);
+                } else {
+                    println!(
+                        "daemon running=true port={port} mode={} active_jobs={}",
+                        out.get("mode")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown"),
+                        out.get("activeJobs").and_then(|v| v.as_u64()).unwrap_or(0)
+                    );
+                }
+                Ok(true)
+            }
+            Err(_) => {
+                let out = serde_json::json!({
+                    "ok": true,
+                    "running": false,
+                    "port": port,
+                });
+                if json {
+                    super::print_json(&out);
+                } else {
+                    println!("daemon running=false port={port}");
+                }
+                Ok(true)
+            }
+        },
+        DaemonAction::Stop {
+            port,
+            state_dir,
+            json,
+        } => {
+            let state_dir = state_dir.unwrap_or_else(DaemonOptions::default_state_dir);
+            if query_daemon_health(port).is_err() {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "stopped": false,
+                    "wasRunning": false,
+                    "port": port,
+                });
+                if json {
+                    super::print_json(&payload);
+                } else {
+                    println!("daemon not running on 127.0.0.1:{port}");
+                }
+                return Ok(true);
+            }
+            request_daemon_shutdown(port, &state_dir).map_err(|e| e.to_string())?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && query_daemon_health(port).is_ok() {
+                thread::sleep(Duration::from_millis(50));
+            }
+            let stopped = query_daemon_health(port).is_err();
+            let payload = serde_json::json!({
+                "ok": stopped,
+                "stopped": stopped,
+                "wasRunning": true,
+                "port": port,
+            });
+            if json {
+                super::print_json(&payload);
+            } else {
+                println!("daemon stopped={stopped} port={port}");
+            }
+            Ok(stopped)
+        }
+    }
+}

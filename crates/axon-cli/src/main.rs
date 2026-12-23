@@ -2,6 +2,7 @@
 //!
 //! When `--json` is passed, stdout contains strictly one JSON value and diagnostics go to stderr.
 
+mod daemon_cmd;
 #[cfg(windows)]
 mod governed;
 mod harness;
@@ -133,6 +134,11 @@ enum Commands {
     Pool {
         #[command(subcommand)]
         action: pool_cmd::PoolAction,
+    },
+    /// Pure-Rust loopback daemon serving /health, /api/status, /shutdown, and /mcp.
+    Daemon {
+        #[command(subcommand)]
+        action: daemon_cmd::DaemonAction,
     },
     /// Tree-sitter context pruning and dynamic fallback evaluation commands.
     Context {
@@ -338,7 +344,11 @@ impl Commands {
             } => Operation::TrustedTool,
             Pool {
                 action: pool_cmd::PoolAction::Status { .. },
+            }
+            | Daemon {
+                action: daemon_cmd::DaemonAction::Status { .. },
             } => Operation::ReadOnly,
+            Daemon { .. } => Operation::TrustedTool,
             Compare { .. } | Soak { .. } => Operation::Swarm,
             Swarm { action } => match action {
                 SwarmAction::Preview { .. } | SwarmAction::Status { .. } => Operation::ReadOnly,
@@ -802,6 +812,14 @@ fn main() -> ExitCode {
             Ok(false) => ExitCode::FAILURE,
             Err(err) => {
                 eprintln!("axon pool error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Commands::Daemon { action } => match daemon_cmd::run(action) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(err) => {
+                eprintln!("axon daemon error: {err}");
                 ExitCode::FAILURE
             }
         },
