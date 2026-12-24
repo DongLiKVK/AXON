@@ -25,7 +25,8 @@ const MANAGED_RULE_LINES: &[&str] = &[
 
 const ANTIGRAVITY_FILL_POOL_PRE_MATCHER: &str = "invoke_subagent";
 const ANTIGRAVITY_STRICT_PRE_MATCHER: &str = "invoke_subagent|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|run_command";
-const ANTIGRAVITY_POST_MATCHER: &str = "call_mcp_tool|invoke_subagent|axon_dispatch|axon_phase";
+const ANTIGRAVITY_POST_MATCHER: &str =
+    "call_mcp_tool|invoke_subagent|axon_dispatch|axon_job_status|axon_phase";
 
 const CLAUDE_FILL_POOL_PRE_MATCHER: &str = "Agent|Task";
 const CLAUDE_STRICT_PRE_MATCHER: &str = "Agent|Task|Write|Edit|MultiEdit|NotebookEdit|Bash";
@@ -442,6 +443,11 @@ where
                             if inner_hooks.is_empty() {
                                 continue;
                             }
+                        } else if let Some(cmd) = group_obj.get("command").and_then(Value::as_str)
+                            && predicate(cmd)
+                        {
+                            changed = true;
+                            continue;
                         }
                         kept_groups.push(Value::Object(group_obj));
                     } else {
@@ -470,15 +476,18 @@ where
             continue;
         };
         for group in groups {
-            let Some(hooks) = group.get("hooks").and_then(Value::as_array) else {
-                continue;
-            };
-            for entry in hooks {
-                if let Some(cmd) = entry.get("command").and_then(Value::as_str)
-                    && predicate(cmd)
-                {
-                    return true;
+            if let Some(hooks) = group.get("hooks").and_then(Value::as_array) {
+                for entry in hooks {
+                    if let Some(cmd) = entry.get("command").and_then(Value::as_str)
+                        && predicate(cmd)
+                    {
+                        return true;
+                    }
                 }
+            } else if let Some(cmd) = group.get("command").and_then(Value::as_str)
+                && predicate(cmd)
+            {
+                return true;
             }
         }
     }
@@ -581,6 +590,15 @@ fn plan_enable_antigravity_hooks(
             }]
         }),
     );
+    append_hook_group(
+        plugin_hooks,
+        "Stop",
+        json!({
+            "type": "command",
+            "command": command,
+            "timeout": 5
+        }),
+    );
     serialize_pretty_json(&root, "Antigravity hooks.json")
 }
 
@@ -643,7 +661,8 @@ fn enable_codex_hooks(
         }]
     });
     append_hook_group(hooks_obj, "PreToolUse", group.clone());
-    append_hook_group(hooks_obj, "PostToolUse", group);
+    append_hook_group(hooks_obj, "PostToolUse", group.clone());
+    append_hook_group(hooks_obj, "Stop", group);
 
     let next = serialize_pretty_json(&root, "Codex hooks.json")?;
     let perms = existing_permissions(hooks_path)?;
@@ -718,6 +737,17 @@ fn enable_claude_hooks(
         "PostToolUse",
         json!({
             "matcher": CLAUDE_POST_MATCHER,
+            "hooks": [{
+                "type": "command",
+                "command": command,
+                "timeout": 5
+            }]
+        }),
+    );
+    append_hook_group(
+        hooks_obj,
+        "Stop",
+        json!({
             "hooks": [{
                 "type": "command",
                 "command": command,
@@ -1532,6 +1562,20 @@ mod tests {
             hooks["axon-controller"]["PreToolUse"][0]["matcher"],
             ANTIGRAVITY_FILL_POOL_PRE_MATCHER
         );
+        assert_eq!(
+            hooks["axon-controller"]["PostToolUse"][0]["matcher"],
+            ANTIGRAVITY_POST_MATCHER
+        );
+        let stop_fill = hooks["axon-controller"]["Stop"].as_array().unwrap();
+        assert_eq!(stop_fill.len(), 1);
+        assert_eq!(stop_fill[0]["type"], "command");
+        assert!(stop_fill[0].get("hooks").is_none());
+        assert!(
+            stop_fill[0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("hook --host antigravity --mode fill-pool")
+        );
 
         // Re-enable in strict mode replaces in place without duplicating entries.
         apply_with_context(&ctx, "antigravity", true, Some(HookMode::Strict)).unwrap();
@@ -1548,6 +1592,16 @@ mod tests {
         assert_eq!(
             hooks_strict["axon-controller"]["PreToolUse"][0]["matcher"],
             ANTIGRAVITY_STRICT_PRE_MATCHER
+        );
+        let stop_strict = hooks_strict["axon-controller"]["Stop"].as_array().unwrap();
+        assert_eq!(stop_strict.len(), 1);
+        assert_eq!(stop_strict[0]["type"], "command");
+        assert!(stop_strict[0].get("hooks").is_none());
+        assert!(
+            stop_strict[0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("--mode strict")
         );
         assert_eq!(fs::read_to_string(&axon_rs_hooks).unwrap(), untouched);
 
@@ -1596,7 +1650,9 @@ mod tests {
         assert!(!pre_str.contains("gate.cjs"));
         assert!(pre_str.contains("keep.mjs"));
         assert!(pre_str.contains("hook --host codex --mode fill-pool"));
-        assert!(active["hooks"].get("Stop").is_none());
+        let stop_str = active["hooks"]["Stop"].to_string();
+        assert!(!stop_str.contains("gate.cjs"));
+        assert!(stop_str.contains("hook --host codex --mode fill-pool"));
 
         // Switching to strict mode preserves original .bak.
         apply_with_context(&ctx, "codex", true, Some(HookMode::Strict)).unwrap();
@@ -1606,6 +1662,9 @@ mod tests {
         let strict_pre = strict["hooks"]["PreToolUse"].to_string();
         assert!(strict_pre.contains("--mode strict"));
         assert!(!strict_pre.contains("--mode fill-pool"));
+        let strict_stop = strict["hooks"]["Stop"].to_string();
+        assert!(strict_stop.contains("--mode strict"));
+        assert!(!strict_stop.contains("--mode fill-pool"));
 
         // Disable restores exact original bytes and deletes .bak.
         apply_with_context(&ctx, "codex", false, None).unwrap();
@@ -1668,6 +1727,9 @@ mod tests {
         assert_eq!(pre.len(), 2);
         assert_eq!(pre[0]["hooks"][0]["command"], "echo user-hook");
         assert_eq!(pre[1]["matcher"], CLAUDE_STRICT_PRE_MATCHER);
+        let stop = updated["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 1);
+        assert!(stop[0].to_string().contains("--mode strict"));
 
         apply_with_context(&ctx, "claude", false, None).unwrap();
         let after: Value =
@@ -1677,6 +1739,7 @@ mod tests {
         assert_eq!(after["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
         assert_eq!(after["hooks"]["PreToolUse"][0]["matcher"], "Bash");
         assert!(after["hooks"].get("PostToolUse").is_none());
+        assert!(after["hooks"].get("Stop").is_none());
 
         // Second disable is idempotent.
         apply_with_context(&ctx, "claude", false, None).unwrap();

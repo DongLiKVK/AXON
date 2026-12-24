@@ -29,7 +29,27 @@ pub const MAX_STDIN_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum HTTP response size accepted from `/api/status` (512 KiB).
 const MAX_STATUS_BYTES: usize = 512 * 1024;
 /// Maximum bytes read from a single hook state JSON file during load/prune.
-const MAX_STATE_FILE_BYTES: u64 = 4 * 1024;
+const MAX_STATE_FILE_BYTES: u64 = 8 * 1024;
+/// Maximum number of pending Axon job IDs retained per session state.
+const MAX_PENDING_JOB_IDS: usize = 32;
+/// Window (ms) after recent Axon activity during which live active jobs trigger a Stop guard.
+const RECENT_AXON_WINDOW_MS: u64 = 600_000;
+/// Job statuses considered terminal for pending-job Stop tracking.
+const TERMINAL_JOB_STATUSES: &[&str] = &[
+    "completed",
+    "failed",
+    "needs_evidence",
+    "cancelled",
+    "canceled",
+    "errored",
+    "error",
+    "timeout",
+    "timed_out",
+    "aborted",
+    "rejected",
+    "done",
+    "succeeded",
+];
 /// TTL for session state files (24 hours in milliseconds).
 pub const STATE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// Maximum number of session state JSON files retained in the state directory.
@@ -372,6 +392,30 @@ fn deny_output(host: HookHost, reason: String) -> Value {
     }
 }
 
+fn stop_allow_output(host: HookHost) -> Value {
+    match host {
+        HookHost::Dsh => json!({ "allow": true }),
+        HookHost::Antigravity | HookHost::Claude | HookHost::Codex => json!({}),
+    }
+}
+
+fn stop_block_output(host: HookHost, reason: String) -> Value {
+    match host {
+        HookHost::Antigravity => json!({
+            "decision": "continue",
+            "reason": reason,
+        }),
+        HookHost::Claude | HookHost::Codex => json!({
+            "decision": "block",
+            "reason": reason,
+        }),
+        HookHost::Dsh => json!({
+            "allow": false,
+            "reason": reason,
+        }),
+    }
+}
+
 /// Entrypoint for `axon hook`: reads bounded stdin, evaluates, prints one JSON line.
 pub fn run_cli(options: HookOptions) {
     let host = options.host;
@@ -412,6 +456,7 @@ fn read_stdin_bounded() -> Option<String> {
 enum HookEventKind {
     PreToolUse,
     PostToolUse,
+    Stop,
     Other,
 }
 
@@ -423,6 +468,14 @@ struct SessionState {
     #[serde(default)]
     subagent_allowed: u64,
     #[serde(default)]
+    unpolled_async_dispatches: u64,
+    #[serde(default)]
+    pending_job_ids: Vec<String>,
+    #[serde(default)]
+    last_axon_activity_at: u64,
+    #[serde(default)]
+    stop_nudged: bool,
+    #[serde(default)]
     updated_at: u64,
 }
 
@@ -431,6 +484,7 @@ struct PoolProbe {
     ready: bool,
     max_conc: u64,
     free_slots: u64,
+    active_jobs: u64,
 }
 
 /// Evaluate a single decoded hook event payload using the unified cross-harness policy.
@@ -445,6 +499,7 @@ pub fn evaluate_event(payload: Option<&Value>, cfg: &EvalConfig) -> Value {
 
     match event_kind {
         HookEventKind::PreToolUse | HookEventKind::PostToolUse => {}
+        HookEventKind::Stop => return evaluate_stop_event(obj, cfg),
         HookEventKind::Other => return allow_output(cfg.host, false),
     }
 
@@ -467,6 +522,65 @@ pub fn evaluate_event(payload: Option<&Value>, cfg: &EvalConfig) -> Value {
             if is_axon_dispatch_call(cfg.host, tool_name, tool_args) && !response_is_error(obj) {
                 let mut state = load_state(state_dir, &session_id, cfg.now_ms);
                 state.axon_dispatches = state.axon_dispatches.saturating_add(1);
+                state.last_axon_activity_at = cfg.now_ms;
+                state.stop_nudged = false;
+                if let Some((resp_job_id, resp_status)) = extract_axon_job_response(obj) {
+                    let is_terminal = resp_status.as_deref().is_some_and(is_terminal_job_status);
+                    if let Some(job_id) = resp_job_id {
+                        if !is_terminal && !state.pending_job_ids.iter().any(|id| id == &job_id) {
+                            state.pending_job_ids.push(job_id);
+                        }
+                    } else if !is_terminal && is_async_dispatch_args(tool_args) {
+                        state.unpolled_async_dispatches =
+                            state.unpolled_async_dispatches.saturating_add(1);
+                    }
+                } else if is_async_dispatch_args(tool_args) {
+                    state.unpolled_async_dispatches =
+                        state.unpolled_async_dispatches.saturating_add(1);
+                }
+                state.updated_at = cfg.now_ms;
+                save_state(
+                    state_dir,
+                    &session_id,
+                    &state,
+                    cfg.now_ms,
+                    cfg.max_state_files,
+                );
+            } else if is_axon_job_status_call(cfg.host, tool_name, tool_args)
+                && !response_is_error(obj)
+            {
+                let mut state = load_state(state_dir, &session_id, cfg.now_ms);
+                state.last_axon_activity_at = cfg.now_ms;
+                state.stop_nudged = false;
+                let arg_job_id = extract_job_id_arg(tool_args);
+                let parsed = extract_axon_job_response(obj);
+                let resp_job_id = parsed.as_ref().and_then(|(id, _)| id.clone());
+                let resp_status = parsed.and_then(|(_, st)| st);
+
+                if let Some(status) = resp_status {
+                    if is_terminal_job_status(&status) {
+                        let before = state.pending_job_ids.len();
+                        if let Some(ref id) = resp_job_id {
+                            state.pending_job_ids.retain(|x| x != id);
+                        }
+                        if let Some(ref id) = arg_job_id {
+                            state.pending_job_ids.retain(|x| x != id);
+                        }
+                        if state.pending_job_ids.len() == before {
+                            state.unpolled_async_dispatches =
+                                state.unpolled_async_dispatches.saturating_sub(1);
+                        }
+                    }
+                } else {
+                    if let Some(ref id) = arg_job_id {
+                        state.pending_job_ids.retain(|x| x != id);
+                    }
+                    if let Some(ref id) = resp_job_id {
+                        state.pending_job_ids.retain(|x| x != id);
+                    }
+                    state.unpolled_async_dispatches =
+                        state.unpolled_async_dispatches.saturating_sub(1);
+                }
                 state.updated_at = cfg.now_ms;
                 save_state(
                     state_dir,
@@ -520,9 +634,8 @@ pub fn evaluate_event(payload: Option<&Value>, cfg: &EvalConfig) -> Value {
     let state = match cfg.state_dir.as_deref() {
         Some(dir) if !session_id.is_empty() => load_state(dir, &session_id, cfg.now_ms),
         _ => SessionState {
-            axon_dispatches: 0,
-            subagent_allowed: 0,
             updated_at: cfg.now_ms,
+            ..SessionState::default()
         },
     };
 
@@ -535,6 +648,89 @@ pub fn evaluate_event(payload: Option<&Value>, cfg: &EvalConfig) -> Value {
         cfg.host,
         build_subagent_deny_reason(cfg.host, &pool, &state, cfg.ratio),
     )
+}
+
+fn evaluate_stop_event(obj: &serde_json::Map<String, Value>, cfg: &EvalConfig) -> Value {
+    if is_child_or_bypassed(obj, &cfg.env) {
+        return stop_allow_output(cfg.host);
+    }
+    if obj
+        .get("continuationActive")
+        .or_else(|| obj.get("continuation_active"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return stop_allow_output(cfg.host);
+    }
+    if obj
+        .get("stop_hook_active")
+        .or_else(|| obj.get("stopHookActive"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return stop_allow_output(cfg.host);
+    }
+    if let Some(reason) = obj
+        .get("terminationReason")
+        .or_else(|| obj.get("termination_reason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        && !reason.is_empty()
+        && reason != "NO_TOOL_CALL"
+    {
+        return stop_allow_output(cfg.host);
+    }
+    if obj
+        .get("fullyIdle")
+        .or_else(|| obj.get("fully_idle"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return stop_allow_output(cfg.host);
+    }
+
+    let Some(state_dir) = cfg.state_dir.as_deref() else {
+        return stop_allow_output(cfg.host);
+    };
+    let session_id = extract_session_id(obj);
+    if session_id.is_empty() {
+        return stop_allow_output(cfg.host);
+    }
+
+    let mut state = load_state(state_dir, &session_id, cfg.now_ms);
+    if state.axon_dispatches == 0 || state.stop_nudged {
+        return stop_allow_output(cfg.host);
+    }
+
+    let tracked_pending =
+        (state.pending_job_ids.len() as u64).saturating_add(state.unpolled_async_dispatches);
+    let recent_axon = state.last_axon_activity_at > 0
+        && cfg.now_ms.saturating_sub(state.last_axon_activity_at) <= RECENT_AXON_WINDOW_MS;
+    let live_active = if tracked_pending == 0 && recent_axon {
+        probe_pool(cfg.port, cfg.timeout_ms)
+            .map(|p| p.active_jobs)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    if tracked_pending > 0 || (recent_axon && live_active > 0) {
+        state.stop_nudged = true;
+        state.updated_at = cfg.now_ms;
+        save_state(
+            state_dir,
+            &session_id,
+            &state,
+            cfg.now_ms,
+            cfg.max_state_files,
+        );
+        return stop_block_output(
+            cfg.host,
+            build_stop_block_reason(cfg.host, &state, tracked_pending, live_active),
+        );
+    }
+
+    stop_allow_output(cfg.host)
 }
 
 fn extract_event_kind(
@@ -551,6 +747,7 @@ fn extract_event_kind(
     match raw {
         "PreToolUse" => return (HookEventKind::PreToolUse, None),
         "PostToolUse" => return (HookEventKind::PostToolUse, None),
+        "Stop" => return (HookEventKind::Stop, None),
         _ => {}
     }
 
@@ -563,6 +760,9 @@ fn extract_event_kind(
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
+        if dsh_event.eq_ignore_ascii_case("stop") {
+            return (HookEventKind::Stop, None);
+        }
         if dsh_event.eq_ignore_ascii_case("subagent") {
             let phase = obj
                 .get("phase")
@@ -751,15 +951,162 @@ fn is_axon_dispatch_call(host: HookHost, tool_name: &str, tool_args: Option<&Val
     is_axon_tool_name(tool_name)
 }
 
-fn response_is_error(obj: &serde_json::Map<String, Value>) -> bool {
-    if obj.get("isError").and_then(Value::as_bool) == Some(true) {
-        return true;
-    }
-    let Some(raw) = obj.get("toolResponse").or_else(|| obj.get("tool_response")) else {
+fn is_axon_job_status_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "axon_job_status"
+        || lower.ends_with("__axon_job_status")
+        || lower.ends_with(":axon_job_status")
+}
+
+fn is_axon_job_status_call(host: HookHost, tool_name: &str, tool_args: Option<&Value>) -> bool {
+    if tool_name.is_empty() {
         return false;
-    };
-    match raw {
-        Value::Object(map) => map.get("isError").and_then(Value::as_bool) == Some(true),
+    }
+    if matches!(host, HookHost::Antigravity | HookHost::Dsh)
+        && tool_name.eq_ignore_ascii_case("call_mcp_tool")
+    {
+        let inner = lookup_str_arg(tool_args, &["ToolName", "toolName"]);
+        let server = lookup_str_arg(tool_args, &["ServerName", "serverName"]).to_ascii_lowercase();
+        if is_axon_job_status_tool_name(inner) && (server.is_empty() || server.contains("axon")) {
+            return true;
+        }
+    }
+    is_axon_job_status_tool_name(tool_name)
+}
+
+fn nested_mcp_args(tool_args: Option<&Value>) -> Option<&Value> {
+    if let Some(map) = tool_args.and_then(Value::as_object)
+        && let Some(nested) = map.get("Arguments").or_else(|| map.get("arguments"))
+        && nested.is_object()
+    {
+        return Some(nested);
+    }
+    tool_args
+}
+
+fn is_async_dispatch_args(tool_args: Option<&Value>) -> bool {
+    nested_mcp_args(tool_args)
+        .and_then(Value::as_object)
+        .and_then(|map| map.get("async"))
+        .and_then(Value::as_bool)
+        != Some(false)
+}
+
+fn extract_job_id_arg(tool_args: Option<&Value>) -> Option<String> {
+    let raw = lookup_str_arg(nested_mcp_args(tool_args), &["jobId", "job_id"]);
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw.to_string())
+    }
+}
+
+fn is_terminal_job_status(status: &str) -> bool {
+    let lower = status.trim().to_ascii_lowercase();
+    TERMINAL_JOB_STATUSES.contains(&lower.as_str())
+}
+
+fn extract_job_fields_from_map(
+    map: &serde_json::Map<String, Value>,
+) -> (Option<String>, Option<String>) {
+    let job_id = map
+        .get("jobId")
+        .or_else(|| map.get("job_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let status = map
+        .get("status")
+        .or_else(|| map.get("state"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    (job_id, status)
+}
+
+fn extract_job_from_value(val: &Value, depth: u8) -> Option<(Option<String>, Option<String>)> {
+    if depth > 4 {
+        return None;
+    }
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+                return None;
+            }
+            let parsed = serde_json::from_str::<Value>(trimmed).ok()?;
+            extract_job_from_value(&parsed, depth + 1)
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(found) = extract_job_from_value(item, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Object(map) => {
+            let (mut job_id, mut status) = extract_job_fields_from_map(map);
+            if let Some(job_obj) = map.get("job").and_then(Value::as_object) {
+                let (nested_id, nested_status) = extract_job_fields_from_map(job_obj);
+                if job_id.is_none() {
+                    job_id = nested_id;
+                }
+                if status.is_none() {
+                    status = nested_status;
+                }
+            }
+            if job_id.is_some() || status.is_some() {
+                return Some((job_id, status));
+            }
+            for key in ["structuredContent", "output", "content", "text", "job"] {
+                if let Some(child) = map.get(key)
+                    && let Some(found) = extract_job_from_value(child, depth + 1)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_axon_job_response(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<(Option<String>, Option<String>)> {
+    for key in ["toolResponse", "tool_response", "toolResult"] {
+        if let Some(raw) = obj.get(key)
+            && let Some(found) = extract_job_from_value(raw, 0)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn value_indicates_error(val: &Value, depth: u8) -> bool {
+    if depth > 3 {
+        return false;
+    }
+    match val {
+        Value::Object(map) => {
+            if map.get("isError").and_then(Value::as_bool) == Some(true)
+                || map.get("ok").and_then(Value::as_bool) == Some(false)
+            {
+                return true;
+            }
+            for key in ["output", "structuredContent"] {
+                if let Some(nested) = map.get(key)
+                    && value_indicates_error(nested, depth + 1)
+                {
+                    return true;
+                }
+            }
+            false
+        }
         Value::String(s) => {
             let trimmed = s.trim();
             if !trimmed.starts_with('{') {
@@ -767,11 +1114,31 @@ fn response_is_error(obj: &serde_json::Map<String, Value>) -> bool {
             }
             serde_json::from_str::<Value>(trimmed)
                 .ok()
-                .and_then(|v| v.get("isError").and_then(Value::as_bool))
-                == Some(true)
+                .is_some_and(|v| value_indicates_error(&v, depth + 1))
         }
         _ => false,
     }
+}
+
+fn response_is_error(obj: &serde_json::Map<String, Value>) -> bool {
+    if obj.get("isError").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if obj
+        .get("error")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    for key in ["toolResponse", "tool_response", "toolResult"] {
+        if let Some(raw) = obj.get(key)
+            && value_indicates_error(raw, 0)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn state_file_hash(session_id: &str) -> String {
@@ -797,9 +1164,8 @@ fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
 
 fn load_state(state_dir: &Path, session_id: &str, now_ms: u64) -> SessionState {
     let empty = SessionState {
-        axon_dispatches: 0,
-        subagent_allowed: 0,
         updated_at: now_ms,
+        ..SessionState::default()
     };
     if session_id.is_empty() {
         return empty;
@@ -814,17 +1180,18 @@ fn load_state(state_dir: &Path, session_id: &str, now_ms: u64) -> SessionState {
     let Ok(raw) = fs::read_to_string(&path) else {
         return empty;
     };
-    let Ok(parsed) = serde_json::from_str::<SessionState>(&raw) else {
+    let Ok(mut parsed) = serde_json::from_str::<SessionState>(&raw) else {
         return empty;
     };
     if parsed.updated_at > 0 && now_ms.saturating_sub(parsed.updated_at) > STATE_TTL_MS {
         return empty;
     }
-    SessionState {
-        axon_dispatches: parsed.axon_dispatches,
-        subagent_allowed: parsed.subagent_allowed,
-        updated_at: now_ms,
+    if parsed.pending_job_ids.len() > MAX_PENDING_JOB_IDS {
+        let excess = parsed.pending_job_ids.len() - MAX_PENDING_JOB_IDS;
+        parsed.pending_job_ids.drain(..excess);
     }
+    parsed.updated_at = now_ms;
+    parsed
 }
 
 fn save_state(
@@ -841,9 +1208,18 @@ fn save_state(
         return;
     }
     let target = state_file_path(state_dir, session_id);
+    let mut pending_job_ids = state.pending_job_ids.clone();
+    if pending_job_ids.len() > MAX_PENDING_JOB_IDS {
+        let excess = pending_job_ids.len() - MAX_PENDING_JOB_IDS;
+        pending_job_ids.drain(..excess);
+    }
     let payload = SessionState {
         axon_dispatches: state.axon_dispatches,
         subagent_allowed: state.subagent_allowed,
+        unpolled_async_dispatches: state.unpolled_async_dispatches,
+        pending_job_ids,
+        last_axon_activity_at: state.last_axon_activity_at,
+        stop_nudged: state.stop_nudged,
         updated_at: now_ms,
     };
     let Ok(mut bytes) = serde_json::to_vec(&payload) else {
@@ -1056,6 +1432,7 @@ fn probe_pool(port: u16, timeout_ms: u64) -> Option<PoolProbe> {
         ready,
         max_conc,
         free_slots,
+        active_jobs,
     })
 }
 
@@ -1146,6 +1523,32 @@ fn build_strict_deny_reason(host: HookHost, pool: &PoolProbe, detail: &str) -> S
         format!(
             "[Axon 严格主控门禁] 本机 Axon 算力池有 {}/{} 个空闲槽位。{detail}请改用 axon_status / axon_dispatch（role=\"writer\", isolation=\"worktree\", keepWorktree=true, ownedFiles=[...], maxCostTier=\"free_pool\", async=true），验收后可用 axon_apply_worktree 合入；.local/runs/、.local/scratch/、.local/tmp/ 下的临时验证脚本可直接写入。临时旁路可设 AXON_HOOK_OFF=1。",
             pool.free_slots, pool.max_conc
+        )
+    }
+}
+
+fn build_stop_block_reason(
+    host: HookHost,
+    state: &SessionState,
+    tracked_pending: u64,
+    live_active: u64,
+) -> String {
+    let summary = if !state.pending_job_ids.is_empty() {
+        let ids = state.pending_job_ids.join(", ");
+        format!("当前会话仍有未收口的 Axon 异步任务（{tracked_pending} 个，jobId: {ids}）")
+    } else if tracked_pending > 0 {
+        format!("当前会话仍有 {tracked_pending} 个未轮询收口的 Axon 异步派工")
+    } else {
+        format!("本机 Axon 算力池仍有 {live_active} 个运行中的任务且当前会话刚派过单")
+    };
+
+    if host == HookHost::Antigravity {
+        format!(
+            "[Axon 异步任务未收口提醒] {summary}。请先调用 axon_job_status 查询任务状态并收口结果；若任务仍在运行，请使用 schedule(DurationSeconds=60, Prompt=\"调用 axon_job_status 检查 Axon 任务进度并收口\") 挂起等待，不要直接结束回合。"
+        )
+    } else {
+        format!(
+            "[Axon 异步任务未收口提醒] {summary}。请先调用 axon_job_status 查询任务状态并收口结果后再结束回合；若确需直接结束，下一次停止将自动放行。"
         )
     }
 }
@@ -2325,6 +2728,7 @@ mod tests {
             axon_dispatches: 1,
             subagent_allowed: 0,
             updated_at: base_now - STATE_TTL_MS - 5,
+            ..SessionState::default()
         };
         save_state(state_dir, "expired-session", &old, old.updated_at, 4);
         assert!(state_file_path(state_dir, "expired-session").exists());
@@ -2335,6 +2739,7 @@ mod tests {
                 axon_dispatches: i + 1,
                 subagent_allowed: 0,
                 updated_at: base_now + i * 1000,
+                ..SessionState::default()
             };
             save_state(state_dir, &format!("sess-{i}"), &s, base_now + i * 1000, 4);
         }
@@ -2365,5 +2770,262 @@ mod tests {
         let decoded = decode_chunked_body(raw).unwrap();
         assert_eq!(decoded, br#"{"ok": true}"#);
         assert!(decode_chunked_body(b"5\r\n{\"ok\"\r\n").is_none());
+    }
+
+    fn make_test_cfg(host: HookHost, state_dir: &Path, now_ms: u64) -> EvalConfig {
+        EvalConfig {
+            host,
+            mode: HookMode::FillPool,
+            port: 0,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            ratio: DEFAULT_RATIO,
+            state_dir: Some(state_dir.to_path_buf()),
+            max_state_files: DEFAULT_MAX_STATE_FILES,
+            now_ms,
+            env: EvalEnv::default(),
+        }
+    }
+
+    #[test]
+    fn response_is_error_detects_top_level_and_nested_errors() {
+        assert!(response_is_error(
+            json!({ "error": "dispatch failed" }).as_object().unwrap()
+        ));
+        assert!(!response_is_error(
+            json!({ "error": "   " }).as_object().unwrap()
+        ));
+        assert!(response_is_error(
+            json!({ "isError": true }).as_object().unwrap()
+        ));
+        assert!(response_is_error(
+            json!({ "toolResponse": { "ok": false } })
+                .as_object()
+                .unwrap()
+        ));
+        assert!(response_is_error(
+            json!({ "tool_response": { "isError": true } })
+                .as_object()
+                .unwrap()
+        ));
+        assert!(response_is_error(
+            json!({ "toolResult": { "output": "{\"ok\":false}" } })
+                .as_object()
+                .unwrap()
+        ));
+        assert!(response_is_error(
+            json!({ "toolResponse": { "output": { "isError": true } } })
+                .as_object()
+                .unwrap()
+        ));
+        assert!(!response_is_error(
+            json!({ "toolResponse": { "ok": true, "jobId": "job_1" } })
+                .as_object()
+                .unwrap()
+        ));
+    }
+
+    #[test]
+    fn extract_axon_job_response_parses_all_shapes() {
+        let direct = json!({ "toolResponse": { "jobId": "job_1", "status": "queued" } });
+        assert_eq!(
+            extract_axon_job_response(direct.as_object().unwrap()),
+            Some((Some("job_1".to_string()), Some("queued".to_string())))
+        );
+
+        let structured = json!({
+            "tool_response": {
+                "structuredContent": {
+                    "job": { "jobId": "job_2", "status": "completed" }
+                }
+            }
+        });
+        assert_eq!(
+            extract_axon_job_response(structured.as_object().unwrap()),
+            Some((Some("job_2".to_string()), Some("completed".to_string())))
+        );
+
+        let content_text = json!({
+            "toolResult": {
+                "content": [{ "type": "text", "text": "{\"jobId\":\"job_3\",\"status\":\"running\"}" }]
+            }
+        });
+        assert_eq!(
+            extract_axon_job_response(content_text.as_object().unwrap()),
+            Some((Some("job_3".to_string()), Some("running".to_string())))
+        );
+
+        let output_json = json!({
+            "toolResponse": {
+                "output": "{\"job\":{\"job_id\":\"job_4\",\"status\":\"failed\"}}"
+            }
+        });
+        assert_eq!(
+            extract_axon_job_response(output_json.as_object().unwrap()),
+            Some((Some("job_4".to_string()), Some("failed".to_string())))
+        );
+
+        let empty = json!({ "toolResponse": { "ok": true } });
+        assert_eq!(extract_axon_job_response(empty.as_object().unwrap()), None);
+    }
+
+    #[test]
+    fn antigravity_stop_guard_lifecycle_and_escapes() {
+        let dir = tempdir().unwrap();
+        let now = 20_000_000_000u64;
+        let cfg = make_test_cfg(HookHost::Antigravity, dir.path(), now);
+
+        // Async dispatch via call_mcp_tool without toolResponse increments unpolled counter.
+        let dispatch_evt = json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "conv-agy-1",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "axon-rs_pool",
+                    "ToolName": "axon_dispatch",
+                    "Arguments": { "prompt": "check", "async": true }
+                }
+            }
+        });
+        assert_eq!(evaluate_event(Some(&dispatch_evt), &cfg), json!({}));
+
+        // Escape hatches allow without consuming stop_nudged.
+        let not_idle = json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv-agy-1",
+            "fullyIdle": false,
+            "terminationReason": "NO_TOOL_CALL"
+        });
+        assert_eq!(evaluate_event(Some(&not_idle), &cfg), json!({}));
+
+        let cont_active = json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv-agy-1",
+            "continuationActive": true,
+            "fullyIdle": true
+        });
+        assert_eq!(evaluate_event(Some(&cont_active), &cfg), json!({}));
+
+        let user_canceled = json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv-agy-1",
+            "terminationReason": "USER_CANCELED",
+            "fullyIdle": true
+        });
+        assert_eq!(evaluate_event(Some(&user_canceled), &cfg), json!({}));
+
+        // First real Stop triggers decision="continue" with schedule + axon_job_status advice.
+        let stop_evt = json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv-agy-1",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        });
+        let first_stop = evaluate_event(Some(&stop_evt), &cfg);
+        assert_eq!(
+            first_stop.get("decision").and_then(Value::as_str),
+            Some("continue")
+        );
+        let reason = first_stop
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(reason.contains("axon_job_status"));
+        assert!(reason.contains("schedule(DurationSeconds=60"));
+
+        // Second consecutive Stop is allowed (stop_nudged == true).
+        assert_eq!(evaluate_event(Some(&stop_evt), &cfg), json!({}));
+
+        // Polling axon_job_status clears unpolled pending dispatch in a fresh session.
+        let dispatch_evt2 = json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "conv-agy-2",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "axon-rs_pool",
+                    "ToolName": "axon_dispatch",
+                    "Arguments": { "prompt": "check", "async": true }
+                }
+            }
+        });
+        assert_eq!(evaluate_event(Some(&dispatch_evt2), &cfg), json!({}));
+
+        let poll_evt = json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "conv-agy-2",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "axon-rs_pool",
+                    "ToolName": "axon_job_status",
+                    "Arguments": { "jobId": "job_99" }
+                }
+            }
+        });
+        assert_eq!(evaluate_event(Some(&poll_evt), &cfg), json!({}));
+
+        let stop_evt2 = json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv-agy-2",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        });
+        assert_eq!(evaluate_event(Some(&stop_evt2), &cfg), json!({}));
+    }
+
+    #[test]
+    fn codex_stop_guard_tracks_pending_job_id_until_terminal() {
+        let dir = tempdir().unwrap();
+        let now = 20_000_000_000u64;
+        let cfg = make_test_cfg(HookHost::Codex, dir.path(), now);
+
+        let dispatch_evt = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess-codex-1",
+            "tool_name": "mcp__axon__axon_dispatch",
+            "tool_input": { "prompt": "work", "async": true },
+            "tool_response": { "jobId": "job_42", "status": "queued" }
+        });
+        assert_eq!(evaluate_event(Some(&dispatch_evt), &cfg), json!({}));
+
+        let stop_evt = json!({
+            "hook_event_name": "Stop",
+            "session_id": "sess-codex-1"
+        });
+        let blocked = evaluate_event(Some(&stop_evt), &cfg);
+        assert_eq!(
+            blocked.get("decision").and_then(Value::as_str),
+            Some("block")
+        );
+        let reason = blocked.get("reason").and_then(Value::as_str).unwrap_or("");
+        assert!(reason.contains("job_42"));
+        assert!(reason.contains("axon_job_status"));
+
+        // Non-terminal status poll resets stop_nudged while keeping job_42 pending.
+        let running_poll = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess-codex-1",
+            "tool_name": "mcp__axon__axon_job_status",
+            "tool_input": { "jobId": "job_42" },
+            "tool_response": { "jobId": "job_42", "status": "running" }
+        });
+        assert_eq!(evaluate_event(Some(&running_poll), &cfg), json!({}));
+        let blocked_again = evaluate_event(Some(&stop_evt), &cfg);
+        assert_eq!(
+            blocked_again.get("decision").and_then(Value::as_str),
+            Some("block")
+        );
+
+        // Terminal status poll clears job_42 and allows Stop.
+        let done_poll = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess-codex-1",
+            "tool_name": "mcp__axon__axon_job_status",
+            "tool_input": { "jobId": "job_42" },
+            "tool_response": { "jobId": "job_42", "status": "completed" }
+        });
+        assert_eq!(evaluate_event(Some(&done_poll), &cfg), json!({}));
+        assert_eq!(evaluate_event(Some(&stop_evt), &cfg), json!({}));
     }
 }

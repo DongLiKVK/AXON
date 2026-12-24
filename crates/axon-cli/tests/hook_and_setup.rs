@@ -940,6 +940,18 @@ fn setup_http_flow_enables_and_revokes_codex_backup_and_hooks() {
     let switched = fs::read_to_string(codex_dir.join("hooks.json")).unwrap();
     assert!(!switched.contains("gate.cjs"));
     assert!(switched.contains("hook --host codex --mode strict"));
+    let switched_json: Value = serde_json::from_str(&switched).unwrap();
+    let stop_hooks = &switched_json["hooks"]["Stop"];
+    assert!(!stop_hooks.is_null(), "expected hooks.Stop in {switched}");
+    let stop_hooks_str = stop_hooks.to_string();
+    assert!(
+        stop_hooks_str.contains("hook --host codex --mode strict"),
+        "expected codex strict hook in Stop: {stop_hooks_str}"
+    );
+    assert!(
+        !stop_hooks_str.contains("gate.cjs"),
+        "unexpected gate.cjs in Stop: {stop_hooks_str}"
+    );
 
     // 2. POST disable restores exact legacy gate.cjs hooks.json and removes .bak
     let (mut child2, url2) = spawn_setup_and_get_url(&home);
@@ -1039,4 +1051,305 @@ fn strict_mode_exempts_ephemeral_scratch_and_saturates_on_active_jobs() {
         }),
     );
     assert_eq!(saturated, json!({ "decision": "allow" }));
+}
+
+#[test]
+fn stop_guard_antigravity_continues_once_and_respects_idle_and_poll() {
+    let server = MockStatusServer::start(json!({
+        "ok": true,
+        "activeJobs": 0,
+        "pool": {
+            "readyForDispatch": true,
+            "globalInFlight": 0,
+            "maxGlobalConcurrency": 3,
+        }
+    }));
+    let port = server.port.to_string();
+    let args = ["--host", "antigravity", "--port", port.as_str()];
+
+    let dispatch_event = |cid: &str| {
+        json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": cid,
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "axon-rs_pool",
+                    "ToolName": "axon_dispatch",
+                    "Arguments": { "async": true, "prompt": "check" }
+                }
+            }
+        })
+    };
+    let poll_event = |cid: &str| {
+        json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": cid,
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "axon-rs_pool",
+                    "ToolName": "axon_job_status",
+                    "Arguments": {}
+                }
+            }
+        })
+    };
+    let stop_event = |cid: &str, termination_reason: &str, fully_idle: bool| {
+        json!({
+            "hookEventName": "Stop",
+            "conversationId": cid,
+            "terminationReason": termination_reason,
+            "fullyIdle": fully_idle
+        })
+    };
+
+    // a) conv-ag-block: first Stop returns continue with hint; second Stop allows.
+    {
+        let state = tempdir().unwrap();
+        let cid = "conv-ag-block";
+        assert_eq!(
+            run_hook_json(&args, state.path(), &[], &dispatch_event(cid)),
+            json!({})
+        );
+        let stop1 = run_hook_json(
+            &args,
+            state.path(),
+            &[],
+            &stop_event(cid, "NO_TOOL_CALL", true),
+        );
+        assert_eq!(stop1["decision"], "continue", "expected continue: {stop1}");
+        let reason = stop1["reason"].as_str().unwrap_or("");
+        assert!(reason.contains("axon_job_status"), "{reason}");
+        assert!(reason.contains("schedule"), "{reason}");
+
+        let stop2 = run_hook_json(
+            &args,
+            state.path(),
+            &[],
+            &stop_event(cid, "NO_TOOL_CALL", true),
+        );
+        assert_eq!(stop2, json!({}));
+    }
+
+    // b) conv-ag-not-idle: fullyIdle=false escapes.
+    {
+        let state = tempdir().unwrap();
+        let cid = "conv-ag-not-idle";
+        run_hook_json(&args, state.path(), &[], &dispatch_event(cid));
+        let stop = run_hook_json(
+            &args,
+            state.path(),
+            &[],
+            &stop_event(cid, "NO_TOOL_CALL", false),
+        );
+        assert_eq!(stop, json!({}));
+    }
+
+    // c) conv-ag-canceled: non-NO_TOOL_CALL terminationReason escapes.
+    {
+        let state = tempdir().unwrap();
+        let cid = "conv-ag-canceled";
+        run_hook_json(&args, state.path(), &[], &dispatch_event(cid));
+        let stop = run_hook_json(
+            &args,
+            state.path(),
+            &[],
+            &stop_event(cid, "USER_CANCELED", true),
+        );
+        assert_eq!(stop, json!({}));
+    }
+
+    // d) conv-ag-error: PostToolUse with top-level error does not increment pending state.
+    {
+        let state = tempdir().unwrap();
+        let cid = "conv-ag-error";
+        let mut err_dispatch = dispatch_event(cid);
+        err_dispatch["error"] = json!("boom");
+        run_hook_json(&args, state.path(), &[], &err_dispatch);
+        let stop = run_hook_json(
+            &args,
+            state.path(),
+            &[],
+            &stop_event(cid, "NO_TOOL_CALL", true),
+        );
+        assert_eq!(stop, json!({}));
+    }
+
+    // e) conv-ag-polled-zero: polling clears unpolled count; activeJobs=0 allows Stop.
+    {
+        let state = tempdir().unwrap();
+        let cid = "conv-ag-polled-zero";
+        run_hook_json(&args, state.path(), &[], &dispatch_event(cid));
+        run_hook_json(&args, state.path(), &[], &poll_event(cid));
+        let stop = run_hook_json(
+            &args,
+            state.path(),
+            &[],
+            &stop_event(cid, "NO_TOOL_CALL", true),
+        );
+        assert_eq!(stop, json!({}));
+    }
+
+    // f) conv-ag-polled-live: unpolled==0 with recent activity probes activeJobs>0 and blocks.
+    {
+        let state = tempdir().unwrap();
+        let cid = "conv-ag-polled-live";
+        run_hook_json(&args, state.path(), &[], &dispatch_event(cid));
+        run_hook_json(&args, state.path(), &[], &poll_event(cid));
+        server.set_status(json!({
+            "ok": true,
+            "activeJobs": 2,
+            "pool": {
+                "readyForDispatch": true,
+                "globalInFlight": 2,
+                "maxGlobalConcurrency": 3,
+            }
+        }));
+        let stop = run_hook_json(
+            &args,
+            state.path(),
+            &[],
+            &stop_event(cid, "NO_TOOL_CALL", true),
+        );
+        assert_eq!(stop["decision"], "continue", "expected continue: {stop}");
+    }
+}
+
+#[test]
+fn stop_guard_codex_and_claude_track_job_ids_until_terminal() {
+    let server = MockStatusServer::start(json!({
+        "ok": true,
+        "activeJobs": 0,
+        "pool": {
+            "readyForDispatch": true,
+            "globalInFlight": 0,
+            "maxGlobalConcurrency": 3,
+        }
+    }));
+    let port = server.port.to_string();
+
+    // Codex: running job blocks Stop with job ID and axon_job_status hint.
+    {
+        let state = tempdir().unwrap();
+        let codex_args = [
+            "--host",
+            "codex",
+            "--mode",
+            "strict",
+            "--port",
+            port.as_str(),
+        ];
+        assert_eq!(
+            run_hook_json(
+                &codex_args,
+                state.path(),
+                &[],
+                &json!({
+                    "hook_event_name": "PostToolUse",
+                    "session_id": "cx-stop",
+                    "tool_name": "mcp__axon__axon_dispatch",
+                    "tool_input": { "async": true, "prompt": "hi" },
+                    "tool_response": { "jobId": "j1", "status": "running" }
+                }),
+            ),
+            json!({})
+        );
+        let stop = run_hook_json(
+            &codex_args,
+            state.path(),
+            &[],
+            &json!({
+                "hook_event_name": "Stop",
+                "session_id": "cx-stop"
+            }),
+        );
+        assert_eq!(stop["decision"], "block", "expected block: {stop}");
+        let reason = stop["reason"].as_str().unwrap_or("");
+        assert!(reason.contains("axon_job_status"), "{reason}");
+        assert!(reason.contains("j1"), "{reason}");
+    }
+
+    // Codex escape: stop_hook_active=true allows Stop.
+    {
+        let state = tempdir().unwrap();
+        let codex_args = [
+            "--host",
+            "codex",
+            "--mode",
+            "strict",
+            "--port",
+            port.as_str(),
+        ];
+        run_hook_json(
+            &codex_args,
+            state.path(),
+            &[],
+            &json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "cx-stop-active",
+                "tool_name": "mcp__axon__axon_dispatch",
+                "tool_input": { "async": true, "prompt": "hi" },
+                "tool_response": { "jobId": "j1", "status": "running" }
+            }),
+        );
+        let stop = run_hook_json(
+            &codex_args,
+            state.path(),
+            &[],
+            &json!({
+                "hook_event_name": "Stop",
+                "session_id": "cx-stop-active",
+                "stop_hook_active": true
+            }),
+        );
+        assert_eq!(stop, json!({}));
+    }
+
+    // Claude: terminal axon_job_status clears pending job ID so Stop allows.
+    {
+        let state = tempdir().unwrap();
+        let claude_args = [
+            "--host",
+            "claude",
+            "--mode",
+            "strict",
+            "--port",
+            port.as_str(),
+        ];
+        run_hook_json(
+            &claude_args,
+            state.path(),
+            &[],
+            &json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "cl-stop",
+                "tool_name": "mcp__axon__axon_dispatch",
+                "tool_input": { "async": true },
+                "tool_response": { "jobId": "j2", "status": "running" }
+            }),
+        );
+        run_hook_json(
+            &claude_args,
+            state.path(),
+            &[],
+            &json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "cl-stop",
+                "tool_name": "mcp__axon__axon_job_status",
+                "tool_input": { "jobId": "j2" },
+                "tool_response": { "jobId": "j2", "status": "completed" }
+            }),
+        );
+        let stop = run_hook_json(
+            &claude_args,
+            state.path(),
+            &[],
+            &json!({
+                "hook_event_name": "Stop",
+                "session_id": "cl-stop"
+            }),
+        );
+        assert_eq!(stop, json!({}));
+    }
 }
