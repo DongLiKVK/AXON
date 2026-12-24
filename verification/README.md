@@ -1,15 +1,117 @@
-# Budget model checks
+# Formal verification and executable checks
 
-`BudgetModel.lean` passed Lean 4.37.1 with warnings treated as errors. It uses Lean core without Mathlib. The seven theorems cover initialization, conservation and the unknown-hold bound for five successful transitions, and rejection of ordinary settlements that would spend an unknown hold. No proof uses `sorry` or custom axioms.
-
-Run both checks from the repository root.
+Run the following from the workspace root. Lean 4.37.1 uses its core library only.
+The Rust tests require the existing locked dependencies. Kani requires a supported
+Linux host with `kani-verifier` installed and `cargo kani setup` completed.
 
 ```sh
 lean -DwarningAsError=true verification/BudgetModel.lean
-cargo test --locked -p axon-core --test spec_conformance
+lean -DwarningAsError=true verification/DeliveryModel.lean
+cargo test --locked -p axon-core --test spec_conformance -- --nocapture
+cargo test --locked -p axon-store --test protocol_model_check -- --nocapture
+cargo test --locked -p axon-provider --test concurrency_invariants
 ```
 
-The proof covers the mathematical model with natural numbers. The Rust tests separately exercise concrete `u64` boundaries, dispatch, reconciliation and failed-settlement atomicity. They do not establish equivalence of every Rust execution to the model. The offline comparison command does not invoke Lean, so its `leanMachineChecked` field remains false.
+## Scope of the models
+
+* `BudgetModel.lean` proves seven statements over natural numbers, including
+  conservation and protection of unknown holds. Its reserved total includes
+  frozen funds. The offline comparison command does not invoke Lean and its
+  `leanMachineChecked` field remains false.
+* `DeliveryModel.lean` models one task with one outstanding reservation at a
+  time. A stage projects to the four Rust status enums, post-check flag and
+  pending count. The caller checks cost before the baseline and CAS, publishes
+  only after settlement, and records rollback only after Git accepts it. A
+  refused rollback blocks the attempt with the merge still visible. The trace
+  proofs require a fresh attempt and a complete successful suffix after
+  rejection. Successful settlement and publication are one abstract step.
+  The store model separately explores the gap between them.
+* `crates/axon-core/tests/spec_conformance.rs` compares concrete commands,
+  effects and rejection cases against these transitions. A Git refusal is an
+  external outcome. The kernel has no separate refusal command. The tests
+  exercise `i64::MAX` and both adjacent amounts, with SQLite range rejection
+  and transaction atomicity checked in the store tests.
+
+### Known differences from unrestricted kernel commands
+
+Run `cargo test --locked -p axon-core --test spec_conformance raw_kernel_counterexamples -- --nocapture`.
+These are positive witnesses of missing guards on this baseline. A passing
+characterization test means the discrepancy was reproduced.
+
+| Prefix | Raw commands | Observed result |
+| --- | --- | --- |
+| Clean baseline after verification | MarkBudgetUnknown, RecordMerge(Applied) | Applied with one pending reservation |
+| Post-merge check passed | MarkBudgetUnknown, RecordDelivery | Delivered with one pending reservation |
+| Post-merge check passed | RecordDelivery, MarkBudgetUnknown | Delivered with one pending reservation |
+
+The caller must enforce the budget gate. No theorem establishes refinement
+of arbitrary kernel commands by the Lean protocol. The per-task count can
+be zero while another task holds an unknown charge on the same unit. A
+run-wide zero count is only asserted in the single-task model.
+
+## Bounded Rust checks
+
+`crates/axon-core/src/kani_proofs.rs` is compiled under `cfg(kani)` in the
+library and included directly by the integration test on ordinary hosts.
+The same proof entry points run with default inputs plus a separate set of
+concrete witnesses. A passing Rust test checks API compatibility and examples.
+A symbolic proof requires a successful Kani result for every harness.
+
+```bash
+set -euo pipefail
+cargo metadata --locked --format-version 1 > /dev/null
+git diff --exit-code HEAD -- Cargo.lock
+help="$(cargo kani --help)"
+if grep -q -- '--locked' <<< "$help"; then
+  cargo kani --package axon-core --locked
+else
+  cargo kani --package axon-core
+fi
+git diff --exit-code HEAD -- Cargo.lock
+```
+
+| Harness subject | Quantification and limits |
+| --- | --- |
+| Settlement decision | Three arbitrary `u64` values, unknown cost, saturating capacity compared with a `u128` sum |
+| Ledger | One initialization, task and reservation, then settlement, release or unknown and reconciliation. Includes signed storage range checks |
+| Frozen funds | Two tasks on one unit, one frozen hold and one ordinary reservation and settlement |
+| Delivery | Real `KernelState`, one dispatched attempt, eight symbolic choices from twelve commands. The caller issues delivery only for a settled reservation. Every accepted step checks the four statuses, baseline, post-check and pending counts |
+| Path normalization | Zero to six bytes. Invalid UTF-8 is rejected before the production `normalize_owned_path(&str)` call. Checks normalized segments, leading roots and drive prefixes. An embedded pair of dots in a filename is legal |
+| Replay | Two events with symbolic initial amount and timestamp, independent replays, canonical hashes and duplicate application |
+
+The unwinding bounds include library code. An insufficient bound, unsupported
+operation or timeout leaves verification open. The Linux job checks the
+locked dependency graph before Kani and rejects lockfile changes. Some
+Kani versions do not expose Cargo's `--locked` option. The job checks help
+before forwarding it and propagates all proof failures.
+
+## Recovery and concurrency
+
+`crates/axon-store/tests/protocol_model_check.rs` explores one task, two
+workers, four lease generations, TTL two ticks (valid at equality), one
+reservation and one Git head. It counts labelled edges including refused
+late writes. The disjoint model buckets sum to ten units. SQLite's reserved
+column equals model reserved plus unknown held. Reverse search checks
+existence of a finite completion from every state without adding crashes,
+stale writes or forcing healthy leases to expire. It permits waiting for a
+crashed lease to expire. This is existential recovery with available evidence,
+not progress under arbitrary scheduling or repeated faults.
+
+The two mutants print shortest counterexamples using BFS parent links.
+Three graph-derived paths reopen a file-backed SQLite store at a crash,
+check balances against each edge, and require successful replay. They cover
+takeover and a stale write, rollback after merge, and reconciliation after a
+successful post-check. Git actions represent recorded outcomes. No live Git
+ref update, power loss, kernel isolation or process kill is simulated by
+opening the database again.
+
+`crates/axon-provider/tests/concurrency_invariants.rs` races actual permits and
+single probes at barriers. It enumerates five-call histories over three
+outcomes and failure thresholds zero through four. The private clock is
+observed through elapsed-time bounds around opening and probing. The tests
+cover expiry and both probe outcomes without claiming exhaustive control of
+the OS clock or thread scheduler. Win32 LPAC and Job Object behavior still
+requires the native probes below.
 
 ## Native Cargo verification
 

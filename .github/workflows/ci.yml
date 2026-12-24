@@ -110,3 +110,46 @@ jobs:
           cargo fmt --manifest-path axon-client-foundation/Cargo.toml --all -- --check
           cargo clippy --manifest-path axon-client-foundation/Cargo.toml --workspace --all-targets --locked -- -D warnings
           cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --workspace
+
+  formal-and-core-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Check portable crates and proof mirrors
+        run: |
+          cargo clippy -p axon-core -p axon-security -p axon-router -p axon-provider --all-targets --locked -- -D warnings
+          cargo test --locked -p axon-core -p axon-security -p axon-router -p axon-provider
+          cargo test --locked -p axon-store --test protocol_model_check -- --nocapture
+      - name: Check Lean models with Lean 4.37.1
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.37.1
+          export PATH="$HOME/.elan/bin:$PATH"
+          lean --version
+          lean -DwarningAsError=true verification/BudgetModel.lean
+          lean -DwarningAsError=true verification/DeliveryModel.lean
+      - name: Check bounded Rust proofs
+        uses: model-checking/kani-github-action@v1
+        with:
+          # cargo-kani versions differ in the Cargo options they forward.
+          # Check support before running. Never retry a failed verification.
+          command: |-
+            run_locked() {
+              set -euo pipefail
+              cargo metadata --locked --format-version 1 > /dev/null
+              git diff --exit-code HEAD -- Cargo.lock
+              local help
+              help="$(cargo-kani --help)"
+              if grep -q -- '--locked' <<< "$help"; then
+                cargo-kani "$@"
+              else
+                test "$3" = "--locked"
+                cargo-kani "$1" "$2"
+              fi
+              git diff --exit-code HEAD -- Cargo.lock
+            }
+            run_locked
+          args: --package axon-core --locked

@@ -3,6 +3,11 @@
 
 use axon_core::{BudgetUnitSpec, Command, CoreError, ExecutionStatus, KernelState};
 
+// Compile the exact proof bodies against the public API on non-Kani hosts.
+#[cfg(not(kani))]
+#[path = "../src/kani_proofs.rs"]
+mod kani_proofs;
+
 const UNIT: &str = "spec_units";
 const RUN: &str = "run_spec";
 
@@ -414,4 +419,329 @@ fn stretch3_u64_max_boundary_preserves_conservation_without_overflow() {
         .state;
     assert_model_valid(&s2, u64::MAX);
     assert_eq!(s2.budgets[UNIT].available, u64::MAX);
+}
+
+mod delivery {
+    use super::{RUN, UNIT, assert_model_valid, init_state};
+    use axon_core::{
+        Command, CoreError, DeliveryStatus as D, Effect, ExecutionStatus as E, FourState,
+        KernelState, MergeStatus as M, VerificationStatus as V, budget::decide_settlement,
+    };
+
+    fn apply(s: &KernelState, cmd: Command) -> KernelState {
+        let next = s
+            .transition(cmd, RUN, "ev", None, s.last_seq + 1)
+            .unwrap()
+            .state;
+        assert_model_valid(&next, s.budgets[UNIT].initial);
+        next
+    }
+
+    fn reject(s: &KernelState, cmd: Command) {
+        assert!(matches!(
+            s.transition(cmd, RUN, "ev", None, 0),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+    }
+
+    fn reserve(id: &str, amount: u64) -> Command {
+        Command::ReserveBudget {
+            task_id: "t1".into(),
+            reservation_id: id.into(),
+            unit: UNIT.into(),
+            amount,
+        }
+    }
+
+    fn dispatch(s: &KernelState, id: &str) -> KernelState {
+        let reserved = apply(s, reserve(id, 5));
+        apply(
+            &reserved,
+            Command::DispatchAttempt {
+                task_id: "t1".into(),
+                attempt_id: id.into(),
+                reservation_id: id.into(),
+                baseline_commit: "base".into(),
+            },
+        )
+    }
+
+    fn finish(id: &str, status: E) -> Command {
+        Command::FinishExecution {
+            task_id: "t1".into(),
+            attempt_id: id.into(),
+            status,
+            summary: String::new(),
+        }
+    }
+
+    fn verify(id: &str, status: V, post: bool) -> Command {
+        let failed = u32::from(status == V::Failed);
+        let exit_code = Some(failed as i32);
+        if post {
+            Command::RecordPostMergeVerification {
+                task_id: "t1".into(),
+                attempt_id: id.into(),
+                status,
+                exit_code,
+                tests_run: 1,
+                tests_failed: failed,
+                summary: String::new(),
+            }
+        } else {
+            Command::RecordVerification {
+                task_id: "t1".into(),
+                attempt_id: id.into(),
+                status,
+                exit_code,
+                tests_run: 1,
+                tests_failed: failed,
+                summary: String::new(),
+            }
+        }
+    }
+
+    fn baseline(id: &str, clean: bool) -> Command {
+        Command::RecordBaselineCheck {
+            task_id: "t1".into(),
+            attempt_id: id.into(),
+            observed_commit: if clean { "base" } else { "drift" }.into(),
+            clean,
+            reason: None,
+        }
+    }
+
+    fn merge(id: &str, status: M) -> Command {
+        Command::RecordMerge {
+            task_id: "t1".into(),
+            attempt_id: id.into(),
+            status,
+            merged_commit: (status == M::Applied).then(|| "head".into()),
+            patch_path: None,
+            diagnostic: None,
+        }
+    }
+
+    fn settle(id: &str, actual_amount: u64) -> Command {
+        Command::SettleBudget {
+            reservation_id: id.into(),
+            actual_amount,
+            note: None,
+        }
+    }
+
+    fn unknown() -> Command {
+        Command::MarkBudgetUnknown {
+            reservation_id: "a".into(),
+            reason: "missing usage".into(),
+        }
+    }
+
+    fn reconcile() -> Command {
+        Command::ReconcileBudgetUnknown {
+            reservation_id: "a".into(),
+            actual_amount: 4,
+            note: None,
+        }
+    }
+
+    fn deliver(id: &str) -> Command {
+        Command::RecordDelivery {
+            task_id: "t1".into(),
+            attempt_id: id.into(),
+        }
+    }
+
+    fn verified(s: &KernelState, id: &str) -> KernelState {
+        let running = dispatch(s, id);
+        reject(&running, verify(id, V::Passed, false));
+        let executed = apply(&running, finish(id, E::Succeeded));
+        reject(&executed, baseline(id, true));
+        let verified = apply(&executed, verify(id, V::Passed, false));
+        reject(&verified, merge(id, M::Applied));
+        verified
+    }
+
+    fn merged(s: &KernelState, id: &str) -> KernelState {
+        let v = verified(s, id);
+        assert_eq!(
+            decide_settlement(5, v.budgets[UNIT].available, Ok(4)),
+            Ok(4)
+        );
+        let clean = apply(&v, baseline(id, true));
+        reject(&clean, verify(id, V::Passed, true));
+        let merged = apply(&clean, merge(id, M::Applied));
+        reject(&merged, deliver(id));
+        merged
+    }
+
+    #[test]
+    fn failures_drift_and_cas_conflict_block_delivery() {
+        let init = init_state(10);
+        let running = dispatch(&init, "a");
+        let failed = apply(&running, finish("a", E::Failed));
+        let executed = apply(&running, finish("a", E::Succeeded));
+        let unverified = apply(&executed, verify("a", V::Failed, false));
+        let v = apply(&executed, verify("a", V::Passed, false));
+        let drift = apply(&v, baseline("a", false));
+        reject(&drift, merge("a", M::Applied));
+        let clean = apply(&v, baseline("a", true));
+        let conflict = apply(&clean, merge("a", M::Conflict));
+        for (s, m, d) in [
+            (failed, M::NotApplicable, D::Failed),
+            (unverified, M::NotApplicable, D::Pending),
+            (drift, M::Drifted, D::Blocked),
+            (conflict, M::Conflict, D::Blocked),
+        ] {
+            let f = &s.tasks["t1"].four_state;
+            assert_eq!((f.merge_status, f.delivery_status), (m, d));
+            reject(&s, deliver("a"));
+        }
+    }
+
+    #[test]
+    fn unknown_or_overrun_before_baseline_must_be_reconciled() {
+        let v = verified(&init_state(10), "a");
+        for cost in [Err("missing"), Ok(11)] {
+            assert!(decide_settlement(5, 5, cost).is_err());
+            let held = apply(&v, unknown());
+            assert_eq!(held.budgets[UNIT].unknown_pending_count, 1);
+            assert_eq!(held.tasks["t1"].four_state.merge_status, M::Pending);
+            reject(&held, baseline("a", true));
+            reject(&held, merge("a", M::Applied));
+            reject(&held, deliver("a"));
+            reject(&held, reserve("b", 1));
+            let rejected = apply(&held, reconcile());
+            reject(&rejected, deliver("a"));
+            assert_eq!(dispatch(&rejected, "b").tasks["t1"].attempt_count, 2);
+        }
+    }
+
+    #[test]
+    fn rollback_then_retry_requires_fresh_evidence_and_settlement() {
+        let s = merged(&init_state(10), "a");
+        let failure = s
+            .transition(verify("a", V::Failed, true), RUN, "ev", None, 9)
+            .unwrap();
+        assert!(
+            matches!(&failure.effects[..],[Effect::RollbackMerge {merged_commit:Some(c),..}] if c=="head")
+        );
+        // A denied Git rollback emits no RolledBack event. Keep the unresolved merge visible.
+        assert_eq!(
+            failure.state.tasks["t1"].four_state.merge_status,
+            M::Applied
+        );
+        reject(&failure.state, deliver("a"));
+        let rolled = apply(&failure.state, merge("a", M::RolledBack));
+        assert_eq!(rolled.tasks["t1"].four_state.delivery_status, D::RolledBack);
+        reject(&rolled, deliver("a"));
+        let paid = apply(&rolled, settle("a", 4));
+        let retry = merged(&paid, "b");
+        reject(&retry, deliver("a"));
+        let passed = apply(&retry, verify("b", V::Passed, true));
+        let settled = apply(&passed, settle("b", 6));
+        let done = apply(&settled, deliver("b"));
+        assert_eq!(
+            done.tasks["t1"].four_state,
+            FourState {
+                execution_status: E::Succeeded,
+                verification_status: V::Passed,
+                merge_status: M::Applied,
+                delivery_status: D::Delivered
+            }
+        );
+        assert_eq!(done.tasks["t1"].post_merge_verified, Some(true));
+        assert_eq!(done.budgets[UNIT].unknown_pending_count, 0);
+        assert_eq!(done.budgets[UNIT].settled, 10);
+        reject(&done, reserve("c", 1));
+    }
+
+    #[test]
+    fn failed_settlement_rolls_back_then_reconciles() {
+        let s = apply(&merged(&init_state(10), "a"), verify("a", V::Passed, true));
+        assert!(matches!(
+            s.transition(settle("a", 11), RUN, "ev", None, 10),
+            Err(CoreError::BudgetOverrun { .. })
+        ));
+        let held = apply(&s, unknown());
+        let rolled = apply(&held, merge("a", M::RolledBack));
+        reject(&rolled, deliver("a"));
+        reject(&rolled, reserve("b", 1));
+        let closed = apply(&rolled, reconcile());
+        assert_eq!(closed.tasks["t1"].four_state.delivery_status, D::RolledBack);
+        reject(&closed, deliver("a"));
+    }
+
+    #[test]
+    fn raw_kernel_counterexamples_without_the_protocol_gate() {
+        // Characterization of the current API. Retire these witnesses when
+        // the kernel itself enforces the protocol's stronger preconditions.
+        let v = verified(&init_state(10), "a");
+        let clean = apply(&v, baseline("a", true));
+        let late = apply(&clean, unknown());
+        let applied = apply(&late, merge("a", M::Applied));
+        assert_eq!(applied.tasks["t1"].four_state.merge_status, M::Applied);
+        assert_eq!(applied.tasks["t1"].unknown_pending_reservations, 1);
+        println!("raw kernel: clean baseline -> unknown -> Applied with pending=1");
+        let verified = apply(
+            &apply(&clean, merge("a", M::Applied)),
+            verify("a", V::Passed, true),
+        );
+        for (first, second, order) in [
+            (unknown(), deliver("a"), "unknown -> delivery"),
+            (deliver("a"), unknown(), "delivery -> unknown"),
+        ] {
+            let end = apply(&apply(&verified, first), second);
+            assert_eq!(end.budgets[UNIT].unknown_pending_count, 1);
+            assert_eq!(end.tasks["t1"].unknown_pending_reservations, 1);
+            assert_eq!(end.tasks["t1"].four_state.delivery_status, D::Delivered);
+            println!("raw kernel: post-check passed -> {order}: Delivered with pending=1");
+        }
+    }
+
+    #[test]
+    fn another_tasks_hold_does_not_block_this_task() {
+        let s = apply(
+            &init_state(10),
+            Command::CreateTask {
+                task_id: "t2".into(),
+                title: "other".into(),
+            },
+        );
+        let reserved = apply(
+            &s,
+            Command::ReserveBudget {
+                task_id: "t2".into(),
+                reservation_id: "r2".into(),
+                amount: 1,
+                unit: UNIT.into(),
+            },
+        );
+        let held = apply(
+            &reserved,
+            Command::MarkBudgetUnknown {
+                reservation_id: "r2".into(),
+                reason: "unknown".into(),
+            },
+        );
+        let passed = apply(&merged(&held, "a"), verify("a", V::Passed, true));
+        let done = apply(&apply(&passed, settle("a", 4)), deliver("a"));
+        assert_eq!(done.tasks["t1"].unknown_pending_reservations, 0);
+        assert_eq!(done.tasks["t1"].four_state.delivery_status, D::Delivered);
+        assert_eq!(done.budgets[UNIT].unknown_pending_count, 1);
+    }
+
+    #[test]
+    fn kernel_amounts_straddle_sqlite_integer_ceiling() {
+        let max = i64::MAX as u64;
+        for amount in [max - 1, max, max + 1, u64::MAX] {
+            let s = apply(&init_state(amount), reserve("a", amount));
+            let settled = apply(&s, settle("a", amount));
+            assert_eq!(settled.budgets[UNIT].settled, amount);
+            assert_eq!(
+                i64::try_from(settled.budgets[UNIT].settled).is_ok(),
+                amount <= max
+            );
+        }
+    }
 }
