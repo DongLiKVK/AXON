@@ -81,7 +81,7 @@ jobs:
 
       - name: Run Node script tests
         shell: pwsh
-        run: node --test scripts/evolution/select.test.mjs scripts/self-repair/trial.test.mjs scripts/cost-audit/audit.test.mjs scripts/first-run/start.test.mjs
+        run: node --test scripts/evolution/select.test.mjs scripts/self-repair/trial.test.mjs scripts/cost-audit/audit.test.mjs scripts/first-run/start.test.mjs scripts/first-run/package-candidate.test.mjs
 
       - name: Run Python script tests
         shell: pwsh
