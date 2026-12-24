@@ -1,0 +1,334 @@
+{
+  "schemaVersion": 1,
+  "protocolId": "axon-b-line-12pairs-v1",
+  "seed": "b-line-seed-20261224",
+  "controlStrategy": "single_model:strong-fixed",
+  "treatmentStrategy": "axon:low-cost-escalate",
+  "version": "cost-audit-v1",
+  "baseline": "620bb2b",
+  "window": "2026-12-24/2026-12-24 UTC",
+  "budget": 300,
+  "budgetUnit": "logical_points",
+  "timeoutMs": 120000,
+  "maxRetries": 2,
+  "verifier": "independent-suite-v1",
+  "alternatingCounts": {
+    "controlFirst": 6,
+    "treatmentFirst": 6
+  },
+  "tasks": [
+    {
+      "taskId": "h02",
+      "summary": "heldout: json schema check",
+      "inputDigest": "sha256:8ecdb3f585fb4c86e45375a457d3fc6a32e812aea33529bb7cc3b17b574c3ecc",
+      "split": "heldout",
+      "baseline": "620bb2b",
+      "version": "cost-audit-v1",
+      "window": "2026-12-24/2026-12-24 UTC",
+      "budget": 300,
+      "budgetUnit": "logical_points",
+      "timeoutMs": 120000,
+      "maxRetries": 2,
+      "verifier": "independent-suite-v1",
+      "orderRank": 1,
+      "firstGroup": "single_model:strong-fixed",
+      "control": {
+        "runOrder": 1,
+        "cacheIsolationId": "10ab99f43f04e0473f13380efbd882719d73be1e713c8b727671402de57c4d0c",
+        "workdirIsolationId": "a776d76cc639d90656784edc3dcca0d1f675ba146443358883cd8eab374a134f"
+      },
+      "treatment": {
+        "runOrder": 2,
+        "cacheIsolationId": "8b1fc6ee275802e6608df8d1ad3b1f0eb10f64382083769f7fefd7f12b10ed2a",
+        "workdirIsolationId": "cb9f3741b53cfc6b6a4dab09bc2df81a873d14ac6846195ab7d8c16c3202e870"
+      }
+    },
+    {
+      "taskId": "t02",
+      "summary": "tuning: unit assertion update",
+      "inputDigest": "sha256:29c00064b0f816930bff382d128f7578bc6fe7df0277a5c8cca2573a4a18fb59",
+      "split": "tuning",
+      "baseline": "620bb2b",
+      "version": "cost-audit-v1",
+      "window": "2026-12-24/2026-12-24 UTC",
+      "budget": 300,
+      "budgetUnit": "logical_points",
+      "timeoutMs": 120000,
+      "maxRetries": 2,
+      "verifier": "independent-suite-v1",
+      "orderRank": 2,
+      "firstGroup": "axon:low-cost-escalate",
+      "control": {
+        "runOrder": 2,
+        "cacheIsolationId": "33e348ecf23f3608cfee05df3000ffc046eb8e93c6ab9a266ff61cc82e2ad3e2",
+        "workdirIsolationId": "a5d4675dff0569e2dfcd27b76bcc9ee35c2c4263203c43ea55adde1b180d6f92"
+      },
+      "treatment": {
+        "runOrder": 1,
+        "cacheIsolationId": "9e9d9ab54541452681365e0d95b3eeb812d9bbefa8d4468effbee62a794bf23d",
+        "workdirIsolationId": "c36ba24a6d9a3b1a8e74c593a1c63d17c59651e1fefb641ebc1d125f54828187"
+      }
+    },
+    {
+      "taskId": "t03",
+      "summary": "tuning: parser retry edge",
+      "inputDigest": "sha256:6703cdc1a1b946400eafb1d7a5fb415138a83a1da1542a0da50a469284ac8c03",
+      "split": "tuning",
+      "baseline": "620bb2b",
+      "version": "cost-audit-v1",
+      "window": "2026-12-24/2026-12-24 UTC",
+      "budget": 300,
+      "budgetUnit": "logical_points",
+      "timeoutMs": 120000,
+      "maxRetries": 2,
+      "verifier": "independent-suite-v1",
+      "orderRank": 3,
+      "firstGroup": "single_model:strong-fixed",
+      "control": {
+        "runOrder": 1,
+        "cacheIsolationId": "0540647304facbeda87e2a1984c2425eedde84fa2e7f9d7e5c1fb4b93e7a5eaf",
+        "workdirIsolationId": "3e39c2f484bcaf235929b58b82f208b30b877671594f8e72fe45979100bdd1e3"
+      },
+      "treatment": {
+        "runOrder": 2,
+        "cacheIsolationId": "240a5f6c3b62c22cb96c18d2a978d129a7718b073a61b5f7322d694410f8076a",
+        "workdirIsolationId": "554665f267c2473a0b4e10c36505fd65d9c4ea9a3965436f3540d4d7a10e24af"
+      }
+    },
+    {
+      "taskId": "h08",
+      "summary": "heldout: verified zero-cost free call",
+      "inputDigest": "sha256:c6f289746d7a885e8bcab4927e7b94aaa6597b0a0ccc7551bf35a0b45299d232",
+      "split": "heldout",
+      "baseline": "620bb2b",
+      "version": "cost-audit-v1",
+      "window": "2026-12-24/2026-12-24 UTC",
+      "budget": 300,
+      "budgetUnit": "logical_points",
+      "timeoutMs": 120000,
+      "maxRetries": 2,
+      "verifier": "independent-suite-v1",
+      "orderRank": 4,
+      "firstGroup": "axon:low-cost-escalate",
+      "control": {
+        "runOrder": 2,
+        "cacheIsolationId": "9671b2f687b1d96033b8362003193434014a4b82003be12f55bf3eefbafd3610",
+        "workdirIsolationId": "87657ad3ce4e2733d8cf73a9fca3ae1ceb4ec810e74a9b590b7615a72baa73eb"
+      },
+      "treatment": {
+        "runOrder": 1,
+        "cacheIsolationId": "8c15e2b852edc662ab38df18d5e53ed388bfea9371bf5649e3b7a46f2e22bf89",
+        "workdirIsolationId": "0fe7c592e39a90ac6967c5930a53b66803e457f801b759c53b3f3e4b459ef34e"
+      }
+    },
+    {
+      "taskId": "h06",
+      "summary": "heldout: strict export dedup",
+      "inputDigest": "sha256:2848cc50609cf1700ed3bff31f2ccbd2f55c0e90ab1b4998e7868b5c05da1d89",
+      "split": "heldout",
+      "baseline": "620bb2b",
+      "version": "cost-audit-v1",
+      "window": "2026-12-24/2026-12-24 UTC",
+      "budget": 300,
+      "budgetUnit": "logical_points",
+      "timeoutMs": 120000,
+      "maxRetries": 2,
+      "verifier": "independent-suite-v1",
+      "orderRank": 5,
+      "firstGroup": "single_model:strong-fixed",
+      "control": {
+        "runOrder": 1,
+        "cacheIsolationId": "d846ebad128dedacc3c1f4a08ed510ba413771b586f48ff1d4200a0850ecbacf",
+        "workdirIsolationId": "428e014412097ae9df25cb9a941fc57d55712a7facf7d851d5b703b51df643ea"
+      },
+      "treatment": {
+        "runOrder": 2,
+        "cacheIsolationId": "03e0ac10df519bd43f410a246fbb55c519b4f85144fa7e0368a3b4d99ba369ac",
+        "workdirIsolationId": "05d5c94a0b78c73161bd1077daa0399e689b7b3c6debc8e28aac9d49d57409f1"
+      }
+    },
+    {
+      "taskId": "t04",
+      "summary": "tuning: controller+worker handoff",
+      "inputDigest": "sha256:ffe3cdc4ffa163909af1422252db5123a9b3b53aca103ac7080d0d99f4bcf8d5",
+      "split": "tuning",
+      "baseline": "620bb2b",
+      "version": "cost-audit-v1",
+      "window": "2026-12-24/2026-12-24 UTC",
+      "budget": 300,
+      "budgetUnit": "logical_points",
+      "timeoutMs": 120000,
+      "maxRetries": 2,
+      "verifier": "independent-suite-v1",
+      "orderRank": 6,
+      "firstGroup": "axon:low-cost-escalate",
+      "control": {
+        "runOrder": 2,
+        "cacheIsolationId": "866f7e69324519fc25a58a67d607d2320afc7a7f9dd0bc95c8ac3379a83ca365",
+        "workdirIsolationId": "307ab5de5694a70adaad087e00522d26ffbf590d32eadd0aa60b27356f9fb67b"
+      },
+      "treatment": {
+        "runOrder": 1,
+        "cacheIsolationId": "aad24a38619709b0c89f6132bd8b3175ff58c30ecd08029d30cfe0d6e20e5626",
+        "workdirIsolationId": "4c4f3f0b6bf1166973bbdb0cbd9afcd3f658d8b0c97cb6029fe1254b0b7139a9"
+      }
+    },
+    {
+      "taskId": "h03",
+      "summary": "heldout: retryable timeout fix",
+      "inputDigest": "sha256:912b589d41915c58ffd76d76d3f681da538f2f9a1c99fa790c459d1da130453e",
+      "split": "heldout",
+      "baseline": "620bb2b",
+      "version": "cost-audit-v1",
+      "window": "2026-12-24/2026-12-24 UTC",
+      "budget": 300,
+      "budgetUnit": "logical_points",
+      "timeoutMs": 120000,
+      "maxRetries": 2,
+      "verifier": "independent-suite-v1",
+      "orderRank": 7,
+      "firstGroup": "single_model:strong-fixed",
+      "control": {
+        "runOrder": 1,
+        "cacheIsolationId": "085ab3433f912d09af8af62361f253be8e185be7ea38a8bb801c1e7cdfa54465",
+        "workdirIsolationId": "b778cf7a3e8b12f3388edc8f9f4950874514f9217f8880b243b4b89b7e1dfb1c"
+      },
+      "treatment": {
+        "runOrder": 2,
+        "cacheIsolationId": "fe4296ae2a733acdb558cbfa5998d3aadde87c4d7dd0f83ab8e861027786adc5",
+        "workdirIsolationId": "42a4570fc46d73cb12056842b47d5caff10c840ae57fc6d7c93d3fbde5d317da"
+      }
+    },
+    {
+      "taskId": "h07",
+      "summary": "heldout: cancelled run partial refund",
+      "inputDigest": "sha256:bbc19b95d255904c6a5b865251bed959f61abbc8353d4125455c0bc9add6857e",
+      "split": "heldout",
+      "baseline": "620bb2b",
+      "version": "cost-audit-v1",
+      "window": "2026-12-24/2026-12-24 UTC",
+      "budget": 300,
+      "budgetUnit": "logical_points",
+      "timeoutMs": 120000,
+      "maxRetries": 2,
+      "verifier": "independent-suite-v1",
+      "orderRank": 8,
+      "firstGroup": "axon:low-cost-escalate",
+      "control": {
+        "runOrder": 2,
+        "cacheIsolationId": "b6968d9fb923afd0a03b25f39830f21ddd9e61fe317a85163697e4f4c45fc3c6",
+        "workdirIsolationId": "0e4abd99a712dc9f0cf63a5ea3d1823ba89fa9b35eef387029526d2c00415ac2"
+      },
+      "treatment": {
+        "runOrder": 1,
+        "cacheIsolationId": "502457be7a898599d1b6988ad62bd1361d3eaab20eee205339c74ea7e94fb4ee",
+        "workdirIsolationId": "f0a449e7749af4f04b1eb8eedba8d75813e17c5d18a948db219f3f943a9bd3b9"
+      }
+    },
+    {
+      "taskId": "h04",
+      "summary": "heldout: hard defect all-fail control case",
+      "inputDigest": "sha256:736c96bfcd9329f53c57c05cca489fd2f6e27b4f834eefdd3ba3ca1a69df0860",
+      "split": "heldout",
+      "baseline": "620bb2b",
+      "version": "cost-audit-v1",
+      "window": "2026-12-24/2026-12-24 UTC",
+      "budget": 300,
+      "budgetUnit": "logical_points",
+      "timeoutMs": 120000,
+      "maxRetries": 2,
+      "verifier": "independent-suite-v1",
+      "orderRank": 9,
+      "firstGroup": "single_model:strong-fixed",
+      "control": {
+        "runOrder": 1,
+        "cacheIsolationId": "d2b37edf542e59a490b2455f2910dca9b830d711c3f8ca983a1393655ed96600",
+        "workdirIsolationId": "c2bb0df3a4c4249d24ea2da012e83e34ec53d059da1b099cb2204d18aa5ea84a"
+      },
+      "treatment": {
+        "runOrder": 2,
+        "cacheIsolationId": "88cff9a4c7c56aae26655b61cff8387e516d5d13f90ee5703b50e3449bb4e161",
+        "workdirIsolationId": "924b305f7d73502bb80f1e7a8706747bced85c3cd3d007c398a259e3b6d3039a"
+      }
+    },
+    {
+      "taskId": "h01",
+      "summary": "heldout: refund rounding guard",
+      "inputDigest": "sha256:9df3f81e5d3a1c7fd400524cdce7e80e01c0fdd82d92c35bb5acbd9f982361a9",
+      "split": "heldout",
+      "baseline": "620bb2b",
+      "version": "cost-audit-v1",
+      "window": "2026-12-24/2026-12-24 UTC",
+      "budget": 300,
+      "budgetUnit": "logical_points",
+      "timeoutMs": 120000,
+      "maxRetries": 2,
+      "verifier": "independent-suite-v1",
+      "orderRank": 10,
+      "firstGroup": "axon:low-cost-escalate",
+      "control": {
+        "runOrder": 2,
+        "cacheIsolationId": "8272f11f7429c3b4a065e454430c4c7295007f683c7fea78caefe7e0acd4fb73",
+        "workdirIsolationId": "80e580ac55569db4b55c588f64303512af117d9135312e3530e7da8e026c9357"
+      },
+      "treatment": {
+        "runOrder": 1,
+        "cacheIsolationId": "5e9f3442869a89e38f19245c955882732525ef7f1b6dded77eec3b2b1553b698",
+        "workdirIsolationId": "f5a632747e8fde6eefee84091c2368ac7faf0b4db185fb445a3d4dd50b9c5444"
+      }
+    },
+    {
+      "taskId": "t01",
+      "summary": "tuning: simple doc fix",
+      "inputDigest": "sha256:6c708bbb34583a508822eae302137c26fd31ed7ee49c7e22f77f7b5fe06684eb",
+      "split": "tuning",
+      "baseline": "620bb2b",
+      "version": "cost-audit-v1",
+      "window": "2026-12-24/2026-12-24 UTC",
+      "budget": 300,
+      "budgetUnit": "logical_points",
+      "timeoutMs": 120000,
+      "maxRetries": 2,
+      "verifier": "independent-suite-v1",
+      "orderRank": 11,
+      "firstGroup": "single_model:strong-fixed",
+      "control": {
+        "runOrder": 1,
+        "cacheIsolationId": "e6e9247d5baf7303cd678f5aa4bd05e326a0c69ac5ceb010ef86921fd63f1d28",
+        "workdirIsolationId": "b9b0d97fba9080894568ba2566efeecbf0aea93a2e060e460c2d7f117d86445f"
+      },
+      "treatment": {
+        "runOrder": 2,
+        "cacheIsolationId": "5ce8abe2cca10b9c0abe87e7bbb8d98124295c73d28ca7ea078243f32d1f07b6",
+        "workdirIsolationId": "ac876baafcd676b209e6a37946bab60328a848a224c601ba315f3b80d24d30d4"
+      }
+    },
+    {
+      "taskId": "h05",
+      "summary": "heldout: escalation recovery patch",
+      "inputDigest": "sha256:a1e468666b99ef47887c8693190417101d5f740b958d1400612d9c33c2f3ef8e",
+      "split": "heldout",
+      "baseline": "620bb2b",
+      "version": "cost-audit-v1",
+      "window": "2026-12-24/2026-12-24 UTC",
+      "budget": 300,
+      "budgetUnit": "logical_points",
+      "timeoutMs": 120000,
+      "maxRetries": 2,
+      "verifier": "independent-suite-v1",
+      "orderRank": 12,
+      "firstGroup": "axon:low-cost-escalate",
+      "control": {
+        "runOrder": 2,
+        "cacheIsolationId": "1a137ede5c407894e04fc7f29ee804df9fb8155ad0cdf0e821d9b46ab5854afd",
+        "workdirIsolationId": "29a48bf09b986f38274b8ac35c07a9b5f43098845665a7ee47fbb82211af491c"
+      },
+      "treatment": {
+        "runOrder": 1,
+        "cacheIsolationId": "c532fd4450814aec065dd820b008cee8eca55d84b064bec5280f5545e0252051",
+        "workdirIsolationId": "6b579be80b35e8a1257e2dc7614eb62a99ae7c8a7c8ff71021e9587b7bb98786"
+      }
+    }
+  ],
+  "manifestDigest": "51d2debb154baa6c6ba1ba668db7b1996cac241cd1a3638cfbf90ce8a846dd18"
+}

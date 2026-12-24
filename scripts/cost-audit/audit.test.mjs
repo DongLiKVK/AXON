@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { audit, summarize } from './audit.mjs';
+import { audit, computeCanonicalSha256, freezePairedProtocol, summarize } from './audit.mjs';
 
 // Synthetic only. The two strategies have different calls and verdicts.
 function fixture() {
@@ -194,4 +194,223 @@ test('controller and worker in the same attempt share one verdict', () => {
     a.bills.push({ ...a.bills[1], requestId, entryId: requestId });
   });
   assert.deepEqual(r.groups[0].unitCost, { currency: 'USD', minor: 64, deliveries: 4 });
+});
+
+function protocolSpec() {
+  return {
+    protocolId: 'proto-r1',
+    seed: 'seed-2026-r1',
+    controlStrategy: 'direct-paid',
+    treatmentStrategy: 'axon-pool',
+    version: 'v1.0.0',
+    window: '2026-02-01/2026-02-28 UTC',
+    budget: 200,
+    budgetUnit: 'points',
+    timeoutMs: 60000,
+    maxRetries: 2,
+    verifier: 'verify-suite-v1',
+    tasks: Array.from({ length: 12 }, (_, i) => ({
+      taskId: 'task-' + String(i + 1).padStart(2, '0'),
+      summary: 'paired benchmark task ' + (i + 1),
+      inputDigest: 'digest-' + String(i + 1).padStart(2, '0'),
+      split: i < 4 ? 'tuning' : 'heldout',
+    })),
+  };
+}
+
+function protocolFixture(manifest) {
+  function buildGroup(strategy, side, prefix) {
+    const tasks = manifest.tasks.map(t => ({
+      taskId: t.taskId,
+      summary: t.summary,
+      inputDigest: t.inputDigest,
+      baseline: t.baseline,
+      version: t.version,
+      window: t.window,
+      budget: t.budget,
+      budgetUnit: t.budgetUnit,
+      standard: 'suite-v1',
+      timeoutMs: t.timeoutMs,
+      maxRetries: t.maxRetries,
+      verifier: t.verifier,
+      split: t.split,
+      orderRank: t.orderRank,
+      runOrder: t[side].runOrder,
+      cacheIsolationId: t[side].cacheIsolationId,
+      workdirIsolationId: t[side].workdirIsolationId,
+    }));
+    const receipts = [];
+    const verdicts = [];
+    const bills = [];
+    for (const [i, t] of manifest.tasks.entries()) {
+      const requestId = prefix + String(i + 1).padStart(63, '0');
+      receipts.push({
+        requestId,
+        taskId: t.taskId,
+        attempt: 1,
+        role: 'controller',
+        status: 'ok',
+      });
+      verdicts.push({ taskId: t.taskId, attempt: 1, qualified: true });
+      bills.push({
+        requestId,
+        entryId: requestId,
+        source: 'invoice',
+        kind: 'charge',
+        confirmed: true,
+        currency: 'USD',
+        minor: side === 'control' ? 10 : 5,
+      });
+    }
+    return { strategy, origin: 'synthetic', tasks, receipts, verdicts, bills };
+  }
+  return [
+    buildGroup(manifest.controlStrategy, 'control', '1'),
+    buildGroup(manifest.treatmentStrategy, 'treatment', '2'),
+  ];
+}
+
+test('freezePairedProtocol is deterministic with 6/6 alternation, unique isolation IDs and digest validation', () => {
+  const spec = protocolSpec();
+  const m1 = freezePairedProtocol(spec);
+  const m2 = freezePairedProtocol({ ...spec, tasks: [...spec.tasks].reverse() });
+  assert.deepEqual(m1, m2);
+  assert.equal(m1.baseline, 'v1.0.0');
+  assert.deepEqual(m1.alternatingCounts, { controlFirst: 6, treatmentFirst: 6 });
+  assert.equal(m1.tasks.length, 12);
+  assert.match(m1.manifestDigest, /^[a-f0-9]{64}$/);
+  const { manifestDigest, ...withoutDigest } = m1;
+  assert.equal(manifestDigest, computeCanonicalSha256(withoutDigest));
+
+  const cacheIds = new Set();
+  const workdirIds = new Set();
+  for (const [idx, t] of m1.tasks.entries()) {
+    assert.equal(t.orderRank, idx + 1);
+    const expectedControlOrder = idx % 2 === 0 ? 1 : 2;
+    assert.equal(t.control.runOrder, expectedControlOrder);
+    assert.equal(t.treatment.runOrder, expectedControlOrder === 1 ? 2 : 1);
+    cacheIds.add(t.control.cacheIsolationId);
+    cacheIds.add(t.treatment.cacheIsolationId);
+    workdirIds.add(t.control.workdirIsolationId);
+    workdirIds.add(t.treatment.workdirIsolationId);
+  }
+  assert.equal(cacheIds.size, 24);
+  assert.equal(workdirIds.size, 24);
+
+  assert.throws(() => freezePairedProtocol({
+    ...spec,
+    tasks: spec.tasks.map(t => ({ ...t, split: 'tuning' })),
+  }));
+  assert.throws(() => freezePairedProtocol({
+    ...spec,
+    tasks: [...spec.tasks, { ...spec.tasks[0] }],
+  }));
+  assert.throws(() => freezePairedProtocol({
+    ...spec,
+    treatmentStrategy: spec.controlStrategy,
+  }));
+});
+
+test('audit with a valid 12-pair synthetic protocol and manifest passes', () => {
+  const manifest = freezePairedProtocol(protocolSpec());
+  const [left, right] = protocolFixture(manifest);
+  const report = audit(left, right, { manifest });
+  assert.equal(report.comparable, true);
+  assert.deepEqual(report.issues, []);
+  assert.equal(report.protocol.manifestVerified, true);
+  assert.equal(report.protocol.alternationChecked, true);
+  assert.deepEqual(report.protocol.alternatingCounts, { leftFirst: 6, rightFirst: 6 });
+  assert.equal(report.protocol.isolationChecked, true);
+  assert.equal(report.protocol.manifestDigest, manifest.manifestDigest);
+  assert.deepEqual(report.sampleCounts, {
+    totalPaired: 12,
+    syntheticPairs: 12,
+    observedPairs: 0,
+    heldoutPairs: 8,
+    tuningPairs: 4,
+    unspecifiedSplitPairs: 0,
+  });
+});
+
+test('protocol field mismatches, order/isolation violations, retry limits and manifest tampering block comparison', () => {
+  const manifest = freezePairedProtocol(protocolSpec());
+
+  const runCase = (mutate, useManifest = false) => {
+    const [left, right] = protocolFixture(manifest);
+    const m = structuredClone(manifest);
+    mutate(left, right, m);
+    return audit(left, right, useManifest ? { manifest: m } : {});
+  };
+
+  for (const [field, value] of [
+    ['timeoutMs', 30000],
+    ['maxRetries', 1],
+    ['verifier', 'other-verifier'],
+    ['split', 'tuning'],
+    ['orderRank', 99],
+  ]) {
+    const r = runCase((left) => {
+      const target = field === 'split'
+        ? left.tasks.find(t => t.split === 'heldout')
+        : left.tasks[0];
+      target[field] = value;
+    });
+    assert.equal(r.comparable, false, field);
+    assert.match(r.issues.join(), new RegExp('unaligned:.*' + field));
+  }
+
+  const nonPairedOrder = runCase((left, right) => {
+    left.tasks[0].runOrder = 1;
+    right.tasks[0].runOrder = 1;
+  });
+  assert.equal(nonPairedOrder.comparable, false);
+  assert.match(nonPairedOrder.issues.join(), /order-not-paired/);
+
+  const nonAlternatingOrder = runCase((left, right) => {
+    left.tasks[1].runOrder = 1;
+    right.tasks[1].runOrder = 2;
+  });
+  assert.equal(nonAlternatingOrder.comparable, false);
+  assert.match(nonAlternatingOrder.issues.join(), /order-not-alternating/);
+
+  const reusedCache = runCase((left, right) => {
+    right.tasks[0].cacheIsolationId = left.tasks[0].cacheIsolationId;
+  });
+  assert.equal(reusedCache.comparable, false);
+  assert.match(reusedCache.issues.join(), /shared-cache-isolation/);
+
+  const reusedWorkdir = runCase((left, right) => {
+    right.tasks[0].workdirIsolationId = left.tasks[0].workdirIsolationId;
+  });
+  assert.equal(reusedWorkdir.comparable, false);
+  assert.match(reusedWorkdir.issues.join(), /shared-workdir-isolation/);
+
+  const retryExceeded = runCase((left) => {
+    const taskId = left.tasks[0].taskId;
+    for (const attempt of [2, 3, 4]) {
+      const requestId = '9' + String(attempt).padStart(63, '0');
+      left.receipts.push({ requestId, taskId, attempt, role: 'worker', status: 'ok' });
+      left.verdicts.push({ taskId, attempt, qualified: true });
+      left.bills.push({
+        requestId, entryId: requestId, source: 'invoice',
+        kind: 'charge', confirmed: true, currency: 'USD', minor: 1,
+      });
+    }
+  });
+  assert.equal(retryExceeded.comparable, false);
+  assert.match(retryExceeded.groups[0].issues.join(), /max-retries-exceeded/);
+
+  const tamperedDigest = runCase((_left, _right, m) => {
+    m.manifestDigest = '0'.repeat(64);
+  }, true);
+  assert.equal(tamperedDigest.comparable, false);
+  assert.equal(tamperedDigest.protocol.manifestVerified, false);
+  assert.match(tamperedDigest.issues.join(), /manifest-digest-mismatch/);
+
+  const mismatchedStrategy = runCase((left) => {
+    left.strategy = 'wrong-strategy';
+  }, true);
+  assert.equal(mismatchedStrategy.comparable, false);
+  assert.equal(mismatchedStrategy.protocol.manifestVerified, false);
+  assert.match(mismatchedStrategy.issues.join(), /manifest-strategy-mismatch/);
 });
