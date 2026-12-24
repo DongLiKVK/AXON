@@ -232,10 +232,6 @@
       "count": 2,
       "max_lines": 150
     },
-    "crates/axon-pool/src/http_writer.rs": {
-      "count": 3,
-      "max_lines": 476
-    },
     "crates/axon-pool/src/legacy_import.rs": {
       "count": 1,
       "max_lines": 270
@@ -325,7 +321,6 @@
     "crates/axon-cli/src/soak.rs": 1849,
     "crates/axon-core/src/state.rs": 2178,
     "crates/axon-pool/src/http.rs": 1263,
-    "crates/axon-pool/src/http_writer.rs": 1537,
     "crates/axon-pool/src/scheduler.rs": 1344,
     "crates/axon-pool/src/scheduler/slot_exec.rs": 1269,
     "crates/axon-security/src/l0_preflight.rs": 1391,

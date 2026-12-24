@@ -149,8 +149,8 @@
         "axon-store"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
-      "file_count": 39,
-      "prod_lines": 26751,
+      "file_count": 41,
+      "prod_lines": 26852,
       "protected_tests": [
         "crates/axon-pool/tests/c_line_pool_concurrency.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
@@ -2342,8 +2342,8 @@
       "summary": "Synchronous HTTP/1.1 + HTTPS (`rustls` + `ring` + `webpki-root-certs`) OpenAI-compatible client."
     },
     {
-      "budget_ceiling": 1537,
-      "budget_headroom": 0,
+      "budget_ceiling": 1200,
+      "budget_headroom": 438,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2355,10 +2355,48 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib http_writer",
       "invariants": [],
       "path": "crates/axon-pool/src/http_writer.rs",
-      "prod_lines": 1537,
+      "prod_lines": 762,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Constrained OpenAI Function-Calling writer loop inside an isolated detached Git worktree."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 548,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib http_writer_tools",
+      "invariants": [],
+      "path": "crates/axon-pool/src/http_writer_tools.rs",
+      "prod_lines": 652,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Tool schema definitions, path confinement, and `read_file`/`edit_file`/`run_verify`"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 976,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib http_writer_verify",
+      "invariants": [],
+      "path": "crates/axon-pool/src/http_writer_verify.rs",
+      "prod_lines": 224,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Bounded verification command execution and output truncation/signature helpers"
     },
     {
       "budget_ceiling": 1200,
