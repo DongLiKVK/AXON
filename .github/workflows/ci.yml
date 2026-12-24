@@ -91,7 +91,7 @@ jobs:
         shell: pwsh
         env:
           AXON_TEST_BIN: D:\actions-runner\axon-cache\target\debug\axon.exe
-        run: node --test scripts/evolution/select.test.mjs scripts/evolution/archive.test.mjs scripts/evolution/funnel.test.mjs scripts/self-repair/trial.test.mjs scripts/cost-audit/audit.test.mjs scripts/first-run/start.test.mjs scripts/first-run/package-candidate.test.mjs
+        run: node --test scripts/evolution/select.test.mjs scripts/evolution/archive.test.mjs scripts/evolution/funnel.test.mjs scripts/evolution/run-cycle.test.mjs scripts/self-repair/trial.test.mjs scripts/cost-audit/audit.test.mjs scripts/first-run/start.test.mjs scripts/first-run/package-candidate.test.mjs
 
       - name: Run Python script tests
         shell: pwsh
