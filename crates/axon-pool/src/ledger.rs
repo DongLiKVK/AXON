@@ -314,6 +314,53 @@ impl PoolLedger {
             .record_slot_failure(slot_id, error_code, cooldown_until_ms, now_ms)?)
     }
 
+    pub fn record_slot_hard_failure(
+        &self,
+        slot_id: &str,
+        error_code: &str,
+        now_ms: u64,
+    ) -> Result<(u32, u64), PoolError> {
+        Ok(self
+            .store
+            .record_slot_hard_failure(slot_id, error_code, now_ms)?)
+    }
+
+    pub fn record_slot_long_cooldown(
+        &self,
+        slot_id: &str,
+        reason: &str,
+        error_code: &str,
+        cooldown_until_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), PoolError> {
+        self.store.record_slot_long_cooldown(
+            slot_id,
+            reason,
+            error_code,
+            cooldown_until_ms,
+            now_ms,
+        )?;
+        Ok(())
+    }
+
+    pub fn record_slot_aimd_state(
+        &self,
+        slot_id: &str,
+        aimd_cap: usize,
+        remaining_pct: Option<u8>,
+        latency_ewma_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<(), PoolError> {
+        self.store.record_slot_aimd_state(
+            slot_id,
+            aimd_cap,
+            remaining_pct,
+            latency_ewma_ms,
+            now_ms,
+        )?;
+        Ok(())
+    }
+
     pub fn load_slot_health(&self) -> Result<BTreeMap<String, SlotHealth>, PoolError> {
         Ok(self.store.load_slot_health()?)
     }

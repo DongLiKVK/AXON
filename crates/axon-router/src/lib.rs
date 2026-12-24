@@ -4,6 +4,7 @@ pub mod engine;
 pub mod fixture;
 pub mod online;
 pub mod types;
+pub mod v41_pool;
 
 pub use engine::{DispatchGuard, compare_strategies, evaluate_strategy};
 pub use fixture::{builtin_default_policy, builtin_offline_trace};
@@ -19,4 +20,12 @@ pub use online::{
 pub use types::{
     AttemptTrace, ComparisonReport, OfflineModelTrace, OfflineTraceDataset, RouterError,
     RouterPolicy, RoutingStrategy, StrategySummary, TaskOutcome, TaskResult,
+};
+pub use v41_pool::{
+    BillingKind, CLI_AIMD_RECOVERY_MIN_PCT, CLI_LOW_WATERMARK_PCT, CooldownReason, EffortLevel,
+    HARD_FAILURE_STREAK_THRESHOLD, PoolTier, PrivacyMode, QUOTA_EXHAUSTED_COOLDOWN_MS,
+    RISK_CONTROL_24H_COOLDOWN_MS, RunMode, SHORT_HARD_FAILURE_COOLDOWN_MS, TaskRisk,
+    V41RoutingDecision, V41RoutingRequest, V41SelectedSlot, V41SkippedSlot, V41SlotCandidate,
+    compute_aimd_concurrency_cap, is_latency_spike, select_v41_slots, update_ewma_ms,
+    v41_priority_group,
 };

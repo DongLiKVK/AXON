@@ -227,6 +227,7 @@ fn real_axon_mcp_drives_pure_rust_daemon_end_to_end() {
             isolation: "worktree".into(),
             max_concurrency: 2,
             max_output_tokens: None,
+            ..Default::default()
         }],
         ..PoolConfig::default()
     };
@@ -383,6 +384,7 @@ fn round4_real_daemon_repeat_review_zero_settlement_and_session_isolation() {
             isolation: "worktree".into(),
             max_concurrency: 2,
             max_output_tokens: None,
+            ..Default::default()
         }],
         ..PoolConfig::default()
     };

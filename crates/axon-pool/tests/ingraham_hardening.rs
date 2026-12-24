@@ -71,6 +71,7 @@ fn make_ep(id: &str, url: &str, rank: i32, max_output_tokens: Option<u32>) -> En
         supports_tools: false,
         max_output_tokens,
         headers: Default::default(),
+        ..Default::default()
     }
 }
 

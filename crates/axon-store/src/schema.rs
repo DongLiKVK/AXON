@@ -237,7 +237,12 @@ CREATE TABLE IF NOT EXISTS slot_health (
     cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
     last_error_code TEXT,
     last_ok_at_ms INTEGER,
-    last_failed_at_ms INTEGER
+    last_failed_at_ms INTEGER,
+    cooldown_reason TEXT,
+    hard_failure_streak INTEGER NOT NULL DEFAULT 0,
+    aimd_concurrency_cap INTEGER,
+    last_remaining_pct INTEGER,
+    last_latency_ewma_ms INTEGER
 );
 "#;
 
@@ -268,6 +273,14 @@ const DISPATCH_LOG_ADDITIVE_COLS: &[(&str, &str)] = &[
     ("tests_run", "INTEGER"),
     ("baseline_tests_run", "INTEGER"),
     ("task_profile_key", "TEXT"),
+];
+
+const SLOT_HEALTH_ADDITIVE_COLS: &[(&str, &str)] = &[
+    ("cooldown_reason", "TEXT"),
+    ("hard_failure_streak", "INTEGER NOT NULL DEFAULT 0"),
+    ("aimd_concurrency_cap", "INTEGER"),
+    ("last_remaining_pct", "INTEGER"),
+    ("last_latency_ewma_ms", "INTEGER"),
 ];
 
 pub fn configure_wal(conn: &Connection) -> Result<(), StoreError> {
@@ -321,6 +334,14 @@ pub fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
             "CREATE INDEX IF NOT EXISTS idx_negative_results_baseline_patch ON negative_results(repo_baseline, patch_sha256);
              CREATE INDEX IF NOT EXISTS idx_negative_results_logical_task ON negative_results(logical_task_id, id DESC);",
         )?;
+    }
+    if table_exists(conn, "slot_health")? {
+        for (col, ddl) in SLOT_HEALTH_ADDITIVE_COLS {
+            if !table_has_column(conn, "slot_health", col)? {
+                let sql = format!("ALTER TABLE slot_health ADD COLUMN {col} {ddl}");
+                conn.execute(&sql, [])?;
+            }
+        }
     }
     Ok(())
 }

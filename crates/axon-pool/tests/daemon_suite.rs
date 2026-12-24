@@ -254,6 +254,7 @@ fn daemon_http_health_status_auth_and_shutdown() {
             isolation: "worktree".into(),
             max_concurrency: 2,
             max_output_tokens: None,
+            ..Default::default()
         }],
         ..PoolConfig::default()
     };
@@ -374,6 +375,7 @@ fn daemon_mcp_readonly_failover_and_cost_cap() {
                 supports_tools: false,
                 max_output_tokens: None,
                 headers: BTreeMap::new(),
+                ..Default::default()
             },
             EndpointConfig {
                 id: "paid-blocked".into(),
@@ -393,6 +395,7 @@ fn daemon_mcp_readonly_failover_and_cost_cap() {
                 supports_tools: false,
                 max_output_tokens: None,
                 headers: BTreeMap::new(),
+                ..Default::default()
             },
         ],
         cli_accounts: vec![CliAccountConfig {
@@ -404,6 +407,7 @@ fn daemon_mcp_readonly_failover_and_cost_cap() {
             isolation: "worktree".into(),
             max_concurrency: 2,
             max_output_tokens: None,
+            ..Default::default()
         }],
         ..PoolConfig::default()
     };
@@ -471,6 +475,7 @@ fn daemon_mcp_writer_worktree_and_scope_enforcement() {
             isolation: "worktree".into(),
             max_concurrency: 2,
             max_output_tokens: None,
+            ..Default::default()
         }],
         ..PoolConfig::default()
     };
@@ -586,6 +591,7 @@ fn daemon_utf16_output_pagination_reassembles_exact_text() {
             isolation: "worktree".into(),
             max_concurrency: 2,
             max_output_tokens: None,
+            ..Default::default()
         }],
         ..PoolConfig::default()
     };
@@ -1477,6 +1483,7 @@ fn cli_single_account_multi_concurrency_runs_in_parallel() {
             isolation: "worktree".into(),
             max_concurrency: 2,
             max_output_tokens: None,
+            ..Default::default()
         }],
         ..PoolConfig::default()
     };
@@ -1561,6 +1568,7 @@ fn cli_multi_account_least_loaded_spreads_across_accounts() {
                 isolation: "worktree".into(),
                 max_concurrency: 2,
                 max_output_tokens: None,
+                ..Default::default()
             },
             CliAccountConfig {
                 account: "acc-b".into(),
@@ -1571,6 +1579,7 @@ fn cli_multi_account_least_loaded_spreads_across_accounts() {
                 isolation: "worktree".into(),
                 max_concurrency: 2,
                 max_output_tokens: None,
+                ..Default::default()
             },
         ],
         ..PoolConfig::default()
@@ -1649,6 +1658,7 @@ fn daemon_fifo_queue_waits_for_slots_and_defers_writer_worktrees() {
             isolation: "worktree".into(),
             max_concurrency: 1,
             max_output_tokens: None,
+            ..Default::default()
         }],
         ..PoolConfig::default()
     };
@@ -1786,6 +1796,7 @@ fn daemon_queue_wait_timeout_fails_cleanly_without_leaking_queue() {
             isolation: "worktree".into(),
             max_concurrency: 1,
             max_output_tokens: None,
+            ..Default::default()
         }],
         ..PoolConfig::default()
     };
@@ -1857,6 +1868,7 @@ fn cli_multi_concurrency_isolated_timeout_does_not_cooldown_entire_account() {
                 isolation: "worktree".into(),
                 max_concurrency: 2,
                 max_output_tokens: None,
+                ..Default::default()
             }],
             ..PoolConfig::default()
         };
@@ -1965,6 +1977,7 @@ process.exit(1);
                 isolation: "worktree".into(),
                 max_concurrency: 2,
                 max_output_tokens: None,
+                ..Default::default()
             },
             CliAccountConfig {
                 account: "worker-b".into(),
@@ -1975,6 +1988,7 @@ process.exit(1);
                 isolation: "worktree".into(),
                 max_concurrency: 2,
                 max_output_tokens: None,
+                ..Default::default()
             },
         ],
         ..PoolConfig::default()
@@ -2134,6 +2148,7 @@ fn daemon_mcp_structured_content_matches_output_schema() {
             isolation: "worktree".into(),
             max_concurrency: 2,
             max_output_tokens: None,
+            ..Default::default()
         }],
         ..PoolConfig::default()
     };
@@ -2369,6 +2384,7 @@ process.exit(1);
                 isolation: "worktree".into(),
                 max_concurrency: 2,
                 max_output_tokens: None,
+                ..Default::default()
             },
             CliAccountConfig {
                 account: "worker-b".into(),
@@ -2379,6 +2395,7 @@ process.exit(1);
                 isolation: "worktree".into(),
                 max_concurrency: 2,
                 max_output_tokens: None,
+                ..Default::default()
             },
         ],
         ..PoolConfig::default()
@@ -2811,6 +2828,7 @@ fn daemon_live_streaming_progress_and_jobs_api() {
             isolation: "worktree".into(),
             max_concurrency: 2,
             max_output_tokens: None,
+            ..Default::default()
         }],
         ..PoolConfig::default()
     };
@@ -2939,6 +2957,7 @@ fn daemon_writer_diff_endpoint_and_cancel_csrf_guard() {
             isolation: "worktree".into(),
             max_concurrency: 2,
             max_output_tokens: None,
+            ..Default::default()
         }],
         ..PoolConfig::default()
     };

@@ -77,6 +77,7 @@ fn make_endpoint(id: &str, url: &str, rank: i32) -> EndpointConfig {
         supports_tools: false,
         max_output_tokens: None,
         headers: Default::default(),
+        ..Default::default()
     }
 }
 
@@ -523,6 +524,7 @@ process.exit(1);
             isolation: "worktree".into(),
             max_concurrency: 2,
             max_output_tokens: None,
+            ..Default::default()
         }],
         cli_dispatch_script: Some(script.to_string_lossy().into_owned()),
         policy: PoolPolicy {

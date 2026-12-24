@@ -225,6 +225,7 @@ pub fn import_legacy_preferences(
                     .filter(|&v| v >= 1 && v <= u32::MAX as u64)
                     .map(|v| v as u32),
                 headers,
+                ..Default::default()
             });
         }
     }
@@ -274,6 +275,7 @@ pub fn import_legacy_preferences(
                     .and_then(Value::as_u64)
                     .filter(|&v| v >= 1 && v <= u32::MAX as u64)
                     .map(|v| v as u32),
+                ..Default::default()
             });
         }
     }
@@ -294,6 +296,7 @@ pub fn import_legacy_preferences(
         endpoints,
         cli_accounts,
         cli_dispatch_script: None,
+        ..Default::default()
     };
     cfg.validate()?;
 

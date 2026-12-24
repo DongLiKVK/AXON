@@ -143,6 +143,7 @@ fn ep(url: &str) -> EndpointConfig {
         supports_tools: false,
         max_output_tokens: None,
         headers: Default::default(),
+        ..Default::default()
     }
 }
 

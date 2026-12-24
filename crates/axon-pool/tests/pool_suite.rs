@@ -105,6 +105,7 @@ fn base_endpoint(id: &str, url: &str, cost_tier: CostTier, rank: i32) -> Endpoin
         supports_tools: false,
         max_output_tokens: None,
         headers: BTreeMap::new(),
+        ..Default::default()
     }
 }
 

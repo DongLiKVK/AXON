@@ -528,6 +528,18 @@ impl PoolScheduler {
             drop(cli_permit);
             return Ok(None);
         };
+        let health_snapshot = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .load_slot_health()
+            .unwrap_or_default();
+        let aimd_cap = self.effective_cli_concurrency(&acc.account, &health_snapshot);
+        if guards.limiter.in_flight() > aimd_cap {
+            drop(slot_permit);
+            drop(cli_permit);
+            return Ok(None);
+        }
         let Ok(is_probe) = guards.breaker.before_call() else {
             drop(slot_permit);
             drop(cli_permit);
@@ -699,6 +711,35 @@ impl PoolScheduler {
                         finish_ms,
                     )?;
                 }
+                let remaining_pct: Option<u8> = res
+                    .min_remaining
+                    .map(|v| (v.clamp(0.0, 1.0) * 100.0).round() as u8);
+                let prev_health = ledger
+                    .load_slot_health()
+                    .ok()
+                    .and_then(|m| m.get(&slot_id).cloned());
+                let base_cap = acc.max_concurrency.max(1);
+                let prev_cap = prev_health
+                    .as_ref()
+                    .and_then(|h| h.aimd_concurrency_cap)
+                    .unwrap_or(base_cap);
+                let prev_ewma = prev_health.as_ref().and_then(|h| h.last_latency_ewma_ms);
+                let latency_spike = axon_router::is_latency_spike(res.elapsed_ms, prev_ewma);
+                let next_ewma = axon_router::update_ewma_ms(prev_ewma, res.elapsed_ms);
+                let next_cap = axon_router::compute_aimd_concurrency_cap(
+                    Some(prev_cap),
+                    base_cap,
+                    remaining_pct,
+                    latency_spike,
+                    !latency_spike,
+                );
+                let _ = ledger.record_slot_aimd_state(
+                    &slot_id,
+                    next_cap,
+                    remaining_pct,
+                    Some(next_ewma),
+                    finish_ms,
+                );
                 ledger.record_slot_ok(&slot_id, finish_ms)?;
                 drop(ledger);
                 drop(slot_permit);
@@ -909,45 +950,83 @@ impl PoolScheduler {
         fin.timings = timings;
         let _ = ledger.record_finish(&fin);
         if status_label != "cancelled" {
-            let prev_failures = ledger
-                .load_slot_health()
-                .ok()
-                .and_then(|m| m.get(slot_id).map(|h| h.consecutive_failures))
-                .unwrap_or(0);
-            let acc_max_conc = self
-                .config
-                .cli_accounts
-                .iter()
-                .find(|a| a.account == account)
-                .map(|a| a.max_concurrency)
-                .unwrap_or(1);
+            let upper = err_code.to_ascii_uppercase();
+            let is_risk_24h = upper.contains("24H")
+                || upper.contains("RISK")
+                || err_code.eq_ignore_ascii_case("BLOCKED_HUMAN")
+                || is_blocked_human_error(err_code);
+            let is_quota_exhausted = err_code.eq_ignore_ascii_case("QUOTA_EMPTY")
+                || err_code.eq_ignore_ascii_case("QUOTA_RESERVE");
             let is_rate_limit =
                 err_code.eq_ignore_ascii_case("QUOTA_OR_RATE") || err_code.contains("429");
-            let is_isolated_timeout = !long_cooldown
-                && !is_rate_limit
-                && acc_max_conc > 1
-                && prev_failures == 0
-                && (err_code.eq_ignore_ascii_case("TIMEOUT") || status_label == "timeout");
-            if is_isolated_timeout {
-                let _ = ledger.record_slot_failure(slot_id, err_code, 0, finish_ms);
-            } else {
-                let cooldown_ms = if long_cooldown {
-                    AUTH_COOLDOWN_MS
-                } else if is_rate_limit {
-                    RATE_LIMIT_BASE_COOLDOWN_MS
-                        .saturating_mul(1u64 << prev_failures.min(5))
-                        .min(MAX_COOLDOWN_MS)
-                } else {
-                    BASE_COOLDOWN_MS
-                        .saturating_mul(1u64 << prev_failures.min(5))
-                        .min(MAX_COOLDOWN_MS)
-                };
-                let _ = ledger.record_slot_failure(
+            let is_hard_failure =
+                empty_output || matches!(failure_class, Some(DispatchFailureClass::Capability));
+
+            if is_risk_24h {
+                let _ = ledger.record_slot_long_cooldown(
                     slot_id,
+                    "risk_control_24h",
                     err_code,
-                    finish_ms.saturating_add(cooldown_ms),
+                    finish_ms.saturating_add(axon_router::RISK_CONTROL_24H_COOLDOWN_MS),
                     finish_ms,
                 );
+                let _ = ledger.record_slot_aimd_state(slot_id, 1, None, None, finish_ms);
+            } else if is_quota_exhausted {
+                let _ = ledger.record_slot_long_cooldown(
+                    slot_id,
+                    "quota_exhausted",
+                    err_code,
+                    finish_ms.saturating_add(axon_router::QUOTA_EXHAUSTED_COOLDOWN_MS),
+                    finish_ms,
+                );
+                let _ = ledger.record_slot_aimd_state(slot_id, 1, None, None, finish_ms);
+            } else if is_hard_failure {
+                let _ = ledger.record_slot_hard_failure(slot_id, err_code, finish_ms);
+                if is_rate_limit {
+                    let _ = ledger.record_slot_aimd_state(slot_id, 1, None, None, finish_ms);
+                }
+            } else {
+                let prev_failures = ledger
+                    .load_slot_health()
+                    .ok()
+                    .and_then(|m| m.get(slot_id).map(|h| h.consecutive_failures))
+                    .unwrap_or(0);
+                let acc_max_conc = self
+                    .config
+                    .cli_accounts
+                    .iter()
+                    .find(|a| a.account == account)
+                    .map(|a| a.max_concurrency)
+                    .unwrap_or(1);
+                let is_isolated_timeout = !long_cooldown
+                    && !is_rate_limit
+                    && acc_max_conc > 1
+                    && prev_failures == 0
+                    && (err_code.eq_ignore_ascii_case("TIMEOUT") || status_label == "timeout");
+                if is_isolated_timeout {
+                    let _ = ledger.record_slot_failure(slot_id, err_code, 0, finish_ms);
+                } else {
+                    let cooldown_ms = if long_cooldown {
+                        AUTH_COOLDOWN_MS
+                    } else if is_rate_limit {
+                        RATE_LIMIT_BASE_COOLDOWN_MS
+                            .saturating_mul(1u64 << prev_failures.min(5))
+                            .min(MAX_COOLDOWN_MS)
+                    } else {
+                        BASE_COOLDOWN_MS
+                            .saturating_mul(1u64 << prev_failures.min(5))
+                            .min(MAX_COOLDOWN_MS)
+                    };
+                    let _ = ledger.record_slot_failure(
+                        slot_id,
+                        err_code,
+                        finish_ms.saturating_add(cooldown_ms),
+                        finish_ms,
+                    );
+                }
+                if is_rate_limit {
+                    let _ = ledger.record_slot_aimd_state(slot_id, 1, None, None, finish_ms);
+                }
             }
         }
     }

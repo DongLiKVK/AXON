@@ -559,6 +559,7 @@ pub struct ReadonlyPermit<'a> {
 pub struct WriterPermits<'a> {
     pub(crate) _global_permit: PermitGuard<'a>,
     pub(crate) _writer_permit: PermitGuard<'a>,
+    pub(crate) _batch_permit: Option<PermitGuard<'a>>,
     pub(crate) cli_global_permit: Option<PermitGuard<'a>>,
     pub(crate) _notify: SlotNotifyGuard<'a>,
 }
@@ -588,6 +589,8 @@ pub struct PoolScheduler {
     pub(crate) ledger: Mutex<PoolLedger>,
     pub(crate) global_limiter: BackpressureLimiter,
     pub(crate) writer_limiter: BackpressureLimiter,
+    pub(crate) batch_limiter: BackpressureLimiter,
+    pub(crate) fast_lane_reserved: usize,
     pub(crate) cli_global_limiter: BackpressureLimiter,
     pub(crate) guards: BTreeMap<String, SlotGuards>,
     pub(crate) cli_guards: BTreeMap<String, SlotGuards>,
@@ -615,6 +618,21 @@ impl PoolScheduler {
     ) -> Result<Self, PoolError> {
         config.validate()?;
         let global_limiter = BackpressureLimiter::new(config.policy.max_global_concurrency);
+        let max_g = config.policy.max_global_concurrency.max(1);
+        let default_reserved = if max_g >= 4 {
+            2
+        } else if max_g >= 2 {
+            1
+        } else {
+            0
+        };
+        let fast_lane_reserved = config
+            .mission
+            .fast_lane_reserved_slots
+            .unwrap_or(default_reserved)
+            .min(max_g.saturating_sub(1));
+        let batch_cap = max_g.saturating_sub(fast_lane_reserved).max(1);
+        let batch_limiter = BackpressureLimiter::new(batch_cap);
         let writer_cap = config
             .policy
             .max_writer_concurrency
@@ -660,6 +678,8 @@ impl PoolScheduler {
             ledger: Mutex::new(ledger),
             global_limiter,
             writer_limiter,
+            batch_limiter,
+            fast_lane_reserved,
             cli_global_limiter,
             guards,
             cli_guards,
@@ -714,6 +734,43 @@ impl PoolScheduler {
 
     pub fn config(&self) -> &PoolConfig {
         &self.config
+    }
+
+    pub fn effective_fast_lane_reserved(&self) -> usize {
+        self.fast_lane_reserved
+    }
+
+    pub fn effective_batch_in_flight(&self) -> usize {
+        self.batch_limiter.in_flight()
+    }
+
+    pub fn effective_batch_cap(&self) -> usize {
+        self.config
+            .policy
+            .max_global_concurrency
+            .max(1)
+            .saturating_sub(self.fast_lane_reserved)
+            .max(1)
+    }
+
+    pub fn effective_cli_concurrency(
+        &self,
+        account: &str,
+        health: &BTreeMap<String, SlotHealth>,
+    ) -> usize {
+        let base = self
+            .config
+            .cli_accounts
+            .iter()
+            .find(|a| a.account == account)
+            .map(|a| a.max_concurrency.max(1))
+            .unwrap_or(1);
+        let slot_id = format!("cli:{account}");
+        if let Some(cap) = health.get(&slot_id).and_then(|h| h.aimd_concurrency_cap) {
+            base.min(cap.max(1))
+        } else {
+            base
+        }
     }
 
     /// Attach a shared [`crate::secrets::SecretStore`] used for endpoint key resolution.
@@ -967,8 +1024,8 @@ impl PoolScheduler {
                     .is_none()
                 {
                     let g = &self.cli_guards[&acc.account];
-                    free_cli = free_cli
-                        .saturating_add(acc.max_concurrency.saturating_sub(g.limiter.in_flight()));
+                    let cap = self.effective_cli_concurrency(&acc.account, &health);
+                    free_cli = free_cli.saturating_add(cap.saturating_sub(g.limiter.in_flight()));
                 }
             }
         }
@@ -1068,8 +1125,8 @@ impl PoolScheduler {
                     .is_none()
                 {
                     let g = &self.cli_guards[&acc.account];
-                    free_cli = free_cli
-                        .saturating_add(acc.max_concurrency.saturating_sub(g.limiter.in_flight()));
+                    let cap = self.effective_cli_concurrency(&acc.account, &health);
+                    free_cli = free_cli.saturating_add(cap.saturating_sub(g.limiter.in_flight()));
                 }
             }
         }
@@ -1113,9 +1170,18 @@ impl PoolScheduler {
                 return Err(AdmissionCheck::BusyWaitable);
             }
         };
+        let batch_permit = match self.batch_limiter.try_acquire() {
+            Ok(p) => p,
+            Err(_) => {
+                drop(writer_permit);
+                drop(global_permit);
+                return Err(AdmissionCheck::BusyWaitable);
+            }
+        };
         Ok(WriterPermits {
             _global_permit: global_permit,
             _writer_permit: writer_permit,
+            _batch_permit: Some(batch_permit),
             cli_global_permit: None,
             _notify: SlotNotifyGuard(self),
         })
@@ -1176,8 +1242,8 @@ impl PoolScheduler {
             }
             if self.cli_account_eligible(acc, &health, &probes, now_ms) {
                 let g = &self.cli_guards[&acc.account];
-                free_writer = free_writer
-                    .saturating_add(acc.max_concurrency.saturating_sub(g.limiter.in_flight()));
+                let cap = self.effective_cli_concurrency(&acc.account, &health);
+                free_writer = free_writer.saturating_add(cap.saturating_sub(g.limiter.in_flight()));
             }
         }
         let effective_free = free_writer.saturating_sub(pending_cli);
@@ -1211,9 +1277,18 @@ impl PoolScheduler {
                 return Err(AdmissionCheck::BusyWaitable);
             }
         };
+        let batch_permit = match self.batch_limiter.try_acquire() {
+            Ok(p) => p,
+            Err(_) => {
+                drop(writer_permit);
+                drop(global_permit);
+                return Err(AdmissionCheck::BusyWaitable);
+            }
+        };
         let cli_global_permit = match self.cli_global_limiter.try_acquire() {
             Ok(p) => p,
             Err(_) => {
+                drop(batch_permit);
                 drop(writer_permit);
                 drop(global_permit);
                 return Err(AdmissionCheck::BusyWaitable);
@@ -1222,6 +1297,7 @@ impl PoolScheduler {
         Ok(WriterPermits {
             _global_permit: global_permit,
             _writer_permit: writer_permit,
+            _batch_permit: Some(batch_permit),
             cli_global_permit: Some(cli_global_permit),
             _notify: SlotNotifyGuard(self),
         })

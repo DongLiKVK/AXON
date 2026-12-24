@@ -196,6 +196,7 @@ fn make_endpoint(base_url: String, max_concurrency: usize) -> EndpointConfig {
         supports_tools: true,
         max_output_tokens: None,
         headers: BTreeMap::new(),
+        ..Default::default()
     }
 }
 

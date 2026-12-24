@@ -164,6 +164,7 @@ fn ep(id: &str, url: &str, tier: CostTier, rank: i32) -> EndpointConfig {
         supports_tools: false,
         max_output_tokens: None,
         headers: Default::default(),
+        ..Default::default()
     }
 }
 

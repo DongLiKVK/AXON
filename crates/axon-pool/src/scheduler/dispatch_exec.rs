@@ -405,6 +405,9 @@ impl PoolScheduler {
         let writer_permit = self.writer_limiter.try_acquire().map_err(|_| {
             PoolError::NoEligibleEndpoint("writer concurrency limit reached".into())
         })?;
+        let batch_permit = self.batch_limiter.try_acquire().map_err(|_| {
+            PoolError::NoEligibleEndpoint("batch lane concurrency limit reached".into())
+        })?;
         let cli_global_permit = self
             .cli_global_limiter
             .try_acquire()
@@ -412,6 +415,7 @@ impl PoolScheduler {
         let permits = WriterPermits {
             _global_permit: global_permit,
             _writer_permit: writer_permit,
+            _batch_permit: Some(batch_permit),
             cli_global_permit: Some(cli_global_permit),
             _notify: SlotNotifyGuard(self),
         };

@@ -13,6 +13,8 @@ use tempfile::NamedTempFile;
 use crate::PoolError;
 use crate::http::parse_endpoint_url;
 
+pub use axon_router::{BillingKind, EffortLevel, PoolTier, PrivacyMode, RunMode};
+
 pub const POOL_CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const HARD_MAX_BEST_OF_N: usize = 3;
 
@@ -163,6 +165,38 @@ fn default_host_probe_interval_ms() -> u64 {
 fn default_host_writer_ram_mb() -> u64 {
     1024
 }
+fn default_daily_budget_units() -> u64 {
+    1000
+}
+
+/// Mission-level routing, privacy, and budget preferences for v4.1 scheduling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MissionConfig {
+    pub run_mode: RunMode,
+    pub privacy_mode: PrivacyMode,
+    pub daily_budget_units: u64,
+    pub fast_lane_reserved_slots: Option<usize>,
+}
+
+impl Default for MissionConfig {
+    fn default() -> Self {
+        Self {
+            run_mode: RunMode::Auto,
+            privacy_mode: PrivacyMode::Standard,
+            daily_budget_units: default_daily_budget_units(),
+            fast_lane_reserved_slots: None,
+        }
+    }
+}
+
+/// Preferred slot/model hints for planner and reviewer roles.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RolesConfig {
+    pub planner_preferred: Vec<String>,
+    pub reviewer_preferred: Vec<String>,
+}
 
 /// Global scheduling and safety policy for the Rust compute pool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,12 +300,75 @@ pub struct EndpointConfig {
     pub max_output_tokens: Option<u32>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pool_tier: Option<PoolTier>,
+    #[serde(default)]
+    pub billing: Option<BillingKind>,
+    #[serde(default)]
+    pub effort_tiers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub is_relay: bool,
+}
+
+impl Default for EndpointConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            display_name: String::new(),
+            enabled: default_true(),
+            family: String::new(),
+            base_url: String::new(),
+            api_key_env: None,
+            model: String::new(),
+            allowed_models: Vec::new(),
+            cost_tier: CostTier::default(),
+            capabilities: Vec::new(),
+            rank: 0,
+            max_concurrency: default_endpoint_max_concurrency(),
+            timeout_ms: default_endpoint_timeout_ms(),
+            allow_private_network: false,
+            supports_tools: false,
+            max_output_tokens: None,
+            headers: BTreeMap::new(),
+            pool_tier: None,
+            billing: None,
+            effort_tiers: BTreeMap::new(),
+            is_relay: false,
+        }
+    }
 }
 
 impl EndpointConfig {
     /// Return true when this endpoint is enabled and advertises tool-calling support for constrained writers.
     pub fn writer_capable(&self) -> bool {
         self.enabled && self.supports_tools
+    }
+
+    /// Return the explicit `pool_tier` or derive a compatible tier from legacy `cost_tier`.
+    pub fn effective_pool_tier(&self) -> PoolTier {
+        self.pool_tier.unwrap_or(match self.cost_tier {
+            CostTier::FreePool | CostTier::PaidLow => PoolTier::Workhorse,
+            CostTier::PaidMid => PoolTier::Reasoning,
+            CostTier::PaidHigh => PoolTier::Apex,
+        })
+    }
+
+    /// Return the explicit `billing` or derive a compatible billing kind from legacy `cost_tier`.
+    pub fn effective_billing(&self) -> BillingKind {
+        self.billing.unwrap_or(match self.cost_tier {
+            CostTier::FreePool => BillingKind::FreeCredits,
+            CostTier::PaidLow | CostTier::PaidMid | CostTier::PaidHigh => BillingKind::Payg,
+        })
+    }
+
+    /// Return the model family identifier for this endpoint.
+    pub fn effective_family(&self) -> &str {
+        &self.family
+    }
+
+    /// Return sorted `(EffortLevel, model)` entries for this endpoint.
+    pub fn effort_tier_entries(&self) -> Vec<(EffortLevel, String)> {
+        parse_effort_tier_entries(&self.effort_tiers, &self.model)
     }
 }
 
@@ -292,6 +389,104 @@ pub struct CliAccountConfig {
     pub max_concurrency: usize,
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
+    #[serde(default)]
+    pub family: Option<String>,
+    #[serde(default)]
+    pub pool_tier: Option<PoolTier>,
+    #[serde(default)]
+    pub billing: Option<BillingKind>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub effort_tiers: BTreeMap<String, String>,
+}
+
+impl Default for CliAccountConfig {
+    fn default() -> Self {
+        Self {
+            account: String::new(),
+            display_name: String::new(),
+            enabled: default_true(),
+            model: String::new(),
+            rank: 0,
+            isolation: default_isolation(),
+            max_concurrency: default_cli_account_max_concurrency(),
+            max_output_tokens: None,
+            family: None,
+            pool_tier: None,
+            billing: None,
+            capabilities: Vec::new(),
+            effort_tiers: BTreeMap::new(),
+        }
+    }
+}
+
+impl CliAccountConfig {
+    /// Return the explicit `pool_tier` or default to `PoolTier::Workhorse`.
+    pub fn effective_pool_tier(&self) -> PoolTier {
+        self.pool_tier.unwrap_or(PoolTier::Workhorse)
+    }
+
+    /// Return the explicit `billing` or default to `BillingKind::FreeCredits`.
+    pub fn effective_billing(&self) -> BillingKind {
+        self.billing.unwrap_or(BillingKind::FreeCredits)
+    }
+
+    /// Return the explicit non-empty `family`, or infer a provider family from `model`.
+    pub fn effective_family(&self) -> &str {
+        if let Some(family) = self
+            .family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return family;
+        }
+        let lower = self.model.to_ascii_lowercase();
+        if lower.contains("gemini") {
+            "gemini"
+        } else if lower.contains("claude") {
+            "anthropic"
+        } else if lower.contains("gpt")
+            || lower.contains("codex")
+            || lower.contains("o1")
+            || lower.contains("o3")
+            || lower.contains("o4")
+        {
+            "openai"
+        } else if lower.contains("deepseek") {
+            "deepseek"
+        } else {
+            "cli"
+        }
+    }
+
+    /// Return sorted `(EffortLevel, model)` entries for this CLI account.
+    pub fn effort_tier_entries(&self) -> Vec<(EffortLevel, String)> {
+        parse_effort_tier_entries(&self.effort_tiers, &self.model)
+    }
+}
+
+fn parse_effort_tier_entries(
+    effort_tiers: &BTreeMap<String, String>,
+    default_model: &str,
+) -> Vec<(EffortLevel, String)> {
+    if effort_tiers.is_empty() {
+        return vec![(EffortLevel::Medium, default_model.to_owned())];
+    }
+    let mut entries = effort_tiers
+        .iter()
+        .filter_map(|(k, v)| {
+            let effort = EffortLevel::parse(k)?;
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            Some((effort, trimmed.to_owned()))
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|(effort, _)| *effort);
+    entries
 }
 
 /// Root configuration document stored at `~/.axon-rs/pool.toml`.
@@ -301,6 +496,10 @@ pub struct PoolConfig {
     pub schema_version: u32,
     #[serde(default)]
     pub policy: PoolPolicy,
+    #[serde(default)]
+    pub mission: MissionConfig,
+    #[serde(default)]
+    pub roles: RolesConfig,
     #[serde(default)]
     pub endpoints: Vec<EndpointConfig>,
     #[serde(default)]
@@ -314,6 +513,8 @@ impl Default for PoolConfig {
         Self {
             schema_version: POOL_CONFIG_SCHEMA_VERSION,
             policy: PoolPolicy::default(),
+            mission: MissionConfig::default(),
+            roles: RolesConfig::default(),
             endpoints: Vec::new(),
             cli_accounts: Vec::new(),
             cli_dispatch_script: None,
@@ -439,6 +640,18 @@ impl PoolConfig {
                 validate_header(k, v)
                     .map_err(|msg| PoolError::InvalidConfig(format!("endpoint `{id}`: {msg}")))?;
             }
+            for (k, v) in &ep.effort_tiers {
+                if EffortLevel::parse(k).is_none() {
+                    return Err(PoolError::InvalidConfig(format!(
+                        "endpoint `{id}` has invalid effort_tiers key `{k}`"
+                    )));
+                }
+                if v.trim().is_empty() {
+                    return Err(PoolError::InvalidConfig(format!(
+                        "endpoint `{id}` effort_tiers[{k}] model must not be empty"
+                    )));
+                }
+            }
         }
 
         let mut seen_accounts = BTreeSet::new();
@@ -468,6 +681,18 @@ impl PoolConfig {
                 return Err(PoolError::InvalidConfig(format!(
                     "cli account `{name}` max_output_tokens must be >= 1"
                 )));
+            }
+            for (k, v) in &acc.effort_tiers {
+                if EffortLevel::parse(k).is_none() {
+                    return Err(PoolError::InvalidConfig(format!(
+                        "cli account `{name}` has invalid effort_tiers key `{k}`"
+                    )));
+                }
+                if v.trim().is_empty() {
+                    return Err(PoolError::InvalidConfig(format!(
+                        "cli account `{name}` effort_tiers[{k}] model must not be empty"
+                    )));
+                }
             }
         }
         Ok(())
@@ -905,5 +1130,132 @@ mod tests {
             }
             other => panic!("expected InvalidConfig, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn v41_config_defaults_helpers_and_effort_tiers_validation() {
+        let cfg = PoolConfig::default();
+        assert_eq!(cfg.mission.run_mode, RunMode::Auto);
+        assert_eq!(cfg.mission.privacy_mode, PrivacyMode::Standard);
+        assert_eq!(cfg.mission.daily_budget_units, 1000);
+        assert_eq!(cfg.mission.fast_lane_reserved_slots, None);
+        assert!(cfg.roles.planner_preferred.is_empty());
+        assert!(cfg.roles.reviewer_preferred.is_empty());
+
+        let ep_default = EndpointConfig::default();
+        assert!(ep_default.enabled);
+        assert_eq!(ep_default.max_concurrency, 2);
+        assert_eq!(ep_default.timeout_ms, 60_000);
+        assert_eq!(ep_default.effective_pool_tier(), PoolTier::Workhorse);
+        assert_eq!(ep_default.effective_billing(), BillingKind::FreeCredits);
+        assert!(!ep_default.is_relay);
+
+        let cli_default = CliAccountConfig::default();
+        assert!(cli_default.enabled);
+        assert_eq!(cli_default.isolation, "worktree");
+        assert_eq!(cli_default.max_concurrency, 2);
+        assert_eq!(cli_default.effective_pool_tier(), PoolTier::Workhorse);
+        assert_eq!(cli_default.effective_billing(), BillingKind::FreeCredits);
+        assert_eq!(cli_default.effective_family(), "cli");
+
+        let toml_src = r#"
+            [mission]
+            run_mode = "economy"
+            privacy_mode = "official_only_no_relay"
+            daily_budget_units = 2500
+            fast_lane_reserved_slots = 1
+
+            [roles]
+            planner_preferred = ["ep-apex"]
+            reviewer_preferred = ["cli-claude"]
+
+            [[endpoints]]
+            id = "ep-apex"
+            family = "openai"
+            base_url = "https://api.example.com/v1"
+            model = "gpt-5"
+            cost_tier = "paid_high"
+            is_relay = true
+            [endpoints.effort_tiers]
+            high = "gpt-5-high"
+            low = "gpt-5-low"
+
+            [[cli_accounts]]
+            account = "cli-claude"
+            model = "claude-sonnet-4"
+            [cli_accounts.effort_tiers]
+            max = "claude-opus-4"
+            medium = "claude-sonnet-4"
+        "#;
+        let parsed: PoolConfig = toml::from_str(toml_src).expect("parse v4.1 config");
+        parsed.validate().expect("valid v4.1 config");
+        assert_eq!(parsed.mission.run_mode, RunMode::Economy);
+        assert_eq!(
+            parsed.mission.privacy_mode,
+            PrivacyMode::OfficialOnlyNoRelay
+        );
+        assert_eq!(parsed.mission.daily_budget_units, 2500);
+        assert_eq!(parsed.mission.fast_lane_reserved_slots, Some(1));
+        assert_eq!(parsed.roles.planner_preferred, vec!["ep-apex"]);
+        assert_eq!(parsed.roles.reviewer_preferred, vec!["cli-claude"]);
+
+        let ep = &parsed.endpoints[0];
+        assert_eq!(ep.effective_pool_tier(), PoolTier::Apex);
+        assert_eq!(ep.effective_billing(), BillingKind::Payg);
+        assert_eq!(ep.effective_family(), "openai");
+        assert!(ep.is_relay);
+        assert_eq!(
+            ep.effort_tier_entries(),
+            vec![
+                (EffortLevel::Low, "gpt-5-low".to_owned()),
+                (EffortLevel::High, "gpt-5-high".to_owned()),
+            ]
+        );
+
+        let cli = &parsed.cli_accounts[0];
+        assert_eq!(cli.effective_family(), "anthropic");
+        assert_eq!(
+            cli.effort_tier_entries(),
+            vec![
+                (EffortLevel::Medium, "claude-sonnet-4".to_owned()),
+                (EffortLevel::Max, "claude-opus-4".to_owned()),
+            ]
+        );
+
+        let mut bad_ep_key = parsed.clone();
+        bad_ep_key.endpoints[0]
+            .effort_tiers
+            .insert("ultra".into(), "gpt-5".into());
+        assert!(matches!(
+            bad_ep_key.validate(),
+            Err(PoolError::InvalidConfig(_))
+        ));
+
+        let mut bad_ep_val = parsed.clone();
+        bad_ep_val.endpoints[0]
+            .effort_tiers
+            .insert("medium".into(), "   ".into());
+        assert!(matches!(
+            bad_ep_val.validate(),
+            Err(PoolError::InvalidConfig(_))
+        ));
+
+        let mut bad_cli_key = parsed.clone();
+        bad_cli_key.cli_accounts[0]
+            .effort_tiers
+            .insert("invalid".into(), "claude".into());
+        assert!(matches!(
+            bad_cli_key.validate(),
+            Err(PoolError::InvalidConfig(_))
+        ));
+
+        let mut bad_cli_val = parsed;
+        bad_cli_val.cli_accounts[0]
+            .effort_tiers
+            .insert("low".into(), "".into());
+        assert!(matches!(
+            bad_cli_val.validate(),
+            Err(PoolError::InvalidConfig(_))
+        ));
     }
 }

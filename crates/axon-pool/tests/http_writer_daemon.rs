@@ -241,6 +241,7 @@ macro_rules! mk_endpoint {
             supports_tools: $tools,
             max_output_tokens: None,
             headers: BTreeMap::new(),
+            ..Default::default()
         }
     };
 }

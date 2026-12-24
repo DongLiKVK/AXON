@@ -295,6 +295,7 @@ fn http_tool_writer_multi_turn_read_edit_verify_self_repair_and_usage() {
         supports_tools: true,
         max_output_tokens: None,
         headers: BTreeMap::new(),
+        ..Default::default()
     };
     let pool_cfg = PoolConfig {
         endpoints: vec![ep],

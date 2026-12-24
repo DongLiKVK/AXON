@@ -86,6 +86,7 @@ fn pool_dispatches_persist_stable_prefix_hash_and_wire_system_prefix_across_retr
             supports_tools: false,
             max_output_tokens: None,
             headers: Default::default(),
+            ..Default::default()
         }],
         ..PoolConfig::default()
     };

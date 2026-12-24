@@ -221,6 +221,7 @@ fn make_endpoint(id: &str, url: &str, max_concurrency: usize, timeout_ms: u64) -
         supports_tools: false,
         max_output_tokens: None,
         headers: Default::default(),
+        ..Default::default()
     }
 }
 

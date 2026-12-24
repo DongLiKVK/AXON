@@ -491,6 +491,10 @@ pub fn upsert_endpoint_action(
         supports_tools,
         max_output_tokens,
         headers,
+        pool_tier: existing.and_then(|e| e.pool_tier),
+        billing: existing.and_then(|e| e.billing),
+        effort_tiers: existing.map(|e| e.effort_tiers.clone()).unwrap_or_default(),
+        is_relay: existing.is_some_and(|e| e.is_relay),
     };
 
     let mut next_cfg = current_cfg.clone();
