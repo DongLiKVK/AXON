@@ -151,6 +151,7 @@ pub fn check_merge_preconditions(
     attempt_verif: VerificationStatus,
     attempt_baseline_clean: Option<bool>,
     attempt_merge: MergeStatus,
+    unknown_pending_reservations: u64,
     status: MergeStatus,
     has_merged_commit: bool,
 ) -> Result<(), &'static str> {
@@ -159,6 +160,11 @@ pub fn check_merge_preconditions(
     }
     match status {
         MergeStatus::Applied => {
+            if unknown_pending_reservations > 0 {
+                return Err(
+                    "cannot mark merge applied while task has unknown-cost reservation pending reconciliation",
+                );
+            }
             if attempt_baseline_clean != Some(true) {
                 return Err("cannot mark merge applied without clean baseline check");
             }
@@ -211,7 +217,13 @@ pub fn check_delivery_preconditions(
     baseline_clean: Option<bool>,
     merge_status: MergeStatus,
     post_merge_verification_status: VerificationStatus,
+    unknown_pending_reservations: u64,
 ) -> Result<(), &'static str> {
+    if unknown_pending_reservations > 0 {
+        return Err(
+            "cannot mark delivered while task has unknown-cost reservation pending reconciliation",
+        );
+    }
     if execution_status != ExecutionStatus::Succeeded
         || verification_status != VerificationStatus::Passed
         || baseline_clean != Some(true)
@@ -221,6 +233,19 @@ pub fn check_delivery_preconditions(
         return Err(
             "cannot mark delivered unless execution, verification, baseline check, merge, and post-merge verification all passed",
         );
+    }
+    Ok(())
+}
+
+/// Pure precondition check for [`Command::MarkBudgetUnknown`] against delivery finality.
+pub fn check_mark_unknown_preconditions(
+    task_delivery_status: DeliveryStatus,
+    attempt_delivery_status: Option<DeliveryStatus>,
+) -> Result<(), &'static str> {
+    if task_delivery_status == DeliveryStatus::Delivered
+        || attempt_delivery_status == Some(DeliveryStatus::Delivered)
+    {
+        return Err("cannot mark budget unknown after task is already delivered");
     }
     Ok(())
 }
@@ -416,6 +441,14 @@ impl KernelState {
                     task_id: task.task_id.clone(),
                     reason,
                 })?;
+            if task.four_state.delivery_status == DeliveryStatus::Delivered
+                && task.unknown_pending_reservations > 0
+            {
+                return Err(CoreError::InvalidTransition {
+                    task_id: task.task_id.clone(),
+                    reason: "delivery_status cannot be delivered while unknown-cost reservation awaits reconciliation".into(),
+                });
+            }
 
             let running_attempts: Vec<&AttemptRecord> = self
                 .attempts
@@ -1041,6 +1074,7 @@ impl KernelState {
                     attempt.verification_status,
                     attempt.baseline_clean,
                     attempt.merge_status,
+                    task.unknown_pending_reservations,
                     status,
                     merged_commit.is_some(),
                 )
@@ -1187,6 +1221,7 @@ impl KernelState {
                     attempt.baseline_clean,
                     attempt.merge_status,
                     attempt.post_merge_verification_status,
+                    task.unknown_pending_reservations,
                 )
                 .map_err(|reason| CoreError::InvalidTransition {
                     task_id: task_id.clone(),
@@ -1271,6 +1306,17 @@ impl KernelState {
                         });
                     }
                 };
+                let task = self.require_task(&res.task_id)?;
+                let attempt_delivery = res
+                    .attempt_id
+                    .as_deref()
+                    .and_then(|aid| self.attempts.get(aid))
+                    .map(|a| a.delivery_status);
+                check_mark_unknown_preconditions(task.four_state.delivery_status, attempt_delivery)
+                    .map_err(|reason| CoreError::InvalidTransition {
+                        task_id: res.task_id.clone(),
+                        reason: reason.into(),
+                    })?;
                 let mut payloads = Vec::new();
                 if let Some(aid) = &res.attempt_id
                     && self

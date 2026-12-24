@@ -674,29 +674,63 @@ mod delivery {
 
     #[test]
     fn raw_kernel_counterexamples_without_the_protocol_gate() {
-        // Characterization of the current API. Retire these witnesses when
-        // the kernel itself enforces the protocol's stronger preconditions.
+        // Permanent negative regression suite: the kernel state machine itself
+        // enforces the unknown-budget preconditions without relying on caller gates.
         let v = verified(&init_state(10), "a");
         let clean = apply(&v, baseline("a", true));
+
+        // 1. clean baseline -> MarkBudgetUnknown -> RecordMerge(Applied) MUST be rejected.
         let late = apply(&clean, unknown());
-        let applied = apply(&late, merge("a", M::Applied));
-        assert_eq!(applied.tasks["t1"].four_state.merge_status, M::Applied);
-        assert_eq!(applied.tasks["t1"].unknown_pending_reservations, 1);
-        println!("raw kernel: clean baseline -> unknown -> Applied with pending=1");
-        let verified = apply(
+        assert_eq!(late.tasks["t1"].unknown_pending_reservations, 1);
+        assert!(matches!(
+            late.transition(merge("a", M::Applied), RUN, "ev", None, 10),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+        assert_eq!(late.tasks["t1"].four_state.merge_status, M::Pending);
+        reject(&late, deliver("a"));
+
+        let verified_post = apply(
             &apply(&clean, merge("a", M::Applied)),
             verify("a", V::Passed, true),
         );
-        for (first, second, order) in [
-            (unknown(), deliver("a"), "unknown -> delivery"),
-            (deliver("a"), unknown(), "delivery -> unknown"),
-        ] {
-            let end = apply(&apply(&verified, first), second);
-            assert_eq!(end.budgets[UNIT].unknown_pending_count, 1);
-            assert_eq!(end.tasks["t1"].unknown_pending_reservations, 1);
-            assert_eq!(end.tasks["t1"].four_state.delivery_status, D::Delivered);
-            println!("raw kernel: post-check passed -> {order}: Delivered with pending=1");
-        }
+
+        // 2. post-check passed -> MarkBudgetUnknown -> RecordDelivery MUST be rejected,
+        // while RecordMerge(RolledBack) convergence remains permitted.
+        let held_post = apply(&verified_post, unknown());
+        assert_eq!(held_post.tasks["t1"].unknown_pending_reservations, 1);
+        assert!(matches!(
+            held_post.transition(deliver("a"), RUN, "ev", None, 10),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+        let rolled = apply(&held_post, merge("a", M::RolledBack));
+        assert_eq!(rolled.tasks["t1"].four_state.merge_status, M::RolledBack);
+        assert_eq!(rolled.tasks["t1"].four_state.delivery_status, D::RolledBack);
+
+        // 3a. post-check passed -> RecordDelivery -> MarkBudgetUnknown MUST be rejected
+        // even if settlement happens after delivery, preventing Delivered + pending=1.
+        let delivered_active = apply(&verified_post, deliver("a"));
+        assert_eq!(
+            delivered_active.tasks["t1"].four_state.delivery_status,
+            D::Delivered
+        );
+        assert!(matches!(
+            delivered_active.transition(unknown(), RUN, "ev", None, 10),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+        assert_eq!(delivered_active.tasks["t1"].unknown_pending_reservations, 0);
+        assert_eq!(delivered_active.budgets[UNIT].unknown_pending_count, 0);
+
+        // 3b. Settled reservations cannot be marked unknown either.
+        let settled_post = apply(&verified_post, settle("a", 4));
+        assert!(matches!(
+            settled_post.transition(unknown(), RUN, "ev", None, 10),
+            Err(CoreError::ReservationNotActive { .. })
+        ));
+        let delivered_settled = apply(&settled_post, deliver("a"));
+        assert!(matches!(
+            delivered_settled.transition(unknown(), RUN, "ev", None, 10),
+            Err(CoreError::ReservationNotActive { .. })
+        ));
     }
 
     #[test]

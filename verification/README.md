@@ -32,22 +32,29 @@ cargo test --locked -p axon-provider --test concurrency_invariants
   exercise `i64::MAX` and both adjacent amounts, with SQLite range rejection
   and transaction atomicity checked in the store tests.
 
-### Known differences from unrestricted kernel commands
+### Kernel-enforced unknown-cost guards and protocol boundaries
 
 Run `cargo test --locked -p axon-core --test spec_conformance raw_kernel_counterexamples -- --nocapture`.
-These are positive witnesses of missing guards on this baseline. A passing
-characterization test means the discrepancy was reproduced.
+`KernelState::transition` directly enforces per-task unknown-budget guards
+without relying on outer caller pre-checks, locking the three former raw-kernel
+counterexamples into permanent negative rejection tests:
 
-| Prefix | Raw commands | Observed result |
+| Prefix | Raw commands | Enforced kernel result |
 | --- | --- | --- |
-| Clean baseline after verification | MarkBudgetUnknown, RecordMerge(Applied) | Applied with one pending reservation |
-| Post-merge check passed | MarkBudgetUnknown, RecordDelivery | Delivered with one pending reservation |
-| Post-merge check passed | RecordDelivery, MarkBudgetUnknown | Delivered with one pending reservation |
+| Clean baseline after verification | MarkBudgetUnknown, RecordMerge(Applied) | Rejected (`CoreError::InvalidTransition`); `mergeStatus` stays `Pending` |
+| Post-merge check passed | MarkBudgetUnknown, RecordDelivery | Rejected (`CoreError::InvalidTransition`); `RecordMerge(RolledBack)` still allowed |
+| Post-merge check passed | RecordDelivery, MarkBudgetUnknown | Rejected (`CoreError::InvalidTransition`, or `ReservationNotActive` once settled/released) |
 
-The caller must enforce the budget gate. No theorem establishes refinement
-of arbitrary kernel commands by the Lean protocol. The per-task count can
-be zero while another task holds an unknown charge on the same unit. A
-run-wide zero count is only asserted in the single-task model.
+In addition, `KernelState::verify_invariants` rejects any state or replayed
+envelope where `DeliveryStatus::Delivered` coexists with
+`task.unknown_pending_reservations > 0`. Guards remain task-scoped: another
+task holding an unknown charge on the same unit does not block a task whose
+own reservation has zero pending unknown holds
+(`another_tasks_hold_does_not_block_this_task`). Successful settlement and
+publication remain one abstract step in `DeliveryModel.lean`, whereas the Rust
+kernel permits `SettleBudget` immediately before or after `RecordDelivery` for
+historical replay compatibility while forbidding `MarkBudgetUnknown` after
+`Delivered`.
 
 ## Bounded Rust checks
 
@@ -80,7 +87,7 @@ git diff --exit-code HEAD -- Cargo.lock
 | Settlement decision | `decide_settlement` checks unknown cost and saturating capacity against a `u128` sum for three arbitrary `u64` inputs |
 | Ledger | `BudgetAccount` methods preserve conservation across reservation, settlement, release and reconciliation of unknown costs. `unwind(32)` |
 | Frozen funds | Ordinary reservation and settlement on a `BudgetAccount` cannot consume an unknown hold. `unwind(32)` |
-| Delivery | `FourState::check_invariants` and `state::check_*_preconditions` check status consistency and the verification, merge and post-check requirements for delivery. `unwind(32)` |
+| Delivery | `FourState::check_invariants` and `state::check_*_preconditions` (including per-task `unknown_pending_reservations` and post-delivery `MarkBudgetUnknown` rejection) verify status consistency and delivery requirements across unrestricted raw command traces. `unwind(32)` |
 | Path normalization | For valid UTF-8 inputs of zero to six bytes, `normalize_owned_path` returns only relative paths without drive prefixes, backslashes or empty, `.` or `..` segments on success. `unwind(24)` |
 | Replay | `state::classify_envelope_sequence` distinguishes duplicate, next and out-of-order sequences, including the `u64::MAX` and `env.seq == 0` boundaries. `unwind(32)` |
 

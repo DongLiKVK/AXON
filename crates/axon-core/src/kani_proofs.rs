@@ -11,9 +11,9 @@ use api::{
     path::normalize_owned_path,
     state::{
         EnvelopeSequenceDecision, check_baseline_check_preconditions, check_delivery_preconditions,
-        check_execution_finish_preconditions, check_merge_preconditions,
-        check_post_merge_preconditions, check_verification_preconditions,
-        classify_envelope_sequence,
+        check_execution_finish_preconditions, check_mark_unknown_preconditions,
+        check_merge_preconditions, check_post_merge_preconditions,
+        check_verification_preconditions, classify_envelope_sequence,
     },
 };
 
@@ -284,6 +284,7 @@ fn delivery_invariants_check(
     delivery_v: u8,
     baseline_v: u8,
     post_merge_v: u8,
+    unknown_pending_reservations: u64,
 ) {
     let execution_status = map_exec_status(exec_v);
     let verification_status = map_verif_status(verif_v);
@@ -323,9 +324,10 @@ fn delivery_invariants_check(
             baseline_clean,
             merge_status,
             post_merge_status,
+            unknown_pending_reservations,
         )
         .is_ok(),
-        all_five
+        all_five && unknown_pending_reservations == 0
     );
 }
 
@@ -386,6 +388,7 @@ impl DeliveryTraceState {
     }
 
     fn apply_op(&mut self, op: u8) {
+        let unknown_pending = u64::from(self.reservation == TraceReservation::UnknownPending);
         match op % 12 {
             0 => {
                 if check_execution_finish_preconditions(
@@ -433,6 +436,7 @@ impl DeliveryTraceState {
                     self.four_state.verification_status,
                     self.baseline_clean,
                     self.four_state.merge_status,
+                    unknown_pending,
                     MergeStatus::Applied,
                     true,
                 )
@@ -448,6 +452,7 @@ impl DeliveryTraceState {
                     self.four_state.verification_status,
                     self.baseline_clean,
                     self.four_state.merge_status,
+                    unknown_pending,
                     MergeStatus::RolledBack,
                     true,
                 )
@@ -502,6 +507,11 @@ impl DeliveryTraceState {
             }
             8 => {
                 if self.reservation == TraceReservation::Active
+                    && check_mark_unknown_preconditions(
+                        self.four_state.delivery_status,
+                        Some(self.four_state.delivery_status),
+                    )
+                    .is_ok()
                     && self.budget.apply_mark_unknown(1).is_ok()
                 {
                     if self.four_state.execution_status == ExecutionStatus::Running {
@@ -542,16 +552,15 @@ impl DeliveryTraceState {
                 }
             }
             _ => {
-                // Caller protocol: only publish a paid attempt.
-                if self.reservation == TraceReservation::Settled
-                    && check_delivery_preconditions(
-                        self.four_state.execution_status,
-                        self.four_state.verification_status,
-                        self.baseline_clean,
-                        self.four_state.merge_status,
-                        self.post_merge_status,
-                    )
-                    .is_ok()
+                if check_delivery_preconditions(
+                    self.four_state.execution_status,
+                    self.four_state.verification_status,
+                    self.baseline_clean,
+                    self.four_state.merge_status,
+                    self.post_merge_status,
+                    unknown_pending,
+                )
+                .is_ok()
                 {
                     self.four_state.delivery_status = DeliveryStatus::Delivered;
                     self.phase = TaskPhase::Completed;
@@ -576,6 +585,7 @@ fn delivery_trace(actions: [u8; 8]) -> DeliveryTraceState {
 #[cfg_attr(not(kani), test)]
 fn proof_delivery_requires_verified_merged_and_zero_unknown() {
     delivery_invariants_check(
+        kani::any(),
         kani::any(),
         kani::any(),
         kani::any(),
@@ -837,14 +847,17 @@ fn concrete_witnesses_for_symbolic_inputs() {
                 for delivery_v in 0..5 {
                     for baseline_v in 0..3 {
                         for post_merge_v in 0..3 {
-                            delivery_invariants_check(
-                                exec_v,
-                                verif_v,
-                                merge_v,
-                                delivery_v,
-                                baseline_v,
-                                post_merge_v,
-                            );
+                            for unk in [0, 1, u64::MAX] {
+                                delivery_invariants_check(
+                                    exec_v,
+                                    verif_v,
+                                    merge_v,
+                                    delivery_v,
+                                    baseline_v,
+                                    post_merge_v,
+                                    unk,
+                                );
+                            }
                         }
                     }
                 }
@@ -866,16 +879,20 @@ fn concrete_witnesses_for_symbolic_inputs() {
         path(bytes);
     }
 
-    for ops in [
-        [0, 1, 2, 3, 5, 7, 11, 11],
-        [0, 1, 2, 3, 5, 8, 11, 9],
-        [0, 1, 2, 3, 5, 11, 8, 11],
-        [0, 1, 2, 3, 6, 4, 10, 11],
+    for (ops, expect_delivered) in [
+        ([0, 1, 2, 3, 5, 7, 11, 11], true),
+        ([0, 1, 2, 8, 3, 5, 11, 9], false),
+        ([0, 1, 2, 3, 5, 8, 11, 9], false),
+        ([0, 1, 2, 3, 5, 11, 8, 11], true),
+        ([0, 1, 2, 3, 6, 4, 10, 11], false),
     ] {
         let s = delivery_trace(ops);
         assert_eq!(
             s.four_state.delivery_status == DeliveryStatus::Delivered,
-            ops[5] == 7
+            expect_delivered
         );
+        if expect_delivered {
+            assert_eq!(s.budget.unknown_pending_count, 0);
+        }
     }
 }

@@ -1,4 +1,6 @@
--- One attempt and its budget unit. This is the guarded caller protocol.
+-- One attempt and its budget unit. `KernelState::transition` in `axon-core`
+-- enforces the per-task unknown-budget gates on `RecordMerge(Applied)`,
+-- `RecordDelivery`, and post-delivery or non-active `MarkBudgetUnknown` directly.
 -- Rejected commands return none. Recovery never invents a successful settlement.
 namespace AxonDelivery
 
