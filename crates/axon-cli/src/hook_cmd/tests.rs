@@ -437,6 +437,7 @@ fn axon_worker_worktree_stamp_bypasses_hooks_safely() {
         axon_worker: false,
         pool_port: None,
         state_dir_override: None,
+        cwd: None,
     };
 
     let wt_ok = dir.path().join("wt_job_abc123");
@@ -584,4 +585,173 @@ fn record_waited_jobs_clears_pending_and_unpolled() {
         "session_id": "sess-wait"
     });
     assert_eq!(evaluate_event(Some(&stop_evt), &cfg), json!({}));
+}
+
+#[test]
+fn strict_workspace_boundary_allows_outside_files_across_all_tools() {
+    let roots = vec![PathBuf::from(r"D:\DSH program\axon-rs")];
+    let cwd = Path::new(r"D:\DSH program\axon-rs");
+
+    for outside in [
+        r"C:\Users\Administrator\Desktop\launch.cmd",
+        r"C:\Users\Administrator\Desktop\report.html",
+        r"D:\DSH program\axon-rs-other\src\lib.rs",
+    ] {
+        assert!(
+            !is_dev_code_path_in_workspace(outside, false, &roots, Some(cwd)),
+            "expected outside path allowed: {outside}"
+        );
+        assert!(
+            inspect_strict_source_edit_in_workspace(
+                "edit_file",
+                Some(&json!({ "Path": outside })),
+                &roots,
+                Some(cwd),
+            )
+            .is_none(),
+            "expected edit_file allowed for {outside}"
+        );
+        assert!(
+            inspect_strict_source_edit_in_workspace(
+                "write_file",
+                Some(&json!({ "Path": outside })),
+                &roots,
+                Some(cwd),
+            )
+            .is_none(),
+            "expected write_file allowed for {outside}"
+        );
+        let patch = format!("*** Begin Patch\n*** Update File: {outside}\n@@\n");
+        assert!(
+            inspect_strict_source_edit_in_workspace(
+                "apply_patch",
+                Some(&json!({ "patch": patch })),
+                &roots,
+                Some(cwd),
+            )
+            .is_none(),
+            "expected apply_patch allowed for {outside}"
+        );
+        for cmd in [
+            format!("echo hi > \"{outside}\""),
+            format!("Set-Content -Path \"{outside}\" -Value 'ok'"),
+            format!("python -c \"open(r'{outside}', 'w').write('ok')\""),
+            format!("[System.IO.File]::WriteAllText('{outside}', 'ok')"),
+        ] {
+            assert!(
+                inspect_strict_source_edit_in_workspace(
+                    "run_command",
+                    Some(&json!({ "CommandLine": cmd })),
+                    &roots,
+                    Some(cwd),
+                )
+                .is_none(),
+                "expected shell command allowed for outside path ({outside}): {cmd}"
+            );
+        }
+    }
+}
+
+#[test]
+fn strict_workspace_boundary_blocks_in_repo_and_allows_escaping_relative() {
+    let roots = vec![PathBuf::from(r"D:\DSH program\axon-rs")];
+    let cwd = Path::new(r"D:\DSH program\axon-rs");
+
+    for blocked in [
+        "d:/dsh program/axon-rs/src/lib.rs",
+        r"D:\DSH program\axon-rs\crates\axon-cli\src\main.rs",
+        "src/main.rs",
+        ".local/runs/x/../../src/main.rs",
+    ] {
+        assert!(
+            is_dev_code_path_in_workspace(blocked, false, &roots, Some(cwd)),
+            "expected in-repo path blocked: {blocked}"
+        );
+        assert!(
+            inspect_strict_source_edit_in_workspace(
+                "edit_file",
+                Some(&json!({ "Path": blocked })),
+                &roots,
+                Some(cwd),
+            )
+            .is_some(),
+            "expected edit_file blocked for {blocked}"
+        );
+    }
+
+    // Escaping relative path from cwd lands outside workspace -> allowed.
+    assert!(
+        !is_dev_code_path_in_workspace("../axon-rs-other/src/lib.rs", false, &roots, Some(cwd)),
+        "expected escaping relative path allowed"
+    );
+    assert!(
+        inspect_strict_source_edit_in_workspace(
+            "edit_file",
+            Some(&json!({ "Path": "../axon-rs-other/src/lib.rs" })),
+            &roots,
+            Some(cwd),
+        )
+        .is_none()
+    );
+
+    // Empty workspace_roots remains conservative (blocks).
+    assert!(is_dev_code_path_in_workspace(
+        r"C:\Users\Administrator\Desktop\launch.cmd",
+        false,
+        &[],
+        Some(cwd),
+    ));
+    assert!(
+        inspect_strict_source_edit_in_workspace(
+            "write_file",
+            Some(&json!({ "Path": r"C:\Users\Administrator\Desktop\launch.cmd" })),
+            &[],
+            Some(cwd),
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn extract_workspace_roots_resolves_git_root_from_nested_cwd() {
+    let outer = tempdir().unwrap();
+    let repo = outer.path().join("repo");
+    let crate_a = repo.join("crates").join("a");
+    let crate_b_src = repo.join("crates").join("b").join("src");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(&crate_a).unwrap();
+    fs::create_dir_all(&crate_b_src).unwrap();
+
+    let evt = json!({
+        "cwd": crate_a.to_string_lossy()
+    });
+    let (roots, effective_cwd) = extract_workspace_roots(evt.as_object().unwrap(), None);
+    assert_eq!(roots, vec![repo.clone()]);
+    assert_eq!(effective_cwd.as_deref(), Some(crate_a.as_path()));
+
+    let sibling_crate_file = crate_b_src.join("lib.rs");
+    assert!(
+        inspect_strict_source_edit_in_workspace(
+            "edit_file",
+            Some(&json!({ "Path": sibling_crate_file.to_string_lossy() })),
+            &roots,
+            effective_cwd.as_deref(),
+        )
+        .is_some(),
+        "expected sibling crate file inside git root to be blocked"
+    );
+
+    for outside_name in ["desktop.cmd", "index.html"] {
+        let outside_file = outer.path().join(outside_name);
+        assert!(
+            inspect_strict_source_edit_in_workspace(
+                "write_file",
+                Some(&json!({ "Path": outside_file.to_string_lossy() })),
+                &roots,
+                effective_cwd.as_deref(),
+            )
+            .is_none(),
+            "expected outside tempdir file {outside_name} to be allowed"
+        );
+    }
 }

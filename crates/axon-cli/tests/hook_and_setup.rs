@@ -1188,6 +1188,7 @@ fn strict_mode_exempts_ephemeral_scratch_and_saturates_on_active_jobs() {
         &json!({
             "hookEventName": "PreToolUse",
             "conversationId": "scratch-ok",
+            "workspacePaths": ["D:/DSH program/axon-rs"],
             "toolCall": {
                 "name": "write_file",
                 "args": { "Path": "D:/DSH program/axon-rs/.local/runs/20261224/check.py" }
@@ -1217,6 +1218,7 @@ fn strict_mode_exempts_ephemeral_scratch_and_saturates_on_active_jobs() {
             &json!({
                 "hookEventName": "PreToolUse",
                 "conversationId": "scratch-deny",
+                "workspacePaths": ["D:/DSH program/axon-rs"],
                 "toolCall": {
                     "name": "write_file",
                     "args": { "Path": blocked }
@@ -1988,4 +1990,138 @@ fn post_tool_use_axon_wait_reconciles_ready_and_unknown_without_clearing_pending
     );
     let stop_after_final = run_hook_json(&args, state.path(), &[], &stop_event);
     assert_eq!(stop_after_final, json!({}));
+}
+
+#[test]
+fn strict_mode_workspace_boundary_allows_outside_files_and_denies_in_repo() {
+    let state = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let repo_dir = tempdir().unwrap();
+    fs::create_dir_all(repo_dir.path().join(".git")).unwrap();
+    fs::create_dir_all(repo_dir.path().join("src")).unwrap();
+
+    let server = MockStatusServer::start(ready_status(0, 2));
+    let port = server.port.to_string();
+    let repo_root = repo_dir.path().to_string_lossy().to_string();
+    let in_repo_abs = repo_dir
+        .path()
+        .join("src")
+        .join("lib.rs")
+        .to_string_lossy()
+        .to_string();
+    let outside_cmd = outside
+        .path()
+        .join("launch.cmd")
+        .to_string_lossy()
+        .to_string();
+    let outside_html = outside
+        .path()
+        .join("dashboard.html")
+        .to_string_lossy()
+        .to_string();
+
+    let ag_args = [
+        "--host",
+        "antigravity",
+        "--mode",
+        "strict",
+        "--port",
+        port.as_str(),
+        "--timeout-ms",
+        "5000",
+    ];
+    let codex_args = [
+        "--host",
+        "codex",
+        "--mode",
+        "strict",
+        "--port",
+        port.as_str(),
+        "--timeout-ms",
+        "5000",
+    ];
+
+    // Outside temp dir .cmd / .html are allowed via both edit_file and apply_patch.
+    for outside_path in [&outside_cmd, &outside_html] {
+        let edit_allow = run_hook_json(
+            &ag_args,
+            state.path(),
+            &[],
+            &json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "ws-outside-edit",
+                "workspacePaths": [&repo_root],
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": { "Path": outside_path }
+                }
+            }),
+        );
+        assert_eq!(
+            edit_allow,
+            json!({ "decision": "allow" }),
+            "expected edit_file allow for outside path {outside_path}"
+        );
+
+        let patch_allow = run_hook_json(
+            &codex_args,
+            state.path(),
+            &[],
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "ws-outside-patch",
+                "cwd": &repo_root,
+                "tool_name": "apply_patch",
+                "tool_input": {
+                    "patch": format!("*** Begin Patch\n*** Update File: {outside_path}\n@@\n")
+                }
+            }),
+        );
+        assert_eq!(
+            patch_allow,
+            json!({}),
+            "expected apply_patch allow for outside path {outside_path}"
+        );
+    }
+
+    // In-repo absolute and relative .rs paths are denied via both edit_file and apply_patch.
+    for target in [&in_repo_abs, &"src/lib.rs".to_string()] {
+        let edit_deny = run_hook_json(
+            &ag_args,
+            state.path(),
+            &[],
+            &json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "ws-inrepo-edit",
+                "workspacePaths": [&repo_root],
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": { "Path": target }
+                }
+            }),
+        );
+        assert_eq!(
+            edit_deny["decision"], "deny",
+            "expected edit_file deny for in-repo path {target}"
+        );
+
+        let patch_deny = run_hook_json(
+            &codex_args,
+            state.path(),
+            &[],
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "ws-inrepo-patch",
+                "cwd": &repo_root,
+                "tool_name": "apply_patch",
+                "tool_input": {
+                    "patch": format!("*** Begin Patch\n*** Update File: {target}\n@@\n")
+                }
+            }),
+        );
+        assert_eq!(
+            patch_deny["hookSpecificOutput"]["permissionDecision"], "deny",
+            "expected apply_patch deny for in-repo path {target}"
+        );
+    }
 }

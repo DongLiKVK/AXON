@@ -259,6 +259,7 @@ pub struct EvalEnv {
     pub axon_worker: bool,
     pub pool_port: Option<u16>,
     pub state_dir_override: Option<PathBuf>,
+    pub cwd: Option<PathBuf>,
 }
 
 impl EvalEnv {
@@ -275,6 +276,7 @@ impl EvalEnv {
             axon_worker: env::var("AXON_WORKER").ok().as_deref() == Some("1"),
             pool_port,
             state_dir_override,
+            cwd: env::current_dir().ok(),
         }
     }
 }
@@ -632,7 +634,13 @@ pub fn evaluate_event(payload: Option<&Value>, cfg: &EvalConfig) -> Value {
     // PreToolUse
     let gated_subagent = is_gated_subagent(cfg.host, tool_name, tool_args);
     let strict_edit_reason = if cfg.mode == HookMode::Strict {
-        inspect_strict_source_edit(tool_name, tool_args)
+        let (workspace_roots, effective_cwd) = extract_workspace_roots(obj, cfg.env.cwd.as_deref());
+        inspect_strict_source_edit_in_workspace(
+            tool_name,
+            tool_args,
+            &workspace_roots,
+            effective_cwd.as_deref(),
+        )
     } else {
         None
     };
@@ -881,6 +889,81 @@ pub(super) fn is_child_or_bypassed(obj: &serde_json::Map<String, Value>, env: &E
     }
 
     false
+}
+
+fn resolve_git_root(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return path.to_path_buf();
+    }
+    for anc in path.ancestors() {
+        if anc.as_os_str().is_empty() {
+            continue;
+        }
+        let git_marker = anc.join(".git");
+        if fs::symlink_metadata(&git_marker)
+            .map(|m| m.is_dir() || m.is_file())
+            .unwrap_or(false)
+        {
+            return anc.to_path_buf();
+        }
+    }
+    path.to_path_buf()
+}
+
+pub(super) fn extract_workspace_roots(
+    obj: &serde_json::Map<String, Value>,
+    fallback_cwd: Option<&Path>,
+) -> (Vec<PathBuf>, Option<PathBuf>) {
+    let mut collected: Vec<PathBuf> = Vec::new();
+    if let Some(paths) = obj
+        .get("workspacePaths")
+        .or_else(|| obj.get("workspace_paths"))
+        .and_then(Value::as_array)
+    {
+        for raw in paths {
+            if let Some(p) = raw.as_str().map(str::trim)
+                && !p.is_empty()
+            {
+                collected.push(PathBuf::from(p));
+            }
+        }
+    }
+
+    let event_cwd = obj
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if let Some(ref cwd) = event_cwd {
+        collected.push(cwd.clone());
+    }
+
+    let effective_cwd = event_cwd.or_else(|| {
+        fallback_cwd
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    });
+
+    if collected.is_empty()
+        && let Some(fallback) = fallback_cwd
+        && !fallback.as_os_str().is_empty()
+    {
+        collected.push(fallback.to_path_buf());
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut seen_keys: Vec<String> = Vec::new();
+    for path in collected {
+        let resolved = resolve_git_root(&path);
+        let key = workspace_root_dedup_key(&resolved);
+        if !key.is_empty() && !seen_keys.iter().any(|existing| existing == &key) {
+            seen_keys.push(key);
+            roots.push(resolved);
+        }
+    }
+
+    (roots, effective_cwd)
 }
 
 fn is_axon_worker_worktree(obj: &serde_json::Map<String, Value>) -> bool {
@@ -1342,8 +1425,10 @@ mod state_probe;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
 use source_guard::inspect_strict_source_edit;
-pub use source_guard::is_dev_code_path;
+use source_guard::{inspect_strict_source_edit_in_workspace, workspace_root_dedup_key};
+pub use source_guard::{is_dev_code_path, is_dev_code_path_in_workspace};
 #[cfg(test)]
 use state_probe::*;
 use state_probe::{
