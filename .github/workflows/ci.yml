@@ -19,7 +19,7 @@ concurrency:
 jobs:
   workspace-windows:
     # Safety guard: never run forked external PRs on a local self-hosted runner.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.head.repo.fork && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, windows, x64, axon-local]
     timeout-minutes: 30
     env:

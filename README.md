@@ -54,6 +54,24 @@ Add `--board-dir <existing-private-directory>` when generating the MCP entry. Ea
 
 To draw dependencies from a `SwarmDag`, run `axon topology --plan plan.json > topology.html`. An optional `--report report.json` adds matching `SwarmDagReport` outcomes. Exported plans show task IDs and titles. Use UTF-8 output redirection and check the exit code. See [the examples and migration limits](docs/HARNESS.zh-CN.md).
 
+## Architecture Boundary (`crates/` vs `axon-client-foundation/`)
+
+This repository currently co-locates two **logically separated, zero-coupling** Rust workspaces:
+
+| Workspace | Crates | Role & Contract |
+| --- | --- | --- |
+| `crates/` (root workspace) | **12 crates** | Headless background compute scheduler and managed development engine daemon (`axon`). Exposes standard **MCP** and **HTTP/SSE** endpoints only, serving future first-party standalone clients and all external harnesses (Antigravity, Codex, Claude Code, DSH, etc.) equally. |
+| `axon-client-foundation/` (separate workspace) | **5 crates** implemented (11-module target) | Foundation layers for a future standalone first-party client (`axon-protocol`, `axon-ops-adapter`, `axon-cache`, `axon-session`, `axon-budget`). Maintains its own `Cargo.toml`, `Cargo.lock`, and `target/`. |
+
+- **Zero code coupling**: No crate in `crates/` may depend on `axon-client-foundation/`, and no crate in `axon-client-foundation/` may depend on `../crates/*`. This invariant is enforced automatically in CI by `scripts/check_code_health.py` and `scripts/file_budget.json`.
+- **Concept disambiguation** (avoid accidental cross-workspace coupling):
+  - `crates/axon-context` (headless repo indexing, git-aware sync, CLI output folding, and hash-delta file reading) vs. `axon-client-foundation/`'s planned L3 `axon-context` (client-side prompt orchestration, fragment attribution, `TrustTier`, attachment refs, and live-cut compaction).
+  - `crates/axon-core` / `crates/axon-store` (engine delivery state machine, budget ledger, and SQLite runtime persistence) vs. `axon-client-foundation/`'s `axon-budget` / `axon-session` / `axon-cache` (client-side provenance budget gating, rollout watermark ledger, and prompt-prefix cache stability).
+- **Physical repository split triggers**: `axon-client-foundation/` stays co-located in this repository for now and will be extracted into its own standalone repository (e.g., `axon-client`) once **any** of the following triggers is met:
+  1. Standalone client shell / UI development begins with an independent release cadence.
+  2. The standalone client adopts an open-source or proprietary license distinct from core `AGPL-3.0-only`.
+  3. `axon-rs` is prepared for public repository launch or external contributor PRs.
+
 ## Workspace Crates (Rust 2024)
 
 | Crate | Purpose |
@@ -62,13 +80,26 @@ To draw dependencies from a `SwarmDag`, run `axon topology --plan plan.json > to
 | `crates/axon-store` | SQLite WAL (`synchronous = FULL`, `foreign_keys = ON`) persistence using bundled SQLite via `rusqlite`, atomic `IMMEDIATE` transactions, request-fingerprinted idempotency keys with bijective event-group correlation, `i64::MAX` range checking, additive schema migration, persistent scheduler queue (`task_queue`), fenced worker leases (`worker_leases`), lease reaper, recovery diagnosis, and strict read-only replay verification (`query_only = ON`). |
 | `crates/axon-bench` | Strict corpus validator (rejecting traversal, absolute/drive paths, ADS colons, reserved Windows names, symlink escapes, and test overwrites), frozen SHA-256 corpus identity verification (`builtin`, `w4_23`, `base100`), `ModelTaskInput` view excluding `tests`/`referenceSolution`, and bounded `node --test --test-reporter=tap` runner with an 8 KiB rolling tail buffer. |
 | `crates/axon-provider` | `Provider` trait, minimal loopback HTTP/1.1 + SSE client (JSON, byte-buffered UTF-8-safe chunked SSE streaming, cancellation, timeout, truncated-disconnect failure, duplicate chunk deduplication, missing usage -> `Unknown`), `BackpressureLimiter` (RAII permits), `CircuitBreaker` (`Closed`/`Open`/`HalfOpen`), `GuardedProvider`, default-disabled `LegacyAxonAdapter` (`enabled: false`, `allow_paid_fallback: false`), and offline `OfflineReplayProvider` (`mock`). |
-| `crates/axon-router` | Offline strategy comparison engine (`SingleModel` vs `LowCostEscalate`) with `DispatchGuard`, retry caps, budget limits, missing-model unknown preservation, and cost coverage percentages. |
-| `crates/axon-context` | Tree-sitter incremental JS/MJS index, persistent SHA-256 content-addressed cache (`save_cache`/`load_cache`/`load_cache_or_rebuild`), git-aware directory sync (`sync_repo_dir` handling branch switches, renames, deletions, uncommitted edits, path fencing, hidden test/`referenceSolution` exclusions), fence-delimiter escaping, static dependency pruning with automatic dynamic-lookup fallback, sandboxed native repo tools (`list_files`, `read_slice`, `search_symbol`), and multi-file comparison. |
+| `crates/axon-router` | Offline strategy comparison engine (`SingleModel` vs `LowCostEscalate`) with `DispatchGuard`, retry caps, budget limits, missing-model unknown preservation, cost coverage percentages, and v4.1 Phase 1 dual-field pool routing (`pool_tier × billing × effort` + AIMD soft-landing). |
+| `crates/axon-pool` | Pure-Rust compute pool configuration, secret-safe legacy importer, HTTP/HTTPS OpenAI-compatible client, CLI adapter driver, isolated Git worktree manager, SQLite WAL dispatch/health ledger, cost-capped scheduler, and loopback `axon daemon` (`POST /mcp`, HTTP/SSE APIs, and local dashboard). |
+| `crates/axon-context` | Tree-sitter incremental JS/MJS index, persistent SHA-256 content-addressed cache (`save_cache`/`load_cache`/`load_cache_or_rebuild`), git-aware directory sync (`sync_repo_dir` handling branch switches, renames, deletions, uncommitted edits, path fencing, hidden test/`referenceSolution` exclusions), fence-delimiter escaping, static dependency pruning with automatic dynamic-lookup fallback, sandboxed native repo tools (`list_files`, `read_slice`, `search_symbol`), deterministic CLI output folding, hash-delta file reader, and multi-file comparison. |
 | `crates/axon-swarm` | Concurrent multi-worker DAG validator (cycle detection, transitive ownership disjointness, diff-within-ownership guard), `run_swarm_wave` and multi-wave `run_swarm_dag` orchestrators, parallel isolated Git worktrees, `v0.1.2` workspace guards (branch switch, late same-file edit, ignored-file preservation), post-wave parent interrupt simulation, combined post-merge verification, and non-destructive targeted rollback preserving user WIP, untracked, and ignored files. |
-| `crates/axon-security` | Trusted minimum levels, preflight decisions and read-only diagnostics. |
+| `crates/axon-security` | Trusted minimum levels, preflight decisions, L0 command/redaction guards, and read-only diagnostics. |
 | `crates/axon-sandbox` | Windows LPAC, Job objects and native OS queries. Windows FFI is confined to this crate. |
 | `crates/axon-monty` | Optional experimental interpreter. All execution modes require L3 and are currently blocked. |
 | `crates/axon-cli` | Unified `axon` CLI binary emitting strictly one JSON document to `stdout` when `--json` is passed and diagnostics to `stderr`. |
+
+### Separate Client Foundation Workspace (`axon-client-foundation/`)
+
+Built independently with `--manifest-path axon-client-foundation/Cargo.toml` and zero dependency on `crates/`:
+
+| Crate | Layer | Purpose |
+|---|---|---|
+| `axon-client-foundation/axon-protocol` | L0 | Leaf wire types, semver negotiation, `TrustTier`, `PromptPlan`, `UsageProvenance`, and gateway DTOs. |
+| `axon-client-foundation/axon-ops-adapter` | L1 | Pluggable tool/ops adapter traits and execution policy boundary pinned to `dsh-ops v0.5.11`. |
+| `axon-client-foundation/axon-cache` | L1 | Deterministic prefix canonicalization, SHA-256 prefix fingerprinting, and cache-breakpoint planning. |
+| `axon-client-foundation/axon-session` | L1 | Append-only session/rollout ledger, `SessionMode` transitions, and `ConfirmedWatermark` replay. |
+| `axon-client-foundation/axon-budget` | L1 | Client-side token/cost budget enforcement and provenance-gated receipt accounting. |
 
 ## Prerequisites
 
@@ -239,7 +270,8 @@ The default license for original AXON Rust code is the [GNU Affero General Publi
 
 | Component | License and scope |
 | --- | --- |
-| Runtime, CLI and all nine crates under `crates/` | [AGPL-3.0-only](LICENSE), including their internal APIs and tests |
+| Runtime, CLI and all twelve crates under `crates/` | [AGPL-3.0-only](LICENSE), including their internal APIs and tests |
+| `axon-client-foundation/` (five separate-workspace crates) | Future standalone client foundation; co-located with zero coupling to `crates/`. License is to be independently determined upon physical repository extraction (default repository notice applies until then). |
 | `sdk/` | [MIT](sdk/LICENSE) for independent client SDKs, plugin development interfaces and accompanying documentation |
 | `examples/` | [MIT](examples/LICENSE) for standalone examples and their documentation |
 | Name and artwork | [Brand guidance](TRADEMARK.md) and [separately designated artwork](ASSETS.md) |

@@ -9,6 +9,25 @@ This document defines the unified 11-module architecture for `axon-client-founda
 
 ---
 
+## 0. Repository Boundary & Logical Separation from `crates/`
+
+`axon-rs` currently co-locates two **logically separated, zero-coupling** Rust workspaces:
+
+- **Root workspace (`crates/`, 12 crates)**: Headless background compute scheduler and managed development engine daemon (`axon`). Exposes standard **MCP** and **HTTP/SSE** interfaces equally to future first-party standalone clients and all external harnesses (Antigravity, Codex, Claude Code, DSH, etc.).
+- **Client foundation workspace (`axon-client-foundation/`, 5 implemented crates targeting the 11-module architecture below)**: Foundation layers for a future standalone first-party client. Maintains its own `Cargo.toml`, `Cargo.lock`, `clippy.toml`, and `target/`.
+
+### Strict Cross-Workspace Isolation Rules
+- **Zero code dependency**: No crate in `axon-client-foundation/` may depend on `../crates/*`, and no crate in `crates/` may depend on `axon-client-foundation/`. Enforced by `scripts/check_code_health.py` and `scripts/file_budget.json`.
+- **Concept disambiguation** (same/similar names denote distinct responsibilities):
+  - **Root `crates/axon-context`** handles headless repo indexing, git-aware sync, CLI output folding, and hash-delta file reading. **Foundation planned L3 `axon-context`** handles client-side prompt orchestration, fragment attribution, `TrustTier`, attachment refs, and live-cut compaction.
+  - **Root `crates/axon-core` & `crates/axon-store`** own the headless engine state machine, budget ledger, and SQLite runtime persistence. **Foundation `axon-budget`, `axon-session`, and `axon-cache`** own client-side provenance budget gating, rollout watermark ledgers, and prompt-prefix cache stability.
+- **Physical split triggers** (extract `axon-client-foundation/` into its own repository, e.g., `axon-client`, when **any** trigger is reached):
+  1. Beginning standalone client shell / UI implementation with an independent release cadence.
+  2. Adopting a different open-source or proprietary license than core `AGPL-3.0-only`.
+  3. Preparing `axon-rs` for public repository launch or external contributor PRs.
+
+---
+
 ## 1. Strictly Acyclic L0–L5 11-Module Dependency DAG
 
 ```mermaid
