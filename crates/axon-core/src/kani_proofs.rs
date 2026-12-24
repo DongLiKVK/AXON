@@ -28,53 +28,56 @@ mod kani {
     }
 }
 
+fn expect_ok<T, E>(res: Result<T, E>) -> T {
+    match res {
+        Ok(v) => v,
+        Err(_) => panic!("expected Ok"),
+    }
+}
+
 fn new_account(initial: u64) -> BudgetAccount {
-    BudgetAccount::new(BudgetUnitSpec {
+    expect_ok(BudgetAccount::new(BudgetUnitSpec {
         unit: "u".into(),
         is_real_currency: false,
         initial,
-    })
-    .unwrap()
+    }))
 }
 
 fn check_account(b: &BudgetAccount, initial: u64) {
-    assert_eq!(b.initial, initial);
+    assert!(b.initial == initial);
     // A wide oracle cannot wrap even if all three balances are u64::MAX.
-    assert_eq!(
-        u128::from(b.available) + u128::from(b.reserved) + u128::from(b.settled),
-        u128::from(initial)
+    assert!(
+        u128::from(b.available) + u128::from(b.reserved) + u128::from(b.settled)
+            == u128::from(initial)
     );
     assert!(b.unknown_held <= b.reserved);
     if b.unknown_pending_count == 0 {
-        assert_eq!(b.unknown_held, 0);
+        assert!(b.unknown_held == 0);
     }
     if initial <= i64::MAX as u64 {
         assert!(i64::try_from(b.available).is_ok());
         assert!(i64::try_from(b.settled).is_ok());
         assert!(i64::try_from(b.reserved).is_ok());
     }
-    b.verify_conservation().unwrap();
+    expect_ok(b.verify_conservation());
 }
 
 fn decision(reserved: u64, available: u64, actual: u64) {
     let wide = u128::from(reserved) + u128::from(available);
     let result = decide_settlement(reserved, available, Ok(actual));
     if u128::from(actual) > wide {
-        assert_eq!(
-            result,
-            Err(SettlementHold::Overrun {
-                actual,
-                capacity: wide as u64
-            })
+        assert!(
+            result
+                == Err(SettlementHold::Overrun {
+                    actual,
+                    capacity: wide as u64
+                })
         );
     } else {
-        assert_eq!(result, Ok(actual));
+        assert!(result == Ok(actual));
         assert!(u128::from(actual.saturating_sub(reserved)) <= u128::from(available));
     }
-    assert_eq!(
-        decide_settlement(reserved, available, Err("?")),
-        Err(SettlementHold::Unknown("?"))
-    );
+    assert!(decide_settlement(reserved, available, Err("?")) == Err(SettlementHold::Unknown("?")));
 }
 
 #[cfg_attr(kani, kani::proof)]
@@ -118,12 +121,12 @@ fn ledger(initial: u64, amount: u64, actual: u64, branch: u8) {
     let reserve_res = acct.apply_reserve(amount);
     if amount == 0 || amount > initial {
         assert!(reserve_res.is_err());
-        assert_eq!(acct, before_reserve);
+        assert!(acct == before_reserve);
         check_account(&acct, initial);
         return;
     }
-    reserve_res.unwrap();
-    assert_eq!(acct.reserved, amount);
+    expect_ok(reserve_res);
+    assert!(acct.reserved == amount);
     check_account(&acct, initial);
 
     let (before_settle, result) = match branch % 3 {
@@ -133,14 +136,14 @@ fn ledger(initial: u64, amount: u64, actual: u64, branch: u8) {
             (snap, res)
         }
         1 => {
-            acct.apply_release(amount).unwrap();
-            assert_eq!(acct.available, initial);
+            expect_ok(acct.apply_release(amount));
+            assert!(acct.available == initial);
             check_account(&acct, initial);
             return;
         }
         _ => {
-            acct.apply_mark_unknown(amount).unwrap();
-            assert_eq!(acct.unknown_held, amount);
+            expect_ok(acct.apply_mark_unknown(amount));
+            assert!(acct.unknown_held == amount);
             check_account(&acct, initial);
             let snap = acct.clone();
             let res = acct.apply_reconcile_unknown(amount, actual);
@@ -150,19 +153,18 @@ fn ledger(initial: u64, amount: u64, actual: u64, branch: u8) {
 
     if actual > initial {
         assert!(matches!(result, Err(CoreError::BudgetOverrun { .. })));
-        assert_eq!(acct, before_settle);
+        assert!(acct == before_settle);
         check_account(&acct, initial);
     } else {
-        result.unwrap();
+        expect_ok(result);
         check_account(&acct, initial);
-        assert_eq!(
+        assert!(
             (
                 acct.available,
                 acct.settled,
                 acct.reserved,
                 acct.unknown_pending_count
-            ),
-            (initial - actual, actual, 0, 0)
+            ) == (initial - actual, actual, 0, 0)
         );
     }
 }
@@ -179,43 +181,42 @@ fn protected(initial: u64, hold: u64, ordinary: u64, actual: u64) {
         return;
     }
     let mut acct = new_account(initial);
-    acct.apply_reserve(hold).unwrap();
-    acct.apply_mark_unknown(hold).unwrap();
+    expect_ok(acct.apply_reserve(hold));
+    expect_ok(acct.apply_mark_unknown(hold));
     check_account(&acct, initial);
 
     let spendable = initial - hold;
     let before_ordinary = acct.clone();
     let reserve_res = acct.apply_reserve(ordinary);
-    assert_eq!(reserve_res.is_ok(), ordinary != 0 && ordinary <= spendable);
+    assert!(reserve_res.is_ok() == (ordinary != 0 && ordinary <= spendable));
     if reserve_res.is_err() {
-        assert_eq!(acct, before_ordinary);
+        assert!(acct == before_ordinary);
         check_account(&acct, initial);
         return;
     }
-    assert_eq!(acct.unknown_held, hold);
-    assert_eq!(acct.available, spendable - ordinary);
+    assert!(acct.unknown_held == hold);
+    assert!(acct.available == spendable - ordinary);
     check_account(&acct, initial);
 
     if ordinary < u64::MAX {
         let before_release = acct.clone();
         assert!(acct.apply_release(ordinary + 1).is_err());
-        assert_eq!(acct, before_release);
+        assert!(acct == before_release);
     }
 
     let before_settle = acct.clone();
     let settled = acct.apply_settle(ordinary, actual);
-    assert_eq!(settled.is_ok(), actual <= spendable);
+    assert!(settled.is_ok() == (actual <= spendable));
     if actual <= spendable {
-        settled.unwrap();
-        assert_eq!(
-            (acct.reserved, acct.available, acct.settled),
-            (hold, spendable - actual, actual)
+        expect_ok(settled);
+        assert!(
+            (acct.reserved, acct.available, acct.settled) == (hold, spendable - actual, actual)
         );
     } else {
         assert!(matches!(settled, Err(CoreError::BudgetOverrun { .. })));
-        assert_eq!(acct, before_settle);
+        assert!(acct == before_settle);
     }
-    assert_eq!((acct.unknown_held, acct.unknown_pending_count), (hold, 1));
+    assert!((acct.unknown_held, acct.unknown_pending_count) == (hold, 1));
     assert!(acct.settled <= spendable);
     assert!(acct.reserved >= hold);
     check_account(&acct, initial);
@@ -311,13 +312,13 @@ fn delivery_invariants_check(
         delivery_status,
     };
     if delivery_status == DeliveryStatus::Delivered {
-        assert_eq!(
+        assert!(
             four.check_invariants(baseline_clean, post_merge_verified)
-                .is_ok(),
-            all_five
+                .is_ok()
+                == all_five
         );
     }
-    assert_eq!(
+    assert!(
         check_delivery_preconditions(
             execution_status,
             verification_status,
@@ -326,8 +327,8 @@ fn delivery_invariants_check(
             post_merge_status,
             unknown_pending_reservations,
         )
-        .is_ok(),
-        all_five && unknown_pending_reservations == 0
+        .is_ok()
+            == (all_five && unknown_pending_reservations == 0)
     );
 }
 
@@ -351,7 +352,7 @@ struct DeliveryTraceState {
 impl DeliveryTraceState {
     fn new_dispatched() -> Self {
         let mut budget = new_account(2);
-        budget.apply_reserve(1).unwrap();
+        expect_ok(budget.apply_reserve(1));
         Self {
             budget,
             phase: TaskPhase::Running,
@@ -370,20 +371,18 @@ impl DeliveryTraceState {
 
     fn assert_invariants(&self) {
         check_account(&self.budget, 2);
-        self.four_state
-            .check_invariants(self.baseline_clean, self.post_merge_verified)
-            .unwrap();
+        expect_ok(
+            self.four_state
+                .check_invariants(self.baseline_clean, self.post_merge_verified),
+        );
         if self.four_state.delivery_status == DeliveryStatus::Delivered {
-            assert_eq!(self.four_state.execution_status, ExecutionStatus::Succeeded);
-            assert_eq!(
-                self.four_state.verification_status,
-                VerificationStatus::Passed
-            );
-            assert_eq!(self.baseline_clean, Some(true));
-            assert_eq!(self.four_state.merge_status, MergeStatus::Applied);
-            assert_eq!(self.post_merge_verified, Some(true));
-            assert_eq!(self.budget.unknown_pending_count, 0);
-            assert_eq!(self.budget.unknown_held, 0);
+            assert!(self.four_state.execution_status == ExecutionStatus::Succeeded);
+            assert!(self.four_state.verification_status == VerificationStatus::Passed);
+            assert!(self.baseline_clean == Some(true));
+            assert!(self.four_state.merge_status == MergeStatus::Applied);
+            assert!(self.post_merge_verified == Some(true));
+            assert!(self.budget.unknown_pending_count == 0);
+            assert!(self.budget.unknown_held == 0);
         }
     }
 
@@ -629,7 +628,7 @@ fn classify_seq(
         }
     } else if env_seq <= last_seq {
         if digest_matches {
-            assert_eq!(res.unwrap(), EnvelopeSequenceDecision::DuplicateIgnored);
+            assert!(expect_ok(res) == EnvelopeSequenceDecision::DuplicateIgnored);
         } else {
             assert!(matches!(
                 res,
@@ -639,11 +638,11 @@ fn classify_seq(
     } else {
         let expected = last_seq + 1;
         if env_seq == expected {
-            assert_eq!(
-                res.unwrap(),
-                EnvelopeSequenceDecision::ApplyNext {
-                    expected_seq: expected
-                }
+            assert!(
+                expect_ok(res)
+                    == EnvelopeSequenceDecision::ApplyNext {
+                        expected_seq: expected
+                    }
             );
         } else {
             assert!(matches!(
@@ -662,20 +661,32 @@ fn replay_two_events_once(initial: u64, amount: u64) -> (u64, BudgetAccount) {
     let mut initialized = false;
     let mut last_seq = 0u64;
 
-    assert_eq!(
-        classify_envelope_sequence(initialized, "", last_seq, "r", 1, false).unwrap(),
-        EnvelopeSequenceDecision::ApplyNext { expected_seq: 1 }
+    assert!(
+        expect_ok(classify_envelope_sequence(
+            initialized,
+            "",
+            last_seq,
+            "r",
+            1,
+            false
+        )) == EnvelopeSequenceDecision::ApplyNext { expected_seq: 1 }
     );
     let mut acct = new_account(initial);
     initialized = true;
     last_seq = 1;
 
     if amount > 0 && amount <= initial {
-        assert_eq!(
-            classify_envelope_sequence(initialized, "r", last_seq, "r", 2, false).unwrap(),
-            EnvelopeSequenceDecision::ApplyNext { expected_seq: 2 }
+        assert!(
+            expect_ok(classify_envelope_sequence(
+                initialized,
+                "r",
+                last_seq,
+                "r",
+                2,
+                false
+            )) == EnvelopeSequenceDecision::ApplyNext { expected_seq: 2 }
         );
-        acct.apply_reserve(amount).unwrap();
+        expect_ok(acct.apply_reserve(amount));
         last_seq = 2;
     }
 
@@ -686,29 +697,29 @@ fn replay_two_events_once(initial: u64, amount: u64) -> (u64, BudgetAccount) {
 fn replay_two_events(initial: u64, amount: u64) {
     let (seq_a, acct_a) = replay_two_events_once(initial, amount);
     let (seq_b, acct_b) = replay_two_events_once(initial, amount);
-    assert_eq!(seq_a, seq_b);
-    assert_eq!(acct_a, acct_b);
+    assert!(seq_a == seq_b);
+    assert!(acct_a == acct_b);
 
     let snap = acct_a.clone();
-    assert_eq!(
-        classify_envelope_sequence(true, "r", seq_a, "r", 1, true).unwrap(),
-        EnvelopeSequenceDecision::DuplicateIgnored
+    assert!(
+        expect_ok(classify_envelope_sequence(true, "r", seq_a, "r", 1, true))
+            == EnvelopeSequenceDecision::DuplicateIgnored
     );
     assert!(matches!(
         classify_envelope_sequence(true, "r", seq_a, "r", 1, false),
         Err(CoreError::SequenceConflict { seq: 1, .. })
     ));
     if seq_a == 2 {
-        assert_eq!(
-            classify_envelope_sequence(true, "r", seq_a, "r", 2, true).unwrap(),
-            EnvelopeSequenceDecision::DuplicateIgnored
+        assert!(
+            expect_ok(classify_envelope_sequence(true, "r", seq_a, "r", 2, true))
+                == EnvelopeSequenceDecision::DuplicateIgnored
         );
         assert!(matches!(
             classify_envelope_sequence(true, "r", seq_a, "r", 2, false),
             Err(CoreError::SequenceConflict { seq: 2, .. })
         ));
     }
-    assert_eq!(acct_a, snap);
+    assert!(acct_a == snap);
 }
 
 #[cfg_attr(kani, kani::proof)]
