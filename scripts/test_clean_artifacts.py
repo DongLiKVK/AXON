@@ -123,7 +123,7 @@ class CleanArtifactsTests(unittest.TestCase):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = clean_artifacts.main(
-                    ["--repo", str(repo), "--json"],
+                    ["--repo", str(repo), "--no-build-cache", "--json"],
                     process_checker=lambda: [],
                 )
             self.assertEqual(rc, 0)
@@ -150,7 +150,7 @@ class CleanArtifactsTests(unittest.TestCase):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = clean_artifacts.main(
-                    ["--repo", str(repo), "--apply", "--json"],
+                    ["--repo", str(repo), "--no-build-cache", "--apply", "--json"],
                     process_checker=lambda: [],
                 )
             self.assertEqual(rc, 0)
@@ -186,7 +186,13 @@ class CleanArtifactsTests(unittest.TestCase):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = clean_artifacts.main(
-                    ["--repo", str(repo), "--all-target", "--apply"],
+                    [
+                        "--repo",
+                        str(repo),
+                        "--no-build-cache",
+                        "--all-target",
+                        "--apply",
+                    ],
                     process_checker=lambda: [],
                 )
             self.assertEqual(rc, 0)
@@ -203,7 +209,7 @@ class CleanArtifactsTests(unittest.TestCase):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = clean_artifacts.main(
-                    ["--repo", str(repo), "--apply", "--json"],
+                    ["--repo", str(repo), "--no-build-cache", "--apply", "--json"],
                     process_checker=lambda: ["cargo.exe"],
                 )
             self.assertEqual(rc, 3)
@@ -216,7 +222,14 @@ class CleanArtifactsTests(unittest.TestCase):
             buf_force = io.StringIO()
             with contextlib.redirect_stdout(buf_force):
                 rc_force = clean_artifacts.main(
-                    ["--repo", str(repo), "--apply", "--force", "--json"],
+                    [
+                        "--repo",
+                        str(repo),
+                        "--no-build-cache",
+                        "--apply",
+                        "--force",
+                        "--json",
+                    ],
                     process_checker=lambda: ["cargo.exe"],
                 )
             self.assertEqual(rc_force, 0)
@@ -233,6 +246,7 @@ class CleanArtifactsTests(unittest.TestCase):
                     [
                         "--repo",
                         str(repo),
+                        "--no-build-cache",
                         "--check-only",
                         "--warn-gb",
                         "0.0000001",
@@ -247,7 +261,15 @@ class CleanArtifactsTests(unittest.TestCase):
             buf_ok = io.StringIO()
             with contextlib.redirect_stdout(buf_ok):
                 rc_ok = clean_artifacts.main(
-                    ["--repo", str(repo), "--check-only", "--warn-gb", "100", "--json"],
+                    [
+                        "--repo",
+                        str(repo),
+                        "--no-build-cache",
+                        "--check-only",
+                        "--warn-gb",
+                        "100",
+                        "--json",
+                    ],
                     process_checker=lambda: [],
                 )
             self.assertEqual(rc_ok, 0)
@@ -257,7 +279,13 @@ class CleanArtifactsTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as ctx:
                     clean_artifacts.main(
-                        ["--repo", str(repo), "--check-only", "--apply"],
+                        [
+                            "--repo",
+                            str(repo),
+                            "--no-build-cache",
+                            "--check-only",
+                            "--apply",
+                        ],
                         process_checker=lambda: [],
                     )
             self.assertNotEqual(ctx.exception.code, 0)
@@ -278,7 +306,7 @@ class CleanArtifactsTests(unittest.TestCase):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = clean_artifacts.main(
-                    ["--repo", str(repo), "--apply", "--json"],
+                    ["--repo", str(repo), "--no-build-cache", "--apply", "--json"],
                     process_checker=lambda: [],
                 )
             self.assertEqual(rc, 0)
@@ -294,7 +322,7 @@ class CleanArtifactsTests(unittest.TestCase):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = clean_artifacts.main(
-                    ["--repo", str(repo), "--json"],
+                    ["--repo", str(repo), "--no-build-cache", "--json"],
                     process_checker=lambda: [],
                 )
             self.assertEqual(rc, 0)
@@ -303,6 +331,7 @@ class CleanArtifactsTests(unittest.TestCase):
                 "mode",
                 "repo",
                 "total_bytes_before",
+                "build_cache_bytes_before",
                 "reclaimable_bytes",
                 "reclaimed_bytes",
                 "warn_gb",
@@ -313,6 +342,8 @@ class CleanArtifactsTests(unittest.TestCase):
             self.assertTrue(required.issubset(data.keys()))
             self.assertIn(data["mode"], {"dry-run", "apply", "check-only"})
             self.assertIsInstance(data["total_bytes_before"], int)
+            self.assertIsInstance(data["build_cache_bytes_before"], int)
+            self.assertEqual(data["build_cache_bytes_before"], 0)
             self.assertIsInstance(data["reclaimable_bytes"], int)
             self.assertIsInstance(data["reclaimed_bytes"], int)
             self.assertIsInstance(data["threshold_exceeded"], bool)
@@ -335,7 +366,14 @@ class CleanArtifactsTests(unittest.TestCase):
             buf_skip = io.StringIO()
             with contextlib.redirect_stdout(buf_skip):
                 rc_skip = clean_artifacts.main(
-                    ["--repo", str(repo), "--no-local-targets", "--apply", "--json"],
+                    [
+                        "--repo",
+                        str(repo),
+                        "--no-build-cache",
+                        "--no-local-targets",
+                        "--apply",
+                        "--json",
+                    ],
                     process_checker=lambda: [],
                 )
             self.assertEqual(rc_skip, 0)
@@ -347,6 +385,7 @@ class CleanArtifactsTests(unittest.TestCase):
                     [
                         "--repo",
                         str(repo),
+                        "--no-build-cache",
                         "--local-min-age-hours",
                         "24",
                         "--apply",
@@ -360,11 +399,272 @@ class CleanArtifactsTests(unittest.TestCase):
             buf_del = io.StringIO()
             with contextlib.redirect_stdout(buf_del):
                 rc_del = clean_artifacts.main(
-                    ["--repo", str(repo), "--apply", "--json"],
+                    ["--repo", str(repo), "--no-build-cache", "--apply", "--json"],
                     process_checker=lambda: [],
                 )
             self.assertEqual(rc_del, 0)
             self.assertFalse(ro_file.parent.exists())
+
+    def _build_cache_fixture(self, cache_root: Path) -> dict[str, Path]:
+        five_days = 5 * 86400
+        slot0 = cache_root / "repo_abc123" / "slot-0"
+        stale_dep = _write_file(
+            slot0 / "debug" / "deps" / "old_crate.rlib",
+            b"S" * 2048,
+            age_seconds=five_days,
+        )
+        fresh_dep = _write_file(
+            slot0 / "debug" / "deps" / "fresh_crate.rlib",
+            b"F" * 1024,
+        )
+        stale_inc_file = _write_file(
+            slot0 / "debug" / "incremental" / "old_sess" / "s.bin",
+            b"I" * 512,
+        )
+        stale_inc_dir = stale_inc_file.parent
+        _age_tree(stale_inc_dir, five_days)
+
+        fresh_inc_dir = _write_file(
+            slot0 / "debug" / "incremental" / "fresh_sess" / "s.bin",
+            b"N" * 256,
+        ).parent
+        release_dep = _write_file(
+            slot0 / "release" / "deps" / "app.exe",
+            b"R" * 1024,
+        )
+        slot_tag = _write_file(
+            slot0 / "CACHEDIR.TAG",
+            b"Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        return {
+            "slot0": slot0,
+            "stale_dep": stale_dep,
+            "fresh_dep": fresh_dep,
+            "stale_inc_dir": stale_inc_dir,
+            "fresh_inc_dir": fresh_inc_dir,
+            "release_dep": release_dep,
+            "slot_tag": slot_tag,
+        }
+
+    def test_build_cache_dry_run_detects_stale_and_ignores_fresh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            cache_root = base / "build-cache"
+            fx = self._build_cache_fixture(cache_root)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = clean_artifacts.main(
+                    [
+                        "--repo",
+                        str(repo),
+                        "--build-cache-dir",
+                        str(cache_root),
+                        "--json",
+                    ],
+                    process_checker=lambda: [],
+                )
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertEqual(data["mode"], "dry-run")
+            self.assertGreater(data["build_cache_bytes_before"], 0)
+            self.assertEqual(data["reclaimed_bytes"], 0)
+            self.assertGreater(data["reclaimable_bytes"], 0)
+
+            by_path = {item["path"]: item for item in data["items"]}
+            self.assertIn(
+                "build-cache/repo_abc123/slot-0/debug/deps/old_crate.rlib", by_path
+            )
+            self.assertEqual(
+                by_path["build-cache/repo_abc123/slot-0/debug/deps/old_crate.rlib"][
+                    "kind"
+                ],
+                "build_cache_stale_dep_file",
+            )
+            self.assertIn(
+                "build-cache/repo_abc123/slot-0/debug/incremental/old_sess", by_path
+            )
+            self.assertEqual(
+                by_path["build-cache/repo_abc123/slot-0/debug/incremental/old_sess"][
+                    "kind"
+                ],
+                "build_cache_stale_incremental_dir",
+            )
+            self.assertNotIn(
+                "build-cache/repo_abc123/slot-0/debug/deps/fresh_crate.rlib", by_path
+            )
+            self.assertNotIn(
+                "build-cache/repo_abc123/slot-0/debug/incremental/fresh_sess", by_path
+            )
+            for p in fx.values():
+                self.assertTrue(p.exists(), f"dry-run must not delete {p}")
+
+            human_buf = io.StringIO()
+            with contextlib.redirect_stdout(human_buf):
+                rc_human = clean_artifacts.main(
+                    ["--repo", str(repo), "--build-cache-dir", str(cache_root)],
+                    process_checker=lambda: [],
+                )
+            self.assertEqual(rc_human, 0)
+            self.assertIn("Build cache size:", human_buf.getvalue())
+
+    def test_build_cache_apply_deletes_stale_and_keeps_fresh_and_slot_root(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            cache_root = base / "build-cache"
+            fx = self._build_cache_fixture(cache_root)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = clean_artifacts.main(
+                    [
+                        "--repo",
+                        str(repo),
+                        "--build-cache-dir",
+                        str(cache_root),
+                        "--apply",
+                        "--json",
+                    ],
+                    process_checker=lambda: [],
+                )
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertEqual(data["errors"], [])
+            self.assertGreater(data["reclaimed_bytes"], 0)
+            self.assertFalse(fx["stale_dep"].exists())
+            self.assertFalse(fx["stale_inc_dir"].exists())
+            self.assertTrue(fx["fresh_dep"].exists())
+            self.assertTrue(fx["fresh_inc_dir"].exists())
+            self.assertTrue(fx["release_dep"].exists())
+            self.assertTrue(fx["slot0"].is_dir())
+            self.assertTrue(fx["slot_tag"].exists())
+
+    def test_build_cache_all_target_apply_removes_profile_dirs_inside_slots(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            cache_root = base / "build-cache"
+            fx = self._build_cache_fixture(cache_root)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = clean_artifacts.main(
+                    [
+                        "--repo",
+                        str(repo),
+                        "--build-cache-dir",
+                        str(cache_root),
+                        "--all-target",
+                        "--apply",
+                        "--json",
+                    ],
+                    process_checker=lambda: [],
+                )
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertEqual(data["errors"], [])
+            kinds = {item["kind"] for item in data["items"]}
+            self.assertEqual(kinds, {"build_cache_profile_dir"})
+            self.assertFalse((fx["slot0"] / "debug").exists())
+            self.assertFalse((fx["slot0"] / "release").exists())
+            self.assertTrue(fx["slot0"].is_dir())
+            self.assertTrue(fx["slot_tag"].exists())
+
+    def test_no_build_cache_flag_skips_scanning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            cache_root = base / "build-cache"
+            fx = self._build_cache_fixture(cache_root)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = clean_artifacts.main(
+                    [
+                        "--repo",
+                        str(repo),
+                        "--build-cache-dir",
+                        str(cache_root),
+                        "--no-build-cache",
+                        "--apply",
+                        "--json",
+                    ],
+                    process_checker=lambda: [],
+                )
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertEqual(data["build_cache_bytes_before"], 0)
+            self.assertEqual(data["items"], [])
+            self.assertTrue(fx["stale_dep"].exists())
+            self.assertTrue(fx["stale_inc_dir"].exists())
+
+    def test_build_cache_symlink_outside_never_followed_or_deleted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            cache_root = base / "build-cache"
+            outside = base / "outside"
+            five_days = 5 * 86400
+            outside_dep = _write_file(
+                outside / "debug" / "deps" / "escape.rlib",
+                b"E" * 512,
+                age_seconds=five_days,
+            )
+            slot_link = cache_root / "repo_abc123" / "slot-0"
+            slot_link.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.symlink(outside, slot_link, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"symlink creation unavailable: {exc}")
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = clean_artifacts.main(
+                    [
+                        "--repo",
+                        str(repo),
+                        "--build-cache-dir",
+                        str(cache_root),
+                        "--apply",
+                        "--json",
+                    ],
+                    process_checker=lambda: [],
+                )
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertEqual(data["items"], [])
+            self.assertTrue(outside_dep.exists())
+            self.assertTrue(slot_link.is_symlink())
+
+            buf_all = io.StringIO()
+            with contextlib.redirect_stdout(buf_all):
+                rc_all = clean_artifacts.main(
+                    [
+                        "--repo",
+                        str(repo),
+                        "--build-cache-dir",
+                        str(cache_root),
+                        "--all-target",
+                        "--apply",
+                        "--json",
+                    ],
+                    process_checker=lambda: [],
+                )
+            self.assertEqual(rc_all, 0)
+            self.assertEqual(json.loads(buf_all.getvalue())["items"], [])
+            self.assertTrue(outside_dep.exists())
+            self.assertTrue(slot_link.is_symlink())
 
 
 if __name__ == "__main__":

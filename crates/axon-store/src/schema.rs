@@ -244,6 +244,25 @@ CREATE TABLE IF NOT EXISTS slot_health (
     last_remaining_pct INTEGER,
     last_latency_ewma_ms INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS wave_file_leases (
+    repo_root TEXT NOT NULL,
+    norm_path TEXT NOT NULL,
+    mission_id TEXT NOT NULL,
+    wave_idx INTEGER NOT NULL CHECK (wave_idx >= 0),
+    daemon_epoch TEXT NOT NULL,
+    acquired_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (repo_root, norm_path)
+);
+
+CREATE TABLE IF NOT EXISTS mission_checkpoints (
+    mission_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    repo_root TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
 "#;
 
 const DISPATCH_LOG_ADDITIVE_COLS: &[(&str, &str)] = &[
@@ -342,6 +361,17 @@ pub fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
                 conn.execute(&sql, [])?;
             }
         }
+    }
+    if table_exists(conn, "wave_file_leases")? {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_wave_file_leases_mission ON wave_file_leases(mission_id);
+             CREATE INDEX IF NOT EXISTS idx_wave_file_leases_epoch ON wave_file_leases(daemon_epoch);",
+        )?;
+    }
+    if table_exists(conn, "mission_checkpoints")? {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_mission_checkpoints_status ON mission_checkpoints(status, updated_at_ms DESC);",
+        )?;
     }
     Ok(())
 }

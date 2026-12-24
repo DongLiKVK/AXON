@@ -6,6 +6,7 @@
 //! SQLite WAL dispatch/health ledger, cost-capped circuit-breaking scheduler, and a loopback
 //! `axon daemon` speaking JSON-RPC 2.0 on `/mcp`.
 
+pub mod build_cache;
 pub mod cli_driver;
 pub mod config;
 pub mod daemon;
@@ -17,10 +18,18 @@ pub mod http;
 pub mod http_writer;
 pub mod ledger;
 pub mod legacy_import;
+pub mod merge_queue;
 pub mod scheduler;
 mod scheduler_writer;
 pub mod secrets;
+pub mod staging;
 pub mod worktree;
+
+pub use axon_store::{MissionCheckpointRow, WaveLeaseAcquisition, WaveLeaseRecord};
+pub use build_cache::{
+    BUILD_CACHE_DIR_NAME, BuildCachePool, BuildCacheSlotGuard, attach_readonly_node_modules,
+    default_build_cache_dir, detach_readonly_node_modules, repo_cache_hash,
+};
 
 pub use cli_driver::{
     AXON_PROGRESS_ENV, AXON_PROGRESS_PREFIX, CLI_CONSERVE_THRESHOLD, CLI_RESERVE_THRESHOLD,
@@ -57,6 +66,10 @@ pub use ledger::{
     VerificationOutcome,
 };
 pub use legacy_import::{ImportSummary, import_legacy_preferences};
+pub use merge_queue::{
+    MergeLandingOutcome, MergeLandingRequest, RepoMergeQueueRegistry, UndoOutcome, UndoTarget,
+    default_protected_branches, land_staging_mission, safe_undo_mission,
+};
 pub use scheduler::{
     AdmissionCheck, BestOfNAttemptSummary, BestOfNCandidateOutcome, BestOfNPlan, BestOfNResult,
     CliSlotStatus, DispatchBudgetSpec, DispatchLiveCallback, DispatchLiveEvent, DispatchReceipt,
@@ -65,6 +78,12 @@ pub use scheduler::{
 };
 pub use secrets::{
     SECRET_STORE_SCHEMA_VERSION, SecretStore, secrets_path_for_config, secrets_path_for_state_dir,
+};
+pub use staging::{
+    ARCHIVE_REF_PREFIX, MISSION_BRANCH_PREFIX, STAGING_REF_PREFIX, UNDO_BRANCH_PREFIX,
+    WaveStagingCommit, archive_and_reset_staging, archive_staging_ref, commit_wave_to_staging,
+    extract_diff_summary, init_staging_ref, mission_branch_name, staging_ref_name,
+    undo_branch_name,
 };
 pub use worktree::{
     IsolatedWorktree, ReaperOutcome, WORKTREE_OWNER_STAMP_FILE, WorktreeApplyReport,

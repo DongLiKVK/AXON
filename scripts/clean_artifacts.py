@@ -213,6 +213,11 @@ def detect_active_build_processes() -> list[str]:
     return sorted(found)
 
 
+def default_build_cache_dir() -> Path:
+    """Return the default pooled build cache directory (~/.axon-rs/build-cache)."""
+    return Path.home() / ".axon-rs" / "build-cache"
+
+
 def _format_rel(path: Path, repo_root: Path) -> str:
     try:
         return (
@@ -353,6 +358,123 @@ def scan_local_targets(
     return items
 
 
+def scan_build_cache(
+    build_cache_dir: Path,
+    *,
+    all_target: bool,
+    stale_days: float,
+    now: float,
+) -> list[dict[str, Any]]:
+    """Scan pooled build cache (<cache>/<repo-hash>/slot-*) for removable artifacts."""
+    if not build_cache_dir.is_dir() or is_link_or_junction(build_cache_dir):
+        return []
+    items: list[dict[str, Any]] = []
+    cutoff = now - max(stale_days, 0.0) * 86400.0
+    try:
+        repo_hash_entries = list(build_cache_dir.iterdir())
+    except OSError:
+        return []
+
+    for repo_hash_dir in sorted(repo_hash_entries, key=lambda p: p.name):
+        if is_link_or_junction(repo_hash_dir) or not repo_hash_dir.is_dir():
+            continue
+        if not is_confined_path(repo_hash_dir, build_cache_dir):
+            continue
+        try:
+            slot_entries = list(repo_hash_dir.iterdir())
+        except OSError:
+            continue
+        for slot_dir in sorted(slot_entries, key=lambda p: p.name):
+            if not slot_dir.name.startswith("slot-"):
+                continue
+            if is_link_or_junction(slot_dir) or not slot_dir.is_dir():
+                continue
+            if not is_confined_path(slot_dir, build_cache_dir):
+                continue
+
+            if all_target:
+                for name in ALL_TARGET_SUBDIRS:
+                    sub = slot_dir / name
+                    if not sub.exists() or is_link_or_junction(sub) or not sub.is_dir():
+                        continue
+                    if not is_confined_path(sub, build_cache_dir):
+                        continue
+                    rel_posix = _format_rel(sub, build_cache_dir)
+                    items.append(
+                        {
+                            "path": f"build-cache/{rel_posix}",
+                            "_abs": sub,
+                            "_root": build_cache_dir,
+                            "kind": "build_cache_profile_dir",
+                            "bytes": measure_path_bytes(sub),
+                            "deleted": False,
+                        }
+                    )
+                continue
+
+            for profile in PROFILE_DIRS:
+                profile_dir = slot_dir / profile
+                if not profile_dir.is_dir() or is_link_or_junction(profile_dir):
+                    continue
+                if not is_confined_path(profile_dir, build_cache_dir):
+                    continue
+                deps_dir = profile_dir / "deps"
+                if deps_dir.is_dir() and not is_link_or_junction(deps_dir):
+                    try:
+                        entries = list(deps_dir.iterdir())
+                    except OSError:
+                        entries = []
+                    for entry in sorted(entries, key=lambda p: p.name):
+                        if is_link_or_junction(entry):
+                            continue
+                        if entry.suffix.lower() not in STALE_DEPS_EXTS:
+                            continue
+                        try:
+                            st = os.lstat(entry)
+                        except OSError:
+                            continue
+                        if not stat.S_ISREG(st.st_mode) or st.st_mtime >= cutoff:
+                            continue
+                        if not is_confined_path(entry, build_cache_dir):
+                            continue
+                        rel_posix = _format_rel(entry, build_cache_dir)
+                        items.append(
+                            {
+                                "path": f"build-cache/{rel_posix}",
+                                "_abs": entry,
+                                "_root": build_cache_dir,
+                                "kind": "build_cache_stale_dep_file",
+                                "bytes": st.st_size,
+                                "deleted": False,
+                            }
+                        )
+                inc_dir = profile_dir / "incremental"
+                if inc_dir.is_dir() and not is_link_or_junction(inc_dir):
+                    try:
+                        entries = list(inc_dir.iterdir())
+                    except OSError:
+                        entries = []
+                    for entry in sorted(entries, key=lambda p: p.name):
+                        if is_link_or_junction(entry) or not entry.is_dir():
+                            continue
+                        if newest_mtime(entry) >= cutoff:
+                            continue
+                        if not is_confined_path(entry, build_cache_dir):
+                            continue
+                        rel_posix = _format_rel(entry, build_cache_dir)
+                        items.append(
+                            {
+                                "path": f"build-cache/{rel_posix}",
+                                "_abs": entry,
+                                "_root": build_cache_dir,
+                                "kind": "build_cache_stale_incremental_dir",
+                                "bytes": measure_path_bytes(entry),
+                                "deleted": False,
+                            }
+                        )
+    return items
+
+
 def _run_git(repo_dir: Path, args: list[str]) -> subprocess.CompletedProcess[str] | None:
     try:
         return subprocess.run(
@@ -469,6 +591,8 @@ def _print_human_report(payload: dict[str, Any]) -> None:
         f"(warn threshold: {payload['warn_gb']:.2f} GiB, "
         f"exceeded: {payload['threshold_exceeded']})"
     )
+    if payload.get("build_cache_bytes_before", 0) > 0:
+        print(f"Build cache size: {_fmt_size(payload['build_cache_bytes_before'])}")
     print(
         f"Candidates: {len(payload['items'])} item(s), "
         f"reclaimable: {_fmt_size(payload['reclaimable_bytes'])}, "
@@ -554,6 +678,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Minimum age in hours before nested .local build dirs are selected (default: 0.0).",
     )
     parser.add_argument(
+        "--build-cache-dir",
+        type=Path,
+        default=None,
+        help="Pooled build cache root directory (defaults to ~/.axon-rs/build-cache).",
+    )
+    parser.add_argument(
+        "--no-build-cache",
+        action="store_true",
+        help="Skip scanning the pooled build cache directory.",
+    )
+    parser.add_argument(
         "--warn-gb",
         type=float,
         default=10.0,
@@ -592,6 +727,20 @@ def main(
     total_bytes_before = measure_path_bytes(repo_root) if repo_root.exists() else 0
     threshold_exceeded = total_bytes_before > args.warn_gb * GIB
 
+    build_cache_dir = (
+        args.build_cache_dir.resolve(strict=False)
+        if args.build_cache_dir is not None
+        else default_build_cache_dir().resolve(strict=False)
+    )
+    if (
+        not args.no_build_cache
+        and build_cache_dir.is_dir()
+        and not is_link_or_junction(build_cache_dir)
+    ):
+        build_cache_bytes_before = measure_path_bytes(build_cache_dir)
+    else:
+        build_cache_bytes_before = 0
+
     candidates = scan_target(
         repo_root,
         all_target=args.all_target,
@@ -603,6 +752,15 @@ def main(
             scan_local_targets(
                 repo_root,
                 min_age_hours=args.local_min_age_hours,
+                now=now,
+            )
+        )
+    if not args.no_build_cache:
+        candidates.extend(
+            scan_build_cache(
+                build_cache_dir,
+                all_target=args.all_target,
+                stale_days=args.stale_days,
                 now=now,
             )
         )
@@ -625,7 +783,7 @@ def main(
             for item in candidates:
                 abs_path: Path = item["_abs"]
                 try:
-                    deleted = safe_remove(abs_path, repo_root)
+                    deleted = safe_remove(abs_path, item.get("_root", repo_root))
                 except OSError as exc:
                     deleted = False
                     errors.append(f"{item['path']}: {exc}")
@@ -651,6 +809,7 @@ def main(
         "mode": mode,
         "repo": repo_root.as_posix(),
         "total_bytes_before": total_bytes_before,
+        "build_cache_bytes_before": build_cache_bytes_before,
         "reclaimable_bytes": reclaimable_bytes,
         "reclaimed_bytes": reclaimed_bytes,
         "warn_gb": args.warn_gb,

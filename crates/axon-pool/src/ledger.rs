@@ -414,4 +414,69 @@ impl PoolLedger {
     pub fn summary_counts(&self) -> Result<LedgerSummary, PoolError> {
         Ok(self.store.pool_summary_counts()?)
     }
+
+    pub fn acquire_wave_leases_atomic(
+        &mut self,
+        repo_root: &Path,
+        paths: &[String],
+        mission_id: &str,
+        wave_idx: u32,
+        daemon_epoch: &str,
+        now_ms: u64,
+    ) -> Result<axon_store::WaveLeaseAcquisition, PoolError> {
+        Ok(self.store_mut().acquire_wave_leases_atomic(
+            repo_root,
+            paths,
+            mission_id,
+            wave_idx,
+            daemon_epoch,
+            now_ms,
+        )?)
+    }
+
+    pub fn release_wave_leases(&self, mission_id: &str, wave_idx: u32) -> Result<usize, PoolError> {
+        Ok(self.store().release_wave_leases(mission_id, wave_idx)?)
+    }
+
+    pub fn release_mission_leases(&self, mission_id: &str) -> Result<usize, PoolError> {
+        Ok(self.store().release_mission_leases(mission_id)?)
+    }
+
+    pub fn reap_stale_epoch_leases(&self, current_daemon_epoch: &str) -> Result<usize, PoolError> {
+        Ok(self.store().reap_stale_epoch_leases(current_daemon_epoch)?)
+    }
+
+    pub fn list_active_leases(
+        &self,
+        repo_root: Option<&Path>,
+    ) -> Result<Vec<axon_store::WaveLeaseRecord>, PoolError> {
+        Ok(self.store().list_active_leases(repo_root)?)
+    }
+
+    pub fn save_mission_checkpoint_and_release_leases(
+        &mut self,
+        checkpoint: &axon_store::MissionCheckpointRow,
+    ) -> Result<usize, PoolError> {
+        Ok(self
+            .store_mut()
+            .save_mission_checkpoint_and_release_leases(checkpoint)?)
+    }
+
+    pub fn load_mission_checkpoint(
+        &self,
+        mission_id: &str,
+    ) -> Result<Option<axon_store::MissionCheckpointRow>, PoolError> {
+        Ok(self.store().load_mission_checkpoint(mission_id)?)
+    }
+
+    pub fn list_mission_checkpoints(
+        &self,
+        status_filter: Option<&str>,
+    ) -> Result<Vec<axon_store::MissionCheckpointRow>, PoolError> {
+        Ok(self.store().list_mission_checkpoints(status_filter)?)
+    }
+
+    pub fn delete_mission_checkpoint(&self, mission_id: &str) -> Result<bool, PoolError> {
+        Ok(self.store().delete_mission_checkpoint(mission_id)?)
+    }
 }

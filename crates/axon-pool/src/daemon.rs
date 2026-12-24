@@ -194,6 +194,12 @@ struct DaemonState {
     control_token: String,
     ui_token: String,
     mcp_token: Option<String>,
+    #[allow(dead_code)]
+    daemon_epoch: String,
+    #[allow(dead_code)]
+    build_cache: Arc<crate::build_cache::BuildCachePool>,
+    #[allow(dead_code)]
+    merge_queues: Arc<crate::merge_queue::RepoMergeQueueRegistry>,
     startup_reaped_worktrees: usize,
     shutdown: Arc<AtomicBool>,
     queue: Mutex<VecDeque<QueuedEntry>>,
@@ -417,6 +423,36 @@ fn spawn_startup_probe(state: &Arc<DaemonState>) {
         });
 }
 
+fn reap_startup_state(
+    worktree_dir: &Path,
+    scheduler: &PoolScheduler,
+    daemon_epoch: &str,
+) -> usize {
+    if let Ok(ledger) = scheduler.ledger.lock() {
+        let _ = ledger.reap_stale_epoch_leases(daemon_epoch);
+    }
+    scheduler
+        .reap_abandoned_worktrees(worktree_dir, wall_now_ms())
+        .map(|items| items.iter().filter(|o| o.worktree_removed).count())
+        .unwrap_or(0)
+}
+
+fn build_daemon_cache_pool(
+    state_dir: &Path,
+    scheduler: &PoolScheduler,
+) -> Arc<crate::build_cache::BuildCachePool> {
+    let cache_slots = scheduler
+        .config()
+        .policy
+        .max_writer_concurrency
+        .unwrap_or(scheduler.config().policy.max_global_concurrency)
+        .max(1);
+    Arc::new(crate::build_cache::BuildCachePool::new(
+        crate::build_cache::default_build_cache_dir(state_dir),
+        cache_slots,
+    ))
+}
+
 fn prepare_daemon(
     opts: DaemonOptions,
     scheduler: Arc<PoolScheduler>,
@@ -434,6 +470,7 @@ fn prepare_daemon(
     let started_at_ms = wall_now_ms();
     let control_token = Uuid::new_v4().simple().to_string();
     let ui_token = Uuid::new_v4().simple().to_string();
+    let daemon_epoch = Uuid::new_v4().to_string();
     let writer_enabled = opts.allow_writer || scheduler.config().policy.allow_external_writer;
     let mcp_token = opts
         .mcp_token
@@ -451,10 +488,9 @@ fn prepare_daemon(
     };
     write_runtime_meta(&runtime_meta_path(&opts.state_dir, bound_port), &meta)?;
 
-    let startup_reaped_worktrees = scheduler
-        .reap_abandoned_worktrees(&opts.worktree_dir, wall_now_ms())
-        .map(|items| items.iter().filter(|o| o.worktree_removed).count())
-        .unwrap_or(0);
+    let startup_reaped_worktrees = reap_startup_state(&opts.worktree_dir, &scheduler, &daemon_epoch);
+    let build_cache = build_daemon_cache_pool(&opts.state_dir, &scheduler);
+    let merge_queues = Arc::new(crate::merge_queue::RepoMergeQueueRegistry::new());
 
     if !scheduler.secret_store().is_persistent() {
         scheduler
@@ -463,7 +499,6 @@ fn prepare_daemon(
     }
     let secret_store = Arc::clone(scheduler.secret_store());
 
-    let job_events = Arc::new(Condvar::new());
     let state = Arc::new(DaemonState {
         scheduler: RwLock::new(scheduler),
         config_path: opts.config_path,
@@ -479,11 +514,14 @@ fn prepare_daemon(
         control_token,
         ui_token,
         mcp_token,
+        daemon_epoch,
+        build_cache,
+        merge_queues,
         startup_reaped_worktrees,
         shutdown: Arc::new(AtomicBool::new(false)),
         queue: Mutex::new(VecDeque::new()),
         jobs: Mutex::new(JobStore::default()),
-        job_events,
+        job_events: Arc::new(Condvar::new()),
         outputs: Mutex::new(OutputStore::default()),
     });
 
