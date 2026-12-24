@@ -3,6 +3,7 @@
 pub mod error;
 pub mod negative_results;
 pub mod pool_ledger;
+pub mod replay_projection;
 pub mod scheduler;
 pub mod schema;
 pub mod store;
