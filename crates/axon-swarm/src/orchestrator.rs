@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use axon_bench::{BenchConfig, RunOutcome, run_task_variant};
-use axon_core::budget::decide_settlement;
 use axon_core::{
     BudgetUnitSpec, Command, DeliveryStatus, ExecutionStatus, MergeStatus, VerificationStatus,
 };
@@ -16,6 +15,12 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 use crate::dag::{DagTaskSpec, SwarmDag, SwarmError, norm_ci, verify_diff_within_ownership};
+use crate::dispatch_policy::{
+    DispatchCapAction, SingleSettlementAction, WaveAdmission, WaveCostDecision, WorkerAbortInput,
+    WorkerBudgetSpec, decide_dispatch_admission, decide_single_settlement, decide_wave_admission,
+    evaluate_wave_cost, order_settlement_indices, plan_aborted_wave_reconciliation,
+    plan_partial_reservation_rollback,
+};
 use crate::worktree::{
     SwarmMergeOutcome, SwarmWorktreeOwnership, capture_changed_files, capture_workspace_identity,
     check_no_user_edit_overlap, commit_all, create_owned_worktree, head_commit, init_temp_git_repo,
@@ -60,15 +65,19 @@ fn bounded<T: Send>(
         let mut threads = Vec::new();
         while results.len() < n {
             let cap = control.parallelism()?;
-            if !(1..=32).contains(&cap) {
-                return Err(SwarmError::Invariant("invalid worker cap".into()));
-            }
-            while next < n && threads.len() < cap {
-                let idx = next;
-                let h = thread::Builder::new().spawn_scoped(scope, move || f(idx))?;
-                threads.push((idx, h));
-                next += 1;
-                control.activity(threads.len(), 1)?;
+            match decide_dispatch_admission(cap, next, n, threads.len(), false) {
+                DispatchCapAction::InvalidCap(_) => {
+                    return Err(SwarmError::Invariant("invalid worker cap".into()));
+                }
+                DispatchCapAction::AdmitRange(range) => {
+                    for idx in range {
+                        let h = thread::Builder::new().spawn_scoped(scope, move || f(idx))?;
+                        threads.push((idx, h));
+                        next = idx + 1;
+                        control.activity(threads.len(), 1)?;
+                    }
+                }
+                DispatchCapAction::DrainOnly => {}
             }
             if let Some(i) = threads.iter().position(|(_, h)| h.is_finished()) {
                 let (idx, h) = threads.swap_remove(i);
@@ -171,22 +180,22 @@ fn settle_or_mark_unknown(
         .budgets
         .get(budget_unit)
         .map_or(0, |b| b.available);
-    if decide_settlement(reserved, available, Ok(actual)).is_err() {
-        let reason = format!(
-            "budget overrun for {res_id}: reserved={reserved}, actual={actual}, available={available}; holding reservation pending reconciliation"
-        );
-        let out = store.execute_command(
-            run_id,
-            Some(&format!("unk-{res_id}")),
-            next_ts(),
-            Command::MarkBudgetUnknown {
-                reservation_id: res_id.to_string(),
-                reason: reason.clone(),
-            },
-        )?;
-        *current_state = out.state;
-        return Ok((0, true, Some(reason)));
-    }
+    let actual = match decide_single_settlement(res_id, reserved, available, actual) {
+        SingleSettlementAction::Settle { actual } => actual,
+        SingleSettlementAction::MarkUnknown { reason } => {
+            let out = store.execute_command(
+                run_id,
+                Some(&format!("unk-{res_id}")),
+                next_ts(),
+                Command::MarkBudgetUnknown {
+                    reservation_id: res_id.to_string(),
+                    reason: reason.clone(),
+                },
+            )?;
+            *current_state = out.state;
+            return Ok((0, true, Some(reason)));
+        }
+    };
     match store.execute_command(
         run_id,
         Some(&format!("set-{res_id}")),
@@ -347,63 +356,74 @@ impl ReservedWave<'_> {
             ("finish", "verify")
         };
 
-        // 1. Release reservations for tasks that were never dispatched.
-        for (idx, w) in self.workers.iter().enumerate() {
-            if !dispatched[idx] {
-                let res_id = format!("res-{}", w.task.task_id);
-                if let Ok(out) = store.execute_command(
-                    self.run_id,
-                    Some(&format!("rel-{res_id}")),
-                    next_ts(),
-                    Command::ReleaseBudget {
-                        reservation_id: res_id,
-                        reason: "wave aborted before task dispatch".into(),
-                    },
-                ) {
-                    *current_state = out.state;
+        let task_ids: Vec<&str> = self
+            .workers
+            .iter()
+            .map(|w| w.task.task_id.as_str())
+            .collect();
+        let inputs: Vec<WorkerAbortInput<'_>> = (0..self.workers.len())
+            .map(|idx| {
+                if !dispatched[idx] {
+                    WorkerAbortInput::NotDispatched
+                } else {
+                    match &outcomes[idx] {
+                        Some(Ok(p)) => {
+                            let w = self.workers[idx];
+                            WorkerAbortInput::DispatchedCompleted {
+                                has_changes: !p.changed_files.is_empty(),
+                                candidate_err: p.candidate_err.as_deref(),
+                                verify_passed: outcome_passed(&p.verify_outcome),
+                                reserve_amount: w.task.reserve_amount,
+                                actual_cost: w.actual_cost,
+                            }
+                        }
+                        Some(Err(msg)) => WorkerAbortInput::DispatchedErrored(msg.as_str()),
+                        None => WorkerAbortInput::DispatchedMissingOutcome,
+                    }
                 }
+            })
+            .collect();
+        let plan = plan_aborted_wave_reconciliation(&task_ids, &inputs);
+
+        // 1. Release reservations for tasks that were never dispatched.
+        for (_idx, res_id) in plan.release_reservations {
+            if let Ok(out) = store.execute_command(
+                self.run_id,
+                Some(&format!("rel-{res_id}")),
+                next_ts(),
+                Command::ReleaseBudget {
+                    reservation_id: res_id,
+                    reason: "wave aborted before task dispatch".into(),
+                },
+            ) {
+                *current_state = out.state;
             }
         }
 
         // 2. Hold unknown/errored dispatched tasks as UnknownPending (never zero-settle).
-        for (idx, w) in self.workers.iter().enumerate() {
-            if dispatched[idx] && !matches!(&outcomes[idx], Some(Ok(_))) {
-                let res_id = format!("res-{}", w.task.task_id);
-                let reason = match &outcomes[idx] {
-                    Some(Err(msg)) => format!("wave aborted after dispatch: {msg}"),
-                    _ => "wave aborted with unknown worker outcome".into(),
-                };
-                if let Ok(out) = store.execute_command(
-                    self.run_id,
-                    Some(&format!("unk-{res_id}")),
-                    next_ts(),
-                    Command::MarkBudgetUnknown {
-                        reservation_id: res_id,
-                        reason,
-                    },
-                ) {
-                    *current_state = out.state;
-                }
+        for action in plan.mark_unknown {
+            if let Ok(out) = store.execute_command(
+                self.run_id,
+                Some(&format!("unk-{}", action.reservation_id)),
+                next_ts(),
+                Command::MarkBudgetUnknown {
+                    reservation_id: action.reservation_id,
+                    reason: action.reason,
+                },
+            ) {
+                *current_state = out.state;
             }
         }
 
         // 3. Record actual execution/verification status and settle completed peers (no merge).
-        let mut completed: Vec<&PreparedWorker> = outcomes
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, o)| {
-                if dispatched[idx] {
-                    o.as_ref().and_then(|r| r.as_ref().ok())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for p in &completed {
-            let w = self.workers[p.idx];
+        for action in plan.record_completed {
+            let Some(Some(Ok(p))) = outcomes.get(action.worker_idx) else {
+                continue;
+            };
+            let w = self.workers[action.worker_idx];
             let tid = &w.task.task_id;
             let aid = format!("att-{tid}");
-            if !p.changed_files.is_empty() {
+            if action.preserve_patch {
                 let _ = fs::create_dir_all(patch_dir);
                 let patch_name = match self.index {
                     None => format!("{tid}.abort.patch"),
@@ -411,11 +431,6 @@ impl ReservedWave<'_> {
                 };
                 let _ = preserve_patch(repo, self.baseline, &p.branch, &patch_dir.join(patch_name));
             }
-            let exec_status = if p.candidate_err.is_some() {
-                ExecutionStatus::Failed
-            } else {
-                ExecutionStatus::Succeeded
-            };
             if let Ok(out) = store.execute_command(
                 self.run_id,
                 Some(&format!("{fin_prefix}-{tid}")),
@@ -423,7 +438,7 @@ impl ReservedWave<'_> {
                 Command::FinishExecution {
                     task_id: tid.clone(),
                     attempt_id: aid.clone(),
-                    status: exec_status,
+                    status: action.execution_status,
                     summary: p
                         .candidate_err
                         .clone()
@@ -432,38 +447,30 @@ impl ReservedWave<'_> {
             ) {
                 *current_state = out.state;
             }
-            if exec_status == ExecutionStatus::Succeeded {
-                let pre_ok = outcome_passed(&p.verify_outcome);
-                if let Ok(vout) = store.execute_command(
+            if action.record_verification
+                && let Some(ver_status) = action.verification_status
+                && let Ok(vout) = store.execute_command(
                     self.run_id,
                     Some(&format!("{ver_prefix}-{tid}")),
                     next_ts(),
                     Command::RecordVerification {
                         task_id: tid.clone(),
                         attempt_id: aid,
-                        status: if pre_ok {
-                            VerificationStatus::Passed
-                        } else {
-                            VerificationStatus::Failed
-                        },
+                        status: ver_status,
                         exit_code: p.verify_outcome.exit_code,
                         tests_run: p.verify_outcome.tests_run,
                         tests_failed: p.verify_outcome.tests_failed,
                         summary: "isolated worktree verification (not merged due to wave abort)"
                             .into(),
                     },
-                ) {
-                    *current_state = vout.state;
-                }
+                )
+            {
+                *current_state = vout.state;
             }
         }
         // Settle refunding/within-reserve workers first so surplus returns to available.
-        completed.sort_by_key(|p| {
-            let w = self.workers[p.idx];
-            u8::from(w.actual_cost > w.task.reserve_amount)
-        });
-        for p in completed {
-            let w = self.workers[p.idx];
+        for idx in plan.settle_completed_order {
+            let w = self.workers[idx];
             let res_id = format!("res-{}", w.task.task_id);
             let _ = settle_or_mark_unknown(
                 store,
@@ -526,41 +533,54 @@ impl ReservedWave<'_> {
             while (abort_err.is_none() && completed < n) || !threads.is_empty() {
                 if abort_err.is_none() {
                     match control.parallelism() {
-                        Ok(cap) if (1..=32).contains(&cap) => {
-                            while abort_err.is_none() && next < n && threads.len() < cap {
-                                let idx = next;
-                                if let Err(err) =
-                                    self.dispatch_one(idx, store, current_state, next_ts)
-                                {
-                                    abort_err = Some(err);
-                                    break;
-                                }
-                                dispatched[idx] = true;
-                                next += 1;
-                                let (dir, branch, _) = &paths[idx];
-                                let dir_ref = dir.as_path();
-                                let branch_ref = branch.as_str();
-                                match thread::Builder::new().spawn_scoped(scope, move || {
-                                    self.run_single_worker(idx, dir_ref, branch_ref, control, cfg)
-                                }) {
-                                    Ok(h) => {
-                                        threads.push((idx, h));
-                                        if let Err(err) = control.activity(threads.len(), 1) {
-                                            abort_err.get_or_insert(err);
-                                        }
+                        Ok(cap) => match decide_dispatch_admission(
+                            cap,
+                            next,
+                            n,
+                            threads.len(),
+                            abort_err.is_some(),
+                        ) {
+                            DispatchCapAction::AdmitRange(range) => {
+                                for idx in range {
+                                    if let Err(err) =
+                                        self.dispatch_one(idx, store, current_state, next_ts)
+                                    {
+                                        abort_err = Some(err);
+                                        break;
                                     }
-                                    Err(err) => {
-                                        outcomes[idx] = Some(Err(format!(
-                                            "failed to spawn worker thread: {err}"
-                                        )));
-                                        abort_err = Some(SwarmError::Io(err));
+                                    dispatched[idx] = true;
+                                    next = idx + 1;
+                                    let (dir, branch, _) = &paths[idx];
+                                    let dir_ref = dir.as_path();
+                                    let branch_ref = branch.as_str();
+                                    match thread::Builder::new().spawn_scoped(scope, move || {
+                                        self.run_single_worker(
+                                            idx, dir_ref, branch_ref, control, cfg,
+                                        )
+                                    }) {
+                                        Ok(h) => {
+                                            threads.push((idx, h));
+                                            if let Err(err) = control.activity(threads.len(), 1) {
+                                                abort_err.get_or_insert(err);
+                                                break;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            outcomes[idx] = Some(Err(format!(
+                                                "failed to spawn worker thread: {err}"
+                                            )));
+                                            abort_err = Some(SwarmError::Io(err));
+                                            break;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        Ok(_) => {
-                            abort_err = Some(SwarmError::Invariant("invalid worker cap".into()));
-                        }
+                            DispatchCapAction::InvalidCap(_) => {
+                                abort_err =
+                                    Some(SwarmError::Invariant("invalid worker cap".into()));
+                            }
+                            DispatchCapAction::DrainOnly => {}
+                        },
                         Err(err) => {
                             abort_err = Some(err);
                         }
@@ -655,8 +675,14 @@ impl ReservedWave<'_> {
                 Ok(out) => *current_state = out.state,
                 Err(err) => {
                     // Earlier attempts were dispatched and must retain their holds.
-                    for pending in &self.workers[idx..] {
-                        let undispatched_res = format!("res-{}", pending.task.task_id);
+                    let task_ids: Vec<&str> = self
+                        .workers
+                        .iter()
+                        .map(|w| w.task.task_id.as_str())
+                        .collect();
+                    for undispatched_res in
+                        crate::dispatch_policy::plan_undispatched_suffix_releases(&task_ids, idx)
+                    {
                         let _ = store.execute_command(
                             self.run_id,
                             Some(&format!("rel-{undispatched_res}")),
@@ -695,30 +721,17 @@ impl ReservedWave<'_> {
         prepared
     }
 
-    fn cost(&self, available: u64) -> WaveCost {
-        let reserved = self
+    fn cost(&self, available: u64) -> WaveCostDecision {
+        let specs: Vec<WorkerBudgetSpec<'_>> = self
             .workers
             .iter()
-            .try_fold(0u64, |acc, w| acc.checked_add(w.task.reserve_amount));
-        WaveCost {
-            actual: self
-                .workers
-                .iter()
-                .try_fold(0u64, |acc, w| acc.checked_add(w.actual_cost)),
-            capacity: reserved.and_then(|sum| available.checked_add(sum)),
-        }
-    }
-}
-
-struct WaveCost {
-    actual: Option<u64>,
-    capacity: Option<u64>,
-}
-
-impl WaveCost {
-    // Overflow of either aggregate must block every merge in the wave.
-    fn overrun(&self) -> bool {
-        !matches!((self.actual,self.capacity),(Some(a),Some(c)) if a<=c)
+            .map(|w| WorkerBudgetSpec {
+                task_id: w.task.task_id.as_str(),
+                reserve_amount: w.task.reserve_amount,
+                actual_cost: w.actual_cost,
+            })
+            .collect();
+        evaluate_wave_cost(&specs, available)
     }
 }
 
@@ -793,15 +806,15 @@ pub fn run_swarm_wave(
         current_state = out.state;
     }
 
-    let total_reserve = workers
-        .iter()
-        .try_fold(0u64, |acc, w| acc.checked_add(w.task.reserve_amount));
+    let reserves: Vec<u64> = workers.iter().map(|w| w.task.reserve_amount).collect();
     let avail_before = current_state
         .budgets
         .get(budget_unit)
         .map_or(0, |b| b.available);
-    let can_reserve_all = total_reserve.is_some_and(|need| need <= avail_before);
-    if !can_reserve_all {
+    if matches!(
+        decide_wave_admission(&reserves, avail_before),
+        WaveAdmission::Rejected { .. }
+    ) {
         store.save_checkpoint(&run_id, next_ts())?;
         store.checkpoint_wal()?;
         let verify = store.replay_verify(&run_id)?;
@@ -838,7 +851,7 @@ pub fn run_swarm_wave(
     }
 
     // Reserve all workers first; release every already-reserved hold if any reservation fails.
-    let mut reserved_ids: Vec<(String, String)> = Vec::with_capacity(workers.len());
+    let mut reserved_ids: Vec<String> = Vec::with_capacity(workers.len());
     for w in workers {
         let tid = &w.task.task_id;
         let res_id = format!("res-{tid}");
@@ -855,10 +868,10 @@ pub fn run_swarm_wave(
         ) {
             Ok(out) => {
                 current_state = out.state;
-                reserved_ids.push((tid.clone(), res_id));
+                reserved_ids.push(res_id);
             }
             Err(err) => {
-                for (_, prev_res) in reserved_ids.drain(..) {
+                for prev_res in plan_partial_reservation_rollback(&reserved_ids) {
                     let _ = store.execute_command(
                         &run_id,
                         Some(&format!("rel-{prev_res}")),
@@ -900,7 +913,7 @@ pub fn run_swarm_wave(
         .budgets
         .get(budget_unit)
         .map_or(0, |b| b.available);
-    if wave.cost(available).overrun() {
+    if wave.cost(available).is_overrun() {
         fs::create_dir_all(patch_dir)?;
         let mut summaries = Vec::with_capacity(workers.len());
         for p in &prepared {
@@ -953,12 +966,12 @@ pub fn run_swarm_wave(
             }
         }
         // Settle refunding/within-reserve workers first so surplus returns to available before checking overrun workers.
-        let mut settle_order: Vec<&PreparedWorker> = prepared.iter().collect();
-        settle_order.sort_by_key(|p| {
+        let settle_indices = order_settlement_indices(&prepared, |p| {
             let w = &workers[p.idx];
-            u8::from(w.actual_cost > w.task.reserve_amount)
+            (w.actual_cost, w.task.reserve_amount)
         });
-        for p in settle_order {
+        for pos in settle_indices {
+            let p = &prepared[pos];
             let w = &workers[p.idx];
             let tid = &w.task.task_id;
             let res_id = format!("res-{tid}");
@@ -1343,14 +1356,14 @@ pub fn run_swarm_wave(
                 current_state = out.state;
             }
             // Settle ALL applied workers (refunding first) BEFORE recording delivery on any worker.
-            let mut order: Vec<(usize, String, String)> = applied_workers.clone();
-            order.sort_by_key(|(idx, _, _)| {
+            let order_indices = order_settlement_indices(&applied_workers, |(idx, _, _)| {
                 let w = &workers[*idx];
-                u8::from(w.actual_cost > w.task.reserve_amount)
+                (w.actual_cost, w.task.reserve_amount)
             });
             let mut settled_map = std::collections::BTreeMap::new();
             let mut any_settle_unknown = false;
-            for (idx, _branch, _mc) in &order {
+            for pos in order_indices {
+                let (idx, _branch, _mc) = &applied_workers[pos];
                 let w = &workers[*idx];
                 let tid = &w.task.task_id;
                 let res_id = format!("res-{tid}");
@@ -1957,17 +1970,19 @@ pub fn run_controlled_dag(
         }
 
         // Gate total wave reserve up front so partial reservations never strand running tasks.
-        let total_wave_reserve = ready
-            .iter()
-            .try_fold(0u64, |acc, w| acc.checked_add(w.task.reserve_amount));
+        let reserves: Vec<u64> = ready.iter().map(|w| w.task.reserve_amount).collect();
         let avail_before = current_state
             .budgets
             .get(budget_unit)
             .map_or(0, |b| b.available);
-        if !total_wave_reserve.is_some_and(|need| need <= avail_before) {
+        if let WaveAdmission::Rejected {
+            required,
+            available,
+        } = decide_wave_admission(&reserves, avail_before)
+        {
             any_problem = true;
             let diag = format!(
-                "insufficient wave budget before dispatch: required={total_wave_reserve:?}, available={avail_before}"
+                "insufficient wave budget before dispatch: required={required:?}, available={available}"
             );
             recovery_commands.push(format!(
                 "axon replay --db \"{}\" --run-id \"{run_id}\" --json",
@@ -1993,7 +2008,7 @@ pub fn run_controlled_dag(
         }
 
         // Reserve all ready workers first; release already-reserved holds if any reservation fails.
-        let mut reserved_ids: Vec<(String, String)> = Vec::with_capacity(ready.len());
+        let mut reserved_ids: Vec<String> = Vec::with_capacity(ready.len());
         let mut reserve_err: Option<String> = None;
         for w in &ready {
             let tid = &w.task.task_id;
@@ -2011,11 +2026,11 @@ pub fn run_controlled_dag(
             ) {
                 Ok(out) => {
                     current_state = out.state;
-                    reserved_ids.push((tid.clone(), res_id));
+                    reserved_ids.push(res_id);
                 }
                 Err(err) => {
                     reserve_err = Some(err.to_string());
-                    for (_, prev_res) in reserved_ids.drain(..) {
+                    for prev_res in plan_partial_reservation_rollback(&reserved_ids) {
                         if let Ok(rel) = store.execute_command(
                             &run_id,
                             Some(&format!("rel-{prev_res}")),
@@ -2077,7 +2092,7 @@ pub fn run_controlled_dag(
             .get(budget_unit)
             .map_or(0, |b| b.available);
         let cost = wave.cost(available);
-        if cost.overrun() {
+        if cost.is_overrun() {
             let wave_actual_sum = cost.actual;
             let wave_capacity = cost.capacity;
             any_problem = true;
@@ -2141,12 +2156,12 @@ pub fn run_controlled_dag(
                 }
             }
             // Settle refunding/affordable workers first so surplus returns to available.
-            let mut settle_order: Vec<&PreparedWorker> = prepared.iter().collect();
-            settle_order.sort_by_key(|p| {
+            let settle_indices = order_settlement_indices(&prepared, |p| {
                 let w = ready[p.idx];
-                u8::from(w.actual_cost > w.task.reserve_amount)
+                (w.actual_cost, w.task.reserve_amount)
             });
-            for p in settle_order {
+            for pos in settle_indices {
+                let p = &prepared[pos];
                 let w = ready[p.idx];
                 let tid = &w.task.task_id;
                 let res_id = format!("res-{tid}");
@@ -2574,14 +2589,14 @@ pub fn run_controlled_dag(
                     current_state = out.state;
                 }
                 // Settle ALL applied workers (refunding first) BEFORE recording delivery.
-                let mut settle_order = applied.clone();
-                settle_order.sort_by_key(|(idx, _, _)| {
+                let settle_indices = order_settlement_indices(&applied, |(idx, _, _)| {
                     let w = ready[*idx];
-                    u8::from(w.actual_cost > w.task.reserve_amount)
+                    (w.actual_cost, w.task.reserve_amount)
                 });
                 let mut settled_map = std::collections::BTreeMap::new();
                 let mut any_settle_unknown = false;
-                for (idx, _, _) in &settle_order {
+                for pos in settle_indices {
+                    let (idx, _, _) = &applied[pos];
                     let w = ready[*idx];
                     let tid = &w.task.task_id;
                     let res_id = format!("res-{tid}");
@@ -3067,13 +3082,13 @@ mod wave_tests {
             baseline: "base",
             index: None,
         };
-        assert!(!wave.cost(7).overrun());
-        assert!(wave.cost(6).overrun());
-        assert!(wave.cost(u64::MAX).overrun());
+        assert!(!wave.cost(7).is_overrun());
+        assert!(wave.cost(6).is_overrun());
+        assert!(wave.cost(u64::MAX).is_overrun());
         let huge = worker("big", 0, u64::MAX);
         let overflow = [&a, &huge];
         wave.workers = &overflow;
-        assert!(wave.cost(0).overrun());
+        assert!(wave.cost(0).is_overrun());
     }
 
     #[test]
