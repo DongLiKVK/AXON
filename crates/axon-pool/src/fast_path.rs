@@ -64,6 +64,8 @@ const REJECT_KEYWORDS: &[&str] = &[
 pub struct PublicApiGuard {
     pub file_path: String,
     pub exported_symbols: Vec<String>,
+    #[serde(default)]
+    pub exported_signatures: Vec<String>,
     pub signature_sha256: String,
 }
 
@@ -118,7 +120,8 @@ pub fn evaluate_direct_fast_path(
     let Ok(content) = read_bounded_utf8(&repo_root.join(&file_path), MAX_FILE_BYTES) else {
         return route_to_planner("target_read_failed", vec![file_path], None, start);
     };
-    let (exported_symbols, signature_sha256) = extract_public_api(&file_path, &content);
+    let (exported_symbols, exported_signatures, signature_sha256) =
+        extract_public_api(&file_path, &content);
     let fan_out = if exported_symbols.is_empty() {
         0
     } else {
@@ -136,6 +139,7 @@ pub fn evaluate_direct_fast_path(
         let guard = PublicApiGuard {
             file_path: file_path.clone(),
             exported_symbols,
+            exported_signatures,
             signature_sha256,
         };
         FastPathDecision::Direct {
@@ -149,7 +153,7 @@ pub fn evaluate_direct_fast_path(
     }
 }
 
-/// Re-extract the target file's exported signature hash and verify it matches `guard`.
+/// Require all original signatures to remain, falling back to hash equality for legacy guards.
 pub fn verify_public_api_guard(
     worktree_path: &Path,
     guard: &PublicApiGuard,
@@ -161,7 +165,14 @@ pub fn verify_public_api_guard(
         )));
     }
     let content = read_bounded_utf8(&worktree_path.join(&norm), MAX_FILE_BYTES)?;
-    Ok(extract_public_api(&norm, &content).1 == guard.signature_sha256)
+    let (_, current_sigs, current_sha) = extract_public_api(&norm, &content);
+    if !guard.exported_signatures.is_empty() {
+        return Ok(guard
+            .exported_signatures
+            .iter()
+            .all(|sig| current_sigs.contains(sig)));
+    }
+    Ok(current_sha == guard.signature_sha256)
 }
 
 /// Extract a UTF-8-safe bounded `git diff` (or fallback file content) for planner handoff.
@@ -298,7 +309,7 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, PoolError>
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn extract_public_api(file_path: &str, content: &str) -> (Vec<String>, String) {
+fn extract_public_api(file_path: &str, content: &str) -> (Vec<String>, Vec<String>, String) {
     let ext = Path::new(file_path)
         .extension()
         .and_then(|e| e.to_str())
@@ -319,10 +330,8 @@ fn extract_public_api(file_path: &str, content: &str) -> (Vec<String>, String) {
         }
     }
     sig_lines.sort();
-    (
-        symbols.into_iter().collect(),
-        sha256_hex(sig_lines.join("\n").as_bytes()),
-    )
+    let signature_sha256 = sha256_hex(sig_lines.join("\n").as_bytes());
+    (symbols.into_iter().collect(), sig_lines, signature_sha256)
 }
 
 fn extract_rust_symbol(line: &str) -> Option<String> {
@@ -530,6 +539,30 @@ mod tests {
             "pub fn compute_sum(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
         );
         assert!(!verify_public_api_guard(tmp.path(), &guard).expect("verify changed"));
+    }
+
+    #[test]
+    fn public_api_guard_allows_additions_but_rejects_changes_and_removals() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path();
+        let original = "export function add(a, b) {}\nexport function subtract(a, b) {}\n";
+        write(root, "math.js", original);
+        write(root, "app.js", "import { add } from './math.js';");
+        let guard = match evaluate_direct_fast_path(root, "edit math.js", &[]) {
+            FastPathDecision::Direct {
+                api_guard: Some(g), ..
+            } => g,
+            other => panic!("expected Direct with guard, got {other:?}"),
+        };
+        let verify = |body: &str| {
+            write(root, "math.js", body);
+            verify_public_api_guard(root, &guard).expect("verify")
+        };
+        assert!(verify(&format!(
+            "{original}export function multiply(a, b) {{}}"
+        )));
+        assert!(!verify(&original.replace("subtract(a, b)", "subtract(a)")));
+        assert!(!verify("export function add(a, b) {}\n"));
     }
 
     #[test]
