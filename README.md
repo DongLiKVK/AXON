@@ -14,6 +14,18 @@ Deterministic, multi-process-isolated Rust runtime for AXON (`v0.2.0-rc.1` offli
 
 Run `axon setup` in a trusted terminal, then open the local one-time URL shown in the output. Orchestrator rules are enabled only after you select `Codex`, `DSH`, or `Antigravity` and explicitly consent. Skipping or declining leaves your settings intact. To revoke, re-run `axon setup` and reload your host. With `Antigravity`, you may also need to enable the rules plugin. To connect MCP, separately run `axon mcp --workspace . --config` in a trusted project. Add the generated configuration to your host and reconnect. Enabling rules grants no permission to send project data, spend money, or edit project files.
 
+## Build Identity & First-Run Quickstart (构建身份与首次使用)
+
+为保持兼容，`axon --version` 仅显示语义版本（如 `axon 0.2.0-rc.1`），**不能区分同版本不同提交的构建**。请用 `axon version --json` 核对 `gitCommit`、`gitStatus`、`cargoLockSha256`、`target`、`toolchain` 和实时计算的 `binarySha256`。缺少 Git 元数据时，Git 状态明确显示为 `unknown`，不会误报为 `clean`。首次离线体验、校验、诊断与本地回退见[中文快速入门](docs/FIRST-RUN.zh-CN.md)及 `scripts/first-run/start.mjs`、`scripts/first-run/package-candidate.mjs`。本地候选包不含代码签名，不会替换已安装程序或修改系统 `PATH`。
+
+For compatibility, `axon --version` shows only the semantic version (e.g., `axon 0.2.0-rc.1`) and **cannot distinguish builds from different commits with the same version**. Use `axon version --json` to check `gitCommit`, `gitStatus`, `cargoLockSha256`, `target`, `toolchain`, and the `binarySha256` computed at runtime. Without Git metadata, Git status is explicitly `unknown`, not `clean`. For an offline demo, verification, diagnostics, and local rollback, see the [Chinese quickstart](docs/FIRST-RUN.zh-CN.md), `scripts/first-run/start.mjs`, and `scripts/first-run/package-candidate.mjs`. Local candidate packages are unsigned and neither replace installed programs nor change the system `PATH`.
+
+```sh
+axon version --json
+node scripts/first-run/start.mjs --check --json
+node scripts/first-run/start.mjs --demo --json
+```
+
 ## Connect your coding agent to Axon
 
 [中文接入与验收指南](docs/HARNESS.zh-CN.md)

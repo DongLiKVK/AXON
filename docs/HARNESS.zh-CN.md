@@ -1,5 +1,10 @@
 # Axon MCP 接入指南
 
+> [!TIP]
+> 接入 MCP 前，建议先用 `axon version --json` 核对实际运行程序的提交号（`gitCommit`）、`gitStatus` 与 `binarySha256`。
+> 不要仅凭 `axon --version` 判断，因为同一语义版本可能对应不同构建。
+> 首次离线检查、演示、诊断、候选包校验及回退演练请参见[首次使用与版本追溯指南](FIRST-RUN.zh-CN.md)。
+
 ## 选择是否启用主控模式
 
 主控模式默认关闭。连接 MCP、加载钩子或恢复会话都不会自动启用。你仍可直接要求宿主调用 Axon 的工具。
