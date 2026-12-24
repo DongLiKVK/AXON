@@ -158,7 +158,7 @@
     },
     "crates/axon-cli/src/main.rs": {
       "count": 1,
-      "max_lines": 764
+      "max_lines": 742
     },
     "crates/axon-cli/src/pipeline.rs": {
       "count": 1,
