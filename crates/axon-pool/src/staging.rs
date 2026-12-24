@@ -230,7 +230,7 @@ pub fn commit_wave_to_staging(
         .map_err(|_| wt_err("cannot resolve worker worktree"))?;
 
     let temp_wt = create_temp_detached_worktree(repo_root, worktree_base_dir, "stg", &parent_sha)?;
-    let touched = sync_owned_changes(&canon_worker, temp_wt.path(), &normalized_owned)?;
+    let touched = sync_owned_changes(repo_root, &canon_worker, temp_wt.path(), &normalized_owned)?;
     if touched.is_empty() {
         return Err(wt_err("wave produced no staged changes"));
     }
@@ -327,6 +327,7 @@ fn diff_pair(dir: &Path, extra: &[&str], max_bytes: usize) -> Result<String, Poo
 }
 
 fn sync_owned_changes(
+    repo_root: &Path,
     canon_worker: &Path,
     staging_wt: &Path,
     normalized_owned: &[String],
@@ -340,7 +341,8 @@ fn sync_owned_changes(
     ];
     let raw_status = git_bytes(canon_worker, &args).map_err(git_err)?;
     let mut seen = BTreeSet::new();
-    let mut touched = Vec::new();
+    let mut writes: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut deletes: Vec<String> = Vec::new();
     for entry in raw_status.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         if entry.len() < 4 || entry[2] != b' ' {
             return Err(wt_err("unexpected git status entry"));
@@ -351,22 +353,58 @@ fn sync_owned_changes(
         if !matches_owned_scope(&norm, normalized_owned) || !seen.insert(norm.clone()) {
             continue;
         }
-        apply_one_owned_change(canon_worker, staging_wt, &norm, &entry[..2])?;
-        touched.push(norm);
+        collect_one_owned_change(
+            canon_worker,
+            staging_wt,
+            &norm,
+            &entry[..2],
+            &mut writes,
+            &mut deletes,
+        )?;
+    }
+    if writes.is_empty() && deletes.is_empty() {
+        return Err(wt_err("wave produced no staged changes"));
+    }
+    crate::file_budget::validate_candidate_writes(repo_root, &writes)?;
+    if crate::file_budget::is_controlled_evolution_mode() && !deletes.is_empty() {
+        crate::file_budget::validate_referee_protection(&deletes)?;
+    }
+
+    let mut touched = Vec::with_capacity(writes.len() + deletes.len());
+    for (rel, bytes) in writes {
+        ensure_no_symlink_components(staging_wt, &rel, "staging")?;
+        let dst = staging_wt.join(&rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dst, bytes)?;
+        touched.push(rel);
+    }
+    for rel in deletes {
+        ensure_no_symlink_components(staging_wt, &rel, "staging")?;
+        let dst = staging_wt.join(&rel);
+        match fs::remove_file(&dst) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        touched.push(rel);
     }
     touched.sort();
     Ok(touched)
 }
 
-fn apply_one_owned_change(
+fn collect_one_owned_change(
     canon_worker: &Path,
     staging_wt: &Path,
     rel: &str,
     status_code: &[u8],
+    writes: &mut Vec<(String, Vec<u8>)>,
+    deletes: &mut Vec<String>,
 ) -> Result<(), PoolError> {
     ensure_no_symlink_components(canon_worker, rel, "worker")?;
     ensure_no_symlink_components(staging_wt, rel, "staging")?;
-    let (src, dst) = (canon_worker.join(rel), staging_wt.join(rel));
+    let src = canon_worker.join(rel);
     match fs::symlink_metadata(&src) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) {
@@ -377,20 +415,13 @@ fn apply_one_owned_change(
             if !meta.is_file() {
                 return Err(wt_err(format!("worker path `{rel}` is not a regular file")));
             }
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&dst, fs::read(&src)?)?;
+            writes.push((rel.to_string(), fs::read(&src)?));
         }
         Err(err)
             if err.kind() == std::io::ErrorKind::NotFound
                 && (status_code[0] == b'D' || status_code[1] == b'D') =>
         {
-            match fs::remove_file(&dst) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
+            deletes.push(rel.to_string());
         }
         Err(err) => return Err(wt_err(format!("cannot inspect worker file `{rel}`: {err}"))),
     }
@@ -435,7 +466,7 @@ fn format_bounded_diff(stat_bytes: &[u8], patch_bytes: &[u8], max_bytes: usize) 
     combined[..floor_char_boundary(&combined, max_bytes)].to_string()
 }
 
-fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }

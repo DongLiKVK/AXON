@@ -55,6 +55,12 @@ pub use fast_path::{
     FastPathDecision, PublicApiGuard, SeedPatchHandoff, evaluate_direct_fast_path,
     extract_seed_patch, verify_public_api_guard,
 };
+pub use file_budget::{
+    FileBudgetHint, LongFnInfo, PROTECTED_REFEREE_PATHS, PROTECTED_REFEREE_PREFIXES,
+    detect_long_prod_functions, inspect_owned_file_budgets, is_controlled_evolution_mode,
+    is_referee_protected_path, validate_candidate_writes, validate_candidate_writes_with_mode,
+    validate_referee_protection,
+};
 pub use host_guard::{
     CpuTickSample, HostGuard, HostGuardPolicy, HostGuardStatus, HostPressureState,
     HostResourceSnapshot, compute_hardware_caps, probe_host_resources,

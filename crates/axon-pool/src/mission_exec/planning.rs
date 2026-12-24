@@ -30,6 +30,46 @@ use super::{COST_GATE_KIND, MissionRuntime, OwnedMissionRuntime};
 
 const MAX_REPO_HABITS_BYTES: usize = 4 * 1024;
 const WRITER_PERMIT_WAIT_MS: u64 = 30_000;
+const FILE_BUDGET_SECTION_HEADER: &str = "## File Budget Constraints";
+
+/// Format concise pre-write file-budget guidance for owned `.rs` files near or above threshold.
+pub fn format_file_budget_guidance(repo_root: &Path, owned_files: &[String]) -> Option<String> {
+    let hints = crate::file_budget::inspect_owned_file_budgets(repo_root, owned_files);
+    if hints.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(hints.len() + 3);
+    lines.push(FILE_BUDGET_SECTION_HEADER.to_string());
+    lines.push(
+        "The following owned file(s) are near or above the maintainability threshold:".to_string(),
+    );
+    for hint in hints {
+        lines.push(format!(
+            "- `{}`: {} / {} prod lines (remaining: {})",
+            hint.path, hint.prod_lines, hint.ceiling, hint.headroom
+        ));
+    }
+    lines.push(
+        "Rule: new functionality MUST go into a new cohesive sibling submodule in the same directory; keep the existing file as thin glue only. Do NOT raise `scripts/file_budget.json` or weaken existing tests."
+            .to_string(),
+    );
+    Some(lines.join("\n"))
+}
+
+/// Idempotently append file-budget guidance to a writer prompt when any owned file needs it.
+pub fn inject_file_budget_guidance(
+    prompt: &str,
+    repo_root: &Path,
+    owned_files: &[String],
+) -> String {
+    if prompt.contains(FILE_BUDGET_SECTION_HEADER) {
+        return prompt.to_string();
+    }
+    match format_file_budget_guidance(repo_root, owned_files) {
+        Some(guidance) => format!("{prompt}\n\n{guidance}"),
+        None => prompt.to_string(),
+    }
+}
 
 /// Resolved target files and optional public-API guard for a mission wave.
 #[derive(Debug, Clone)]

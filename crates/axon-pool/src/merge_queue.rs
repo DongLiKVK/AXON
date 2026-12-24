@@ -2,7 +2,8 @@
 //! optional `IntegrationFix` hook, atomic `git merge --ff-only` landing, and safe
 //! `git revert --no-edit` undo (never performs hard resets).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use crate::PoolError;
 use crate::staging::{
     ARCHIVE_REF_PREFIX, archive_staging_ref, create_temp_detached_worktree, delete_ref,
-    mission_branch_name, ref_exists, staging_ref_name, undo_branch_name, update_ref,
+    is_symlink_or_reparse, mission_branch_name, ref_exists, staging_ref_name, undo_branch_name,
+    update_ref,
 };
 
 const MAX_VERIFY_STREAM_BYTES: usize = 64 * 1024;
@@ -331,6 +333,7 @@ fn run_post_merge_verify(
     if !hook(merge_wt_path, &output)? {
         return Ok(Err(output));
     }
+    validate_integration_fix_changes(&req.repo_root, merge_wt_path)?;
     git_bytes(merge_wt_path, &["add", "-A"])?;
     git_bytes(
         merge_wt_path,
@@ -360,6 +363,58 @@ fn run_post_merge_verify(
         req.cargo_target_dir.as_deref(),
     )?;
     Ok(if retry_ok { Ok(true) } else { Err(retry_out) })
+}
+
+fn validate_integration_fix_changes(
+    repo_root: &Path,
+    merge_wt_path: &Path,
+) -> Result<(), PoolError> {
+    let raw_status = git_bytes(
+        merge_wt_path,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+        ],
+    )?;
+    let mut seen = BTreeSet::new();
+    let mut writes: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut deletes: Vec<String> = Vec::new();
+    for entry in raw_status.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        let status_code = &entry[..2];
+        let mut rel = String::from_utf8_lossy(&entry[3..]).replace('\\', "/");
+        while let Some(rest) = rel.strip_prefix("./") {
+            rel = rest.to_string();
+        }
+        if rel.is_empty() || !seen.insert(rel.clone()) {
+            continue;
+        }
+        let full_path = merge_wt_path.join(&rel);
+        match fs::symlink_metadata(&full_path) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                    continue;
+                }
+                writes.push((rel, fs::read(&full_path)?));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if status_code[0] == b'D' || status_code[1] == b'D' {
+                    deletes.push(rel);
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    crate::file_budget::validate_candidate_writes(repo_root, &writes)?;
+    if crate::file_budget::is_controlled_evolution_mode() && !deletes.is_empty() {
+        crate::file_budget::validate_referee_protection(&deletes)?;
+    }
+    Ok(())
 }
 
 fn check_main_landing_guards(

@@ -45,6 +45,7 @@ use crate::test_guard::{
 use crate::worktree::{IsolatedWorktree, WorktreeChangeReport};
 
 use planning::*;
+pub use planning::{format_file_budget_guidance, inject_file_budget_guidance};
 
 const VERIFY_TIMEOUT_MS: u64 = 120_000;
 const COST_GATE_KIND: &str = "cost_gate";
@@ -626,14 +627,21 @@ fn run_isolated_writer(
     owned_files: &[String],
 ) -> Result<WriterAttemptResult, String> {
     let tier = effective_cost_tier(ctx.rt, &ctx.rec.mission_id, &ctx.rec.session_id);
+    let guarded_prompt = inject_file_budget_guidance(prompt, ctx.repo_root, owned_files);
     let mut last_err = String::from("writer failed");
     let mut excluded_slots: Vec<String> = Vec::new();
     for attempt in 0..=MAX_TRANSIENT_RETRIES {
         if ctx.cancel.load(Ordering::SeqCst) {
             return Err("cancelled".to_string());
         }
-        let wreq =
-            build_writer_request(ctx.rec, attempt, prompt, owned_files, tier, &excluded_slots);
+        let wreq = build_writer_request(
+            ctx.rec,
+            attempt,
+            &guarded_prompt,
+            owned_files,
+            tier,
+            &excluded_slots,
+        );
         let (permits, wait_ms) = wait_for_writer_permit(&ctx.rt.scheduler, &wreq, ctx.cancel)?;
         let t0 = Instant::now();
         let wt =
