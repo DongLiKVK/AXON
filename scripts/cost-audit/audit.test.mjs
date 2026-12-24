@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { audit, computeCanonicalSha256, freezePairedProtocol, summarize } from './audit.mjs';
+import {
+  audit, computeCanonicalSha256, freezePairedProtocol, mergeGroupExports, summarize,
+} from './audit.mjs';
 
 // Synthetic only. The two strategies have different calls and verdicts.
 function fixture() {
@@ -413,4 +415,336 @@ test('protocol field mismatches, order/isolation violations, retry limits and ma
   assert.equal(mismatchedStrategy.comparable, false);
   assert.equal(mismatchedStrategy.protocol.manifestVerified, false);
   assert.match(mismatchedStrategy.issues.join(), /manifest-strategy-mismatch/);
+});
+
+// Round 2 tests: 9 boundary cases, idempotent merge, 4-dimension cost separation, and ID linkage.
+
+const hexId = (prefix, n) => prefix + String(n).padStart(64 - prefix.length, '0');
+
+test('Round 2 boundary cases: no_receipt (billed/unbilled, cannot qualify), cross-round, orphan refundOfEntryId, no usage, zero deliveries', () => {
+  // 1-3: first-fail-then-retry-ok, all-fail task, cancelled + partial refund (verified on base fixture)
+  const base = audit(...fixture());
+  const aBase = base.groups[0];
+  assert.deepEqual(aBase.costDimensions.actualMoney.firstPassSuccessKnownMinor, { USD: 11 });
+  assert.deepEqual(aBase.costDimensions.actualMoney.retrySuccessKnownMinor, { USD: 15 });
+  assert.deepEqual(aBase.costDimensions.actualMoney.failedAndCancelledKnownMinor, { USD: 30 });
+  assert.deepEqual(aBase.costDimensions.actualMoney.failedAndRetryKnownMinor, { USD: 45 });
+  assert.deepEqual(aBase.costDimensions.actualMoney.grossChargeMinor, { USD: 59 });
+  assert.deepEqual(aBase.costDimensions.actualMoney.confirmedRefundMinor, { USD: 3 });
+  assert.deepEqual(aBase.costDimensions.actualMoney.knownNetMinor, { USD: 56 });
+  assert.equal(aBase.costDimensions.actualMoney.partialData, false);
+
+  // 4a: no_receipt (billed) — still counted in knownMinor & coverage.matched, blocks comparable, cannot qualify
+  const noReceiptBilled = check(a => {
+    a.receipts[2].status = 'no_receipt';
+    a.verdicts[2].qualified = false;
+  });
+  const nrGroup = noReceiptBilled.groups[0];
+  const nrCall = nrGroup.calls.find(c => c.requestId === nrGroup.calls[2].requestId);
+  assert.equal(nrCall.unreceipted, true);
+  assert.equal(nrCall.netMinor, 10);
+  assert.deepEqual(nrCall.issues, []);
+  assert.equal(nrGroup.knownMinor.USD, 56);
+  assert.deepEqual(nrGroup.coverage, { matched: 8, total: 8 });
+  assert.match(nrGroup.issues.join(), /unreceipted-call:/);
+  assert.equal(nrGroup.unitCost, null);
+  assert.equal(noReceiptBilled.comparable, false);
+  assert.match(summarize(noReceiptBilled), /无回执调用/);
+
+  // 4b: no_receipt marked qualified -> triggers invalid-delivery
+  const noReceiptQualified = check(a => {
+    a.receipts[2].status = 'no_receipt';
+    a.verdicts[2].qualified = true;
+  });
+  assert.match(noReceiptQualified.groups[0].issues.join(), /invalid-delivery:\["2",1\]/);
+  assert.match(noReceiptQualified.groups[0].issues.join(), /unreceipted-call:/);
+
+  // 4c: no_receipt (unbilled) — both unreceipted-call and missing-charge
+  const noReceiptUnbilled = check(a => {
+    a.receipts[2].status = 'no_receipt';
+    a.bills.splice(2, 1);
+  });
+  assert.equal(noReceiptUnbilled.groups[0].calls[2].netMinor, null);
+  assert.match(noReceiptUnbilled.groups[0].issues.join(), /unreceipted-call:/);
+  assert.match(noReceiptUnbilled.groups[0].issues.join(), /missing-charge:/);
+  assert.equal(noReceiptUnbilled.groups[0].costDimensions.actualMoney.partialData, true);
+
+  // 5: duplicate bills — identical dedup vs conflicting vs multiple distinct debits
+  const dupIdentical = check(a => {
+    a.bills.push({ ...a.bills[0] });
+  });
+  assert.equal(dupIdentical.comparable, true);
+  assert.equal(dupIdentical.groups[0].knownMinor.USD, 56);
+
+  const dupConflict = check(a => {
+    a.bills.push({ ...a.bills[0], minor: 99 });
+  });
+  assert.equal(dupConflict.comparable, false);
+  assert.match(dupConflict.groups[0].issues.join(), /bill-conflict:/);
+  assert.equal(dupConflict.groups[0].costDimensions.actualMoney.partialData, true);
+
+  const multiDebit = check(a => {
+    a.bills.push({ ...a.bills[0], entryId: hexId('9', 1), minor: 4 });
+  });
+  assert.equal(multiDebit.comparable, false);
+  assert.equal(multiDebit.groups[0].knownMinor.USD, 60);
+  assert.match(multiDebit.groups[0].issues.join(), /multiple-charges:/);
+
+  // 6 & 7a: cross-round receipt (round-1) + bill & valid partial refund (round-2) with refundOfEntryId
+  const crossRound = check(a => {
+    a.receipts[6].round = 'round-1';
+    a.bills[6].billingRound = 'round-2';
+    a.bills[8].billingRound = 'round-2';
+    a.bills[8].refundOfEntryId = a.bills[6].entryId;
+  });
+  assert.equal(crossRound.comparable, true);
+  assert.equal(crossRound.groups[0].crossRoundBillCount, 2);
+  assert.equal(crossRound.groups[0].calls[6].crossRoundReconciled, true);
+  assert.deepEqual(crossRound.groups[0].calls[6].rounds, ['round-1', 'round-2']);
+  assert.equal(crossRound.groups[0].calls[6].netMinor, 8);
+  assert.deepEqual(crossRound.groups[0].calls[6].grossChargeMinor, { USD: 11 });
+  assert.deepEqual(crossRound.groups[0].calls[6].confirmedRefundMinor, { USD: 3 });
+
+  // 7b: orphan refundOfEntryId (wrong requestId / non-existent) cannot reduce verified cost
+  const orphanRefundWrongReq = check(a => {
+    a.bills[8].refundOfEntryId = a.bills[0].entryId;
+  });
+  assert.equal(orphanRefundWrongReq.comparable, false);
+  assert.equal(orphanRefundWrongReq.groups[0].knownMinor.USD, 59);
+  assert.match(orphanRefundWrongReq.groups[0].issues.join(), /orphan-refund-target:/);
+  assert.match(summarize(orphanRefundWrongReq), /退款指向无效扣款/);
+
+  const orphanRefundMissing = check(a => {
+    a.bills[8].refundOfEntryId = hexId('d', 999);
+  });
+  assert.equal(orphanRefundMissing.comparable, false);
+  assert.equal(orphanRefundMissing.groups[0].knownMinor.USD, 59);
+  assert.match(orphanRefundMissing.groups[0].issues.join(), /orphan-refund-target:/);
+
+  assert.throws(() => check(a => {
+    a.bills[0].refundOfEntryId = a.bills[1].entryId;
+  }), TypeError);
+
+  // 8: no usage (null, kind: 'none', kind: 'unknown')
+  const noUsage = check(a => {
+    a.receipts[0].usage = null;
+    a.receipts[1].usage = { kind: 'none', reason: 'local-cache' };
+    a.receipts[2].usage = { kind: 'unknown', reason: 'provider-omitted' };
+  });
+  const nuGroup = noUsage.groups[0];
+  assert.equal(noUsage.comparable, true);
+  assert.deepEqual(nuGroup.usage, { plan: {}, estimate: {}, simulated: {} });
+  assert.ok(nuGroup.unknownUsage.includes(nuGroup.calls[0].requestId));
+  assert.ok(nuGroup.unknownUsage.includes(nuGroup.calls[1].requestId));
+  assert.ok(nuGroup.unknownUsage.includes(nuGroup.calls[2].requestId));
+
+  // 9: zero qualified deliveries
+  const zeroDeliv = check(a => {
+    for (const v of a.verdicts) v.qualified = false;
+  });
+  assert.equal(zeroDeliv.comparable, false);
+  assert.equal(zeroDeliv.groups[0].qualified, 0);
+  assert.equal(zeroDeliv.groups[0].unitCost, null);
+  assert.equal(zeroDeliv.groups[0].knownMinor.USD, 56);
+  assert.match(zeroDeliv.groups[0].issues.join(), /zero-deliveries/);
+});
+
+test('mergeGroupExports and audit are strictly byte-for-byte idempotent across duplicated and shuffled exports', () => {
+  const [left, right] = fixture();
+  left.receipts[0].round = 'round-1';
+  left.receipts[0].attemptId = hexId('1', 1);
+  left.receipts[0].latencyMs = 420;
+  left.verdicts[0].attemptId = hexId('1', 1);
+  left.verdicts[0].verdictId = hexId('2', 1);
+  left.bills[0].billingRound = 'round-2';
+  left.rework = [
+    { reworkId: hexId('3', 1), taskId: '1', attempt: 1, kind: 'rework', minutes: 12, round: 'round-1' },
+    { taskId: '2', kind: 'review', minutes: null, unknownReason: 'untracked' },
+  ];
+
+  const batch1 = {
+    strategy: left.strategy,
+    origin: left.origin,
+    tasks: left.tasks.slice(0, 4),
+    receipts: left.receipts.slice(0, 5),
+    verdicts: left.verdicts.slice(0, 4),
+    bills: left.bills.slice(0, 5),
+    rework: [left.rework[0]],
+  };
+  const batch2 = {
+    strategy: left.strategy,
+    origin: left.origin,
+    tasks: [...left.tasks.slice(2), Object.fromEntries(Object.entries(left.tasks[0]).reverse())],
+    receipts: [...left.receipts.slice(3).reverse(), Object.fromEntries(Object.entries(left.receipts[0]).reverse())],
+    verdicts: [...left.verdicts.slice(2).reverse(), Object.fromEntries(Object.entries(left.verdicts[0]).reverse())],
+    bills: [...left.bills.slice(4).reverse(), Object.fromEntries(Object.entries(left.bills[0]).reverse())],
+    rework: [...left.rework.slice().reverse()],
+  };
+
+  const merged1 = mergeGroupExports([batch1, batch2]);
+  const merged2 = mergeGroupExports([batch2, batch1]);
+  assert.equal(JSON.stringify(merged1), JSON.stringify(merged2));
+
+  const baselineReport = audit(left, right);
+  const report1 = audit(merged1, right);
+  const report2 = audit(merged2, right);
+  assert.equal(JSON.stringify(report1), JSON.stringify(baselineReport));
+  assert.equal(JSON.stringify(report2), JSON.stringify(baselineReport));
+
+  // Direct audit on shuffled & duplicated inputs is also byte-for-byte identical
+  const shuffledLeft = {
+    ...left,
+    tasks: [...left.tasks].reverse(),
+    receipts: [...left.receipts, left.receipts[1]].reverse(),
+    verdicts: [...left.verdicts, left.verdicts[2]].reverse(),
+    bills: [...left.bills, left.bills[0]].reverse(),
+    rework: [...left.rework, Object.fromEntries(Object.entries(left.rework[0]).reverse())].reverse(),
+  };
+  const shuffledRight = {
+    ...right,
+    tasks: [...right.tasks].reverse(),
+    receipts: [...right.receipts].reverse(),
+    verdicts: [...right.verdicts].reverse(),
+    bills: [...right.bills].reverse(),
+  };
+  assert.equal(JSON.stringify(audit(shuffledLeft, shuffledRight)), JSON.stringify(baselineReport));
+
+  // Conflicting bills survive mergeGroupExports so audit() quarantines them
+  const conflictBatch = {
+    ...batch1,
+    bills: [{ ...left.bills[0], minor: 999 }],
+  };
+  const mergedConflict = mergeGroupExports([batch1, batch2, conflictBatch]);
+  const conflictReport = audit(mergedConflict, right);
+  assert.equal(conflictReport.comparable, false);
+  assert.match(conflictReport.groups[0].issues.join(), /bill-conflict:/);
+
+  // Validation errors in mergeGroupExports
+  assert.throws(() => mergeGroupExports([]), TypeError);
+  assert.throws(() => mergeGroupExports([left, right]), TypeError);
+  assert.throws(() => mergeGroupExports([left, { ...left, origin: 'observed' }]), TypeError);
+});
+
+test('4-dimension cost separation keeps money, logical units, subscription quota and human minutes strictly separated', () => {
+  const report = check(a => {
+    a.receipts[0].usage = { kind: 'logical', unit: 'tokens', amount: 1500, heldUnknown: 200 };
+    a.receipts[1].usage = { kind: 'simulated', unit: 'points', amount: 4, heldUnknown: 10 };
+    a.receipts[2].usage = { kind: 'estimate', unit: 'USD', amount: 25 };
+    a.receipts[3].usage = { kind: 'plan', unit: 'requests', amount: 3 };
+    a.receipts[4].usage = { kind: 'unknown', reason: 'missing', heldUnknown: 5 };
+    a.verdicts[0].humanReworkMinutes = 15;
+    a.verdicts[0].humanIntervention = true;
+    a.verdicts[2].humanReworkMinutes = null;
+    a.verdicts[2].humanReworkUnknownReason = 'no-timer';
+    a.verdicts[3].humanReworkMinutes = 0;
+    a.verdicts[3].humanIntervention = true;
+    a.rework = [
+      { reworkId: hexId('5', 1), taskId: '5', attempt: 1, kind: 'intervention', minutes: 20 },
+      { reworkId: hexId('5', 2), taskId: '6', kind: 'review', minutes: null, unknownReason: 'unlogged' },
+      { reworkId: hexId('5', 3), taskId: '4', kind: 'none', minutes: 0 },
+    ];
+  });
+
+  const a = report.groups[0];
+  assert.equal(report.comparable, true);
+  // Backward-compatible usage shape has ONLY { plan, estimate, simulated }
+  assert.deepEqual(a.usage, {
+    plan: { requests: 3 },
+    estimate: { USD: 25 },
+    simulated: { points: 4 },
+  });
+
+  const dims = a.costDimensions;
+  assert.equal(dims.conversionPolicy, 'strictly_separated_no_conversion');
+  assert.deepEqual(dims.actualMoney, {
+    knownNetMinor: { USD: 56 },
+    grossChargeMinor: { USD: 59 },
+    confirmedRefundMinor: { USD: 3 },
+    failedAndCancelledKnownMinor: { USD: 30 },
+    retrySuccessKnownMinor: { USD: 15 },
+    firstPassSuccessKnownMinor: { USD: 11 },
+    failedAndRetryKnownMinor: { USD: 45 },
+    unknownRequests: 0,
+    partialData: false,
+  });
+  assert.deepEqual(dims.logicalUnits, {
+    simulated: { points: 4 },
+    estimate: { USD: 25 },
+    logical: { tokens: 1500 },
+    heldUnknown: { points: 10, tokens: 200, unknown: 5 },
+  });
+  assert.deepEqual(dims.subscriptionQuota, {
+    plan: { requests: 3 },
+  });
+  assert.deepEqual(dims.humanMinutes, {
+    totalMinutes: 35,
+    reworkTasks: ['1', '5'],
+    reworkEvents: 5,
+    unknownTasks: ['2', '6'],
+  });
+
+  // Conflicting reworkId blocks comparison
+  const reworkConflict = check(a => {
+    a.rework = [
+      { reworkId: hexId('5', 9), taskId: '1', kind: 'rework', minutes: 5 },
+      { reworkId: hexId('5', 9), taskId: '1', kind: 'rework', minutes: 10 },
+    ];
+  });
+  assert.equal(reworkConflict.comparable, false);
+  assert.match(reworkConflict.groups[0].issues.join(), /rework-conflict:/);
+  assert.match(summarize(reworkConflict), /返工记录冲突/);
+
+  // Null human minutes without reason must throw TypeError
+  assert.throws(() => check(a => {
+    a.verdicts[0].humanReworkMinutes = null;
+  }), TypeError);
+  assert.throws(() => check(a => {
+    a.rework = [{ taskId: '1', kind: 'rework', minutes: null }];
+  }), TypeError);
+});
+
+test('attemptId and verdictId conflicts within group and sharing across groups block comparison', () => {
+  // Same (taskId, attempt) with two distinct attemptIds (receipt vs verdict)
+  const attemptMismatch = check(a => {
+    a.receipts[0].attemptId = hexId('1', 1);
+    a.verdicts[0].attemptId = hexId('1', 2);
+  });
+  assert.equal(attemptMismatch.comparable, false);
+  assert.match(attemptMismatch.groups[0].issues.join(), /attempt-id-conflict:\["1",1\]/);
+  assert.match(summarize(attemptMismatch), /尝试标识冲突/);
+
+  // Same attemptId reused on two distinct (taskId, attempt)
+  const attemptReuse = check(a => {
+    a.receipts[0].attemptId = hexId('1', 1);
+    a.receipts[1].attemptId = hexId('1', 1);
+  });
+  assert.equal(attemptReuse.comparable, false);
+  assert.match(attemptReuse.groups[0].issues.join(), new RegExp('attempt-id-conflict:' + hexId('1', 1)));
+
+  // Same attemptId shared between left and right
+  const sharedAttempt = check((a, b) => {
+    a.receipts[0].attemptId = hexId('1', 9);
+    b.receipts[0].attemptId = hexId('1', 9);
+  });
+  assert.equal(sharedAttempt.comparable, false);
+  assert.match(sharedAttempt.issues.join(), new RegExp('shared-attempt-id:' + hexId('1', 9)));
+  assert.match(summarize(sharedAttempt), /组间共享尝试标识/);
+
+  // Same verdictId reused on two distinct (taskId, attempt)
+  const verdictReuse = check(a => {
+    a.verdicts[0].verdictId = hexId('2', 1);
+    a.verdicts[1].verdictId = hexId('2', 1);
+  });
+  assert.equal(verdictReuse.comparable, false);
+  assert.match(verdictReuse.groups[0].issues.join(), new RegExp('verdict-id-conflict:' + hexId('2', 1)));
+  assert.match(summarize(verdictReuse), /判定标识冲突/);
+
+  // Same verdictId shared between left and right
+  const sharedVerdict = check((a, b) => {
+    a.verdicts[0].verdictId = hexId('2', 9);
+    b.verdicts[0].verdictId = hexId('2', 9);
+  });
+  assert.equal(sharedVerdict.comparable, false);
+  assert.match(sharedVerdict.issues.join(), new RegExp('shared-verdict-id:' + hexId('2', 9)));
+  assert.match(summarize(sharedVerdict), /组间共享判定标识/);
 });

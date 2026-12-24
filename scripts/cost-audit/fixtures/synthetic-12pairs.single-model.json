@@ -19,7 +19,8 @@
       "orderRank": 1,
       "runOrder": 1,
       "cacheIsolationId": "10ab99f43f04e0473f13380efbd882719d73be1e713c8b727671402de57c4d0c",
-      "workdirIsolationId": "a776d76cc639d90656784edc3dcca0d1f675ba146443358883cd8eab374a134f"
+      "workdirIsolationId": "a776d76cc639d90656784edc3dcca0d1f675ba146443358883cd8eab374a134f",
+      "endToEndLatencyMs": 13500
     },
     {
       "taskId": "t02",
@@ -38,7 +39,8 @@
       "orderRank": 2,
       "runOrder": 2,
       "cacheIsolationId": "33e348ecf23f3608cfee05df3000ffc046eb8e93c6ab9a266ff61cc82e2ad3e2",
-      "workdirIsolationId": "a5d4675dff0569e2dfcd27b76bcc9ee35c2c4263203c43ea55adde1b180d6f92"
+      "workdirIsolationId": "a5d4675dff0569e2dfcd27b76bcc9ee35c2c4263203c43ea55adde1b180d6f92",
+      "endToEndLatencyMs": 11000
     },
     {
       "taskId": "t03",
@@ -57,7 +59,8 @@
       "orderRank": 3,
       "runOrder": 1,
       "cacheIsolationId": "0540647304facbeda87e2a1984c2425eedde84fa2e7f9d7e5c1fb4b93e7a5eaf",
-      "workdirIsolationId": "3e39c2f484bcaf235929b58b82f208b30b877671594f8e72fe45979100bdd1e3"
+      "workdirIsolationId": "3e39c2f484bcaf235929b58b82f208b30b877671594f8e72fe45979100bdd1e3",
+      "endToEndLatencyMs": 27000
     },
     {
       "taskId": "h08",
@@ -76,7 +79,8 @@
       "orderRank": 4,
       "runOrder": 2,
       "cacheIsolationId": "9671b2f687b1d96033b8362003193434014a4b82003be12f55bf3eefbafd3610",
-      "workdirIsolationId": "87657ad3ce4e2733d8cf73a9fca3ae1ceb4ec810e74a9b590b7615a72baa73eb"
+      "workdirIsolationId": "87657ad3ce4e2733d8cf73a9fca3ae1ceb4ec810e74a9b590b7615a72baa73eb",
+      "endToEndLatencyMs": 8000
     },
     {
       "taskId": "h06",
@@ -95,7 +99,8 @@
       "orderRank": 5,
       "runOrder": 1,
       "cacheIsolationId": "d846ebad128dedacc3c1f4a08ed510ba413771b586f48ff1d4200a0850ecbacf",
-      "workdirIsolationId": "428e014412097ae9df25cb9a941fc57d55712a7facf7d851d5b703b51df643ea"
+      "workdirIsolationId": "428e014412097ae9df25cb9a941fc57d55712a7facf7d851d5b703b51df643ea",
+      "endToEndLatencyMs": 12500
     },
     {
       "taskId": "t04",
@@ -114,7 +119,8 @@
       "orderRank": 6,
       "runOrder": 2,
       "cacheIsolationId": "866f7e69324519fc25a58a67d607d2320afc7a7f9dd0bc95c8ac3379a83ca365",
-      "workdirIsolationId": "307ab5de5694a70adaad087e00522d26ffbf590d32eadd0aa60b27356f9fb67b"
+      "workdirIsolationId": "307ab5de5694a70adaad087e00522d26ffbf590d32eadd0aa60b27356f9fb67b",
+      "endToEndLatencyMs": 16000
     },
     {
       "taskId": "h03",
@@ -133,7 +139,8 @@
       "orderRank": 7,
       "runOrder": 1,
       "cacheIsolationId": "085ab3433f912d09af8af62361f253be8e185be7ea38a8bb801c1e7cdfa54465",
-      "workdirIsolationId": "b778cf7a3e8b12f3388edc8f9f4950874514f9217f8880b243b4b89b7e1dfb1c"
+      "workdirIsolationId": "b778cf7a3e8b12f3388edc8f9f4950874514f9217f8880b243b4b89b7e1dfb1c",
+      "endToEndLatencyMs": 32500
     },
     {
       "taskId": "h07",
@@ -152,7 +159,8 @@
       "orderRank": 8,
       "runOrder": 2,
       "cacheIsolationId": "b6968d9fb923afd0a03b25f39830f21ddd9e61fe317a85163697e4f4c45fc3c6",
-      "workdirIsolationId": "0e4abd99a712dc9f0cf63a5ea3d1823ba89fa9b35eef387029526d2c00415ac2"
+      "workdirIsolationId": "0e4abd99a712dc9f0cf63a5ea3d1823ba89fa9b35eef387029526d2c00415ac2",
+      "endToEndLatencyMs": 9000
     },
     {
       "taskId": "h04",
@@ -171,7 +179,8 @@
       "orderRank": 9,
       "runOrder": 1,
       "cacheIsolationId": "d2b37edf542e59a490b2455f2910dca9b830d711c3f8ca983a1393655ed96600",
-      "workdirIsolationId": "c2bb0df3a4c4249d24ea2da012e83e34ec53d059da1b099cb2204d18aa5ea84a"
+      "workdirIsolationId": "c2bb0df3a4c4249d24ea2da012e83e34ec53d059da1b099cb2204d18aa5ea84a",
+      "endToEndLatencyMs": 46000
     },
     {
       "taskId": "h01",
@@ -190,7 +199,8 @@
       "orderRank": 10,
       "runOrder": 2,
       "cacheIsolationId": "8272f11f7429c3b4a065e454430c4c7295007f683c7fea78caefe7e0acd4fb73",
-      "workdirIsolationId": "80e580ac55569db4b55c588f64303512af117d9135312e3530e7da8e026c9357"
+      "workdirIsolationId": "80e580ac55569db4b55c588f64303512af117d9135312e3530e7da8e026c9357",
+      "endToEndLatencyMs": 15000
     },
     {
       "taskId": "t01",
@@ -209,7 +219,8 @@
       "orderRank": 11,
       "runOrder": 1,
       "cacheIsolationId": "e6e9247d5baf7303cd678f5aa4bd05e326a0c69ac5ceb010ef86921fd63f1d28",
-      "workdirIsolationId": "b9b0d97fba9080894568ba2566efeecbf0aea93a2e060e460c2d7f117d86445f"
+      "workdirIsolationId": "b9b0d97fba9080894568ba2566efeecbf0aea93a2e060e460c2d7f117d86445f",
+      "endToEndLatencyMs": 12000
     },
     {
       "taskId": "h05",
@@ -228,7 +239,8 @@
       "orderRank": 12,
       "runOrder": 2,
       "cacheIsolationId": "1a137ede5c407894e04fc7f29ee804df9fb8155ad0cdf0e821d9b46ab5854afd",
-      "workdirIsolationId": "29a48bf09b986f38274b8ac35c07a9b5f43098845665a7ee47fbb82211af491c"
+      "workdirIsolationId": "29a48bf09b986f38274b8ac35c07a9b5f43098845665a7ee47fbb82211af491c",
+      "endToEndLatencyMs": 17000
     }
   ],
   "receipts": [
@@ -243,10 +255,13 @@
         "minor": 105
       },
       "usage": {
-        "kind": "simulated",
-        "unit": "logical_points",
-        "amount": 10
-      }
+        "kind": "logical",
+        "unit": "prompt_kilo_tokens",
+        "amount": 12
+      },
+      "attemptId": "085c156cec40b92f2c5957767953699d788becdaa42294b4e8981ecf648df786",
+      "round": "round-1",
+      "latencyMs": 13500
     },
     {
       "requestId": "fe61e6f66a09381f9cc7c13b73a3cd99c561af5af9eaf042731e9f6dd2ef629d",
@@ -262,7 +277,10 @@
         "kind": "simulated",
         "unit": "logical_points",
         "amount": 11
-      }
+      },
+      "attemptId": "88d607a7aadf1dd02a9ff27404939b67e13d7b5203ccee43d852b7e34cbf2843",
+      "round": "round-1",
+      "latencyMs": 11000
     },
     {
       "requestId": "7bdbfcfe4b17afa5a0dc303113d03bdd45dfbe4cb463cc7346f8c31211e086d0",
@@ -278,7 +296,10 @@
         "kind": "simulated",
         "unit": "logical_points",
         "amount": 9
-      }
+      },
+      "attemptId": "080c737d40e78f6856c805fd7d95497c3b78c1a881cccc4ea10d97e42431e612",
+      "round": "round-1",
+      "latencyMs": 14000
     },
     {
       "requestId": "e69714b5ee7118ae89def171c81a7baad726aa1e2b84c4bac04767a2073fadc6",
@@ -294,7 +315,10 @@
         "kind": "simulated",
         "unit": "logical_points",
         "amount": 12
-      }
+      },
+      "attemptId": "77d9c8deaed5f0d8f278fc2c220008ad4c6ed552242c386966074d69d5c9f244",
+      "round": "round-1",
+      "latencyMs": 13000
     },
     {
       "requestId": "2deb4b6816895faa080e54fa20d80de077091f75e4c8ed6e999d65f93b807d65",
@@ -307,10 +331,12 @@
         "minor": 0
       },
       "usage": {
-        "kind": "simulated",
-        "unit": "logical_points",
-        "amount": 1
-      }
+        "kind": "none",
+        "reason": "free-local-tier"
+      },
+      "attemptId": "49d0d173ef9cff653275fb49376be298184751fe6f713dde908e9b28856b6498",
+      "round": "round-1",
+      "latencyMs": 8000
     },
     {
       "requestId": "fda1cb2032bc32f6a9880533711745c9c200e6d95abe5aedbd9feaf8aab17a4a",
@@ -323,10 +349,13 @@
         "minor": 95
       },
       "usage": {
-        "kind": "simulated",
-        "unit": "logical_points",
-        "amount": 9
-      }
+        "kind": "plan",
+        "unit": "subscription_calls",
+        "amount": 1
+      },
+      "attemptId": "89dfea43b8f5d7a3078049dacd613d84a58861bd2109a92652b7712d452d2406",
+      "round": "round-1",
+      "latencyMs": 12500
     },
     {
       "requestId": "e0ce6afd973637dff817b2761257f1377d303f13bcf06e5b1737ca137e2654d6",
@@ -342,7 +371,10 @@
         "kind": "simulated",
         "unit": "logical_points",
         "amount": 13
-      }
+      },
+      "attemptId": "4329ec0829c88b71394da1d5649086682ef1c544938ff9a3915428a285a43e7b",
+      "round": "round-1",
+      "latencyMs": 16000
     },
     {
       "requestId": "c82547e4a7e344903935dae9771fbf61470c1c25626a860eba81a499632174a9",
@@ -358,7 +390,10 @@
         "kind": "simulated",
         "unit": "logical_points",
         "amount": 9
-      }
+      },
+      "attemptId": "9d3a1579ed2c00cadeb40ffd696e6b1cc84746ac2d4c0d89b15dab1d708505c9",
+      "round": "round-1",
+      "latencyMs": 18000
     },
     {
       "requestId": "dc394c0fe8f5fc0c1be73769014d7823133b84e1bc7d0f82f9cf9b421ae313d2",
@@ -374,7 +409,10 @@
         "kind": "simulated",
         "unit": "logical_points",
         "amount": 11
-      }
+      },
+      "attemptId": "e0bd12498903b122e4b5c7dd33f86e88929ad90068fab0ba3abfa16bdfd7c22a",
+      "round": "round-1",
+      "latencyMs": 14500
     },
     {
       "requestId": "6587f8e7a4c2278bfd43667f2e6cc5789c43d754c1575128bd453b6c04bd8f9c",
@@ -390,7 +428,10 @@
         "kind": "simulated",
         "unit": "logical_points",
         "amount": 8
-      }
+      },
+      "attemptId": "18e0949b2d10b5acf76b3c92b989b5bcad7b1856a011ca583c88944eb663e712",
+      "round": "round-1",
+      "latencyMs": 9000
     },
     {
       "requestId": "73fcb801f6cdeeadaf18e1f535f1c42592c1abc5d9d6233854c34494e15f534f",
@@ -406,7 +447,10 @@
         "kind": "simulated",
         "unit": "logical_points",
         "amount": 10
-      }
+      },
+      "attemptId": "6c7fa838fc2822890195ba0c64cf33b268befb23bb8684dfa4c42639b681c91d",
+      "round": "round-1",
+      "latencyMs": 22000
     },
     {
       "requestId": "fccc77ee2d47175c08cdb3b39249a8884a9d24822ebc48c27e5b66ccb753f130",
@@ -422,7 +466,10 @@
         "kind": "simulated",
         "unit": "logical_points",
         "amount": 10
-      }
+      },
+      "attemptId": "906f04439cc696c14bae9a522fa61fff98ade9c04cc50f2fcf88f12d955f9aaf",
+      "round": "round-1",
+      "latencyMs": 24000
     },
     {
       "requestId": "6b74cc09b24e37138d1072cf808ff86794b9fa7ae51dd2c6e6f0c159bae6c8cd",
@@ -438,7 +485,10 @@
         "kind": "simulated",
         "unit": "logical_points",
         "amount": 10
-      }
+      },
+      "attemptId": "1eba6587c35efa4f7ebbe810df4975d2a3d005486423bd858830ad89c521e610",
+      "round": "round-1",
+      "latencyMs": 15000
     },
     {
       "requestId": "045019e79355dd2b8f60181041c137e4043a8eea8ece013dcd6b66bd3bb283c8",
@@ -454,7 +504,10 @@
         "kind": "simulated",
         "unit": "logical_points",
         "amount": 12
-      }
+      },
+      "attemptId": "09dc6bed4d0559bbc7a06e37affe0dc5aa5334f670ed6f5f6a6ed891cb00505b",
+      "round": "round-1",
+      "latencyMs": 12000
     },
     {
       "requestId": "245557718f8805f770fd32491b5adc5e0b43358c7ef0ec1f4f05e2ed548bbcc4",
@@ -470,84 +523,162 @@
         "kind": "simulated",
         "unit": "logical_points",
         "amount": 11
-      }
+      },
+      "attemptId": "0ec9653b4414b32ef45b7c5493c1552f367b0986e464fade0a71d82fde443e91",
+      "round": "round-1",
+      "latencyMs": 17000
     }
   ],
   "verdicts": [
     {
       "taskId": "h02",
       "attempt": 1,
-      "qualified": true
+      "qualified": true,
+      "attemptId": "085c156cec40b92f2c5957767953699d788becdaa42294b4e8981ecf648df786",
+      "verdictId": "6926364c374a67152838f40a828ca5a1c3fdd1074633ad2a53a575f1fe9bf3d8",
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
     },
     {
       "taskId": "t02",
       "attempt": 1,
-      "qualified": true
+      "qualified": true,
+      "attemptId": "88d607a7aadf1dd02a9ff27404939b67e13d7b5203ccee43d852b7e34cbf2843",
+      "verdictId": "b94aa6fbb1437b3f02d4f7b3703ba13a24315860858952f8f5c8f2b6e7d6d01e",
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
     },
     {
       "taskId": "t03",
       "attempt": 1,
-      "qualified": false
+      "qualified": false,
+      "attemptId": "080c737d40e78f6856c805fd7d95497c3b78c1a881cccc4ea10d97e42431e612",
+      "verdictId": "8ca15ddfaa3e5f2ab9ef1082ad883470e93e7f1094529dec0b751290e0fcfac6",
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
     },
     {
       "taskId": "t03",
       "attempt": 2,
-      "qualified": true
+      "qualified": true,
+      "attemptId": "77d9c8deaed5f0d8f278fc2c220008ad4c6ed552242c386966074d69d5c9f244",
+      "verdictId": "be95fd781ee06b0d708c712b4c1dfcf9ec4d0ddc8a04d0609cdbe1edbbfdb15a",
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
     },
     {
       "taskId": "h08",
       "attempt": 1,
-      "qualified": true
+      "qualified": true,
+      "attemptId": "49d0d173ef9cff653275fb49376be298184751fe6f713dde908e9b28856b6498",
+      "verdictId": "fc0e843ebcc1eeaaa564b3087d0798f6bf2adfa3d19035287bdf30a8353fd660",
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
     },
     {
       "taskId": "h06",
       "attempt": 1,
-      "qualified": true
+      "qualified": true,
+      "attemptId": "89dfea43b8f5d7a3078049dacd613d84a58861bd2109a92652b7712d452d2406",
+      "verdictId": "401d57c369eebd277e458f0cb13db2a581a1c73690bf29215dec8999cd3eafcd",
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
     },
     {
       "taskId": "t04",
       "attempt": 1,
-      "qualified": true
+      "qualified": true,
+      "attemptId": "4329ec0829c88b71394da1d5649086682ef1c544938ff9a3915428a285a43e7b",
+      "verdictId": "f91415c6772c5d41d54e1739c18d01aa14502ffaed3aaea801a82cb158cf6588",
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
     },
     {
       "taskId": "h03",
       "attempt": 1,
-      "qualified": false
+      "qualified": false,
+      "attemptId": "9d3a1579ed2c00cadeb40ffd696e6b1cc84746ac2d4c0d89b15dab1d708505c9",
+      "verdictId": "555f5cdc9d55382fba9f9d7f64cb5d7c80510fbe96c1eec081a7a5e7c6e0181a",
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
     },
     {
       "taskId": "h03",
       "attempt": 2,
-      "qualified": true
+      "qualified": true,
+      "attemptId": "e0bd12498903b122e4b5c7dd33f86e88929ad90068fab0ba3abfa16bdfd7c22a",
+      "verdictId": "f0d5b54182a6e7ed4632bae97888799b9e910b90be8114b5824c032d993263e8",
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
     },
     {
       "taskId": "h07",
       "attempt": 1,
-      "qualified": false
+      "qualified": false,
+      "attemptId": "18e0949b2d10b5acf76b3c92b989b5bcad7b1856a011ca583c88944eb663e712",
+      "verdictId": "343a9a7ae5b9704eb3157ae9b5b183c922594496eb45e5f8b3ec50f0f564b06a",
+      "round": "round-1",
+      "humanIntervention": true,
+      "humanReworkMinutes": 5
     },
     {
       "taskId": "h04",
       "attempt": 1,
-      "qualified": false
+      "qualified": false,
+      "attemptId": "6c7fa838fc2822890195ba0c64cf33b268befb23bb8684dfa4c42639b681c91d",
+      "verdictId": "4064fbcaa304a918e64e9ae0cd4756a41474416273f2aeb15a0de10a6006d879",
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
     },
     {
       "taskId": "h04",
       "attempt": 2,
-      "qualified": false
+      "qualified": false,
+      "attemptId": "906f04439cc696c14bae9a522fa61fff98ade9c04cc50f2fcf88f12d955f9aaf",
+      "verdictId": "a7eb9ff5917bcc3c2f3b8881dc563f6bbf77e4f206c1f0102dc93fb6ea68e4e7",
+      "round": "round-1",
+      "humanIntervention": true,
+      "humanReworkMinutes": 25
     },
     {
       "taskId": "h01",
       "attempt": 1,
-      "qualified": true
+      "qualified": true,
+      "attemptId": "1eba6587c35efa4f7ebbe810df4975d2a3d005486423bd858830ad89c521e610",
+      "verdictId": "d90a7bf9540e8902f8d54101d79d34e7036d8fba6616824435d79cbfeba59926",
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
     },
     {
       "taskId": "t01",
       "attempt": 1,
-      "qualified": true
+      "qualified": true,
+      "attemptId": "09dc6bed4d0559bbc7a06e37affe0dc5aa5334f670ed6f5f6a6ed891cb00505b",
+      "verdictId": "bfd550da16276bff09a9cb89b2d954476705ce0455373333788963c9b0b6d7ea",
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
     },
     {
       "taskId": "h05",
       "attempt": 1,
-      "qualified": true
+      "qualified": true,
+      "attemptId": "0ec9653b4414b32ef45b7c5493c1552f367b0986e464fade0a71d82fde443e91",
+      "verdictId": "9e3bad5f1e6eb76e7d9e0e854d92bff7cbe090b9eca8fcf6d32c7d62949766f6",
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
     }
   ],
   "bills": [
@@ -558,7 +689,8 @@
       "confirmed": true,
       "kind": "charge",
       "currency": "USD",
-      "minor": 105
+      "minor": 105,
+      "billingRound": "round-1"
     },
     {
       "entryId": "de185eda12dffe251080b5d198b298422a99a8d06687d690f14cf8d9444107da",
@@ -567,7 +699,8 @@
       "confirmed": true,
       "kind": "charge",
       "currency": "USD",
-      "minor": 110
+      "minor": 110,
+      "billingRound": "round-1"
     },
     {
       "entryId": "73b21e1aaef4718c3eaac747e840b83b333a4e7f87c2f5492f0f003b780497f7",
@@ -576,7 +709,8 @@
       "confirmed": true,
       "kind": "charge",
       "currency": "USD",
-      "minor": 90
+      "minor": 90,
+      "billingRound": "round-1"
     },
     {
       "entryId": "96fa762ba35bfd72f05032f4924dac181fe68764ebb2b228e0e0d28a02842130",
@@ -585,7 +719,8 @@
       "confirmed": true,
       "kind": "charge",
       "currency": "USD",
-      "minor": 120
+      "minor": 120,
+      "billingRound": "round-1"
     },
     {
       "entryId": "542120c891c0a3b60f8972739a313b36f4b1d085d887e6d8f37f4b6761263222",
@@ -594,7 +729,8 @@
       "confirmed": true,
       "kind": "charge",
       "currency": "USD",
-      "minor": 0
+      "minor": 0,
+      "billingRound": "round-1"
     },
     {
       "entryId": "cbf182adb175aa337dc5137160e21c73fa5d4924fda2260655d93a6b405154dd",
@@ -603,7 +739,8 @@
       "confirmed": true,
       "kind": "charge",
       "currency": "USD",
-      "minor": 95
+      "minor": 95,
+      "billingRound": "round-1"
     },
     {
       "entryId": "7238807f3d1784dba6310a7b0333c9658eb539eff710c8583f688e03af93af12",
@@ -612,7 +749,8 @@
       "confirmed": true,
       "kind": "charge",
       "currency": "USD",
-      "minor": 130
+      "minor": 130,
+      "billingRound": "round-1"
     },
     {
       "entryId": "80d2dc19ed3a9bf6d090024f437ea9f093fc94fd9aa9459aef11844c040540d6",
@@ -621,7 +759,8 @@
       "confirmed": true,
       "kind": "charge",
       "currency": "USD",
-      "minor": 95
+      "minor": 95,
+      "billingRound": "round-1"
     },
     {
       "entryId": "5dc1314210ea25097e706b712ef6292e7a6100801a7f8a020e10f967daf1d6a0",
@@ -630,7 +769,8 @@
       "confirmed": true,
       "kind": "charge",
       "currency": "USD",
-      "minor": 115
+      "minor": 115,
+      "billingRound": "round-1"
     },
     {
       "entryId": "46484a691311077c1942303a4a0fd99ee0c1b1a6b0de5b9c7fe5048b9a0e36c6",
@@ -639,7 +779,8 @@
       "confirmed": true,
       "kind": "charge",
       "currency": "USD",
-      "minor": 80
+      "minor": 80,
+      "billingRound": "round-1"
     },
     {
       "entryId": "2758442485f20bdb5c67bb140394477152249fb7825c2f61dba4c94ea1188839",
@@ -648,7 +789,9 @@
       "confirmed": true,
       "kind": "refund",
       "currency": "USD",
-      "minor": 30
+      "minor": 30,
+      "refundOfEntryId": "46484a691311077c1942303a4a0fd99ee0c1b1a6b0de5b9c7fe5048b9a0e36c6",
+      "billingRound": "round-2"
     },
     {
       "entryId": "34db4271a9f272ccde694f34493bf5e8a340df938b736fc9e4cd325a2bf83526",
@@ -657,7 +800,8 @@
       "confirmed": true,
       "kind": "charge",
       "currency": "USD",
-      "minor": 100
+      "minor": 100,
+      "billingRound": "round-1"
     },
     {
       "entryId": "673538be126d56d5f2dfa0feb7cc5ec36fc18e793019999235234ba37d224976",
@@ -666,7 +810,8 @@
       "confirmed": true,
       "kind": "charge",
       "currency": "USD",
-      "minor": 100
+      "minor": 100,
+      "billingRound": "round-2"
     },
     {
       "entryId": "06bba2e64410a69c85139b66db122182470653880ba1b62e011c858393e54f18",
@@ -675,7 +820,8 @@
       "confirmed": true,
       "kind": "charge",
       "currency": "USD",
-      "minor": 100
+      "minor": 100,
+      "billingRound": "round-1"
     },
     {
       "entryId": "a77df3c598fbded91b8a4f4f22b4b5fb293c1f93a935c46f71b56629642f35df",
@@ -684,7 +830,8 @@
       "confirmed": true,
       "kind": "charge",
       "currency": "USD",
-      "minor": 120
+      "minor": 120,
+      "billingRound": "round-1"
     },
     {
       "entryId": "dfbec1dd075ff3e25d97ff55fa1844b461b3538819649e6eb528c0d25dcac563",
@@ -693,7 +840,18 @@
       "confirmed": true,
       "kind": "charge",
       "currency": "USD",
-      "minor": 110
+      "minor": 110,
+      "billingRound": "round-1"
+    }
+  ],
+  "rework": [
+    {
+      "reworkId": "62eda00d0eb082f4d75bd3a15335232ec013e910c7e21548edb9601e1a91d317",
+      "taskId": "h04",
+      "attempt": 2,
+      "kind": "review",
+      "minutes": 5,
+      "round": "round-2"
     }
   ]
 }

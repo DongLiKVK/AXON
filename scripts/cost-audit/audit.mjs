@@ -26,6 +26,15 @@ import { readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 
 const cmpCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const uniqueSorted = list => [...new Set(list)].sort(cmpCodeUnit);
+
+function sortedObjectFromMap(map) {
+  const out = {};
+  for (const key of [...map.keys()].sort(cmpCodeUnit)) {
+    out[key] = map.get(key);
+  }
+  return out;
+}
 
 function sha256Hex(text) {
   return createHash('sha256').update(text, 'utf8').digest('hex');
@@ -195,12 +204,14 @@ function alias(id) {
 const attemptKey = row => JSON.stringify([row.taskId, row.attempt]);
 
 function validate(group) {
+  requireValue(group && typeof group === 'object' && !Array.isArray(group), 'group');
   label(group.strategy, 'strategy');
   requireValue(['synthetic', 'observed'].includes(group.origin), 'origin');
   for (const field of ['tasks', 'receipts', 'verdicts', 'bills']) {
     requireValue(Array.isArray(group[field]), field);
   }
   for (const task of group.tasks) {
+    requireValue(task && typeof task === 'object' && !Array.isArray(task), 'task');
     for (const field of ['taskId', ...criteria]) {
       if (field === 'budget') integer(task.budget);
       else label(task[field], field);
@@ -221,34 +232,143 @@ function validate(group) {
     }
   }
   for (const row of [...group.receipts, ...group.verdicts]) {
+    requireValue(row && typeof row === 'object' && !Array.isArray(row), 'row');
     label(row.taskId, 'taskId');
     requireValue(integer(row.attempt) > 0, 'attempt');
   }
-  for (const v of group.verdicts) requireValue(typeof v.qualified === 'boolean', 'qualified');
+  for (const v of group.verdicts) {
+    requireValue(typeof v.qualified === 'boolean', 'qualified');
+    if (v.verdictId != null) alias(v.verdictId);
+    if (v.attemptId != null) alias(v.attemptId);
+    if (v.round != null) label(v.round, 'round');
+    if (v.humanIntervention != null) {
+      requireValue(typeof v.humanIntervention === 'boolean', 'humanIntervention');
+    }
+    if (v.humanReworkMinutes !== undefined) {
+      if (v.humanReworkMinutes === null) {
+        label(v.humanReworkUnknownReason, 'humanReworkUnknownReason');
+      } else {
+        integer(v.humanReworkMinutes);
+      }
+    }
+  }
   for (const row of group.receipts) {
     alias(row.requestId);
     requireValue(['controller', 'worker'].includes(row.role), 'role');
-    requireValue(['ok', 'failed', 'cancelled'].includes(row.status), 'status');
+    requireValue(['ok', 'failed', 'cancelled', 'no_receipt'].includes(row.status), 'status');
+    if (row.attemptId != null) alias(row.attemptId);
+    if (row.round != null) label(row.round, 'round');
+    if (row.latencyMs != null) integer(row.latencyMs);
     for (const field of ['promptTokens', 'completionTokens', 'cachedTokens']) {
       if (row[field] != null) integer(row[field]);
     }
     if (row.expected != null) money(row.expected);
     const u = row.usage;
     if (u == null) continue;
-    if (u.kind === 'unknown') label(u.reason, 'reason');
-    else {
-      requireValue(['plan', 'estimate', 'simulated'].includes(u.kind), 'usage kind');
+    requireValue(typeof u === 'object' && !Array.isArray(u), 'usage');
+    if (u.kind === 'unknown') {
+      label(u.reason, 'reason');
+    } else if (u.kind === 'none') {
+      if (u.reason != null) label(u.reason, 'reason');
+    } else {
+      requireValue(['plan', 'estimate', 'simulated', 'logical'].includes(u.kind), 'usage kind');
       label(u.unit, 'unit');
       integer(u.amount);
     }
     if (u.heldUnknown != null) integer(u.heldUnknown);
   }
   for (const bill of group.bills) {
+    requireValue(bill && typeof bill === 'object' && !Array.isArray(bill), 'bill');
     alias(bill.entryId);
     alias(bill.requestId);
     requireValue(['charge', 'refund'].includes(bill.kind), 'bill kind');
+    if (bill.round != null) label(bill.round, 'round');
+    if (bill.billingRound != null) label(bill.billingRound, 'billingRound');
+    if (bill.refundOfEntryId != null) {
+      requireValue(bill.kind === 'refund', 'refundOfEntryId');
+      alias(bill.refundOfEntryId);
+    }
     money(bill);
   }
+  if (group.rework != null) {
+    requireValue(Array.isArray(group.rework), 'rework');
+    for (const row of group.rework) {
+      requireValue(row && typeof row === 'object' && !Array.isArray(row), 'rework row');
+      if (row.reworkId != null) alias(row.reworkId);
+      label(row.taskId, 'taskId');
+      requireValue(['rework', 'intervention', 'review', 'none'].includes(row.kind), 'rework kind');
+      if (row.attempt != null) positiveInteger(row.attempt, 'attempt');
+      if (row.minutes === null) label(row.unknownReason, 'unknownReason');
+      else integer(row.minutes);
+      if (row.round != null) label(row.round, 'round');
+    }
+  }
+}
+
+export function mergeGroupExports(batches) {
+  requireValue(Array.isArray(batches) && batches.length > 0, 'batches');
+  const first = batches[0];
+  validate(first);
+  const { strategy, origin } = first;
+  let hasRework = first.rework != null;
+
+  for (let i = 1; i < batches.length; i++) {
+    const batch = batches[i];
+    validate(batch);
+    requireValue(batch.strategy === strategy, 'matching strategy');
+    requireValue(batch.origin === origin, 'matching origin');
+    if (batch.rework != null) hasRework = true;
+  }
+
+  function mergeArray(getter, cmp) {
+    const byHash = new Map();
+    for (const batch of batches) {
+      const list = getter(batch);
+      if (!list) continue;
+      for (const item of list) {
+        const canonical = canonicalize(item);
+        const hash = sha256Hex(JSON.stringify(canonical));
+        if (!byHash.has(hash)) byHash.set(hash, { row: canonical, hash });
+      }
+    }
+    return [...byHash.values()].sort(cmp).map(x => x.row);
+  }
+
+  const tasks = mergeArray(
+    b => b.tasks,
+    (a, b) => cmpCodeUnit(a.row.taskId, b.row.taskId) || cmpCodeUnit(a.hash, b.hash),
+  );
+  const receipts = mergeArray(
+    b => b.receipts,
+    (a, b) => cmpCodeUnit(a.row.taskId, b.row.taskId)
+      || (a.row.attempt - b.row.attempt)
+      || cmpCodeUnit(a.row.requestId, b.row.requestId)
+      || cmpCodeUnit(a.hash, b.hash),
+  );
+  const verdicts = mergeArray(
+    b => b.verdicts,
+    (a, b) => cmpCodeUnit(a.row.taskId, b.row.taskId)
+      || (a.row.attempt - b.row.attempt)
+      || cmpCodeUnit(a.hash, b.hash),
+  );
+  const bills = mergeArray(
+    b => b.bills,
+    (a, b) => cmpCodeUnit(a.row.requestId, b.row.requestId)
+      || cmpCodeUnit(a.row.entryId, b.row.entryId)
+      || cmpCodeUnit(a.hash, b.hash),
+  );
+
+  const merged = { strategy, origin, tasks, receipts, verdicts, bills };
+  if (hasRework) {
+    merged.rework = mergeArray(
+      b => b.rework,
+      (a, b) => cmpCodeUnit(a.row.taskId, b.row.taskId)
+        || ((a.row.attempt ?? 0) - (b.row.attempt ?? 0))
+        || cmpCodeUnit(a.row.reworkId ?? '', b.row.reworkId ?? '')
+        || cmpCodeUnit(a.hash, b.hash),
+    );
+  }
+  return merged;
 }
 
 // Null tombstones keep a third copy from reviving a disputed key.
@@ -270,11 +390,54 @@ function prepare(group) {
   const issues = [];
   const entries = index(group.bills, b => b.entryId, 'bill', issues);
   const disputed = new Set(group.bills.filter(b => !entries.get(b.entryId)).map(b => b.requestId));
+  const tasks = index(group.tasks, t => t.taskId, 'task', issues);
+  const requests = index(group.receipts, r => r.requestId, 'receipt', issues);
+  const verdicts = index(group.verdicts, attemptKey, 'verdict', issues);
+  const rework = index(
+    group.rework ?? [],
+    r => r.reworkId ?? computeCanonicalSha256(r),
+    'rework',
+    issues,
+  );
+
+  const attemptKeyToAttemptIds = new Map();
+  const attemptIdToAttemptKeys = new Map();
+  const attemptIds = new Set();
+  const recordAttemptId = row => {
+    if (!row || row.attemptId == null) return;
+    const key = attemptKey(row);
+    const id = row.attemptId;
+    attemptIds.add(id);
+    if (!attemptKeyToAttemptIds.has(key)) attemptKeyToAttemptIds.set(key, new Set());
+    attemptKeyToAttemptIds.get(key).add(id);
+    if (!attemptIdToAttemptKeys.has(id)) attemptIdToAttemptKeys.set(id, new Set());
+    attemptIdToAttemptKeys.get(id).add(key);
+  };
+  for (const row of requests.values()) recordAttemptId(row);
+  for (const row of verdicts.values()) recordAttemptId(row);
+  for (const [key, ids] of attemptKeyToAttemptIds) {
+    if (ids.size > 1) issues.push('attempt-id-conflict:' + key);
+  }
+  for (const [id, keys] of attemptIdToAttemptKeys) {
+    if (keys.size > 1) issues.push('attempt-id-conflict:' + id);
+  }
+
+  const verdictIdToAttemptKeys = new Map();
+  const verdictIds = new Set();
+  for (const [key, row] of verdicts) {
+    if (!row || row.verdictId == null) continue;
+    const id = row.verdictId;
+    verdictIds.add(id);
+    if (!verdictIdToAttemptKeys.has(id)) verdictIdToAttemptKeys.set(id, new Set());
+    verdictIdToAttemptKeys.get(id).add(key);
+  }
+  for (const [id, keys] of verdictIdToAttemptKeys) {
+    if (keys.size > 1) issues.push('verdict-id-conflict:' + id);
+  }
+
   return {
     strategy: group.strategy, origin: group.origin, issues, entries, disputed,
-    tasks: index(group.tasks, t => t.taskId, 'task', issues),
-    requests: index(group.receipts, r => r.requestId, 'receipt', issues),
-    verdicts: index(group.verdicts, attemptKey, 'verdict', issues),
+    tasks, requests, verdicts, rework, attemptIds, verdictIds,
   };
 }
 
@@ -442,7 +605,21 @@ function align(left, right, options = {}) {
       }
     }
   }
-  return { paired, issues, alternationChecked, alternatingCounts, isolationChecked, manifestVerified };
+  for (const id of left.attemptIds) {
+    if (right.attemptIds.has(id)) issues.push('shared-attempt-id:' + id);
+  }
+  for (const id of left.verdictIds) {
+    if (right.verdictIds.has(id)) issues.push('shared-verdict-id:' + id);
+  }
+  paired.sort(cmpCodeUnit);
+  return {
+    paired,
+    issues: uniqueSorted(issues),
+    alternationChecked,
+    alternatingCounts,
+    isolationChecked,
+    manifestVerified,
+  };
 }
 
 function deliveries(group, calls) {
@@ -477,7 +654,7 @@ function deliveries(group, calls) {
     }
   }
   if (!passed.size) issues.push('zero-deliveries');
-  return [...passed];
+  return [...passed].sort(cmpCodeUnit);
 }
 
 function invoices({ entries, requests, issues }) {
@@ -492,6 +669,9 @@ function invoices({ entries, requests, issues }) {
     if (!byRequest.has(requestId)) byRequest.set(requestId, []);
     byRequest.get(requestId).push(bill);
   }
+  for (const list of byRequest.values()) {
+    list.sort((a, b) => cmpCodeUnit(a.entryId, b.entryId));
+  }
   return byRequest;
 }
 
@@ -499,12 +679,23 @@ function add(totals, unit, amount) {
   totals.set(unit, integer((totals.get(unit) ?? 0) + amount));
 }
 
-function reconcile(row, bills, totals, disputed) {
+function reconcile(row, bills, totals, grossTotals, refundTotals, disputed, entries) {
   const issues = disputed ? ['disputed-entry'] : [];
   const charges = new Map();
   const refunds = new Map();
+  const receiptRound = row.round ?? null;
+  const roundSet = new Set();
+  if (receiptRound !== null) roundSet.add(receiptRound);
+  let crossRoundBills = 0;
   let debits = 0;
   for (const bill of bills) {
+    const billRound = bill.billingRound ?? bill.round ?? null;
+    if (billRound !== null) {
+      roundSet.add(billRound);
+      if (receiptRound !== null && billRound !== receiptRound) {
+        crossRoundBills++;
+      }
+    }
     if (bill.source !== 'invoice' || bill.confirmed !== true) {
       issues.push('untrusted-or-pending:' + bill.entryId);
       continue;
@@ -512,7 +703,23 @@ function reconcile(row, bills, totals, disputed) {
     if (bill.kind === 'charge') {
       debits++;
       add(charges, bill.currency, bill.minor);
-    } else add(refunds, bill.currency, bill.minor);
+    } else {
+      if (bill.refundOfEntryId != null) {
+        const target = entries.get(bill.refundOfEntryId);
+        const validTarget = Boolean(
+          target
+          && target.source === 'invoice'
+          && target.confirmed === true
+          && target.kind === 'charge'
+          && target.requestId === row.requestId,
+        );
+        if (!validTarget) {
+          issues.push('orphan-refund-target:' + bill.entryId);
+          continue;
+        }
+      }
+      add(refunds, bill.currency, bill.minor);
+    }
   }
   if (!debits) issues.push('missing-charge');
   if (debits > 1) issues.push('multiple-charges');
@@ -521,47 +728,213 @@ function reconcile(row, bills, totals, disputed) {
   }
   for (const [unit, amount] of charges) {
     const refund = refunds.get(unit) ?? 0;
-    if (refund <= amount) add(totals, unit, amount - refund);
+    if (refund <= amount) {
+      add(totals, unit, amount - refund);
+      add(grossTotals, unit, amount);
+      add(refundTotals, unit, refund);
+    }
   }
+  const sortedIssues = uniqueSorted(issues);
   const [currency] = charges.keys();
   if (row.expected && (currency !== row.expected.currency || charges.get(currency) !== row.expected.minor)) {
-    issues.push('amount-mismatch');
+    sortedIssues.push('amount-mismatch');
+    sortedIssues.sort(cmpCodeUnit);
   }
-  const netMinor = issues.length ? null : charges.get(currency) - (refunds.get(currency) ?? 0);
-  return {
-    ...row, retry: row.attempt > 1, usage: row.usage ?? { kind: 'unknown', reason: 'not-reported' },
-    entries: bills.map(b => b.entryId), charges: Object.fromEntries(charges),
-    refunds: Object.fromEntries(refunds), netMinor, issues,
+  const finalIssues = uniqueSorted(sortedIssues);
+  const netMinor = finalIssues.length ? null : charges.get(currency) - (refunds.get(currency) ?? 0);
+  const chargesObj = sortedObjectFromMap(charges);
+  const refundsObj = sortedObjectFromMap(refunds);
+  const call = {
+    ...canonicalize(row),
+    retry: row.attempt > 1,
+    attemptId: row.attemptId ?? null,
+    round: receiptRound,
+    latencyMs: row.latencyMs ?? null,
+    unreceipted: row.status === 'no_receipt',
+    crossRoundReconciled: crossRoundBills > 0,
+    rounds: [...roundSet].sort(cmpCodeUnit),
+    usage: canonicalize(row.usage ?? { kind: 'unknown', reason: 'not-reported' }),
+    entries: bills.map(b => b.entryId).sort(cmpCodeUnit),
+    charges: chargesObj,
+    refunds: refundsObj,
+    grossChargeMinor: { ...chargesObj },
+    confirmedRefundMinor: { ...refundsObj },
+    netMinor,
+    issues: finalIssues,
   };
+  return { call, crossRoundBills, netCurrency: netMinor !== null ? currency : null };
 }
 
 function summarizeGroup(group, aligned) {
-  const { strategy, origin, issues, requests, tasks, verdicts } = group;
-  const rows = [...requests.values()].filter(Boolean);
+  const { strategy, origin, issues, requests, tasks, verdicts, entries, rework } = group;
+  const rows = [...requests.values()]
+    .filter(Boolean)
+    .sort((a, b) => cmpCodeUnit(a.taskId, b.taskId)
+      || (a.attempt - b.attempt)
+      || cmpCodeUnit(a.requestId, b.requestId));
   const qualifiedTasks = deliveries(group, rows);
   const qualified = qualifiedTasks.length;
   const bills = invoices(group);
   const totals = new Map();
+  const grossTotals = new Map();
+  const refundTotals = new Map();
+  const firstPassSuccessMap = new Map();
+  const retrySuccessMap = new Map();
+  const failedAndCancelledMap = new Map();
   const units = { plan: new Map(), estimate: new Map(), simulated: new Map() };
+  const logicalUnitsMap = new Map();
+  const heldUnknownMap = new Map();
+  let crossRoundBillCount = 0;
+
   const calls = rows.map(row => {
-    const call = reconcile(row, bills.get(row.requestId) ?? [], totals, group.disputed.has(row.requestId));
+    const { call, crossRoundBills, netCurrency } = reconcile(
+      row,
+      bills.get(row.requestId) ?? [],
+      totals,
+      grossTotals,
+      refundTotals,
+      group.disputed.has(row.requestId),
+      entries,
+    );
+    crossRoundBillCount += crossRoundBills;
+    if (call.unreceipted) issues.push('unreceipted-call:' + row.requestId);
     for (const issue of call.issues) issues.push(issue + ':' + row.requestId);
     const u = call.usage;
-    if (u.kind !== 'unknown') add(units[u.kind], u.unit, u.amount);
+    if (u.kind === 'plan' || u.kind === 'estimate' || u.kind === 'simulated') {
+      add(units[u.kind], u.unit, u.amount);
+    } else if (u.kind === 'logical') {
+      add(logicalUnitsMap, u.unit, u.amount);
+    }
+    if (u.heldUnknown != null) {
+      add(heldUnknownMap, u.unit ?? 'unknown', u.heldUnknown);
+    }
+    if (call.netMinor !== null && netCurrency !== null) {
+      const verdict = verdicts.get(attemptKey(call));
+      const verdictQualifiedForAttempt = Boolean(verdict && verdict.qualified === true);
+      if (call.status !== 'ok' || !verdictQualifiedForAttempt) {
+        add(failedAndCancelledMap, netCurrency, call.netMinor);
+      } else if (call.attempt > 1) {
+        add(retrySuccessMap, netCurrency, call.netMinor);
+      } else {
+        add(firstPassSuccessMap, netCurrency, call.netMinor);
+      }
+    }
     return call;
   });
-  const usage = Object.fromEntries(Object.entries(units).map(([k, v]) => [k, Object.fromEntries(v)]));
+
+  const usage = {
+    plan: sortedObjectFromMap(units.plan),
+    estimate: sortedObjectFromMap(units.estimate),
+    simulated: sortedObjectFromMap(units.simulated),
+  };
   const coverage = { matched: calls.filter(c => c.netMinor !== null).length, total: requests.size };
   if (totals.size > 1) issues.push('mixed-currency');
-  const [currency] = totals.keys();
-  const unitCost = aligned && currency && issues.length === 0
-    ? { currency, minor: totals.get(currency), deliveries: qualified } : null;
+  const finalIssues = uniqueSorted(issues);
+  const knownMinor = sortedObjectFromMap(totals);
+  const [currency] = Object.keys(knownMinor);
+  const unitCost = aligned && currency && finalIssues.length === 0
+    ? { currency, minor: knownMinor[currency], deliveries: qualified } : null;
+
+  const taskRows = [...tasks.values()]
+    .filter(Boolean)
+    .map(canonicalize)
+    .sort((a, b) => cmpCodeUnit(a.taskId, b.taskId));
+  const verdictRows = [...verdicts.values()]
+    .filter(Boolean)
+    .map(canonicalize)
+    .sort((a, b) => cmpCodeUnit(a.taskId, b.taskId) || (a.attempt - b.attempt));
+  const reworkRows = [...rework.values()].filter(Boolean);
+
+  const failedAndRetryMap = new Map();
+  for (const [unit, amount] of failedAndCancelledMap) add(failedAndRetryMap, unit, amount);
+  for (const [unit, amount] of retrySuccessMap) add(failedAndRetryMap, unit, amount);
+
+  const billingPartialPrefixes = [
+    'bill-conflict:', 'orphan-bill:', 'missing-charge:', 'multiple-charges:',
+    'untrusted-or-pending:', 'excess-refund:', 'orphan-refund-target:',
+    'amount-mismatch:', 'disputed-entry:',
+  ];
+  const partialData = calls.some(c => c.netMinor === null)
+    || finalIssues.some(i => billingPartialPrefixes.some(p => i.startsWith(p)));
+
+  let totalMinutes = 0;
+  let reworkEvents = 0;
+  const reworkTasksSet = new Set();
+  const unknownTasksSet = new Set();
+
+  for (const v of verdictRows) {
+    if (v.humanReworkMinutes !== undefined) {
+      if (v.humanReworkMinutes === null) {
+        unknownTasksSet.add(v.taskId);
+        reworkEvents++;
+      } else {
+        totalMinutes = integer(totalMinutes + v.humanReworkMinutes);
+        if (v.humanReworkMinutes > 0) {
+          reworkTasksSet.add(v.taskId);
+          reworkEvents++;
+        } else if (v.humanIntervention === true) {
+          reworkEvents++;
+        }
+      }
+    } else if (v.humanIntervention === true) {
+      reworkEvents++;
+    }
+  }
+
+  for (const r of reworkRows) {
+    if (r.minutes === null) {
+      unknownTasksSet.add(r.taskId);
+      if (r.kind !== 'none') reworkEvents++;
+    } else {
+      totalMinutes = integer(totalMinutes + r.minutes);
+      if (r.minutes > 0) {
+        reworkTasksSet.add(r.taskId);
+        if (r.kind !== 'none') reworkEvents++;
+      }
+    }
+  }
+
+  const costDimensions = {
+    actualMoney: {
+      knownNetMinor: { ...knownMinor },
+      grossChargeMinor: sortedObjectFromMap(grossTotals),
+      confirmedRefundMinor: sortedObjectFromMap(refundTotals),
+      failedAndCancelledKnownMinor: sortedObjectFromMap(failedAndCancelledMap),
+      retrySuccessKnownMinor: sortedObjectFromMap(retrySuccessMap),
+      firstPassSuccessKnownMinor: sortedObjectFromMap(firstPassSuccessMap),
+      failedAndRetryKnownMinor: sortedObjectFromMap(failedAndRetryMap),
+      unknownRequests: calls.filter(c => c.netMinor === null).length,
+      partialData,
+    },
+    logicalUnits: {
+      simulated: { ...usage.simulated },
+      estimate: { ...usage.estimate },
+      logical: sortedObjectFromMap(logicalUnitsMap),
+      heldUnknown: sortedObjectFromMap(heldUnknownMap),
+    },
+    subscriptionQuota: {
+      plan: { ...usage.plan },
+    },
+    humanMinutes: {
+      totalMinutes,
+      reworkTasks: [...reworkTasksSet].sort(cmpCodeUnit),
+      reworkEvents,
+      unknownTasks: [...unknownTasksSet].sort(cmpCodeUnit),
+    },
+    conversionPolicy: 'strictly_separated_no_conversion',
+  };
+
   return {
     strategy, origin, basis: 'confirmed independent invoice debits minus confirmed refunds',
-    tasks: [...tasks.values()].filter(Boolean), verdicts: [...verdicts.values()].filter(Boolean),
-    calls, coverage, usage, knownMinor: Object.fromEntries(totals),
-    unknownUsage: calls.filter(c => c.usage.kind === 'unknown').map(c => c.requestId),
-    qualifiedTasks, qualified, unitCost, issues,
+    tasks: taskRows, verdicts: verdictRows,
+    calls, coverage, usage, knownMinor,
+    unknownUsage: calls
+      .filter(c => c.usage.kind === 'unknown' || c.usage.kind === 'none')
+      .map(c => c.requestId)
+      .sort(cmpCodeUnit),
+    qualifiedTasks, qualified, unitCost, issues: finalIssues,
+    crossRoundBillCount,
+    costDimensions,
   };
 }
 
@@ -573,6 +946,7 @@ export function audit(left, right, options = {}) {
   const groups = inputs.map(g => summarizeGroup(g, issues.length === 0));
   const [a, b] = groups.map(g => g.unitCost);
   if (a && b && a.currency !== b.currency) issues.push('different-currency');
+  const finalIssues = uniqueSorted(issues);
   let heldoutPairs = 0;
   let tuningPairs = 0;
   let unspecifiedSplitPairs = 0;
@@ -600,7 +974,7 @@ export function audit(left, right, options = {}) {
     manifestDigest: options?.manifest?.manifestDigest ?? null,
   };
   return {
-    schemaVersion: 1, paired, issues, groups, comparable: Boolean(a && b && !issues.length),
+    schemaVersion: 1, paired, issues: finalIssues, groups, comparable: Boolean(a && b && !finalIssues.length),
     sampleCounts, protocol,
   };
 }
@@ -630,6 +1004,10 @@ export function summarize(report) {
     'manifest-digest-mismatch': '冻结清单摘要不匹配', 'manifest-strategy-mismatch': '冻结清单策略不匹配',
     'no-heldout-tasks': '缺少留出评估任务', 'manifest-task-mismatch': '任务与冻结清单不一致',
     'extra-task-not-in-manifest': '存在清单外任务', 'max-retries-exceeded': '重试次数超限',
+    'unreceipted-call': '无回执调用', 'orphan-refund-target': '退款指向无效扣款',
+    'attempt-id-conflict': '尝试标识冲突', 'shared-attempt-id': '组间共享尝试标识',
+    'verdict-id-conflict': '判定标识冲突', 'shared-verdict-id': '组间共享判定标识',
+    'rework-conflict': '返工记录冲突',
   };
   const codes = new Set(reasons.map(x => x.split(':')[0]));
   if (codes.size) lines.push('待核对 ' + [...codes].map(k => names[k] ?? k).join('、'));
