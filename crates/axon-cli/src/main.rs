@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use axon_bench::BenchSuite;
-use axon_cli::{bench_cmd, demo, hook_cmd, inspect, pipeline, replay, route_cmd, soak};
+use axon_cli::{bench_cmd, build_info, demo, hook_cmd, inspect, pipeline, replay, route_cmd, soak};
 use axon_security::{Level, Operation};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -50,6 +50,11 @@ enum Commands {
     Topology(harness::Topology),
     /// Inspect host signals and policy without launching a sandbox or changing settings.
     Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print machine-readable build identity, lockfile digest, and live binary SHA-256.
+    Version {
         #[arg(long)]
         json: bool,
     },
@@ -360,7 +365,8 @@ impl Commands {
             Setup(_) | Hook(_) => Operation::TrustedTool,
             Mcp(options) if options.connects_to_pool() => Operation::TrustedTool,
             Mcp(_) | Topology(_) => Operation::ReadOnly,
-            Doctor { .. }
+            Version { .. }
+            | Doctor { .. }
             | Inspect { .. }
             | Replay { .. }
             | Route {
@@ -512,6 +518,20 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Commands::Version { json } => match build_info::runtime_build_info() {
+            Ok(info) => {
+                if json {
+                    print_json(&info);
+                } else {
+                    print!("{}", build_info::render_text(&info));
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("axon version error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Commands::Inspect {
             db,
             run_id,
