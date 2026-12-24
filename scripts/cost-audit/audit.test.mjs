@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
-  audit, computeCanonicalSha256, freezePairedProtocol, mergeGroupExports, summarize,
+  audit, computeCanonicalSha256, formatMarkdownReport, freezePairedProtocol,
+  mergeGroupExports, recomputeTaskPair, summarize,
 } from './audit.mjs';
 
 // Synthetic only. The two strategies have different calls and verdicts.
@@ -747,4 +753,241 @@ test('attemptId and verdictId conflicts within group and sharing across groups b
   assert.equal(sharedVerdict.comparable, false);
   assert.match(sharedVerdict.issues.join(), new RegExp('shared-verdict-id:' + hexId('2', 9)));
   assert.match(summarize(sharedVerdict), /组间共享判定标识/);
+});
+
+// Round 3 tests: latency P50/P95, zero/partial delivery guardrails, exclusion policy,
+// recomputeTaskPair, formatMarkdownReport, and CLI options.
+
+const AUDIT_DIR = dirname(fileURLToPath(import.meta.url));
+const AUDIT_SCRIPT = join(AUDIT_DIR, 'audit.mjs');
+const FIXTURES_DIR = join(AUDIT_DIR, 'fixtures');
+const FIXTURE_LEFT_PATH = join(FIXTURES_DIR, 'synthetic-12pairs.single-model.json');
+const FIXTURE_RIGHT_PATH = join(FIXTURES_DIR, 'synthetic-12pairs.axon.json');
+const FIXTURE_MANIFEST_PATH = join(FIXTURES_DIR, 'frozen-12pairs.manifest.json');
+
+test('Round 3 latency P50/P95 nearest-rank, qualified-only percentiles, call-sum fallback, and missing latency never coerced to 0', () => {
+  const report = check(a => {
+    // Task 1 (qualified, 2 calls): no endToEndLatencyMs -> fallback sum 40 + 60 = 100
+    a.receipts[0].latencyMs = 40;
+    a.receipts[1].latencyMs = 60;
+    // Task 2 (unqualified): endToEndLatencyMs = 200
+    a.tasks[1].endToEndLatencyMs = 200;
+    // Task 3 (qualified): endToEndLatencyMs = 300
+    a.tasks[2].endToEndLatencyMs = 300;
+    // Task 4 (qualified): endToEndLatencyMs = 400 (overrides call latencyMs if present)
+    a.tasks[3].endToEndLatencyMs = 400;
+    a.receipts[4].latencyMs = 999;
+    // Task 5 (cancelled/unqualified): both endToEndLatencyMs and call latencyMs absent -> missing
+    // Task 6 (qualified): endToEndLatencyMs = 1000
+    a.tasks[5].endToEndLatencyMs = 1000;
+  });
+
+  const a = report.groups[0];
+  const b = report.groups[1];
+  const byTask = new Map(a.taskBreakdown.map(t => [t.taskId, t]));
+
+  assert.equal(byTask.get('1').latencyMs, 100);
+  assert.equal(byTask.get('2').latencyMs, 200);
+  assert.equal(byTask.get('3').latencyMs, 300);
+  assert.equal(byTask.get('4').latencyMs, 400);
+  assert.equal(byTask.get('5').latencyMs, null);
+  assert.equal(byTask.get('6').latencyMs, 1000);
+
+  // Observed latencies = [100, 200, 300, 400, 1000] -> nearest-rank P50 = 300, P95 = 1000
+  // Qualified latencies = [100, 300, 400, 1000] -> nearest-rank P50 = 300, P95 = 1000
+  assert.deepEqual(a.latencyMs, {
+    basis: 'endToEndLatencyMs_or_sum_of_call_latencies',
+    observedTasks: 5,
+    missingTasks: 1,
+    p50Ms: 300,
+    p95Ms: 1000,
+    qualifiedP50Ms: 300,
+    qualifiedP95Ms: 1000,
+  });
+
+  // Group B has no latency recorded at all -> never coerced to 0
+  assert.deepEqual(b.latencyMs, {
+    basis: 'endToEndLatencyMs_or_sum_of_call_latencies',
+    observedTasks: 0,
+    missingTasks: 6,
+    p50Ms: null,
+    p95Ms: null,
+    qualifiedP50Ms: null,
+    qualifiedP95Ms: null,
+  });
+});
+
+test('Round 3 zero qualified deliveries reports not_computable without losing knownMinor or claiming savings', () => {
+  const report = check(a => {
+    for (const v of a.verdicts) v.qualified = false;
+  });
+  const a = report.groups[0];
+  assert.equal(a.qualified, 0);
+  assert.deepEqual(a.knownMinor, { USD: 56 });
+  assert.equal(a.costPerQualifiedDelivery.status, 'not_computable');
+  assert.equal(a.costPerQualifiedDelivery.label, '不可计算');
+  assert.equal(a.costPerQualifiedDelivery.denominatorDeliveries, 0);
+  assert.deepEqual(a.costPerQualifiedDelivery.numeratorMinor, { USD: 56 });
+
+  const text = summarize(report);
+  assert.match(text, /不可计算/);
+  assert.doesNotMatch(text, /节省|29|%/);
+});
+
+test('Round 3 partial billing data (missing charge and conflicting bill) blocks savings claims', () => {
+  const missingCharge = check(a => {
+    a.bills.splice(1, 1);
+  });
+  const mc = missingCharge.groups[0];
+  assert.equal(mc.coverageDetail.dataCompleteness, 'partial');
+  assert.ok(mc.coverageDetail.unmatchedCount > 0);
+  assert.ok(mc.coverageDetail.unmatchedReasons['missing-charge'] > 0);
+  assert.equal(mc.costPerQualifiedDelivery.status, 'partial_not_comparable');
+  assert.match(mc.costPerQualifiedDelivery.label, /部分数据（不可宣称完整节省）/);
+  const mcSummary = summarize(missingCharge);
+  assert.match(mcSummary, /部分数据/);
+  assert.doesNotMatch(mcSummary, /节省|29|%/);
+
+  const conflictingBill = check(a => {
+    a.bills.push({ ...a.bills[1], minor: 99 });
+  });
+  const cb = conflictingBill.groups[0];
+  assert.equal(cb.coverageDetail.dataCompleteness, 'partial');
+  assert.ok(cb.coverageDetail.unmatchedCount > 0);
+  assert.ok(cb.coverageDetail.unmatchedReasons['bill-conflict'] > 0);
+  assert.equal(cb.costPerQualifiedDelivery.status, 'partial_not_comparable');
+  assert.match(cb.costPerQualifiedDelivery.label, /部分数据（不可宣称完整节省）/);
+  const cbSummary = summarize(conflictingBill);
+  assert.match(cbSummary, /部分数据/);
+  assert.doesNotMatch(cbSummary, /节省|29|%/);
+});
+
+test('Round 3 failed tasks stay in denominator and quality asymmetry blocks cost wins', () => {
+  const report = audit(...fixture());
+  assert.equal(report.exclusionPolicy.failedTasksExcludedFromDenominator, false);
+  assert.equal(report.exclusionPolicy.failedAttemptCostsRetainedInNumerator, true);
+
+  const a = report.groups[0];
+  assert.equal(a.metrics.taskCount, 6);
+  assert.equal(a.metrics.failedTasks, 1);
+  assert.equal(a.metrics.cancelledTasks, 1);
+  assert.equal(a.metrics.qualified, 4);
+
+  // Task 4: left is qualified (USD 12), right is unqualified (failed) but cheaper (USD 2)
+  const task4 = report.pairedTasks.find(pt => pt.taskId === '4');
+  assert.equal(task4.left.qualified, true);
+  assert.equal(task4.right.qualified, false);
+  assert.equal(task4.left.knownNetMinor.USD, 12);
+  assert.equal(task4.right.knownNetMinor.USD, 2);
+  assert.equal(task4.diff.qualifiedWinner, 'left');
+  assert.equal(task4.diff.costWinner, 'quality_asymmetric_no_cost_win');
+  assert.equal(task4.diff.overallOutcome, 'control_qualified_only');
+});
+
+test('Round 3 recomputeTaskPair matches report on base fixture and committed 12-pair fixtures', () => {
+  const [baseLeft, baseRight] = fixture();
+  for (const taskId of ['1', '5']) {
+    const res = recomputeTaskPair(baseLeft, baseRight, taskId);
+    assert.equal(res.taskId, taskId);
+    assert.equal(res.matchesReport, true);
+    assert.deepEqual(res.discrepancies, []);
+  }
+
+  const left12 = JSON.parse(readFileSync(FIXTURE_LEFT_PATH, 'utf8'));
+  const right12 = JSON.parse(readFileSync(FIXTURE_RIGHT_PATH, 'utf8'));
+  const manifest12 = JSON.parse(readFileSync(FIXTURE_MANIFEST_PATH, 'utf8'));
+  for (const taskId of ['t01', 'h03', 'h04', 'h07']) {
+    const res = recomputeTaskPair(left12, right12, taskId, { manifest: manifest12 });
+    assert.equal(res.taskId, taskId);
+    assert.equal(res.matchesReport, true);
+    assert.deepEqual(res.discrepancies, []);
+  }
+});
+
+test('Round 3 formatMarkdownReport emits required Chinese headings and guardrail labels', () => {
+  const baseReport = audit(...fixture());
+  const baseMd = formatMarkdownReport(baseReport);
+  for (const heading of [
+    '成本审计配对对照报告',
+    '核心指标对比',
+    '四维资源严格分离汇总',
+    '逐任务对照与胜负明细',
+    '统计口径与排除规则',
+  ]) {
+    assert.match(baseMd, new RegExp(heading));
+  }
+
+  const zeroReport = check(a => {
+    for (const v of a.verdicts) v.qualified = false;
+  });
+  const zeroMd = formatMarkdownReport(zeroReport);
+  assert.match(zeroMd, /不可计算/);
+
+  const partialReport = check(a => {
+    a.bills.splice(1, 1);
+  });
+  const partialMd = formatMarkdownReport(partialReport);
+  assert.match(partialMd, /部分数据（不可宣称完整节省）/);
+});
+
+test('Round 3 CLI options --manifest, --out-json, --out-md, --markdown, and --verify-task', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'axon-audit-r3-'));
+  try {
+    const outJson = join(tmpDir, 'report.json');
+    const outMd = join(tmpDir, 'report.md');
+
+    const fullRun = spawnSync('node', [
+      AUDIT_SCRIPT,
+      FIXTURE_LEFT_PATH,
+      FIXTURE_RIGHT_PATH,
+      '--manifest', FIXTURE_MANIFEST_PATH,
+      '--out-json', outJson,
+      '--out-md', outMd,
+    ], { encoding: 'utf8' });
+    assert.equal(fullRun.status, 0, fullRun.stderr);
+    const writtenJson = JSON.parse(readFileSync(outJson, 'utf8'));
+    assert.equal(writtenJson.protocol.manifestVerified, true);
+    assert.equal(writtenJson.paired.length, 12);
+    const writtenMd = readFileSync(outMd, 'utf8');
+    assert.match(writtenMd, /成本审计配对对照报告/);
+    assert.match(writtenMd, /核心指标对比/);
+
+    const mdRun = spawnSync('node', [
+      AUDIT_SCRIPT,
+      FIXTURE_LEFT_PATH,
+      FIXTURE_RIGHT_PATH,
+      '--manifest', FIXTURE_MANIFEST_PATH,
+      '--markdown',
+    ], { encoding: 'utf8' });
+    assert.equal(mdRun.status, 0, mdRun.stderr);
+    assert.match(mdRun.stdout, /成本审计配对对照报告/);
+    assert.match(mdRun.stdout, /统计口径与排除规则/);
+
+    const verifyOk = spawnSync('node', [
+      AUDIT_SCRIPT,
+      FIXTURE_LEFT_PATH,
+      FIXTURE_RIGHT_PATH,
+      '--manifest', FIXTURE_MANIFEST_PATH,
+      '--verify-task', 'h07',
+    ], { encoding: 'utf8' });
+    assert.equal(verifyOk.status, 0, verifyOk.stderr);
+    const okParsed = JSON.parse(verifyOk.stdout);
+    assert.equal(okParsed.taskId, 'h07');
+    assert.equal(okParsed.matchesReport, true);
+    assert.deepEqual(okParsed.discrepancies, []);
+
+    const verifyMissing = spawnSync('node', [
+      AUDIT_SCRIPT,
+      FIXTURE_LEFT_PATH,
+      FIXTURE_RIGHT_PATH,
+      '--manifest', FIXTURE_MANIFEST_PATH,
+      '--verify-task', 'nonexistent',
+    ], { encoding: 'utf8' });
+    assert.equal(verifyMissing.status, 1);
+    const missingParsed = JSON.parse(verifyMissing.stdout);
+    assert.equal(missingParsed.taskId, 'nonexistent');
+    assert.equal(missingParsed.matchesReport, false);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
