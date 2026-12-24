@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "protocolId": "FILL_IN_PROTOCOL_ID",
+  "seed": "FILL_IN_DETERMINISTIC_SEED",
+  "controlStrategy": "single_model:strong-fixed",
+  "treatmentStrategy": "axon:current-policy",
+  "version": "FILL_IN_VERSION",
+  "baseline": "FILL_IN_BASE_SHA",
+  "window": "YYYY-MM-DD/YYYY-MM-DD UTC",
+  "budget": 0,
+  "budgetUnit": "logical_points",
+  "timeoutMs": 120000,
+  "maxRetries": 2,
+  "verifier": "FILL_IN_INDEPENDENT_VERIFIER_ID",
+  "alternatingCounts": {
+    "controlFirst": 0,
+    "treatmentFirst": 0
+  },
+  "tasks": [],
+  "manifestDigest": "FILL_IN_VIA_freezePairedProtocol_BEFORE_RUNNING",
+  "_instructions": "Populate tasks via freezePairedProtocol() from scripts/cost-audit/audit.mjs so alternating runOrder, 64-hex isolation IDs, and manifestDigest are generated deterministically. Include at least one heldout task."
+}

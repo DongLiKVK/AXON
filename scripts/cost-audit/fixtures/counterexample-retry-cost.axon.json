@@ -1,0 +1,522 @@
+{
+  "strategy": "axon:low-cost-escalate",
+  "origin": "synthetic",
+  "tasks": [
+    {
+      "taskId": "r01",
+      "summary": "counterexample retry cost r01",
+      "inputDigest": "sha256:1fb1956cc053b075a111cad1855959859718b719a62f193be82c333bbe6dd61e",
+      "baseline": "620bb2b",
+      "version": "cost-audit-v1",
+      "window": "2026-12-24/2026-12-24 UTC",
+      "budget": 300,
+      "budgetUnit": "logical_points",
+      "standard": "independent-suite-v1",
+      "timeoutMs": 120000,
+      "maxRetries": 2,
+      "verifier": "independent-suite-v1",
+      "split": "heldout",
+      "orderRank": 1,
+      "runOrder": 2,
+      "cacheIsolationId": "4be925030c4baece0ebd762e3f9399d18f5057ab2529df97de07ac6400780ee9",
+      "workdirIsolationId": "8d7b78969e70a5179bc534a0a370789473366bb601515f7d5d5d023c3ede3489",
+      "endToEndLatencyMs": 6000
+    },
+    {
+      "taskId": "r05",
+      "summary": "counterexample retry cost r05",
+      "inputDigest": "sha256:901b65857d70c1c662fd19e9d108a31d279e481618483f60841f489dc13f44da",
+      "baseline": "620bb2b",
+      "version": "cost-audit-v1",
+      "window": "2026-12-24/2026-12-24 UTC",
+      "budget": 300,
+      "budgetUnit": "logical_points",
+      "standard": "independent-suite-v1",
+      "timeoutMs": 120000,
+      "maxRetries": 2,
+      "verifier": "independent-suite-v1",
+      "split": "heldout",
+      "orderRank": 2,
+      "runOrder": 1,
+      "cacheIsolationId": "55d5e078835c2f21cd54f4fdb9392477753ac1cd0be4d786dc8f91a50803e1f2",
+      "workdirIsolationId": "56f4d0a18550a01afde0564393de4738692e0feacfa7a8bb8aa0c98f3659324f",
+      "endToEndLatencyMs": 18000
+    },
+    {
+      "taskId": "r02",
+      "summary": "counterexample retry cost r02",
+      "inputDigest": "sha256:b5ab823a11a30f1127cf65059f682b6e5e3131bfd691b3d40c8477312f59606b",
+      "baseline": "620bb2b",
+      "version": "cost-audit-v1",
+      "window": "2026-12-24/2026-12-24 UTC",
+      "budget": 300,
+      "budgetUnit": "logical_points",
+      "standard": "independent-suite-v1",
+      "timeoutMs": 120000,
+      "maxRetries": 2,
+      "verifier": "independent-suite-v1",
+      "split": "heldout",
+      "orderRank": 3,
+      "runOrder": 2,
+      "cacheIsolationId": "9643dac048180afe217c8dc923a276aff5b567a401b9589ae8b819c324075beb",
+      "workdirIsolationId": "99ba04b213f889c3712e4ee5af1a7754e4f8f5e457f19c7c88082e9fd898f591",
+      "endToEndLatencyMs": 6000
+    },
+    {
+      "taskId": "r06",
+      "summary": "counterexample retry cost r06",
+      "inputDigest": "sha256:edbaeaf936c65c9db4e06350302a827635f44c84a623e683f5b486a882322150",
+      "baseline": "620bb2b",
+      "version": "cost-audit-v1",
+      "window": "2026-12-24/2026-12-24 UTC",
+      "budget": 300,
+      "budgetUnit": "logical_points",
+      "standard": "independent-suite-v1",
+      "timeoutMs": 120000,
+      "maxRetries": 2,
+      "verifier": "independent-suite-v1",
+      "split": "heldout",
+      "orderRank": 4,
+      "runOrder": 1,
+      "cacheIsolationId": "6503a66a0af07be2b2ade39b79c5f284abc481b066dbf0bc1bdef297acb06e82",
+      "workdirIsolationId": "44eab9579432faa9a17f080055e207ba92e9adeef67773b2747837fceb251cc5",
+      "endToEndLatencyMs": 18000
+    },
+    {
+      "taskId": "r03",
+      "summary": "counterexample retry cost r03",
+      "inputDigest": "sha256:b4e4c503f629e44ed8576692751843358ba600eed7765718176e58861e24ae36",
+      "baseline": "620bb2b",
+      "version": "cost-audit-v1",
+      "window": "2026-12-24/2026-12-24 UTC",
+      "budget": 300,
+      "budgetUnit": "logical_points",
+      "standard": "independent-suite-v1",
+      "timeoutMs": 120000,
+      "maxRetries": 2,
+      "verifier": "independent-suite-v1",
+      "split": "heldout",
+      "orderRank": 5,
+      "runOrder": 2,
+      "cacheIsolationId": "1a5d96e31b9af340e0cc056653b5fe62db9254350a74d250f62cfbe6c2bc02ed",
+      "workdirIsolationId": "048da4e59ab59ddf695d48d8fde78dd6238c2da1a1f0dc19374fb1d6005bdc58",
+      "endToEndLatencyMs": 17000
+    },
+    {
+      "taskId": "r04",
+      "summary": "counterexample retry cost r04",
+      "inputDigest": "sha256:4f0544f5adf6db011ea1e3d31c5528cd36a014cd66b46826f89ca4b3d96318c8",
+      "baseline": "620bb2b",
+      "version": "cost-audit-v1",
+      "window": "2026-12-24/2026-12-24 UTC",
+      "budget": 300,
+      "budgetUnit": "logical_points",
+      "standard": "independent-suite-v1",
+      "timeoutMs": 120000,
+      "maxRetries": 2,
+      "verifier": "independent-suite-v1",
+      "split": "heldout",
+      "orderRank": 6,
+      "runOrder": 1,
+      "cacheIsolationId": "05044de3659675cecfed5a2d87eeb1bdee30c010e4acd992a06a933138573397",
+      "workdirIsolationId": "6cf0044d2965651855f6010c4d1923a1b3d0740ac45f948cc0198f7cbe234967",
+      "endToEndLatencyMs": 18000
+    }
+  ],
+  "receipts": [
+    {
+      "requestId": "e69e416791b0038e404428f26884b18158cde8ede624a4c3691c276bd827d234",
+      "attemptId": "8173580cc02eb4667b68d682cde2b71470b486cdee557e0874c01fe60aefe5af",
+      "taskId": "r01",
+      "attempt": 1,
+      "role": "worker",
+      "status": "ok",
+      "round": "round-1",
+      "latencyMs": 6000,
+      "expected": {
+        "currency": "USD",
+        "minor": 50
+      },
+      "usage": {
+        "kind": "simulated",
+        "unit": "logical_points",
+        "amount": 5
+      }
+    },
+    {
+      "requestId": "8eb13568b06086595c38070619079d21a3066cfe31a6b42f5fbb532422156122",
+      "attemptId": "f906992289b7a3253a8360094e75951f75488854f598aa1eac87426169cd9144",
+      "taskId": "r05",
+      "attempt": 1,
+      "role": "worker",
+      "status": "failed",
+      "round": "round-1",
+      "latencyMs": 9000,
+      "expected": {
+        "currency": "USD",
+        "minor": 100
+      },
+      "usage": {
+        "kind": "simulated",
+        "unit": "logical_points",
+        "amount": 10
+      }
+    },
+    {
+      "requestId": "622f80e707e9cddd4eb36512a630ef5166953194029e283f109c6a77a8342611",
+      "attemptId": "ccb9f6e1de1e1d21fad9dbef020123f95cafe3bd5608f0e5ad7269e0788af797",
+      "taskId": "r05",
+      "attempt": 2,
+      "role": "controller",
+      "status": "ok",
+      "round": "round-1",
+      "latencyMs": 9000,
+      "expected": {
+        "currency": "USD",
+        "minor": 80
+      },
+      "usage": {
+        "kind": "simulated",
+        "unit": "logical_points",
+        "amount": 8
+      }
+    },
+    {
+      "requestId": "f1bcc27a73b7795bf52d9a68449e501409411da18f58b5e9ab3f49183f812015",
+      "attemptId": "aea90ad053ed5a420985ea28a2236cf52b6a321ecde7ba7134320f790f573d67",
+      "taskId": "r02",
+      "attempt": 1,
+      "role": "worker",
+      "status": "ok",
+      "round": "round-1",
+      "latencyMs": 6000,
+      "expected": {
+        "currency": "USD",
+        "minor": 50
+      },
+      "usage": {
+        "kind": "simulated",
+        "unit": "logical_points",
+        "amount": 5
+      }
+    },
+    {
+      "requestId": "8d3a94f709c5c472c33babe69a103f3247f97273648973f4bdb47c7296d3000e",
+      "attemptId": "9131890f2f6879ab3e08240458199419bbe6b07903e6b9d069d74f963e996c72",
+      "taskId": "r06",
+      "attempt": 1,
+      "role": "worker",
+      "status": "failed",
+      "round": "round-1",
+      "latencyMs": 8000,
+      "expected": {
+        "currency": "USD",
+        "minor": 95
+      },
+      "usage": {
+        "kind": "simulated",
+        "unit": "logical_points",
+        "amount": 9
+      }
+    },
+    {
+      "requestId": "67ae73847bbb30950b9a496f9aaaab57cfb6ee1f2d5e68e2524203b08296a2c7",
+      "attemptId": "4cef7a19a6da90cda7ca4d170c2c8335924c8b065f3a2872e7946e42ee9ba3f3",
+      "taskId": "r06",
+      "attempt": 2,
+      "role": "controller",
+      "status": "ok",
+      "round": "round-1",
+      "latencyMs": 10000,
+      "expected": {
+        "currency": "USD",
+        "minor": 80
+      },
+      "usage": {
+        "kind": "simulated",
+        "unit": "logical_points",
+        "amount": 8
+      }
+    },
+    {
+      "requestId": "5b78634986abc43fbcaad025187f2e4b4a7c176f5b3d64e33095346103cda0e0",
+      "attemptId": "7615fe18ccb4163d78d37aad4372b55825c6d5155a7e6e9b93035bc942fd3138",
+      "taskId": "r03",
+      "attempt": 1,
+      "role": "worker",
+      "status": "failed",
+      "round": "round-1",
+      "latencyMs": 8000,
+      "expected": {
+        "currency": "USD",
+        "minor": 90
+      },
+      "usage": {
+        "kind": "simulated",
+        "unit": "logical_points",
+        "amount": 9
+      }
+    },
+    {
+      "requestId": "e51b7ef8a32aa551e6d3d789dca43cc236cb845ee293d04de55f92c60aa41706",
+      "attemptId": "4dc3cb4cf08525b17aae9f4aad0e38339d40712cf746547f93d2b5882271f942",
+      "taskId": "r03",
+      "attempt": 2,
+      "role": "controller",
+      "status": "ok",
+      "round": "round-1",
+      "latencyMs": 9000,
+      "expected": {
+        "currency": "USD",
+        "minor": 80
+      },
+      "usage": {
+        "kind": "simulated",
+        "unit": "logical_points",
+        "amount": 8
+      }
+    },
+    {
+      "requestId": "242c8852d2a0c3989511ab3464491b62e4d1a3d2df5435545acfc933c078ef5d",
+      "attemptId": "64f3133abdd96bd7e0b7d4a83d89e4fd0323230ba1c2e1ed463f7c0b2ea64183",
+      "taskId": "r04",
+      "attempt": 1,
+      "role": "worker",
+      "status": "failed",
+      "round": "round-1",
+      "latencyMs": 8500,
+      "expected": {
+        "currency": "USD",
+        "minor": 95
+      },
+      "usage": {
+        "kind": "simulated",
+        "unit": "logical_points",
+        "amount": 9
+      }
+    },
+    {
+      "requestId": "56622c1ab8be61b95346f40cb92fec56d1a09ac7fe7bc8e2e47dc0c2d4a65d38",
+      "attemptId": "0040bff619f9dcc35222101e44a571de6c6e57b1a667259e87ebc5a5f32011de",
+      "taskId": "r04",
+      "attempt": 2,
+      "role": "controller",
+      "status": "ok",
+      "round": "round-1",
+      "latencyMs": 9500,
+      "expected": {
+        "currency": "USD",
+        "minor": 80
+      },
+      "usage": {
+        "kind": "simulated",
+        "unit": "logical_points",
+        "amount": 8
+      }
+    }
+  ],
+  "verdicts": [
+    {
+      "verdictId": "bfee8743765a12e88fd788e343872d9fd8b870cfef92dc05413add47f6b8837d",
+      "attemptId": "8173580cc02eb4667b68d682cde2b71470b486cdee557e0874c01fe60aefe5af",
+      "taskId": "r01",
+      "attempt": 1,
+      "qualified": true,
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
+    },
+    {
+      "verdictId": "f9cb5d8b0a10f268168e78ef60fe2505dd91e8302abeea3f9d78d3759de1bc78",
+      "attemptId": "f906992289b7a3253a8360094e75951f75488854f598aa1eac87426169cd9144",
+      "taskId": "r05",
+      "attempt": 1,
+      "qualified": false,
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
+    },
+    {
+      "verdictId": "84f82aecdf663c1446525a7b30bdef6b9aa6b424b126104f374fa098d9b06187",
+      "attemptId": "ccb9f6e1de1e1d21fad9dbef020123f95cafe3bd5608f0e5ad7269e0788af797",
+      "taskId": "r05",
+      "attempt": 2,
+      "qualified": true,
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
+    },
+    {
+      "verdictId": "83ae5264f84b8033a049cc75539626306aa336ea286edc8039e6c2b194c7dcc7",
+      "attemptId": "aea90ad053ed5a420985ea28a2236cf52b6a321ecde7ba7134320f790f573d67",
+      "taskId": "r02",
+      "attempt": 1,
+      "qualified": true,
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
+    },
+    {
+      "verdictId": "a95d3476c51a4f3d1cf512c6afc3d9e8f1a901ad1f86031dfe07fe8464e64b41",
+      "attemptId": "9131890f2f6879ab3e08240458199419bbe6b07903e6b9d069d74f963e996c72",
+      "taskId": "r06",
+      "attempt": 1,
+      "qualified": false,
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
+    },
+    {
+      "verdictId": "56296a189a935b07c096b6723c04c97a74c59f413ee04fdcbe7a83c5e02c4ecc",
+      "attemptId": "4cef7a19a6da90cda7ca4d170c2c8335924c8b065f3a2872e7946e42ee9ba3f3",
+      "taskId": "r06",
+      "attempt": 2,
+      "qualified": true,
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
+    },
+    {
+      "verdictId": "60bf07370e862a80a03796e4d78c3faa9b89b4f67ac02af72af78fc443e17924",
+      "attemptId": "7615fe18ccb4163d78d37aad4372b55825c6d5155a7e6e9b93035bc942fd3138",
+      "taskId": "r03",
+      "attempt": 1,
+      "qualified": false,
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
+    },
+    {
+      "verdictId": "979e8ee379332b1654b0dfa1085a85905bdc539593216f223fc97cbe68122653",
+      "attemptId": "4dc3cb4cf08525b17aae9f4aad0e38339d40712cf746547f93d2b5882271f942",
+      "taskId": "r03",
+      "attempt": 2,
+      "qualified": true,
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
+    },
+    {
+      "verdictId": "4b886e89c9a6f74f71b5af2a1f619ef47e479ba249b8a601f346fb4878d21b78",
+      "attemptId": "64f3133abdd96bd7e0b7d4a83d89e4fd0323230ba1c2e1ed463f7c0b2ea64183",
+      "taskId": "r04",
+      "attempt": 1,
+      "qualified": false,
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
+    },
+    {
+      "verdictId": "a63096ece0c18994fdcf375ea4a9ca9f57c6b31a9b6bba15b806cf100502e004",
+      "attemptId": "0040bff619f9dcc35222101e44a571de6c6e57b1a667259e87ebc5a5f32011de",
+      "taskId": "r04",
+      "attempt": 2,
+      "qualified": true,
+      "round": "round-1",
+      "humanIntervention": false,
+      "humanReworkMinutes": 0
+    }
+  ],
+  "bills": [
+    {
+      "entryId": "950cae2d349f2e618c4b01f3f1423b30ec3d5b26afe570885d90848e3d52dca6",
+      "requestId": "e69e416791b0038e404428f26884b18158cde8ede624a4c3691c276bd827d234",
+      "source": "invoice",
+      "confirmed": true,
+      "kind": "charge",
+      "currency": "USD",
+      "minor": 50,
+      "billingRound": "round-1"
+    },
+    {
+      "entryId": "dea63cec72f6c7b632690c63eaf45c225ede252bcc92c003d5d5ee950a5d69e1",
+      "requestId": "8eb13568b06086595c38070619079d21a3066cfe31a6b42f5fbb532422156122",
+      "source": "invoice",
+      "confirmed": true,
+      "kind": "charge",
+      "currency": "USD",
+      "minor": 100,
+      "billingRound": "round-1"
+    },
+    {
+      "entryId": "3c323a954c74cf5f3b3e0381d65f7340d047ad822f9601598e5f2bd146a990ff",
+      "requestId": "622f80e707e9cddd4eb36512a630ef5166953194029e283f109c6a77a8342611",
+      "source": "invoice",
+      "confirmed": true,
+      "kind": "charge",
+      "currency": "USD",
+      "minor": 80,
+      "billingRound": "round-1"
+    },
+    {
+      "entryId": "152779cde8a285d1926cec2265ab1d63d64fbf1c9d6e2f6549d138c6090f94ed",
+      "requestId": "f1bcc27a73b7795bf52d9a68449e501409411da18f58b5e9ab3f49183f812015",
+      "source": "invoice",
+      "confirmed": true,
+      "kind": "charge",
+      "currency": "USD",
+      "minor": 50,
+      "billingRound": "round-1"
+    },
+    {
+      "entryId": "01cbcfa94967dc96d537acf32e29231ce5f3a4f8e80dcd7d6c9c060a82ee18c1",
+      "requestId": "8d3a94f709c5c472c33babe69a103f3247f97273648973f4bdb47c7296d3000e",
+      "source": "invoice",
+      "confirmed": true,
+      "kind": "charge",
+      "currency": "USD",
+      "minor": 95,
+      "billingRound": "round-1"
+    },
+    {
+      "entryId": "44423b189d1ea05f6ec8dd901d12ea302ef473cb0a300be69da965b8424360e3",
+      "requestId": "67ae73847bbb30950b9a496f9aaaab57cfb6ee1f2d5e68e2524203b08296a2c7",
+      "source": "invoice",
+      "confirmed": true,
+      "kind": "charge",
+      "currency": "USD",
+      "minor": 80,
+      "billingRound": "round-1"
+    },
+    {
+      "entryId": "c421547b54e483846f761349ac253640ae750ac34da7fc3845f0abb624955c11",
+      "requestId": "5b78634986abc43fbcaad025187f2e4b4a7c176f5b3d64e33095346103cda0e0",
+      "source": "invoice",
+      "confirmed": true,
+      "kind": "charge",
+      "currency": "USD",
+      "minor": 90,
+      "billingRound": "round-1"
+    },
+    {
+      "entryId": "b09df68e540e3f9749e22fa2163584d3a2a1da49fbf564276a90f93d162c1cd8",
+      "requestId": "e51b7ef8a32aa551e6d3d789dca43cc236cb845ee293d04de55f92c60aa41706",
+      "source": "invoice",
+      "confirmed": true,
+      "kind": "charge",
+      "currency": "USD",
+      "minor": 80,
+      "billingRound": "round-1"
+    },
+    {
+      "entryId": "38620f76c7a1a80e338d4cf77e77f422ebea82535d62daae8d5894d8f49a37f4",
+      "requestId": "242c8852d2a0c3989511ab3464491b62e4d1a3d2df5435545acfc933c078ef5d",
+      "source": "invoice",
+      "confirmed": true,
+      "kind": "charge",
+      "currency": "USD",
+      "minor": 95,
+      "billingRound": "round-1"
+    },
+    {
+      "entryId": "23f312ab3c44b7e5bdfdb7d353566a3b99065d3d603d6b9f36daa26c07fe0434",
+      "requestId": "56622c1ab8be61b95346f40cb92fec56d1a09ac7fe7bc8e2e47dc0c2d4a65d38",
+      "source": "invoice",
+      "confirmed": true,
+      "kind": "charge",
+      "currency": "USD",
+      "minor": 80,
+      "billingRound": "round-1"
+    }
+  ]
+}

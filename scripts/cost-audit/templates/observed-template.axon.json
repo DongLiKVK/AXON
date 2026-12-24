@@ -1,0 +1,9 @@
+{
+  "strategy": "axon:current-policy",
+  "origin": "observed",
+  "tasks": [],
+  "receipts": [],
+  "verdicts": [],
+  "bills": [],
+  "rework": []
+}

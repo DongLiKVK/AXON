@@ -1,0 +1,9 @@
+{
+  "strategy": "single_model:strong-fixed",
+  "origin": "observed",
+  "tasks": [],
+  "receipts": [],
+  "verdicts": [],
+  "bills": [],
+  "rework": []
+}

@@ -1250,6 +1250,203 @@ function taskAlignmentIssues(taskId, issues, leftStrategy, rightStrategy) {
   return uniqueSorted(out);
 }
 
+function evaluateGuardrailsAndConclusion(left, right, comparable, finalIssues, sampleCounts) {
+  const partialBillingBlocked = Boolean(
+    !comparable
+    || left.coverageDetail.partialData
+    || right.coverageDetail.partialData
+    || left.coverageDetail.dataCompleteness !== 'complete'
+    || right.coverageDetail.dataCompleteness !== 'complete',
+  );
+
+  const blockedReasons = [];
+
+  const leftCurrencies = Object.keys(left.knownMinor);
+  const rightCurrencies = Object.keys(right.knownMinor);
+  const sharedCurrency = (
+    left.unitCost && right.unitCost && left.unitCost.currency === right.unitCost.currency
+      ? left.unitCost.currency
+      : (leftCurrencies.length === 1 && rightCurrencies.length === 1 && leftCurrencies[0] === rightCurrencies[0]
+        ? leftCurrencies[0]
+        : null)
+  );
+
+  const canEvaluateNaive = Boolean(
+    sharedCurrency !== null
+    && left.qualified > 0
+    && right.qualified > 0
+    && !left.coverageDetail.partialData
+    && !right.coverageDetail.partialData,
+  );
+
+  let naiveSuccessOnlyFallacy;
+  if (canEvaluateNaive) {
+    const cur = sharedCurrency;
+    const leftSuccessMinor = BigInt(left.costDimensions.actualMoney.firstPassSuccessKnownMinor[cur] ?? 0)
+      + BigInt(left.costDimensions.actualMoney.retrySuccessKnownMinor[cur] ?? 0);
+    const rightSuccessMinor = BigInt(right.costDimensions.actualMoney.firstPassSuccessKnownMinor[cur] ?? 0)
+      + BigInt(right.costDimensions.actualMoney.retrySuccessKnownMinor[cur] ?? 0);
+    const leftTotalMinor = BigInt(left.knownMinor[cur] ?? 0);
+    const rightTotalMinor = BigInt(right.knownMinor[cur] ?? 0);
+    const leftDeliv = BigInt(left.qualified);
+    const rightDeliv = BigInt(right.qualified);
+
+    const successOnlyAppearsCheaper = (rightSuccessMinor * leftDeliv) < (leftSuccessMinor * rightDeliv);
+    const fullCostNotCheaper = (rightTotalMinor * leftDeliv) >= (leftTotalMinor * rightDeliv);
+    const detected = successOnlyAppearsCheaper && fullCostNotCheaper;
+
+    naiveSuccessOnlyFallacy = {
+      detected,
+      currency: cur,
+      successOnlyAppearsCheaper,
+      fullCostNotCheaper,
+      leftSuccessOnlyRatio: `${leftSuccessMinor}/${leftDeliv}`,
+      rightSuccessOnlyRatio: `${rightSuccessMinor}/${rightDeliv}`,
+      leftFullRatio: `${leftTotalMinor}/${leftDeliv}`,
+      rightFullRatio: `${rightTotalMinor}/${rightDeliv}`,
+      failedAndRetryIncluded: {
+        leftMinor: left.costDimensions.actualMoney.failedAndRetryKnownMinor[cur] ?? 0,
+        rightMinor: right.costDimensions.actualMoney.failedAndRetryKnownMinor[cur] ?? 0,
+      },
+    };
+    if (detected) blockedReasons.push('failed_and_retry_cost_reverses_advantage');
+  } else {
+    naiveSuccessOnlyFallacy = {
+      detected: false,
+      currency: sharedCurrency,
+      successOnlyAppearsCheaper: false,
+      fullCostNotCheaper: false,
+      leftSuccessOnlyRatio: null,
+      rightSuccessOnlyRatio: null,
+      leftFullRatio: null,
+      rightFullRatio: null,
+      failedAndRetryIncluded: {
+        leftMinor: sharedCurrency ? (left.costDimensions.actualMoney.failedAndRetryKnownMinor[sharedCurrency] ?? 0) : 0,
+        rightMinor: sharedCurrency ? (right.costDimensions.actualMoney.failedAndRetryKnownMinor[sharedCurrency] ?? 0) : 0,
+      },
+    };
+  }
+
+  const sameCurComplete = Boolean(
+    sharedCurrency !== null
+    && left.coverage.total > 0
+    && right.coverage.total > 0
+    && left.coverageDetail.matched === left.coverageDetail.total
+    && right.coverageDetail.matched === right.coverageDetail.total
+    && !left.coverageDetail.partialData
+    && !right.coverageDetail.partialData,
+  );
+
+  let lowerDeliveryTotalPriceTrap;
+  if (sameCurComplete) {
+    const cur = sharedCurrency;
+    const leftTotalMinor = BigInt(left.knownMinor[cur] ?? 0);
+    const rightTotalMinor = BigInt(right.knownMinor[cur] ?? 0);
+    const totalSpendLower = rightTotalMinor < leftTotalMinor;
+    const fewerQualifiedDeliveries = right.qualified < left.qualified;
+    const detected = totalSpendLower && fewerQualifiedDeliveries;
+    const unitCostLowerDespiteFewerDeliveries = right.qualified > 0
+      && left.qualified > 0
+      && (rightTotalMinor * BigInt(left.qualified) < leftTotalMinor * BigInt(right.qualified));
+
+    lowerDeliveryTotalPriceTrap = {
+      detected,
+      currency: cur,
+      totalSpendLower,
+      fewerQualifiedDeliveries,
+      totalSpendDeltaMinor: Number(rightTotalMinor - leftTotalMinor),
+      deliveryDelta: right.qualified - left.qualified,
+      leftTotalMinor: Number(leftTotalMinor),
+      rightTotalMinor: Number(rightTotalMinor),
+      leftDeliveries: left.qualified,
+      rightDeliveries: right.qualified,
+      unitCostLowerDespiteFewerDeliveries,
+    };
+    if (detected) {
+      blockedReasons.push('lower_total_spend_from_fewer_deliveries');
+      blockedReasons.push('lower_qualified_delivery_count');
+    }
+  } else {
+    lowerDeliveryTotalPriceTrap = {
+      detected: false,
+      currency: null,
+      totalSpendLower: false,
+      fewerQualifiedDeliveries: right.qualified < left.qualified,
+      totalSpendDeltaMinor: null,
+      deliveryDelta: right.qualified - left.qualified,
+      leftTotalMinor: null,
+      rightTotalMinor: null,
+      leftDeliveries: left.qualified,
+      rightDeliveries: right.qualified,
+      unitCostLowerDespiteFewerDeliveries: false,
+    };
+  }
+
+  if (right.qualified < left.qualified) {
+    blockedReasons.push('lower_qualified_delivery_count');
+  }
+  if (partialBillingBlocked) {
+    blockedReasons.push('partial_or_unaligned_billing');
+  }
+
+  const realDataAvailable = Boolean(
+    left.origin === 'observed'
+    && right.origin === 'observed'
+    && sampleCounts.observedPairs > 0,
+  );
+
+  const treatmentCostAdvantage = Boolean(
+    comparable
+    && !partialBillingBlocked
+    && !naiveSuccessOnlyFallacy.detected
+    && !lowerDeliveryTotalPriceTrap.detected
+    && right.qualified >= left.qualified
+    && left.unitCost
+    && right.unitCost
+    && left.unitCost.currency === right.unitCost.currency
+    && (BigInt(right.unitCost.minor) * BigInt(left.unitCost.deliveries)
+      < BigInt(left.unitCost.minor) * BigInt(right.unitCost.deliveries)),
+  );
+
+  if (!realDataAvailable && left.origin === 'synthetic' && right.origin === 'synthetic') {
+    blockedReasons.push('synthetic_data_only');
+  }
+  if (!realDataAvailable && (left.origin === 'observed' || right.origin === 'observed')) {
+    blockedReasons.push('no_observed_paired_tasks');
+  }
+
+  const savingsClaimAllowed = Boolean(realDataAvailable && treatmentCostAdvantage);
+
+  let realBenefitStatus;
+  if (!comparable || partialBillingBlocked || sampleCounts.totalPaired === 0) {
+    realBenefitStatus = 'unverified_partial_or_invalid_data';
+  } else if (!realDataAvailable) {
+    realBenefitStatus = 'unverified_synthetic_only';
+  } else if (treatmentCostAdvantage) {
+    realBenefitStatus = 'verified_treatment_advantage';
+  } else {
+    realBenefitStatus = 'verified_no_advantage_or_regression';
+  }
+
+  const sortedReasons = uniqueSorted(blockedReasons);
+  return {
+    guardrails: {
+      naiveSuccessOnlyFallacy,
+      lowerDeliveryTotalPriceTrap,
+      partialBillingBlocked,
+      blockedReasons: sortedReasons,
+    },
+    conclusion: {
+      toolStatus: 'verified',
+      realDataAvailable,
+      realBenefitStatus,
+      treatmentCostAdvantage,
+      savingsClaimAllowed,
+      blockedReasons: sortedReasons,
+    },
+  };
+}
+
 export function audit(left, right, options = {}) {
   const inputs = [prepare(left), prepare(right)];
   const {
@@ -1409,9 +1606,15 @@ export function audit(left, right, options = {}) {
     ],
   };
 
+  const comparable = Boolean(a && b && !finalIssues.length);
+  const { guardrails, conclusion } = evaluateGuardrailsAndConclusion(
+    groups[0], groups[1], comparable, finalIssues, sampleCounts,
+  );
+
   return {
-    schemaVersion: 1, paired, issues: finalIssues, groups, comparable: Boolean(a && b && !finalIssues.length),
+    schemaVersion: 1, paired, issues: finalIssues, groups, comparable,
     sampleCounts, protocol, pairedTasks, exclusionPolicy,
+    guardrails, conclusion,
   };
 }
 
@@ -1695,6 +1898,35 @@ export function formatMarkdownReport(report) {
   lines.push(`- **样本分布**：配对总数 ${report.sampleCounts.totalPaired}（合成 ${report.sampleCounts.syntheticPairs} / 观测 ${report.sampleCounts.observedPairs}；heldout ${report.sampleCounts.heldoutPairs} / tuning ${report.sampleCounts.tuningPairs} / 未标注 ${report.sampleCounts.unspecifiedSplitPairs}）`);
   lines.push('');
 
+  const realBenefitLabels = {
+    unverified_synthetic_only: '未验证（仅合成数据）',
+    unverified_partial_or_invalid_data: '未验证（数据不完整/无配对/不可比）',
+    verified_treatment_advantage: '已验证（实验组具成本优势且合格数不低于对照）',
+    verified_no_advantage_or_regression: '已验证（无优势或退步）',
+  };
+  const { guardrails, conclusion } = report;
+  const naive = guardrails.naiveSuccessOnlyFallacy;
+  const trap = guardrails.lowerDeliveryTotalPriceTrap;
+  const naiveDetail = naive.currency && naive.leftSuccessOnlyRatio !== null
+    ? `（币种 ${naive.currency}；仅成功比值 对照 ${naive.leftSuccessOnlyRatio} vs 实验 ${naive.rightSuccessOnlyRatio}；全成本比值 对照 ${naive.leftFullRatio} vs 实验 ${naive.rightFullRatio}；含失败与重试 对照 ${naive.failedAndRetryIncluded.leftMinor} vs 实验 ${naive.failedAndRetryIncluded.rightMinor}）`
+    : '（数据不足，未计算比值）';
+  const spendDeltaStr = trap.totalSpendDeltaMinor == null
+    ? '未知'
+    : `${trap.currency} ${trap.totalSpendDeltaMinor > 0 ? '+' + trap.totalSpendDeltaMinor : trap.totalSpendDeltaMinor}`;
+  const deliveryDeltaStr = trap.deliveryDelta > 0 ? '+' + trap.deliveryDelta : String(trap.deliveryDelta);
+  const trapDetail = `（总价差 ${spendDeltaStr}；合格交付数差 ${deliveryDeltaStr}，对照 ${trap.leftDeliveries} vs 实验 ${trap.rightDeliveries}）`;
+
+  lines.push('## 判定与反例防线');
+  lines.push('');
+  lines.push(`- **工具可用性**：通过（\`toolStatus=${conclusion.toolStatus}\`）`);
+  lines.push(`- **真实收益验证**：${realBenefitLabels[conclusion.realBenefitStatus] ?? conclusion.realBenefitStatus}`);
+  lines.push(`- **允许宣称真实节省**：${conclusion.savingsClaimAllowed ? '是' : '否'}`);
+  lines.push(`- **反例 1（只看成功请求更便宜、计入失败后更贵）**：${naive.detected ? '触发阻断' : '未触发'}${naiveDetail}`);
+  lines.push(`- **反例 2（少交付导致总价低）**：${trap.detected ? '触发阻断' : '未触发'}${trapDetail}`);
+  lines.push(`- **部分账单阻断**：${guardrails.partialBillingBlocked ? '是' : '否'}`);
+  lines.push(`- **阻断原因**：${guardrails.blockedReasons.length ? guardrails.blockedReasons.join('、') : '无'}`);
+  lines.push('');
+
   lines.push('## 核心指标对比');
   lines.push('');
   lines.push(`| 指标 | 对照组 (${left.strategy}) | 实验组 (${right.strategy}) |`);
@@ -1787,6 +2019,21 @@ export function summarize(report) {
   };
   const codes = new Set(reasons.map(x => x.split(':')[0]));
   if (codes.size) lines.push('待核对 ' + [...codes].map(k => names[k] ?? k).join('、'));
+  if (report.conclusion && report.guardrails) {
+    const benefitVerified = report.conclusion.realBenefitStatus === 'verified_treatment_advantage'
+      || report.conclusion.realBenefitStatus === 'verified_no_advantage_or_regression';
+    const guardTags = [];
+    if (report.guardrails.naiveSuccessOnlyFallacy?.detected) {
+      guardTags.push('拦截失败重试误导');
+    }
+    if (report.guardrails.lowerDeliveryTotalPriceTrap?.detected) {
+      guardTags.push('拦截少交付低总价误导');
+    }
+    lines.push(
+      '工具 可用，真实收益 ' + (benefitVerified ? '已验证' : '未验证')
+      + (guardTags.length ? '，' + guardTags.join('，') : ''),
+    );
+  }
   return lines.join('\n');
 }
 
