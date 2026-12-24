@@ -25,6 +25,7 @@ pub mod mission_audit;
 pub mod mission_exec;
 pub mod scheduler;
 mod scheduler_writer;
+pub mod scheduler_writer_policy;
 pub mod secrets;
 pub mod staging;
 pub mod test_guard;
