@@ -123,24 +123,23 @@ impl Default for FourState {
 }
 
 impl FourState {
-    /// Returns true if all four-state invariants hold in isolation.
-    pub fn check_invariants(
+    /// Zero-allocation check that all four-state invariants hold in isolation.
+    pub fn check_invariants_static(
         &self,
         baseline_clean: Option<bool>,
         post_merge_verified: Option<bool>,
-    ) -> Result<(), String> {
+    ) -> Result<(), &'static str> {
         if self.verification_status == VerificationStatus::Passed
             && self.execution_status != ExecutionStatus::Succeeded
         {
-            return Err("verification_status cannot be passed unless execution succeeded".into());
+            return Err("verification_status cannot be passed unless execution succeeded");
         }
         if self.merge_status == MergeStatus::Applied
             && (self.verification_status != VerificationStatus::Passed
                 || baseline_clean != Some(true))
         {
             return Err(
-                "merge_status cannot be applied without passed verification and clean baseline"
-                    .into(),
+                "merge_status cannot be applied without passed verification and clean baseline",
             );
         }
         if self.delivery_status == DeliveryStatus::Delivered
@@ -151,10 +150,19 @@ impl FourState {
                 || post_merge_verified != Some(true))
         {
             return Err(
-                "delivery_status cannot be delivered unless execution, verification, baseline check, merge, and post-merge verification all passed"
-                    .into(),
+                "delivery_status cannot be delivered unless execution, verification, baseline check, merge, and post-merge verification all passed",
             );
         }
         Ok(())
+    }
+
+    /// Returns true if all four-state invariants hold in isolation.
+    pub fn check_invariants(
+        &self,
+        baseline_clean: Option<bool>,
+        post_merge_verified: Option<bool>,
+    ) -> Result<(), String> {
+        self.check_invariants_static(baseline_clean, post_merge_verified)
+            .map_err(str::to_string)
     }
 }

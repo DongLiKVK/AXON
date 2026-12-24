@@ -27,30 +27,32 @@ pub enum EnvelopeSequenceDecision {
     DuplicateIgnored,
 }
 
-/// Pure classifier for an incoming event envelope's run ID and sequence number.
-pub fn classify_envelope_sequence(
+/// Zero-allocation rejection reason from [`classify_envelope_sequence_pure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvelopeSequenceRejection {
+    RunIdMismatch,
+    ArithmeticOverflow,
+    OutOfOrder { expected: u64, actual: u64 },
+    SequenceConflict { seq: u64 },
+}
+
+/// Pure, zero-allocation classifier for an incoming event envelope's run ID and sequence number.
+pub fn classify_envelope_sequence_pure(
     initialized: bool,
-    state_run_id: &str,
+    run_id_matches: bool,
     last_seq: u64,
-    env_run_id: &str,
     env_seq: u64,
     existing_digest_matches: bool,
-) -> Result<EnvelopeSequenceDecision, CoreError> {
-    if initialized && env_run_id != state_run_id {
-        return Err(CoreError::RunIdMismatch {
-            expected: state_run_id.to_string(),
-            actual: env_run_id.to_string(),
-        });
+) -> Result<EnvelopeSequenceDecision, EnvelopeSequenceRejection> {
+    if initialized && !run_id_matches {
+        return Err(EnvelopeSequenceRejection::RunIdMismatch);
     }
 
     if env_seq == 0 {
         let expected = last_seq
             .checked_add(1)
-            .ok_or_else(|| CoreError::ArithmeticOverflow {
-                context: "expected sequence".to_string(),
-            })?;
-        return Err(CoreError::OutOfOrderSequence {
-            run_id: env_run_id.to_string(),
+            .ok_or(EnvelopeSequenceRejection::ArithmeticOverflow)?;
+        return Err(EnvelopeSequenceRejection::OutOfOrder {
             expected,
             actual: 0,
         });
@@ -60,21 +62,15 @@ pub fn classify_envelope_sequence(
         return if existing_digest_matches {
             Ok(EnvelopeSequenceDecision::DuplicateIgnored)
         } else {
-            Err(CoreError::SequenceConflict {
-                run_id: env_run_id.to_string(),
-                seq: env_seq,
-            })
+            Err(EnvelopeSequenceRejection::SequenceConflict { seq: env_seq })
         };
     }
 
     let expected = last_seq
         .checked_add(1)
-        .ok_or_else(|| CoreError::ArithmeticOverflow {
-            context: "expected sequence".to_string(),
-        })?;
+        .ok_or(EnvelopeSequenceRejection::ArithmeticOverflow)?;
     if env_seq != expected {
-        return Err(CoreError::OutOfOrderSequence {
-            run_id: env_run_id.to_string(),
+        return Err(EnvelopeSequenceRejection::OutOfOrder {
             expected,
             actual: env_seq,
         });
@@ -82,6 +78,44 @@ pub fn classify_envelope_sequence(
 
     Ok(EnvelopeSequenceDecision::ApplyNext {
         expected_seq: expected,
+    })
+}
+
+/// Pure classifier for an incoming event envelope's run ID and sequence number.
+pub fn classify_envelope_sequence(
+    initialized: bool,
+    state_run_id: &str,
+    last_seq: u64,
+    env_run_id: &str,
+    env_seq: u64,
+    existing_digest_matches: bool,
+) -> Result<EnvelopeSequenceDecision, CoreError> {
+    classify_envelope_sequence_pure(
+        initialized,
+        env_run_id == state_run_id,
+        last_seq,
+        env_seq,
+        existing_digest_matches,
+    )
+    .map_err(|rej| match rej {
+        EnvelopeSequenceRejection::RunIdMismatch => CoreError::RunIdMismatch {
+            expected: state_run_id.to_string(),
+            actual: env_run_id.to_string(),
+        },
+        EnvelopeSequenceRejection::ArithmeticOverflow => CoreError::ArithmeticOverflow {
+            context: "expected sequence".to_string(),
+        },
+        EnvelopeSequenceRejection::OutOfOrder { expected, actual } => {
+            CoreError::OutOfOrderSequence {
+                run_id: env_run_id.to_string(),
+                expected,
+                actual,
+            }
+        }
+        EnvelopeSequenceRejection::SequenceConflict { seq } => CoreError::SequenceConflict {
+            run_id: env_run_id.to_string(),
+            seq,
+        },
     })
 }
 

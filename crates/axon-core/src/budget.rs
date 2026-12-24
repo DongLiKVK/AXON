@@ -103,6 +103,282 @@ pub struct Reservation {
     pub updated_at_ms: u64,
 }
 
+/// Pure, zero-allocation budget balance kernel.
+///
+/// Conservation invariant:
+/// `available + reserved + settled == initial` AND `reserved >= unknown_held`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetBalances {
+    pub initial: u64,
+    pub available: u64,
+    pub reserved: u64,
+    pub settled: u64,
+    pub unknown_pending_count: u64,
+    pub unknown_held: u64,
+}
+
+/// Zero-allocation error produced by [`BudgetBalances`] operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetOpError {
+    InvalidReserveAmount,
+    InsufficientBudget {
+        requested: u64,
+        available: u64,
+    },
+    BudgetOverrun {
+        reserved: u64,
+        actual: u64,
+        available: u64,
+    },
+    ArithmeticOverflow(&'static str),
+    ConservationViolated {
+        initial: u64,
+        available: u64,
+        reserved: u64,
+        settled: u64,
+        unknown_held: u64,
+    },
+}
+
+impl BudgetOpError {
+    pub fn into_core_error(self, unit: &str) -> CoreError {
+        match self {
+            Self::InvalidReserveAmount => CoreError::InvalidAmount {
+                field: "reserve_amount",
+                reason: "must be greater than zero".to_string(),
+            },
+            Self::InsufficientBudget {
+                requested,
+                available,
+            } => CoreError::InsufficientBudget {
+                unit: unit.to_string(),
+                requested,
+                available,
+            },
+            Self::BudgetOverrun {
+                reserved,
+                actual,
+                available,
+            } => CoreError::BudgetOverrun {
+                unit: unit.to_string(),
+                reserved,
+                actual,
+                available,
+            },
+            Self::ArithmeticOverflow(prefix) => CoreError::ArithmeticOverflow {
+                context: overflow_context(prefix, unit),
+            },
+            Self::ConservationViolated {
+                initial,
+                available,
+                reserved,
+                settled,
+                unknown_held,
+            } => CoreError::ConservationViolated {
+                unit: unit.to_string(),
+                initial,
+                available,
+                reserved,
+                settled,
+                unknown_held,
+            },
+        }
+    }
+}
+
+impl BudgetBalances {
+    pub fn new(initial: u64) -> Self {
+        Self {
+            initial,
+            available: initial,
+            reserved: 0,
+            settled: 0,
+            unknown_pending_count: 0,
+            unknown_held: 0,
+        }
+    }
+
+    /// Check integer conservation and unknown-hold invariants.
+    pub fn verify_conservation(&self) -> Result<(), BudgetOpError> {
+        let sum = self
+            .available
+            .checked_add(self.reserved)
+            .and_then(|v| v.checked_add(self.settled))
+            .ok_or(BudgetOpError::ArithmeticOverflow(
+                "conservation check for unit ",
+            ))?;
+        if sum != self.initial || self.reserved < self.unknown_held {
+            return Err(BudgetOpError::ConservationViolated {
+                initial: self.initial,
+                available: self.available,
+                reserved: self.reserved,
+                settled: self.settled,
+                unknown_held: self.unknown_held,
+            });
+        }
+        if self.unknown_pending_count == 0 && self.unknown_held != 0 {
+            return Err(BudgetOpError::ConservationViolated {
+                initial: self.initial,
+                available: self.available,
+                reserved: self.reserved,
+                settled: self.settled,
+                unknown_held: self.unknown_held,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn apply_reserve(&mut self, amount: u64) -> Result<(), BudgetOpError> {
+        if amount == 0 {
+            return Err(BudgetOpError::InvalidReserveAmount);
+        }
+        if self.available < amount {
+            return Err(BudgetOpError::InsufficientBudget {
+                requested: amount,
+                available: self.available,
+            });
+        }
+        let new_available = self.available - amount;
+        let new_reserved = self
+            .reserved
+            .checked_add(amount)
+            .ok_or(BudgetOpError::ArithmeticOverflow("reserving in unit "))?;
+        self.available = new_available;
+        self.reserved = new_reserved;
+        self.verify_conservation()
+    }
+
+    pub fn apply_settle(&mut self, held: u64, actual: u64) -> Result<(), BudgetOpError> {
+        // Check the active balance before mutating any of the account fields.
+        if self.reserved < held || self.reserved - held < self.unknown_held {
+            return Err(BudgetOpError::ConservationViolated {
+                initial: self.initial,
+                available: self.available,
+                reserved: self.reserved,
+                settled: self.settled,
+                unknown_held: self.unknown_held,
+            });
+        }
+        let new_reserved = self.reserved - held;
+        let (new_available, new_settled) = if actual <= held {
+            let refund = held - actual;
+            let avail = self
+                .available
+                .checked_add(refund)
+                .ok_or(BudgetOpError::ArithmeticOverflow("refunding in unit "))?;
+            let settled = self
+                .settled
+                .checked_add(actual)
+                .ok_or(BudgetOpError::ArithmeticOverflow("settling in unit "))?;
+            (avail, settled)
+        } else {
+            let extra = actual - held;
+            if self.available < extra {
+                return Err(BudgetOpError::BudgetOverrun {
+                    reserved: held,
+                    actual,
+                    available: self.available,
+                });
+            }
+            let avail = self.available - extra;
+            let settled =
+                self.settled
+                    .checked_add(actual)
+                    .ok_or(BudgetOpError::ArithmeticOverflow(
+                        "settling overrun in unit ",
+                    ))?;
+            (avail, settled)
+        };
+        self.available = new_available;
+        self.reserved = new_reserved;
+        self.settled = new_settled;
+        self.verify_conservation()
+    }
+
+    pub fn apply_mark_unknown(&mut self, held: u64) -> Result<(), BudgetOpError> {
+        if self.reserved < held {
+            return Err(BudgetOpError::ConservationViolated {
+                initial: self.initial,
+                available: self.available,
+                reserved: self.reserved,
+                settled: self.settled,
+                unknown_held: self.unknown_held,
+            });
+        }
+        let new_count =
+            self.unknown_pending_count
+                .checked_add(1)
+                .ok_or(BudgetOpError::ArithmeticOverflow(
+                    "unknown_pending_count in unit ",
+                ))?;
+        let new_unknown_held = self
+            .unknown_held
+            .checked_add(held)
+            .ok_or(BudgetOpError::ArithmeticOverflow("unknown_held in unit "))?;
+        if new_unknown_held > self.reserved {
+            return Err(BudgetOpError::ConservationViolated {
+                initial: self.initial,
+                available: self.available,
+                reserved: self.reserved,
+                settled: self.settled,
+                unknown_held: new_unknown_held,
+            });
+        }
+        self.unknown_pending_count = new_count;
+        self.unknown_held = new_unknown_held;
+        self.verify_conservation()
+    }
+
+    pub fn apply_reconcile_unknown(&mut self, held: u64, actual: u64) -> Result<(), BudgetOpError> {
+        if self.unknown_pending_count == 0 || self.unknown_held < held {
+            return Err(BudgetOpError::ConservationViolated {
+                initial: self.initial,
+                available: self.available,
+                reserved: self.reserved,
+                settled: self.settled,
+                unknown_held: self.unknown_held,
+            });
+        }
+        let prev = *self;
+        self.unknown_pending_count -= 1;
+        self.unknown_held -= held;
+        if let Err(err) = self.apply_settle(held, actual) {
+            *self = prev;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn apply_release(&mut self, held: u64) -> Result<(), BudgetOpError> {
+        if self.reserved < held {
+            return Err(BudgetOpError::ConservationViolated {
+                initial: self.initial,
+                available: self.available,
+                reserved: self.reserved,
+                settled: self.settled,
+                unknown_held: self.unknown_held,
+            });
+        }
+        let new_available = self
+            .available
+            .checked_add(held)
+            .ok_or(BudgetOpError::ArithmeticOverflow("releasing in unit "))?;
+        let new_reserved = self.reserved - held;
+        if new_reserved < self.unknown_held {
+            return Err(BudgetOpError::ConservationViolated {
+                initial: self.initial,
+                available: self.available,
+                reserved: self.reserved,
+                settled: self.settled,
+                unknown_held: self.unknown_held,
+            });
+        }
+        self.available = new_available;
+        self.reserved = new_reserved;
+        self.verify_conservation()
+    }
+}
+
 fn overflow_context(prefix: &str, unit: &str) -> String {
     let mut out = String::with_capacity(prefix.len() + unit.len());
     out.push_str(prefix);
@@ -125,212 +401,71 @@ impl BudgetAccount {
         })
     }
 
+    pub fn balances(&self) -> BudgetBalances {
+        BudgetBalances {
+            initial: self.initial,
+            available: self.available,
+            reserved: self.reserved,
+            settled: self.settled,
+            unknown_pending_count: self.unknown_pending_count,
+            unknown_held: self.unknown_held,
+        }
+    }
+
+    fn set_balances(&mut self, b: BudgetBalances) {
+        self.initial = b.initial;
+        self.available = b.available;
+        self.reserved = b.reserved;
+        self.settled = b.settled;
+        self.unknown_pending_count = b.unknown_pending_count;
+        self.unknown_held = b.unknown_held;
+    }
+
     /// Check integer conservation and unknown-hold invariants.
     pub fn verify_conservation(&self) -> Result<(), CoreError> {
-        let sum = self
-            .available
-            .checked_add(self.reserved)
-            .and_then(|v| v.checked_add(self.settled))
-            .ok_or_else(|| CoreError::ArithmeticOverflow {
-                context: overflow_context("conservation check for unit ", &self.unit),
-            })?;
-        if sum != self.initial || self.reserved < self.unknown_held {
-            return Err(CoreError::ConservationViolated {
-                unit: self.unit.clone(),
-                initial: self.initial,
-                available: self.available,
-                reserved: self.reserved,
-                settled: self.settled,
-                unknown_held: self.unknown_held,
-            });
-        }
-        if self.unknown_pending_count == 0 && self.unknown_held != 0 {
-            return Err(CoreError::ConservationViolated {
-                unit: self.unit.clone(),
-                initial: self.initial,
-                available: self.available,
-                reserved: self.reserved,
-                settled: self.settled,
-                unknown_held: self.unknown_held,
-            });
-        }
-        Ok(())
+        self.balances()
+            .verify_conservation()
+            .map_err(|e| e.into_core_error(&self.unit))
     }
 
     pub fn apply_reserve(&mut self, amount: u64) -> Result<(), CoreError> {
-        if amount == 0 {
-            return Err(CoreError::InvalidAmount {
-                field: "reserve_amount",
-                reason: "must be greater than zero".to_string(),
-            });
-        }
-        if self.available < amount {
-            return Err(CoreError::InsufficientBudget {
-                unit: self.unit.clone(),
-                requested: amount,
-                available: self.available,
-            });
-        }
-        let new_available = self.available - amount;
-        let new_reserved =
-            self.reserved
-                .checked_add(amount)
-                .ok_or_else(|| CoreError::ArithmeticOverflow {
-                    context: overflow_context("reserving in unit ", &self.unit),
-                })?;
-        self.available = new_available;
-        self.reserved = new_reserved;
-        self.verify_conservation()
+        let mut b = self.balances();
+        b.apply_reserve(amount)
+            .map_err(|e| e.into_core_error(&self.unit))?;
+        self.set_balances(b);
+        Ok(())
     }
 
     pub fn apply_settle(&mut self, held: u64, actual: u64) -> Result<(), CoreError> {
-        // Check the active balance before mutating any of the account fields.
-        if self.reserved < held || self.reserved - held < self.unknown_held {
-            return Err(CoreError::ConservationViolated {
-                unit: self.unit.clone(),
-                initial: self.initial,
-                available: self.available,
-                reserved: self.reserved,
-                settled: self.settled,
-                unknown_held: self.unknown_held,
-            });
-        }
-        let new_reserved = self.reserved - held;
-        let (new_available, new_settled) =
-            if actual <= held {
-                let refund = held - actual;
-                let avail = self.available.checked_add(refund).ok_or_else(|| {
-                    CoreError::ArithmeticOverflow {
-                        context: overflow_context("refunding in unit ", &self.unit),
-                    }
-                })?;
-                let settled = self.settled.checked_add(actual).ok_or_else(|| {
-                    CoreError::ArithmeticOverflow {
-                        context: overflow_context("settling in unit ", &self.unit),
-                    }
-                })?;
-                (avail, settled)
-            } else {
-                let extra = actual - held;
-                if self.available < extra {
-                    return Err(CoreError::BudgetOverrun {
-                        unit: self.unit.clone(),
-                        reserved: held,
-                        actual,
-                        available: self.available,
-                    });
-                }
-                let avail = self.available - extra;
-                let settled = self.settled.checked_add(actual).ok_or_else(|| {
-                    CoreError::ArithmeticOverflow {
-                        context: overflow_context("settling overrun in unit ", &self.unit),
-                    }
-                })?;
-                (avail, settled)
-            };
-        self.available = new_available;
-        self.reserved = new_reserved;
-        self.settled = new_settled;
-        self.verify_conservation()
+        let mut b = self.balances();
+        b.apply_settle(held, actual)
+            .map_err(|e| e.into_core_error(&self.unit))?;
+        self.set_balances(b);
+        Ok(())
     }
 
     pub fn apply_mark_unknown(&mut self, held: u64) -> Result<(), CoreError> {
-        if self.reserved < held {
-            return Err(CoreError::ConservationViolated {
-                unit: self.unit.clone(),
-                initial: self.initial,
-                available: self.available,
-                reserved: self.reserved,
-                settled: self.settled,
-                unknown_held: self.unknown_held,
-            });
-        }
-        let new_count = self.unknown_pending_count.checked_add(1).ok_or_else(|| {
-            CoreError::ArithmeticOverflow {
-                context: overflow_context("unknown_pending_count in unit ", &self.unit),
-            }
-        })?;
-        let new_unknown_held =
-            self.unknown_held
-                .checked_add(held)
-                .ok_or_else(|| CoreError::ArithmeticOverflow {
-                    context: overflow_context("unknown_held in unit ", &self.unit),
-                })?;
-        if new_unknown_held > self.reserved {
-            return Err(CoreError::ConservationViolated {
-                unit: self.unit.clone(),
-                initial: self.initial,
-                available: self.available,
-                reserved: self.reserved,
-                settled: self.settled,
-                unknown_held: new_unknown_held,
-            });
-        }
-        self.unknown_pending_count = new_count;
-        self.unknown_held = new_unknown_held;
-        self.verify_conservation()
+        let mut b = self.balances();
+        b.apply_mark_unknown(held)
+            .map_err(|e| e.into_core_error(&self.unit))?;
+        self.set_balances(b);
+        Ok(())
     }
 
     pub fn apply_reconcile_unknown(&mut self, held: u64, actual: u64) -> Result<(), CoreError> {
-        if self.unknown_pending_count == 0 || self.unknown_held < held {
-            return Err(CoreError::ConservationViolated {
-                unit: self.unit.clone(),
-                initial: self.initial,
-                available: self.available,
-                reserved: self.reserved,
-                settled: self.settled,
-                unknown_held: self.unknown_held,
-            });
-        }
-        let prev_count = self.unknown_pending_count;
-        let prev_unknown_held = self.unknown_held;
-        let prev_avail = self.available;
-        let prev_reserved = self.reserved;
-        let prev_settled = self.settled;
-        self.unknown_pending_count -= 1;
-        self.unknown_held -= held;
-        if let Err(err) = self.apply_settle(held, actual) {
-            self.unknown_pending_count = prev_count;
-            self.unknown_held = prev_unknown_held;
-            self.available = prev_avail;
-            self.reserved = prev_reserved;
-            self.settled = prev_settled;
-            return Err(err);
-        }
+        let mut b = self.balances();
+        b.apply_reconcile_unknown(held, actual)
+            .map_err(|e| e.into_core_error(&self.unit))?;
+        self.set_balances(b);
         Ok(())
     }
 
     pub fn apply_release(&mut self, held: u64) -> Result<(), CoreError> {
-        if self.reserved < held {
-            return Err(CoreError::ConservationViolated {
-                unit: self.unit.clone(),
-                initial: self.initial,
-                available: self.available,
-                reserved: self.reserved,
-                settled: self.settled,
-                unknown_held: self.unknown_held,
-            });
-        }
-        let new_available =
-            self.available
-                .checked_add(held)
-                .ok_or_else(|| CoreError::ArithmeticOverflow {
-                    context: overflow_context("releasing in unit ", &self.unit),
-                })?;
-        let new_reserved = self.reserved - held;
-        if new_reserved < self.unknown_held {
-            return Err(CoreError::ConservationViolated {
-                unit: self.unit.clone(),
-                initial: self.initial,
-                available: self.available,
-                reserved: self.reserved,
-                settled: self.settled,
-                unknown_held: self.unknown_held,
-            });
-        }
-        self.available = new_available;
-        self.reserved = new_reserved;
-        self.verify_conservation()
+        let mut b = self.balances();
+        b.apply_release(held)
+            .map_err(|e| e.into_core_error(&self.unit))?;
+        self.set_balances(b);
+        Ok(())
     }
 }
 

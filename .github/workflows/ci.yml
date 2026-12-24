@@ -156,12 +156,12 @@ jobs:
               fi
 
               local -a expected_harnesses=(
-                proof_budget_ledger_conservation_across_transitions
-                proof_decide_settlement_conservation_and_bounds
-                proof_delivery_requires_verified_merged_and_zero_unknown
-                proof_replay_idempotency_determinism
-                proof_unknown_hold_cannot_be_spent_by_subsequent_reserve_or_settle
-                proof_validate_relative_path_never_panics_and_rejects_traversal
+                kani_proofs::proof_budget_ledger_conservation_across_transitions
+                kani_proofs::proof_decide_settlement_conservation_and_bounds
+                kani_proofs::proof_delivery_requires_verified_merged_and_zero_unknown
+                kani_proofs::proof_replay_idempotency_determinism
+                kani_proofs::proof_unknown_hold_cannot_be_spent_by_subsequent_reserve_or_settle
+                kani_proofs::proof_validate_relative_path_never_panics_and_rejects_traversal
               )
 
               python3 - "${expected_harnesses[@]}" <<'PY'
@@ -182,7 +182,7 @@ jobs:
                     continue
                 m = re.match(r"^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b", s)
                 if m and has_proof:
-                    found.append(m.group(1))
+                    found.append(f"kani_proofs::{m.group(1)}")
                 has_proof = False
 
             found.sort()
@@ -216,13 +216,13 @@ jobs:
                 fi
                 echo "[$(date -u +%H:%M:%SZ)] $h -> $status (${elapsed}s)"
                 echo "::endgroup::"
-                summary+=("$(printf '%-68s %-15s %4ss' "$h" "$status" "$elapsed")")
+                summary+=("$(printf '%-78s %-15s %4ss' "$h" "$status" "$elapsed")")
               done
 
               echo ""
               echo "=== Kani Bounded Proof Summary ==="
-              printf '%-68s %-15s %5s\n' "Harness" "Status" "Time"
-              printf '%-68s %-15s %5s\n' "--------------------------------------------------------------------" "---------------" "-----"
+              printf '%-78s %-15s %5s\n' "Harness" "Status" "Time"
+              printf '%-78s %-15s %5s\n' "------------------------------------------------------------------------------" "---------------" "-----"
               local line
               for line in "${summary[@]}"; do
                 echo "$line"

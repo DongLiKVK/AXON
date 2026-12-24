@@ -58,13 +58,18 @@ historical replay compatibility while forbidding `MarkBudgetUnknown` after
 
 ## Bounded Rust checks
 
-In the refactored `crates/axon-core/src/kani_proofs.rs`, six Kani harnesses
-symbolically verify pure production functions directly. This keeps CBMC out of `BTreeMap`,
-`BTreeSet`, `serde_json` and `sha2` x86 hardware intrinsics, avoiding the
-`drop_kvs` unwinding blowup and unsupported intrinsic warnings seen in CI.
-Kani-reachable code also avoids `std::fmt::write`, `Debug::fmt` and `memchr`
-fast paths by using `assert!(==)` / `expect_ok()` in `kani_proofs.rs` and
-string-push helpers in `budget.rs` and `path.rs`.
+In `crates/axon-core/src/kani_proofs.rs`, six Kani harnesses symbolically verify
+zero-allocation `Copy` and byte-slice production kernels directly
+(`BudgetBalances`, `FourState::check_invariants_static`,
+`classify_envelope_sequence_pure`, `validate_owned_path_bytes`), which the
+public `String` / `CoreError` APIs delegate to. This keeps CBMC out of
+`BTreeMap`, `BTreeSet`, `serde_json`, and `sha2` x86 hardware intrinsics, while
+avoiding heap allocation/deallocation blowup, `memcmp` on `&str`, and
+`run_utf8_validation` unwinding loops. Kani-reachable code also avoids
+`std::fmt::write`, `Debug::fmt`, and `memchr` fast paths. Because
+`crates/axon-core/src/lib.rs` declares `mod kani_proofs;`, running individual
+harnesses via `cargo-kani --harness ... --exact` requires the `kani_proofs::`
+module prefix.
 
 On ordinary hosts, `crates/axon-core/tests/spec_conformance.rs` compiles the
 same proof entry points and runs them with default inputs. Additional concrete
@@ -87,12 +92,12 @@ git diff --exit-code HEAD -- Cargo.lock
 
 | Harness subject | Quantification and limits |
 | --- | --- |
-| Settlement decision | `decide_settlement` checks unknown cost and saturating capacity against a `u128` sum for three arbitrary `u64` inputs |
-| Ledger | `BudgetAccount` methods preserve conservation across reservation, settlement, release and reconciliation of unknown costs. `unwind(32)` |
-| Frozen funds | Ordinary reservation and settlement on a `BudgetAccount` cannot consume an unknown hold. `unwind(32)` |
-| Delivery | `FourState::check_invariants` and `state::check_*_preconditions` (including per-task `unknown_pending_reservations` and post-delivery `MarkBudgetUnknown` rejection) verify status consistency and delivery requirements across unrestricted raw command traces. `unwind(32)` |
-| Path normalization | For valid UTF-8 inputs of zero to six bytes, `normalize_owned_path` returns only relative paths without drive prefixes, backslashes or empty, `.` or `..` segments on success. `unwind(24)` |
-| Replay | `state::classify_envelope_sequence` distinguishes duplicate, next and out-of-order sequences, including the `u64::MAX` and `env.seq == 0` boundaries. `unwind(32)` |
+| Settlement decision | `decide_settlement` checks unknown cost and saturating capacity against a `u128` sum for three arbitrary `u64` inputs (loop-free arithmetic + byte check on `SettlementHold::Unknown`). No unwind bound |
+| Ledger | `BudgetBalances` transitions preserve conservation across reservation, settlement, release, and reconciliation of unknown costs (loop-free). No unwind bound |
+| Frozen funds | Ordinary reservation and settlement on `BudgetBalances` cannot consume an unknown hold (loop-free). No unwind bound |
+| Delivery | `FourState::check_invariants_static`, `BudgetBalances`, and `state::check_*_preconditions` (including per-task `unknown_pending_reservations` and post-delivery `MarkBudgetUnknown` rejection) verify status consistency and delivery requirements across an 8-step raw command trace loop. `unwind(10)` |
+| Path normalization | Arbitrary 0..=6 byte slices passed to `validate_owned_path_bytes` (strictly stronger than valid UTF-8 only; checks no panics, control/C1 bytes, drive prefix, backslashes, empty/`.`/`..` segments, trailing dot/space, `.git`, and reserved device names). `unwind(10)` |
+| Replay | `state::classify_envelope_sequence_pure` and `BudgetBalances` distinguish duplicate, next, and out-of-order sequences, including the `u64::MAX` and `env.seq == 0` boundaries (loop-free). No unwind bound |
 
 The unwinding bounds include library code. An insufficient bound, unsupported
 operation or timeout leaves verification open. The Linux job checks the
@@ -117,18 +122,20 @@ rm -rf /tmp/axon-kani-work && mkdir -p /tmp/axon-kani-work
 git archive HEAD | tar -x -C /tmp/axon-kani-work
 cd /tmp/axon-kani-work
 export CARGO_TARGET_DIR=/tmp/axon-kani-target
+# Once dependencies are fetched into the local Cargo cache, add:
+# export CARGO_NET_OFFLINE=true
 
 base_args=(--package axon-core)
 if cargo kani --help | grep -q -- '--locked'; then
   base_args+=(--locked)
 fi
 for h in \
-  proof_budget_ledger_conservation_across_transitions \
-  proof_decide_settlement_conservation_and_bounds \
-  proof_delivery_requires_verified_merged_and_zero_unknown \
-  proof_replay_idempotency_determinism \
-  proof_unknown_hold_cannot_be_spent_by_subsequent_reserve_or_settle \
-  proof_validate_relative_path_never_panics_and_rejects_traversal; do
+  kani_proofs::proof_budget_ledger_conservation_across_transitions \
+  kani_proofs::proof_decide_settlement_conservation_and_bounds \
+  kani_proofs::proof_delivery_requires_verified_merged_and_zero_unknown \
+  kani_proofs::proof_replay_idempotency_determinism \
+  kani_proofs::proof_unknown_hold_cannot_be_spent_by_subsequent_reserve_or_settle \
+  kani_proofs::proof_validate_relative_path_never_panics_and_rejects_traversal; do
   timeout 180 cargo kani "${base_args[@]}" --harness "$h" --exact
 done
 ```
