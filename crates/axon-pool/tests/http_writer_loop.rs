@@ -1,7 +1,7 @@
 use axon_pool::{
     CostTier, DispatchBudgetSpec, EndpointConfig, HttpWriterConfig, IsolatedWorktree, PoolConfig,
-    PoolLedger, PoolPolicy, PoolScheduler, WriterDispatchRequest, resolve_node_exe,
-    run_http_tool_writer, wall_now_ms,
+    PoolLedger, PoolPolicy, PoolScheduler, WriterDispatchRequest, execute_verify_command,
+    resolve_node_exe, run_http_tool_writer, wall_now_ms,
 };
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -578,4 +578,18 @@ fn http_tool_writer_enforces_scope_placeholder_size_and_l0_guards() {
     );
     assert!(l0_res.is_err());
     assert!(l0_server.recorded().is_empty());
+}
+
+#[test]
+fn execute_verify_command_sets_python_dont_write_bytecode() {
+    let tmp = TestDir::new("pythondontwritebytecode");
+    let cancel = AtomicBool::new(false);
+    #[cfg(windows)]
+    let cmd = "echo %PYTHONDONTWRITEBYTECODE%";
+    #[cfg(not(windows))]
+    let cmd = "printf %s \"$PYTHONDONTWRITEBYTECODE\"";
+
+    let out = execute_verify_command(tmp.path(), cmd, 5_000, &cancel).expect("run verify");
+    assert!(out.ok, "verify failed: {:?}", out);
+    assert_eq!(out.redacted_output.trim(), "1");
 }

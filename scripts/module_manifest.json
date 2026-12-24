@@ -150,7 +150,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
       "file_count": 39,
-      "prod_lines": 26687,
+      "prod_lines": 26751,
       "protected_tests": [
         "crates/axon-pool/tests/c_line_pool_concurrency.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
@@ -1954,7 +1954,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 46,
+      "budget_headroom": 45,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -1968,7 +1968,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/cli_driver.rs",
-      "prod_lines": 1154,
+      "prod_lines": 1155,
       "protected_tests": [
         "crates/axon-pool/tests/daemon_suite.rs"
       ],
@@ -2000,6 +2000,7 @@
         "crates/axon-pool/tests/http_writer_loop.rs",
         "crates/axon-pool/tests/ingraham_hardening.rs",
         "crates/axon-pool/tests/online_routing_eval.rs",
+        "crates/axon-pool/tests/scheduler_writer_policy.rs",
         "crates/axon-pool/tests/staging_budget_guard.rs",
         "crates/axon-pool/tests/v41_phase1_pool.rs",
         "crates/axon-pool/tests/v41_phase2_staging.rs",
@@ -2438,7 +2439,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 461,
+      "budget_headroom": 460,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2452,7 +2453,7 @@
         "lean4"
       ],
       "path": "crates/axon-pool/src/merge_queue.rs",
-      "prod_lines": 739,
+      "prod_lines": 740,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Repository-level serial Merge Queue, private Merge Worktree squash + verification,"
@@ -2723,7 +2724,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 765,
+      "budget_headroom": 703,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2737,7 +2738,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/scheduler_writer_policy.rs",
-      "prod_lines": 435,
+      "prod_lines": 497,
       "protected_tests": [
         "crates/axon-pool/tests/scheduler_writer_policy.rs"
       ],

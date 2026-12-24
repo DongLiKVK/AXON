@@ -613,6 +613,7 @@ fn build_verify_command(dir: &Path, trimmed: &str, cargo_target_dir: Option<&Pat
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("AXON_WORKER", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")

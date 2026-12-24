@@ -815,3 +815,142 @@ fn decide_cli_driver_error_invalid_cancelled_timeout_and_transient() {
     );
     assert_eq!(transient.failover, FailoverDirective::ContinueNextCandidate);
 }
+
+#[test]
+fn extract_verify_failure_signature_skips_cargo_compile_noise_for_error_code() {
+    let output = "\
+   Compiling cfg-if v1.0.5
+   Checking axon-pool v0.1.0
+   Blocking waiting for file lock on build directory
+warning: in the working copy of 'src/lib.rs', LF will be replaced by CRLF
+   error[E0425]: cannot find value `missing_var` in this scope
+  --> src/lib.rs:42:5
+";
+    assert_eq!(
+        extract_verify_failure_signature(output, false),
+        "error[E0425]: cannot find value `missing_var` in this scope"
+    );
+}
+
+#[test]
+fn extract_verify_failure_signature_skips_test_runner_header_for_failed_test() {
+    let output = "\
+   Finished `test` profile [unoptimized + debuginfo] target(s) in 1.20s
+   Running unittests src/lib.rs (target/debug/deps/axon_pool-1234)
+
+running 20 tests
+test alpha ... ok
+test foo ... FAILED
+test bar ... ok
+";
+    assert_eq!(
+        extract_verify_failure_signature(output, false),
+        "test foo ... FAILED"
+    );
+}
+
+#[test]
+fn extract_verify_failure_signature_picks_assertion_inside_noisy_output() {
+    let output = "\
+   Compiling axon-pool v0.1.0
+--- stderr ---
+note: running with RUST_BACKTRACE=1
+  assertion left == right failed: expected 2 got 3
+   ...[truncated]...
+";
+    assert_eq!(
+        extract_verify_failure_signature(output, false),
+        "assertion left == right failed: expected 2 got 3"
+    );
+}
+
+#[test]
+fn extract_verify_failure_signature_detects_python_and_node_diagnostics() {
+    let py_assert = "\
+Running pytest tests/test_math.py
+collected 4 items
+    AssertionError: expected 42, got 0
+";
+    assert_eq!(
+        extract_verify_failure_signature(py_assert, false),
+        "AssertionError: expected 42, got 0"
+    );
+
+    let py_syntax = "\
+Running python -m unittest
+  File \"app.py\", line 12
+SyntaxError: invalid syntax
+";
+    assert_eq!(
+        extract_verify_failure_signature(py_syntax, false),
+        "SyntaxError: invalid syntax"
+    );
+
+    let node_type = "\
+Running node --test
+TAP version 13
+TypeError: Cannot read properties of undefined (reading 'id')
+";
+    assert_eq!(
+        extract_verify_failure_signature(node_type, false),
+        "TypeError: Cannot read properties of undefined (reading 'id')"
+    );
+
+    let node_tap = "\
+Running npm test
+ok 1 - loads config
+not ok 2 - rejects invalid payload
+";
+    assert_eq!(
+        extract_verify_failure_signature(node_tap, false),
+        "not ok 2 - rejects invalid payload"
+    );
+}
+
+#[test]
+fn extract_verify_failure_signature_falls_back_to_first_non_noise_line() {
+    let output = "\
+   Compiling serde v1.0.200
+   Doc-tests axon_pool
+--- stderr ---
+...[truncated]...
+   custom verifier exited with status 2
+   secondary detail line
+";
+    assert_eq!(
+        extract_verify_failure_signature(output, false),
+        "custom verifier exited with status 2"
+    );
+}
+
+#[test]
+fn extract_verify_failure_signature_noise_only_and_blank_fallbacks() {
+    let noise_only = "\
+   Compiling cfg-if v1.0.5
+   running 20 tests
+   --- stderr ---
+   ...[truncated]...
+";
+    assert_eq!(
+        extract_verify_failure_signature(noise_only, false),
+        "Compiling cfg-if v1.0.5"
+    );
+    assert_eq!(
+        extract_verify_failure_signature("   \n\t  \r\n", true),
+        "verify_timeout"
+    );
+    assert_eq!(
+        extract_verify_failure_signature("   \n\t  \r\n", false),
+        "verify_failed"
+    );
+}
+
+#[test]
+fn extract_verify_failure_signature_truncates_multibyte_utf8_at_200_chars() {
+    let long_diag = format!("error: {}", "中".repeat(250));
+    let output = format!("Compiling cfg-if v1.0.5\n  {long_diag}\n");
+    let sig = extract_verify_failure_signature(&output, false);
+    assert_eq!(sig.chars().count(), 200);
+    assert!(sig.starts_with("error: 中中中"));
+    assert_eq!(sig, format!("error: {}", "中".repeat(193)));
+}

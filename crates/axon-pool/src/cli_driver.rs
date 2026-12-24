@@ -990,7 +990,8 @@ fn spawn_dispatch_json(
         }
     }
     // Mark spawned CLI workers so host PreToolUse/Stop hooks never self-block.
-    cmd.env("AXON_WORKER", "1");
+    cmd.env("AXON_WORKER", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1");
     if progress.is_some() {
         cmd.env(AXON_PROGRESS_ENV, "1");
     }

@@ -16,7 +16,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-core` | `crates` | 8 | 4406 | - | `-p axon-core --lib` |
 | `axon-monty` | `crates` | 3 | 839 | security | `-p axon-monty --lib` |
 | `axon-ops-adapter` | `acf` | 1 | 905 | protocol | `acf -p axon-ops-adapter --lib` |
-| `axon-pool` | `crates` | 39 | 26687 | core, provider, router, security, store | `-p axon-pool --lib` |
+| `axon-pool` | `crates` | 39 | 26751 | core, provider, router, security, store | `-p axon-pool --lib` |
 | `axon-protocol` | `acf` | 1 | 608 | - | `acf -p axon-protocol --lib` |
 | `axon-provider` | `crates` | 6 | 1332 | - | `-p axon-provider --lib` |
 | `axon-router` | `crates` | 6 | 2316 | - | `-p axon-router --lib` |
@@ -48,7 +48,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `crates/axon-pool/src/scheduler/slot_exec.rs` | 1269 | `pure_core` | - |
 | `crates/axon-pool/src/http.rs` | 1263 | `io_shell` | test_guard |
 | `crates/axon-swarm/src/orchestrator/dag.rs` | 1250 | `io_shell` | test_guard |
-| `crates/axon-pool/src/cli_driver.rs` | 1154 | `io_shell` | test_guard |
+| `crates/axon-pool/src/cli_driver.rs` | 1155 | `io_shell` | test_guard |
 | `crates/axon-cli/src/main.rs` | 1151 | `cli_entry` | - |
 | `crates/axon-cli/src/inspect.rs` | 1150 | `pure_core` | test_guard |
 | `crates/axon-pool/src/worktree.rs` | 1126 | `io_shell` | test_guard |
@@ -72,7 +72,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `crates/axon-swarm/src/worktree.rs` | 825 | `io_shell` | test_guard |
 | `crates/axon-cli/src/pipeline/settlement_preflight.rs` | 812 | `io_shell` | - |
 | `crates/axon-cli/src/recovery.rs` | 800 | `io_shell` | test_guard |
-| `crates/axon-pool/src/merge_queue.rs` | 739 | `io_shell` | lean4 |
+| `crates/axon-pool/src/merge_queue.rs` | 740 | `io_shell` | lean4 |
 | `crates/axon-core/src/budget.rs` | 471 | `pure_core` | kani, lean4, protocol_model_check, test_guard |
 | `crates/axon-pool/src/test_guard.rs` | 385 | `io_shell` | referee_protected, test_guard |
 | `crates/axon-store/src/mission_leases.rs` | 345 | `io_shell` | protocol_model_check |

@@ -182,21 +182,83 @@ pub fn format_route_summary(base: &str, route_event_tag: &str) -> String {
     }
 }
 
+const MAX_VERIFY_SIGNATURE_CHARS: usize = 200;
+
+/// Return `true` when a trimmed verification output line is build or test-runner progress noise.
+pub fn is_verify_progress_noise(line: &str) -> bool {
+    const NOISE_PREFIXES: &[&str] = &[
+        "Compiling ",
+        "Checking ",
+        "Finished ",
+        "Running ",
+        "Doc-tests ",
+        "Blocking waiting",
+        "running ",
+        "warning: in the working copy",
+        "--- stderr ---",
+        "...[truncated]...",
+    ];
+    NOISE_PREFIXES.iter().any(|prefix| line.starts_with(prefix))
+}
+
+/// Return `true` when a trimmed verification output line is a non-noise error diagnostic.
+pub fn is_verify_error_diagnostic(line: &str) -> bool {
+    const DIAGNOSTIC_MARKERS: &[&str] = &[
+        "error[E",
+        "error:",
+        "panicked at",
+        "assertion ",
+        "FAILED",
+        "AssertionError",
+        "SyntaxError",
+        "TypeError",
+        "Error:",
+        "FAIL:",
+        "✗",
+        "✖",
+        "not ok ",
+    ];
+    !is_verify_progress_noise(line)
+        && DIAGNOSTIC_MARKERS
+            .iter()
+            .any(|marker| line.contains(marker))
+}
+
 /// Extract a concise single-line failure signature from redacted verification output.
 ///
-/// Uses the first non-blank trimmed line when present; otherwise falls back to
-/// `"verify_timeout"` if `timed_out` is `true`, or `"verify_failed"`.
+/// Selection priority over trimmed non-empty lines:
+/// 1. First line matching [`is_verify_error_diagnostic`].
+/// 2. First line not matching [`is_verify_progress_noise`].
+/// 3. First trimmed non-empty line.
+/// 4. `"verify_timeout"` if `timed_out` is `true`, otherwise `"verify_failed"`.
+///
+/// The resulting signature is truncated cleanly to at most 200 Unicode characters.
 pub fn extract_verify_failure_signature(redacted_output: &str, timed_out: bool) -> String {
-    redacted_output
+    let mut first_non_empty: Option<&str> = None;
+    let mut first_non_noise: Option<&str> = None;
+
+    for line in redacted_output
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or(if timed_out {
-            "verify_timeout"
-        } else {
-            "verify_failed"
-        })
-        .to_string()
+        .filter(|l| !l.is_empty())
+    {
+        if is_verify_error_diagnostic(line) {
+            return line.chars().take(MAX_VERIFY_SIGNATURE_CHARS).collect();
+        }
+        if first_non_empty.is_none() {
+            first_non_empty = Some(line);
+        }
+        if first_non_noise.is_none() && !is_verify_progress_noise(line) {
+            first_non_noise = Some(line);
+        }
+    }
+
+    let selected = first_non_noise.or(first_non_empty).unwrap_or(if timed_out {
+        "verify_timeout"
+    } else {
+        "verify_failed"
+    });
+    selected.chars().take(MAX_VERIFY_SIGNATURE_CHARS).collect()
 }
 
 /// Compute the slot cooldown duration in milliseconds after a non-capability failure.

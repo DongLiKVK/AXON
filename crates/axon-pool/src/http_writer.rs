@@ -242,6 +242,7 @@ pub fn execute_verify_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("AXON_WORKER", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -1525,10 +1526,9 @@ fn truncate_head_tail_utf8(s: &str, head_bytes: usize, tail_bytes: usize) -> Str
 }
 
 fn first_error_signature(text: &str, exit_code: Option<i32>, timed_out: bool) -> String {
-    if let Some(line) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
-        return line.chars().take(200).collect();
-    }
-    if timed_out {
+    if text.lines().any(|l| !l.trim().is_empty()) {
+        crate::scheduler_writer_policy::extract_verify_failure_signature(text, timed_out)
+    } else if timed_out {
         "timeout".to_string()
     } else {
         format!("exit={exit_code:?}")
