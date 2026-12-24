@@ -174,6 +174,73 @@
       line-height: 1.55;
     }
 
+    .hook-section {
+      margin-top: 22px;
+      padding: 16px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+    }
+
+    .hook-toggle {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      cursor: pointer;
+    }
+
+    .hook-toggle input[type="checkbox"] {
+      appearance: auto;
+      accent-color: var(--accent);
+      width: 16px;
+      height: 16px;
+      margin: 3px 0 0;
+      flex: 0 0 auto;
+      cursor: pointer;
+    }
+
+    .hook-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .hook-desc {
+      margin: 4px 0 0;
+      font-size: 12.5px;
+      color: var(--text-muted);
+      line-height: 1.55;
+    }
+
+    .hook-modes {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 12px;
+      padding-left: 26px;
+    }
+
+    .hook-mode-option {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+
+    .hook-mode-option input[type="radio"] {
+      appearance: auto;
+      accent-color: var(--accent);
+      margin: 4px 0 0;
+      flex: 0 0 auto;
+      cursor: pointer;
+    }
+
+    .hook-mode-option strong {
+      color: var(--text);
+    }
+
     code {
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
       font-size: 12.5px;
@@ -392,8 +459,41 @@
               <span class="host-desc">作为独立插件写入目录内的 <code>plugin.json</code> 与 <code>rules/AGENTS.md</code>，不修改共享 <code>GEMINI.md</code>；安装后需在插件页手动启用。</span>
             </span>
           </label>
+
+          <label class="host-option">
+            <input type="radio" name="host" value="claude" required>
+            <span class="host-body">
+              <span class="host-header">
+                <span class="host-name">Claude Code</span>
+                <code>~/.claude/CLAUDE.md</code>
+              </span>
+              <span class="host-desc">若设置了 <code>CLAUDE_CONFIG_DIR</code>，则写入该目录；启用硬钩子时仅增量合并 <code>settings.json</code> 中的 <code>hooks</code> 字段。</span>
+            </span>
+          </label>
         </div>
       </fieldset>
+
+      <section class="hook-section" aria-label="硬钩子选项">
+        <label class="hook-toggle">
+          <input type="checkbox" name="enable_hook" value="1">
+          <span>
+            <span class="host-header">
+              <span class="hook-title">启用免费池优先硬钩子（<code>fill-pool</code> / <code>strict</code>）</span>
+            </span>
+            <span class="hook-desc">默认不勾选；勾选后才写入原生 <code>axon hook</code> 配置：Antigravity 写入 <code>axon-controller/hooks.json</code>（不改动 <code>axon-rs</code>），Codex 备份现有 <code>hooks.json</code> 为 <code>.bak</code> 后切换，Claude Code 增量合并 <code>settings.json</code>，DSH 生成可选桥接模板 <code>plugins/axon-hook-bridge/</code>。服务不可用或超时一律 Fail-Open 放行。</span>
+          </span>
+        </label>
+        <div class="hook-modes" role="radiogroup" aria-label="硬钩子模式">
+          <label class="hook-mode-option">
+            <input type="radio" name="hook_mode" value="fill-pool" checked>
+            <span><strong>fill-pool（推荐）</strong>：算力池有空闲槽位时优先引导研发型子代理派给 Axon，按 <code>1:2</code> 放行溢出并发。</span>
+          </label>
+          <label class="hook-mode-option">
+            <input type="radio" name="hook_mode" value="strict">
+            <span><strong>strict（严格主控）</strong>：在 <code>fill-pool</code> 基础上，算力池空闲时额外拦截主控直改源码/测试/构建文件。</span>
+          </label>
+        </div>
+      </section>
 
       <div class="actions">
         <button type="submit" name="action" value="cancel" formnovalidate class="btn-secondary">暂不启用</button>

@@ -5,6 +5,8 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use axon_cli::hook_cmd::HookMode;
+
 const PAGE_HTML: &str = include_str!("setup/page.html");
 
 const SESSION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -112,10 +114,12 @@ enum Action {
     Cancel,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FormSubmission {
     action: Action,
     host: Option<&'static str>,
+    enable_hook: bool,
+    hook_mode: HookMode,
 }
 
 #[derive(Debug)]
@@ -285,9 +289,14 @@ fn handle_connection(
                         .host
                         .expect("host validated for enable/disable action");
                     let enable = matches!(submission.action, Action::Enable);
-                    match hosts::apply(host, enable) {
+                    let hook_opt = if enable && submission.enable_hook {
+                        Some(submission.hook_mode)
+                    } else {
+                        None
+                    };
+                    match hosts::apply(host, enable, hook_opt) {
                         Ok(()) => {
-                            let body = render_result_page(host, enable);
+                            let body = render_result_page(host, enable, hook_opt);
                             let _ = write_http_response(
                                 &mut stream,
                                 200,
@@ -629,6 +638,10 @@ fn parse_form_submission(body: &[u8]) -> Result<FormSubmission, String> {
     let mut action: Option<Action> = None;
     let mut host: Option<&'static str> = None;
     let mut saw_host_field = false;
+    let mut enable_hook = false;
+    let mut saw_enable_hook = false;
+    let mut hook_mode = HookMode::FillPool;
+    let mut saw_hook_mode = false;
 
     for pair in body_str.split('&') {
         if pair.is_empty() {
@@ -665,6 +678,29 @@ fn parse_form_submission(body: &[u8]) -> Result<FormSubmission, String> {
                     host = Some(parse_host_value(&val)?);
                 }
             }
+            "enable_hook" => {
+                if saw_enable_hook {
+                    return Err("不允许重复提交 enable_hook 字段。".to_string());
+                }
+                saw_enable_hook = true;
+                enable_hook = match val.as_str() {
+                    "1" | "true" | "on" => true,
+                    _ => return Err("无效的 enable_hook 字段值。".to_string()),
+                };
+            }
+            "hook_mode" => {
+                if saw_hook_mode {
+                    return Err("不允许重复提交 hook_mode 字段。".to_string());
+                }
+                saw_hook_mode = true;
+                hook_mode = match val.as_str() {
+                    "fill-pool" => HookMode::FillPool,
+                    "strict" => HookMode::Strict,
+                    _ => {
+                        return Err("无效的硬钩子模式（仅允许 fill-pool 或 strict）。".to_string());
+                    }
+                };
+            }
             _ => {
                 return Err("包含未允许的表单字段。".to_string());
             }
@@ -673,14 +709,25 @@ fn parse_form_submission(body: &[u8]) -> Result<FormSubmission, String> {
 
     let action = action.ok_or_else(|| "缺少必需的 action 字段。".to_string())?;
     match action {
-        Action::Cancel => Ok(FormSubmission { action, host }),
+        Action::Cancel => Ok(FormSubmission {
+            action,
+            host,
+            enable_hook,
+            hook_mode,
+        }),
         Action::Enable | Action::Disable => {
             if host.is_none() {
                 return Err(
-                    "请先选择一个宿主（Codex、DSH 或 Antigravity）再执行启用或撤销。".to_string(),
+                    "请先选择一个宿主（Codex、DSH、Antigravity 或 Claude Code）再执行启用或撤销。"
+                        .to_string(),
                 );
             }
-            Ok(FormSubmission { action, host })
+            Ok(FormSubmission {
+                action,
+                host,
+                enable_hook,
+                hook_mode,
+            })
         }
     }
 }
@@ -690,7 +737,8 @@ fn parse_host_value(value: &str) -> Result<&'static str, String> {
         "codex" => Ok("codex"),
         "dsh" => Ok("dsh"),
         "antigravity" => Ok("antigravity"),
-        _ => Err("无效的宿主标识（仅允许 codex、dsh 或 antigravity）。".to_string()),
+        "claude" => Ok("claude"),
+        _ => Err("无效的宿主标识（仅允许 codex、dsh、antigravity 或 claude）。".to_string()),
     }
 }
 
@@ -783,31 +831,54 @@ fn host_display_name(host: &str) -> &'static str {
         "codex" => "Codex",
         "dsh" => "DSH",
         "antigravity" => "Antigravity",
+        "claude" => "Claude Code",
         _ => "未知宿主",
     }
 }
 
-fn render_result_page(host: &str, enable: bool) -> String {
+fn render_result_page(host: &str, enable: bool, hook_mode: Option<HookMode>) -> String {
     let host_name = host_display_name(host);
     let (title, badge, summary, next_step) = if enable {
-        let reload_hint = if host == "antigravity" {
-            "请前往 Antigravity 的插件/规则设置中手动启用独立插件 <code>axon-controller</code>，使其规则生效（本操作未修改共享 <code>GEMINI.md</code>）。"
-        } else {
-            "请重新加载当前宿主或开启新会话，使写入的主控分工规则生效。"
+        let reload_hint = match (host, hook_mode) {
+            ("antigravity", Some(_)) => {
+                "请前往 Antigravity 的插件/规则设置中手动启用独立插件 <code>axon-controller</code>，使其规则与原生硬钩子生效（未修改共享 <code>GEMINI.md</code> 与 <code>axon-rs</code>）。"
+            }
+            ("antigravity", None) => {
+                "请前往 Antigravity 的插件/规则设置中手动启用独立插件 <code>axon-controller</code>，使其规则生效（本操作未修改共享 <code>GEMINI.md</code>）。"
+            }
+            ("dsh", Some(_)) => {
+                "请重新加载宿主使规则生效；DSH 薄插件桥接模板已生成于 <code>plugins/axon-hook-bridge/</code>，可按其中 <code>README.md</code> 挂载。"
+            }
+            ("codex", Some(_)) => {
+                "请重新加载 Codex 或开启新会话；若原存在 <code>gate.cjs</code> 钩子配置，已备份至 <code>hooks.json.bak</code>，撤销时会自动恢复。"
+            }
+            ("claude", Some(_)) => {
+                "请重新加载 Claude Code 或开启新会话，使 <code>CLAUDE.md</code> 与增量合并的 <code>settings.json</code> 钩子生效。"
+            }
+            _ => "请重新加载当前宿主或开启新会话，使写入的主控分工规则生效。",
+        };
+        let summary = match hook_mode {
+            Some(mode) => format!(
+                "已按您的自愿授权为 {host_name} 写入受管 Axon 主控分工规则块，并启用原生硬钩子（模式：<code>{}</code>），未改动其他无关内容。",
+                mode.as_str()
+            ),
+            None => format!(
+                "已按您的自愿授权为 {host_name} 写入受管 Axon 主控分工规则块（未启用硬钩子），未改动其他无关内容。"
+            ),
         };
         (
             format!("已为 {host_name} 启用 Axon 主控模式"),
             "启用完成",
-            format!(
-                "已按您的自愿授权为 {host_name} 写入受管 Axon 主控分工规则块，未改动其他无关内容。"
-            ),
+            summary,
             reload_hint,
         )
     } else {
         (
             format!("已撤销 {host_name} 的 Axon 主控模式"),
             "撤销完成",
-            format!("已安全移除 {host_name} 中的 Axon 受管主控规则块，并保留您的其他自定义编辑。"),
+            format!(
+                "已安全移除 {host_name} 中的 Axon 受管主控规则块及受管硬钩子条目（若存在 Codex <code>hooks.json.bak</code> 已恢复），并保留您的其他自定义编辑。"
+            ),
             "请重新加载当前宿主或开启新会话，使变更生效。",
         )
     };
@@ -995,4 +1066,42 @@ fn html_escape(input: &str) -> String {
         }
     }
     escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_form_supports_all_hosts_and_optional_hooks() {
+        for host in ["codex", "dsh", "antigravity", "claude"] {
+            let body = format!("host={host}&hook_mode=fill-pool&action=enable");
+            let parsed = parse_form_submission(body.as_bytes()).unwrap();
+            assert_eq!(parsed.action, Action::Enable);
+            assert_eq!(parsed.host, Some(host));
+            assert!(!parsed.enable_hook);
+            assert_eq!(parsed.hook_mode, HookMode::FillPool);
+        }
+
+        let strict =
+            parse_form_submission(b"host=claude&enable_hook=1&hook_mode=strict&action=enable")
+                .unwrap();
+        assert!(strict.enable_hook);
+        assert_eq!(strict.hook_mode, HookMode::Strict);
+
+        let cancel = parse_form_submission(b"action=cancel").unwrap();
+        assert_eq!(cancel.action, Action::Cancel);
+
+        assert!(parse_form_submission(b"host=unknown&action=enable").is_err());
+        assert!(parse_form_submission(b"host=codex&enable_hook=no&action=enable").is_err());
+        assert!(parse_form_submission(b"host=codex&hook_mode=wild&action=enable").is_err());
+        assert!(parse_form_submission(b"host=codex&extra=1&action=enable").is_err());
+        assert!(
+            parse_form_submission(b"host=codex&enable_hook=1&enable_hook=1&action=enable").is_err()
+        );
+        assert!(
+            parse_form_submission(b"host=codex&hook_mode=strict&hook_mode=fill-pool&action=enable")
+                .is_err()
+        );
+    }
 }

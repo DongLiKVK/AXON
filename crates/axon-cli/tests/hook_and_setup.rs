@@ -1,0 +1,958 @@
+//! End-to-end integration tests for `axon hook` and `axon setup` host hook integration.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempfile::{TempDir, tempdir};
+
+fn axon_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_axon")
+}
+
+struct MockStatusServer {
+    port: u16,
+    status: Arc<Mutex<Value>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockStatusServer {
+    fn start(initial: Value) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock status server");
+        listener
+            .set_nonblocking(true)
+            .expect("set nonblocking mock listener");
+        let port = listener.local_addr().unwrap().port();
+        let status = Arc::new(Mutex::new(initial));
+        let stop = Arc::new(AtomicBool::new(false));
+        let status_bg = Arc::clone(&status);
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let is_status = req.starts_with("GET /api/status ");
+                        if is_status {
+                            let body = status_bg.lock().unwrap().to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            port,
+            status,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn set_status(&self, value: Value) {
+        *self.status.lock().unwrap() = value;
+    }
+}
+
+impl Drop for MockStatusServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct StallHttpServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    held: Arc<Mutex<Vec<TcpStream>>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl StallHttpServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stall server");
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let stop_bg = Arc::clone(&stop);
+        let held_bg = Arc::clone(&held);
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        held_bg.lock().unwrap().push(stream);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            port,
+            stop,
+            held,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for StallHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.held.lock().unwrap().clear();
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn closed_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn ready_status(in_flight: u64, max_conc: u64) -> Value {
+    json!({
+        "ok": true,
+        "pool": {
+            "readyForDispatch": true,
+            "globalInFlight": in_flight,
+            "maxGlobalConcurrency": max_conc,
+        }
+    })
+}
+
+fn run_hook_raw(
+    args: &[&str],
+    state_dir: &Path,
+    envs: &[(&str, &str)],
+    stdin_bytes: &[u8],
+) -> (Value, String) {
+    let mut cmd = Command::new(axon_bin());
+    cmd.arg("hook")
+        .args(args)
+        .env("AXON_HOOK_STATE_DIR", state_dir)
+        .env_remove("AXON_HOOK_OFF")
+        .env_remove("AXON_WORKER")
+        .env_remove("AXON_POOL_PORT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn axon hook");
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(stdin_bytes);
+    }
+    let out = child.wait_with_output().expect("wait axon hook");
+    assert!(
+        out.status.success(),
+        "axon hook must always exit 0 (fail-open); stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("stdout utf-8");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "expected single JSON line, got: {stdout:?}");
+    let parsed: Value = serde_json::from_str(lines[0]).expect("valid JSON output");
+    (parsed, lines[0].to_string())
+}
+
+fn run_hook_json(args: &[&str], state_dir: &Path, envs: &[(&str, &str)], event: &Value) -> Value {
+    let bytes = serde_json::to_vec(event).unwrap();
+    run_hook_raw(args, state_dir, envs, &bytes).0
+}
+
+#[test]
+fn case1_unreachable_daemon_fails_open_for_all_hosts() {
+    let state = tempdir().unwrap();
+    let dead = closed_port().to_string();
+
+    let (ag, _) = run_hook_raw(
+        &[
+            "--host",
+            "antigravity",
+            "--port",
+            &dead,
+            "--timeout-ms",
+            "150",
+        ],
+        state.path(),
+        &[],
+        &serde_json::to_vec(&json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-unreachable-ag",
+            "toolCall": { "name": "invoke_subagent", "args": { "TypeName": "scout" } }
+        }))
+        .unwrap(),
+    );
+    assert_eq!(ag, json!({ "decision": "allow" }));
+
+    let cl = run_hook_json(
+        &["--host", "claude", "--port", &dead, "--timeout-ms", "150"],
+        state.path(),
+        &[],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "conv-unreachable-cl",
+            "tool_name": "Agent",
+            "tool_input": { "prompt": "search repo" }
+        }),
+    );
+    assert_eq!(cl, json!({}));
+
+    let cx = run_hook_json(
+        &["--host", "codex", "--port", &dead, "--timeout-ms", "150"],
+        state.path(),
+        &[],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "conv-unreachable-cx",
+            "tool_name": "spawn_agent",
+            "tool_input": { "prompt": "search repo" }
+        }),
+    );
+    assert_eq!(cx, json!({}));
+
+    let dsh = run_hook_json(
+        &["--host", "dsh", "--port", &dead, "--timeout-ms", "150"],
+        state.path(),
+        &[],
+        &json!({ "event": "subagent", "phase": "before", "session_id": "dsh-unreach" }),
+    );
+    assert_eq!(dsh, json!({ "allow": true }));
+}
+
+#[test]
+fn case2_free_pool_denies_dev_subagents_and_allows_exempted_types() {
+    let state = tempdir().unwrap();
+    let server = MockStatusServer::start(ready_status(0, 3));
+    let port = server.port.to_string();
+
+    for type_name in ["scout", "worker", "research", "self"] {
+        let res = run_hook_json(
+            &["--host", "antigravity", "--port", &port],
+            state.path(),
+            &[],
+            &json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": format!("conv-deny-{type_name}"),
+                "toolCall": { "name": "invoke_subagent", "args": { "TypeName": type_name } }
+            }),
+        );
+        assert_eq!(res["decision"], "deny", "expected deny for {type_name}");
+        let reason = res["reason"].as_str().unwrap();
+        assert!(reason.contains("axon-rs_pool"), "{reason}");
+        assert!(reason.contains("axon_dispatch"), "{reason}");
+        assert!(reason.contains("3/3"), "{reason}");
+    }
+
+    for type_name in ["browser", "image-generator", "runner"] {
+        let res = run_hook_json(
+            &["--host", "antigravity", "--port", &port],
+            state.path(),
+            &[],
+            &json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": format!("conv-allow-{type_name}"),
+                "toolCall": { "name": "invoke_subagent", "args": { "TypeName": type_name } }
+            }),
+        );
+        assert_eq!(
+            res,
+            json!({ "decision": "allow" }),
+            "expected allow for {type_name}"
+        );
+    }
+}
+
+#[test]
+fn case3_bypass_flags_and_child_conversations_always_allow() {
+    let state = tempdir().unwrap();
+    let server = MockStatusServer::start(ready_status(0, 3));
+    let port = server.port.to_string();
+    let base = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "conv-parent",
+        "toolCall": { "name": "invoke_subagent", "args": { "TypeName": "scout" } }
+    });
+
+    assert_eq!(
+        run_hook_json(
+            &["--host", "antigravity", "--port", &port],
+            state.path(),
+            &[("AXON_HOOK_OFF", "1")],
+            &base
+        ),
+        json!({ "decision": "allow" })
+    );
+    assert_eq!(
+        run_hook_json(
+            &["--host", "antigravity", "--port", &port],
+            state.path(),
+            &[("AXON_WORKER", "1")],
+            &base
+        ),
+        json!({ "decision": "allow" })
+    );
+    let mut is_sub = base.clone();
+    is_sub["isSubagent"] = json!(true);
+    assert_eq!(
+        run_hook_json(
+            &["--host", "antigravity", "--port", &port],
+            state.path(),
+            &[],
+            &is_sub
+        ),
+        json!({ "decision": "allow" })
+    );
+    let mut child_ag = base.clone();
+    child_ag["parentConversationId"] = json!("other-parent");
+    assert_eq!(
+        run_hook_json(
+            &["--host", "antigravity", "--port", &port],
+            state.path(),
+            &[],
+            &child_ag
+        ),
+        json!({ "decision": "allow" })
+    );
+    let child_snake = json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "child-sess",
+        "parent_conversation_id": "parent-sess",
+        "tool_name": "Agent",
+        "tool_input": { "prompt": "hi" }
+    });
+    assert_eq!(
+        run_hook_json(
+            &["--host", "claude", "--port", &port],
+            state.path(),
+            &[],
+            &child_snake
+        ),
+        json!({})
+    );
+}
+
+#[test]
+fn case4_ratio_fair_share_and_failed_dispatch_ignored() {
+    let state = tempdir().unwrap();
+    let server = MockStatusServer::start(ready_status(0, 3));
+    let port = server.port.to_string();
+    let cid = "conv-ratio-test";
+
+    // Error axon_dispatch must NOT unlock allowance.
+    let err_post = run_hook_json(
+        &["--host", "antigravity", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": cid,
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": { "ServerName": "axon-rs_pool", "ToolName": "axon_dispatch", "Arguments": {} }
+            },
+            "toolResponse": { "isError": true }
+        }),
+    );
+    assert_eq!(err_post, json!({}));
+    let still_denied = run_hook_json(
+        &["--host", "antigravity", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": cid,
+            "toolCall": { "name": "invoke_subagent", "args": { "TypeName": "scout" } }
+        }),
+    );
+    assert_eq!(still_denied["decision"], "deny");
+
+    // Successful axon_dispatch unlocks 2 subagents under default 1:2 ratio.
+    let post_ok = run_hook_json(
+        &["--host", "antigravity", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": cid,
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": { "ServerName": "axon-rs_pool", "ToolName": "axon_dispatch", "Arguments": {} }
+            },
+            "toolResponse": { "isError": false }
+        }),
+    );
+    assert_eq!(post_ok, json!({}));
+
+    for i in 1..=2 {
+        let pre = run_hook_json(
+            &["--host", "antigravity", "--port", &port],
+            state.path(),
+            &[],
+            &json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": cid,
+                "toolCall": { "name": "invoke_subagent", "args": { "TypeName": "scout" } }
+            }),
+        );
+        assert_eq!(pre, json!({ "decision": "allow" }), "subagent #{i} allowed");
+        run_hook_json(
+            &["--host", "antigravity", "--port", &port],
+            state.path(),
+            &[],
+            &json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": cid,
+                "toolCall": { "name": "invoke_subagent", "args": { "TypeName": "scout" } }
+            }),
+        );
+    }
+
+    let pre3 = run_hook_json(
+        &["--host", "antigravity", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": cid,
+            "toolCall": { "name": "invoke_subagent", "args": { "TypeName": "scout" } }
+        }),
+    );
+    assert_eq!(pre3["decision"], "deny");
+
+    // Custom --ratio 1 blocks after 1 allowed subagent even with axon_phase credit.
+    let cid2 = "conv-ratio-1";
+    run_hook_json(
+        &["--host", "antigravity", "--port", &port, "--ratio", "1"],
+        state.path(),
+        &[],
+        &json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": cid2,
+            "toolCall": { "name": "axon_phase", "args": {} },
+            "toolResponse": { "isError": false }
+        }),
+    );
+    assert_eq!(
+        run_hook_json(
+            &["--host", "antigravity", "--port", &port, "--ratio", "1"],
+            state.path(),
+            &[],
+            &json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": cid2,
+                "toolCall": { "name": "invoke_subagent", "args": { "TypeName": "worker" } }
+            }),
+        ),
+        json!({ "decision": "allow" })
+    );
+    run_hook_json(
+        &["--host", "antigravity", "--port", &port, "--ratio", "1"],
+        state.path(),
+        &[],
+        &json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": cid2,
+            "toolCall": { "name": "invoke_subagent", "args": { "TypeName": "worker" } }
+        }),
+    );
+    assert_eq!(
+        run_hook_json(
+            &["--host", "antigravity", "--port", &port, "--ratio", "1"],
+            state.path(),
+            &[],
+            &json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": cid2,
+                "toolCall": { "name": "invoke_subagent", "args": { "TypeName": "worker" } }
+            }),
+        )["decision"],
+        "deny"
+    );
+}
+
+#[test]
+fn case5_busy_daemon_allows_immediately() {
+    let state = tempdir().unwrap();
+    let server = MockStatusServer::start(ready_status(3, 3));
+    let port = server.port.to_string();
+    let res = run_hook_json(
+        &["--host", "antigravity", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-busy",
+            "toolCall": { "name": "invoke_subagent", "args": { "TypeName": "worker" } }
+        }),
+    );
+    assert_eq!(res, json!({ "decision": "allow" }));
+
+    server.set_status(json!({ "ok": true, "pool": { "readyForDispatch": false, "globalInFlight": 0, "maxGlobalConcurrency": 3 } }));
+    let not_ready = run_hook_json(
+        &["--host", "antigravity", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-busy",
+            "toolCall": { "name": "invoke_subagent", "args": { "TypeName": "worker" } }
+        }),
+    );
+    assert_eq!(not_ready, json!({ "decision": "allow" }));
+}
+
+#[test]
+fn case6_claude_denies_agent_before_dispatch_and_allows_after() {
+    let state = tempdir().unwrap();
+    let server = MockStatusServer::start(ready_status(0, 3));
+    let port = server.port.to_string();
+    let sid = "claude-sess-1";
+
+    let pre1 = run_hook_json(
+        &["--host", "claude", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": sid,
+            "tool_name": "Agent",
+            "tool_input": { "description": "inspect files" }
+        }),
+    );
+    assert_eq!(pre1["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert_eq!(pre1["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // Exempt subagent type allowed even without prior dispatch.
+    let exempt = run_hook_json(
+        &["--host", "claude", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": sid,
+            "tool_name": "Task",
+            "tool_input": { "subagent_type": "browser" }
+        }),
+    );
+    assert_eq!(exempt, json!({}));
+
+    run_hook_json(
+        &["--host", "claude", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": sid,
+            "tool_name": "mcp__axon_checked__axon_dispatch",
+            "tool_response": { "isError": false }
+        }),
+    );
+    let pre2 = run_hook_json(
+        &["--host", "claude", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": sid,
+            "tool_name": "Agent",
+            "tool_input": { "description": "inspect files" }
+        }),
+    );
+    assert_eq!(pre2, json!({}));
+}
+
+#[test]
+fn case7_end_to_end_env_port_and_codex_dsh_hosts() {
+    let state = tempdir().unwrap();
+    let server = MockStatusServer::start(ready_status(0, 3));
+    let port = server.port.to_string();
+
+    // Case 7 equivalent: Antigravity via AXON_POOL_PORT env var
+    let ag = run_hook_json(
+        &["--host", "antigravity"],
+        state.path(),
+        &[("AXON_POOL_PORT", &port)],
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-spawn-e2e",
+            "toolCall": { "name": "invoke_subagent", "args": { "TypeName": "scout" } }
+        }),
+    );
+    assert_eq!(ag["decision"], "deny");
+    assert!(ag["reason"].as_str().unwrap().contains("axon_dispatch"));
+
+    // Codex spawn_agent / fork_thread
+    let cx = run_hook_json(
+        &["--host", "codex", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "codex-1",
+            "tool_name": "fork_thread",
+            "tool_input": {}
+        }),
+    );
+    assert_eq!(cx["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    run_hook_json(
+        &["--host", "codex", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "codex-1",
+            "tool_name": "mcp__axon_checked__axon_dispatch",
+            "tool_response": { "isError": false }
+        }),
+    );
+    assert_eq!(
+        run_hook_json(
+            &["--host", "codex", "--port", &port],
+            state.path(),
+            &[],
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "codex-1",
+                "tool_name": "spawn_agent",
+                "tool_input": {}
+            }),
+        ),
+        json!({})
+    );
+
+    // DSH forwarded subagent event
+    let dsh_deny = run_hook_json(
+        &["--host", "dsh", "--port", &port],
+        state.path(),
+        &[],
+        &json!({ "event": "subagent", "phase": "before", "session_id": "dsh-1" }),
+    );
+    assert_eq!(dsh_deny["allow"], false);
+    assert!(
+        dsh_deny["reason"]
+            .as_str()
+            .unwrap()
+            .contains("axon_dispatch")
+    );
+
+    run_hook_json(
+        &["--host", "dsh", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hookEventName": "PostToolUse",
+            "session_id": "dsh-1",
+            "tool_name": "axon_dispatch",
+            "tool_response": { "isError": false }
+        }),
+    );
+    assert_eq!(
+        run_hook_json(
+            &["--host", "dsh", "--port", &port],
+            state.path(),
+            &[],
+            &json!({ "event": "subagent", "phase": "before", "session_id": "dsh-1" }),
+        ),
+        json!({ "allow": true })
+    );
+}
+
+#[test]
+fn fail_open_on_bad_json_empty_oversized_and_timeout() {
+    let state = tempdir().unwrap();
+    let stall = StallHttpServer::start();
+    let stall_port = stall.port.to_string();
+    let oversized = vec![b'a'; 2 * 1024 * 1024 + 64];
+
+    for (host, expected) in [
+        ("antigravity", json!({ "decision": "allow" })),
+        ("claude", json!({})),
+        ("codex", json!({})),
+        ("dsh", json!({ "allow": true })),
+    ] {
+        assert_eq!(
+            run_hook_raw(&["--host", host], state.path(), &[], b"{broken json").0,
+            expected
+        );
+        assert_eq!(
+            run_hook_raw(&["--host", host], state.path(), &[], b"").0,
+            expected
+        );
+        assert_eq!(
+            run_hook_raw(&["--host", host], state.path(), &[], &oversized).0,
+            expected
+        );
+
+        let started = Instant::now();
+        let event = match host {
+            "antigravity" => json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "stall-ag",
+                "toolCall": { "name": "invoke_subagent", "args": { "TypeName": "scout" } }
+            }),
+            "dsh" => json!({ "event": "subagent", "phase": "before", "session_id": "stall-dsh" }),
+            _ => json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "stall-s",
+                "tool_name": if host == "codex" { "spawn_agent" } else { "Agent" },
+                "tool_input": {}
+            }),
+        };
+        let timed_out = run_hook_json(
+            &["--host", host, "--port", &stall_port, "--timeout-ms", "120"],
+            state.path(),
+            &[],
+            &event,
+        );
+        assert_eq!(timed_out, expected);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout hook took too long for {host}: {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[test]
+fn strict_mode_blocks_source_edits_even_with_dispatch_credit_and_fails_open_when_down() {
+    let state = tempdir().unwrap();
+    let server = MockStatusServer::start(ready_status(0, 2));
+    let port = server.port.to_string();
+
+    // Grant axon_dispatch credit first; strict mode must STILL block direct source edits.
+    run_hook_json(
+        &["--host", "codex", "--mode", "strict", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "strict-1",
+            "tool_name": "mcp__axon_checked__axon_dispatch",
+            "tool_response": { "isError": false }
+        }),
+    );
+
+    let patch_deny = run_hook_json(
+        &["--host", "codex", "--mode", "strict", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "strict-1",
+            "tool_name": "apply_patch",
+            "tool_input": { "patch": "*** Begin Patch\n*** Update File: src/lib.rs\n" }
+        }),
+    );
+    assert_eq!(
+        patch_deny["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    let md_allow = run_hook_json(
+        &["--host", "codex", "--mode", "strict", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "strict-1",
+            "tool_name": "apply_patch",
+            "tool_input": { "patch": "*** Begin Patch\n*** Update File: README.md\n" }
+        }),
+    );
+    assert_eq!(md_allow, json!({}));
+
+    let shell_deny = run_hook_json(
+        &["--host", "antigravity", "--mode", "strict", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "strict-ag",
+            "toolCall": { "name": "run_command", "args": { "CommandLine": "echo x > crates/a/src/lib.rs" } }
+        }),
+    );
+    assert_eq!(shell_deny["decision"], "deny");
+
+    let edit_deny = run_hook_json(
+        &["--host", "antigravity", "--mode", "strict", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "strict-ag",
+            "toolCall": { "name": "edit_file", "args": { "Path": "crates/a/src/main.rs" } }
+        }),
+    );
+    assert_eq!(edit_deny["decision"], "deny");
+
+    let dead = closed_port().to_string();
+    let dead_allow = run_hook_json(
+        &[
+            "--host",
+            "antigravity",
+            "--mode",
+            "strict",
+            "--port",
+            &dead,
+            "--timeout-ms",
+            "120",
+        ],
+        state.path(),
+        &[],
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "strict-ag",
+            "toolCall": { "name": "edit_file", "args": { "Path": "crates/a/src/main.rs" } }
+        }),
+    );
+    assert_eq!(dead_allow, json!({ "decision": "allow" }));
+}
+
+fn spawn_setup_and_get_url(home: &TempDir) -> (std::process::Child, String) {
+    let mut child = Command::new(axon_bin())
+        .arg("setup")
+        .env("USERPROFILE", home.path())
+        .env("HOME", home.path())
+        .env("CODEX_HOME", home.path().join("codex"))
+        .env("DSH_HOME", home.path().join("dsh"))
+        .env("CLAUDE_CONFIG_DIR", home.path().join("claude"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn axon setup");
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut url = String::new();
+    reader.read_line(&mut url).expect("read setup URL");
+    let url = url.trim().to_string();
+    assert!(
+        url.starts_with("http://127.0.0.1:"),
+        "unexpected url: {url}"
+    );
+    (child, url)
+}
+
+fn http_setup_request(url: &str, method: &str, body: Option<&str>) -> String {
+    let without_scheme = url.strip_prefix("http://").unwrap();
+    let (host_port, path_part) = without_scheme.split_once('/').unwrap();
+    let path = format!("/{path_part}");
+    let mut stream = TcpStream::connect(host_port).expect("connect setup server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let req = match body {
+        Some(b) => format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nOrigin: http://{host_port}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        ),
+        None => {
+            format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n")
+        }
+    };
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    resp
+}
+
+#[test]
+fn setup_http_flow_enables_and_revokes_codex_backup_and_hooks() {
+    let home = tempdir().unwrap();
+    let codex_dir = home.path().join("codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let orig_codex_hooks = r#"{
+  "hooks": {
+    "PreToolUse": [
+      { "hooks": [ { "type": "command", "command": "node C:/legacy/gate.cjs", "timeout": 8 } ] }
+    ]
+  }
+}
+"#;
+    fs::write(codex_dir.join("hooks.json"), orig_codex_hooks).unwrap();
+
+    // 1. GET setup HTML + POST enable with hook checkbox (strict mode)
+    let (mut child1, url1) = spawn_setup_and_get_url(&home);
+    let page = http_setup_request(&url1, "GET", None);
+    assert!(page.starts_with("HTTP/1.1 200 OK"), "{page}");
+    assert!(page.contains("enable_hook"));
+    assert!(page.contains("fill-pool"));
+    assert!(page.contains("strict"));
+    assert!(page.contains("value=\"claude\""));
+    assert!(page.contains("value=\"antigravity\""));
+    assert!(page.contains("value=\"codex\""));
+    assert!(page.contains("value=\"dsh\""));
+
+    let enable_resp = http_setup_request(
+        &url1,
+        "POST",
+        Some("host=codex&enable_hook=1&hook_mode=strict&action=enable"),
+    );
+    assert!(enable_resp.starts_with("HTTP/1.1 200 OK"), "{enable_resp}");
+    assert!(child1.wait().unwrap().success());
+
+    assert_eq!(
+        fs::read_to_string(codex_dir.join("hooks.json.bak")).unwrap(),
+        orig_codex_hooks
+    );
+    let switched = fs::read_to_string(codex_dir.join("hooks.json")).unwrap();
+    assert!(!switched.contains("gate.cjs"));
+    assert!(switched.contains("hook --host codex --mode strict"));
+
+    // 2. POST disable restores exact legacy gate.cjs hooks.json and removes .bak
+    let (mut child2, url2) = spawn_setup_and_get_url(&home);
+    let disable_resp = http_setup_request(&url2, "POST", Some("host=codex&action=disable"));
+    assert!(
+        disable_resp.starts_with("HTTP/1.1 200 OK"),
+        "{disable_resp}"
+    );
+    assert!(child2.wait().unwrap().success());
+
+    assert!(!codex_dir.join("hooks.json.bak").exists());
+    assert_eq!(
+        fs::read_to_string(codex_dir.join("hooks.json")).unwrap(),
+        orig_codex_hooks
+    );
+}

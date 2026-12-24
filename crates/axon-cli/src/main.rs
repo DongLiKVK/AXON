@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use axon_bench::BenchSuite;
-use axon_cli::{bench_cmd, demo, inspect, pipeline, replay, route_cmd, soak};
+use axon_cli::{bench_cmd, demo, hook_cmd, inspect, pipeline, replay, route_cmd, soak};
 use axon_security::{Level, Operation};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -42,6 +42,8 @@ enum InspectFormatArg {
 enum Commands {
     /// Open the local browser setup page to select hosts and apply changes only after explicit consent.
     Setup(setup::Options),
+    /// Native cross-harness fail-open hook gate enforcing free-pool-first dispatch.
+    Hook(hook_cmd::HookOptions),
     /// Serve the Axon lead-engineer workflow over MCP stdio, or print its connection settings.
     Mcp(harness::Options),
     /// Render a Swarm DAG and optional execution report as a self-contained topology on stdout.
@@ -334,7 +336,7 @@ impl Commands {
     fn operation(&self) -> Operation {
         use Commands::*;
         match self {
-            Setup(_) => Operation::TrustedTool,
+            Setup(_) | Hook(_) => Operation::TrustedTool,
             Mcp(options) if options.connects_to_pool() => Operation::TrustedTool,
             Mcp(_) | Topology(_) => Operation::ReadOnly,
             Doctor { .. }
@@ -425,6 +427,10 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Commands::Hook(options) => {
+            hook_cmd::run_cli(options);
+            ExitCode::SUCCESS
+        }
         Commands::Topology(options) => match options.run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {

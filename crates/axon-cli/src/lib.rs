@@ -3,6 +3,7 @@
 pub mod bench_cmd;
 pub mod demo;
 pub mod git_ops;
+pub mod hook_cmd;
 pub mod inspect;
 pub mod pipeline;
 pub mod replay;
