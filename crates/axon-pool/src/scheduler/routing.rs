@@ -816,6 +816,8 @@ impl PoolScheduler {
                 max_concurrency: acc.max_concurrency,
                 budget_state: probe.map(|p| p.budget_state.as_str().to_string()),
                 min_remaining: probe.and_then(|p| p.min_remaining),
+                remaining: probe.map(|p| p.remaining.clone()).unwrap_or_default(),
+                reset_at: probe.map(|p| p.reset_at.clone()).unwrap_or_default(),
                 models_count: probe.map_or(0, |p| p.models.len()),
                 last_error: probe
                     .and_then(|p| p.error.clone())

@@ -311,6 +311,25 @@ function renderActive(d){
   host.append(grid);
 }
 
+function fmtReset(raw){
+  if(!raw)return "";
+  const ts=Date.parse(raw);
+  if(Number.isFinite(ts)){
+    const diff=Math.floor((ts-nowServerMs())/1000);
+    return diff>0?(fmtSec(diff)+"后重置"):"即将重置";
+  }
+  return String(raw).trim().slice(0,24)+" 重置";
+}
+
+function appendQuotaRow(card,label,rawFrac,resetRaw,extraTag){
+  const v=Number(rawFrac),pct=Math.max(0,Math.min(100,Math.round(v<=1?v*100:v)));
+  const br=el("div","bar"),fill=el("i",pct<15?"low":pct<35?"warn":"");
+  fill.style.width=pct+"%";br.append(fill);
+  const rstText=fmtReset(resetRaw);
+  const txt=label+" "+pct+"%"+(rstText?" · "+rstText:"")+(extraTag?" · "+extraTag:"");
+  card.append(el("div","meta",txt),br);
+}
+
 function renderSlots(d){
   const host=$("slotHost");host.replaceChildren();
   const sl=d.slots||{},clis=(sl.cliAccounts||[]).filter(a=>a.enabled!==false),eps=sl.endpoints||[];
@@ -326,7 +345,15 @@ function renderSlots(d){
     const p50=a.profile&&(a.profile.p50LatencyMs??a.profile.latencyP50Ms);
     if(p50!=null)ch.append(el("span","chip","P50 "+Math.round(p50)+"ms"));
     c.append(r1,ch);
-    if(a.minRemaining!=null){
+    const rem=a.remaining||{},rst=a.resetAt||{};
+    const lowerModel=String(a.model||"").toLowerCase();
+    const is3p=lowerModel.startsWith("claude-")||lowerModel.startsWith("gpt-");
+    const k5=is3p?(rem["3p-5h"]!=null?"3p-5h":(rem["gemini-5h"]!=null?"gemini-5h":null)):(rem["gemini-5h"]!=null?"gemini-5h":(rem["3p-5h"]!=null?"3p-5h":null));
+    const kw=is3p?(rem["3p-weekly"]!=null?"3p-weekly":(rem["gemini-weekly"]!=null?"gemini-weekly":null)):(rem["gemini-weekly"]!=null?"gemini-weekly":(rem["3p-weekly"]!=null?"3p-weekly":null));
+    if(k5!=null||kw!=null){
+      if(k5!=null)appendQuotaRow(c,"5h 额度",rem[k5],rst[k5],kw==null?a.budgetState:"");
+      if(kw!=null)appendQuotaRow(c,"周额度",rem[kw],rst[kw],a.budgetState);
+    }else if(a.minRemaining!=null){
       const rawRem=Number(a.minRemaining);const pct=Math.max(0,Math.min(100,Math.round(rawRem<=1?rawRem*100:rawRem))),br=el("div","bar"),fill=el("i",pct<15?"low":pct<35?"warn":"");
       fill.style.width=pct+"%";br.append(fill);
       c.append(br,el("div","meta","剩余额度 "+pct+"%"+(a.budgetState?" · "+a.budgetState:"")));
@@ -927,5 +954,13 @@ mod tests {
         assert!(html.contains("/api/endpoints"));
         assert!(html.contains("编辑 / 获取模型"));
         assert!(html.contains("保存并立即生效"));
+    }
+
+    #[test]
+    fn renders_cli_per_window_quota_bars_and_reset_hints() {
+        let html = render_dashboard_html(41820, "tok");
+        assert!(html.contains("5h 额度"));
+        assert!(html.contains("周额度"));
+        assert!(html.contains("resetAt"));
     }
 }

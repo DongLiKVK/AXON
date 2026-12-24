@@ -59,9 +59,7 @@ pub const DEFAULT_LOGICAL_BUDGET_UNIT: &str = "pool_logical_units";
 pub const DEFAULT_LOGICAL_INITIAL_BUDGET: u64 = 100;
 pub const DEFAULT_LOGICAL_RESERVE_AMOUNT: u64 = 10;
 
-/// Optional kernel budget linkage for a pool dispatch.
-///
-/// Separates total budget accounting (`axon-core::BudgetAccount`) from concurrency & cooldown windows.
+/// Optional kernel budget linkage separating total budget accounting from concurrency & cooldown windows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchBudgetSpec {
@@ -496,6 +494,10 @@ pub struct CliSlotStatus {
     pub max_concurrency: usize,
     pub budget_state: Option<String>,
     pub min_remaining: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub remaining: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reset_at: BTreeMap<String, String>,
     pub models_count: usize,
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -722,12 +724,10 @@ impl PoolScheduler {
         )
     }
 
-    /// Current online routing policy.
     pub fn online_policy(&self) -> &OnlineRoutingPolicy {
         &self.online_policy
     }
 
-    /// Current scheduling mode.
     pub fn scheduling_mode(&self) -> PoolSchedulingMode {
         self.scheduling_mode
     }
@@ -779,12 +779,10 @@ impl PoolScheduler {
         self
     }
 
-    /// Return the active [`crate::secrets::SecretStore`] bound to this scheduler.
     pub fn secret_store(&self) -> &Arc<crate::secrets::SecretStore> {
         &self.secret_store
     }
 
-    /// Resolve an endpoint API key from the secret vault first, then process env.
     pub fn resolve_api_key(&self, env_name: &str) -> Option<String> {
         self.secret_store.resolve(env_name)
     }

@@ -326,7 +326,7 @@
     "crates/axon-core/src/state.rs": 2178,
     "crates/axon-pool/src/http.rs": 1263,
     "crates/axon-pool/src/http_writer.rs": 1537,
-    "crates/axon-pool/src/scheduler.rs": 1346,
+    "crates/axon-pool/src/scheduler.rs": 1344,
     "crates/axon-pool/src/scheduler/slot_exec.rs": 1269,
     "crates/axon-security/src/l0_preflight.rs": 1391,
     "crates/axon-store/src/pool_ledger.rs": 1363,
