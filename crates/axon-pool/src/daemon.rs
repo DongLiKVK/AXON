@@ -16,9 +16,9 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -28,7 +28,9 @@ use uuid::Uuid;
 use crate::PoolError;
 use crate::config::CostTier;
 use crate::ledger::{StoredDispatchVerification, VerificationOutcome};
-use crate::scheduler::{DispatchBudgetSpec, DispatchRequest, PoolScheduler, wall_now_ms};
+use crate::scheduler::{
+    AdmissionCheck, DispatchBudgetSpec, DispatchRequest, PoolScheduler, wall_now_ms,
+};
 use crate::worktree::{
     IsolatedWorktree, apply_candidate_worktree, paths_overlap, validate_owned_files,
 };
@@ -149,6 +151,17 @@ impl Drop for DaemonHandle {
     }
 }
 
+#[derive(Debug, Clone)]
+struct QueuedEntry {
+    job_id: String,
+    role: &'static str,
+    #[allow(dead_code)]
+    enqueued_at_ms: u64,
+}
+
+type AdmissionOutcome = Result<(&'static str, Option<usize>), String>;
+type AdmissionSender = mpsc::SyncSender<AdmissionOutcome>;
+
 #[derive(Debug)]
 struct DaemonState {
     scheduler: Arc<PoolScheduler>,
@@ -161,6 +174,7 @@ struct DaemonState {
     mcp_token: Option<String>,
     startup_reaped_worktrees: usize,
     shutdown: Arc<AtomicBool>,
+    queue: Mutex<VecDeque<QueuedEntry>>,
     jobs: Mutex<JobStore>,
     outputs: Mutex<OutputStore>,
 }
@@ -168,11 +182,15 @@ struct DaemonState {
 #[derive(Debug)]
 struct DaemonJob {
     job_id: String,
-    status: &'static str, // "running" | "completed" | "failed"
+    status: &'static str, // "queued" | "running" | "completed" | "failed"
     result: Option<Value>,
     error: Option<String>,
     workspace_root: Option<PathBuf>,
     owned_files: Vec<String>,
+    enqueued_at_ms: u64,
+    #[allow(dead_code)]
+    started_at_ms: Option<u64>,
+    queue_wait_ms: u64,
     finished_at_ms: Option<u64>,
 }
 
@@ -189,7 +207,10 @@ impl JobStore {
         self.order.push_back(id);
         while self.order.len() > MAX_JOB_RECORDS {
             if let Some(oldest) = self.order.pop_front() {
-                let can_evict = self.map.get(&oldest).is_some_and(|j| j.status != "running");
+                let can_evict = self
+                    .map
+                    .get(&oldest)
+                    .is_some_and(|j| !matches!(j.status, "running" | "queued"));
                 if can_evict {
                     self.map.remove(&oldest);
                 } else {
@@ -202,7 +223,7 @@ impl JobStore {
 
     fn has_active_overlap(&self, repo_root: &Path, candidate_owned: &[String]) -> bool {
         for job in self.map.values() {
-            if job.status != "running" {
+            if !matches!(job.status, "running" | "queued") {
                 continue;
             }
             if job.workspace_root.as_deref() == Some(repo_root)
@@ -218,7 +239,18 @@ impl JobStore {
     }
 
     fn active_count(&self) -> usize {
+        self.map
+            .values()
+            .filter(|j| matches!(j.status, "running" | "queued"))
+            .count()
+    }
+
+    fn running_count(&self) -> usize {
         self.map.values().filter(|j| j.status == "running").count()
+    }
+
+    fn queued_count(&self) -> usize {
+        self.map.values().filter(|j| j.status == "queued").count()
     }
 }
 
@@ -351,6 +383,7 @@ fn prepare_daemon(
         mcp_token,
         startup_reaped_worktrees,
         shutdown: Arc::new(AtomicBool::new(false)),
+        queue: Mutex::new(VecDeque::new()),
         jobs: Mutex::new(JobStore::default()),
         outputs: Mutex::new(OutputStore::default()),
     });
@@ -455,7 +488,15 @@ fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) {
         }
         ("GET", "/api/status") => match state.scheduler.status(wall_now_ms()) {
             Ok(pool) => {
-                let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                let (active_jobs, running_jobs, queued_jobs, total_jobs) = {
+                    let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        jobs.active_count(),
+                        jobs.running_count(),
+                        jobs.queued_count(),
+                        jobs.map.len(),
+                    )
+                };
                 send_json_response(
                     &mut stream,
                     200,
@@ -466,8 +507,11 @@ fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) {
                         "port": state.bind_addr.port(),
                         "pid": std::process::id(),
                         "writerEnabled": state.writer_enabled,
-                        "activeJobs": jobs.active_count(),
-                        "totalJobs": jobs.map.len(),
+                        "activeJobs": active_jobs,
+                        "runningJobs": running_jobs,
+                        "queuedJobs": queued_jobs,
+                        "maxQueueDepth": state.scheduler.config().policy.max_queue_depth,
+                        "totalJobs": total_jobs,
                         "startupReapedWorktrees": state.startup_reaped_worktrees,
                         "pool": pool,
                     }),
@@ -584,6 +628,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) {
                 return;
             }
             state.shutdown.store(true, Ordering::Release);
+            state.scheduler.notify_all_waiters();
             send_json_response(
                 &mut stream,
                 200,
@@ -815,6 +860,11 @@ fn tool_status(state: &DaemonState) -> Result<Value, String> {
         .scheduler
         .free_lane_counts(now_ms, state.writer_enabled)
         .map_err(|e| e.to_string())?;
+    let (running_jobs, queued_jobs) = {
+        let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        (jobs.running_count(), jobs.queued_count())
+    };
+    let max_queue_depth = state.scheduler.config().policy.max_queue_depth;
     let ready = free_read > 0 || free_write > 0;
     Ok(json!({
         "ok": true,
@@ -824,6 +874,11 @@ fn tool_status(state: &DaemonState) -> Result<Value, String> {
                 "readyForDispatch": ready,
                 "freeReadonlyIdle": free_read,
                 "freeWriterIdle": free_write,
+                "runningJobs": running_jobs,
+                "queuedJobs": queued_jobs,
+                "maxQueueDepth": max_queue_depth,
+                "maxGlobalConcurrency": pool.max_global_concurrency,
+                "maxCliConcurrency": pool.max_cli_concurrency,
             },
             "endpoints": pool.endpoints,
             "cliAccounts": pool.cli_accounts,
@@ -900,15 +955,19 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
 
     match role.as_str() {
         "readonly" => {
+            let enqueued_at_ms = wall_now_ms();
             {
                 let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
                 jobs.insert(DaemonJob {
                     job_id: job_id.clone(),
-                    status: "running",
+                    status: "queued",
                     result: None,
                     error: None,
                     workspace_root: None,
                     owned_files: Vec::new(),
+                    enqueued_at_ms,
+                    started_at_ms: None,
+                    queue_wait_ms: 0,
                     finished_at_ms: None,
                 });
             }
@@ -926,15 +985,39 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
             req.task_profile_key = Some(axon_router::TASK_PROFILE_READONLY.to_string());
             req.budget = Some(DispatchBudgetSpec::logical_default(&job_id));
 
+            let (admission_tx, admission_rx) = if is_async {
+                let (tx, rx) = mpsc::sync_channel::<AdmissionOutcome>(1);
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+
             let run = {
                 let state_bg = Arc::clone(state);
                 let job_id_bg = job_id.clone();
-                move || {
+                move || -> Result<(), String> {
+                    let Some((permit, queue_wait_ms)) = acquire_queued_permit(
+                        &state_bg,
+                        &job_id_bg,
+                        "readonly",
+                        enqueued_at_ms,
+                        &admission_tx,
+                        |now_ms| state_bg.scheduler.try_reserve_readonly_permit(&req, now_ms),
+                        |now_ms| state_bg.scheduler.has_free_openai_readonly(&req, now_ms),
+                    )?
+                    else {
+                        return Ok(());
+                    };
                     let cancel = AtomicBool::new(false);
-                    let outcome = state_bg.scheduler.dispatch_readonly(&req, &cancel);
+                    let outcome = state_bg.scheduler.dispatch_readonly_with_permit(
+                        &req,
+                        permit,
+                        queue_wait_ms,
+                        &cancel,
+                    );
                     let mut jobs = state_bg.jobs.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(job) = jobs.map.get_mut(&job_id_bg) else {
-                        return;
+                        return Ok(());
                     };
                     job.finished_at_ms = Some(wall_now_ms());
                     match outcome {
@@ -966,6 +1049,7 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                                     "costKnown": matches!(receipt.usage.cost, axon_provider::CostVisibility::Known { .. }),
                                 },
                                 "latencyMs": receipt.latency_ms,
+                                "queueWaitMs": queue_wait_ms,
                                 "prefixHash": receipt.prefix_hash,
                                 "prefixBytes": receipt.prefix_bytes,
                                 "redactionHits": receipt.redaction_hits,
@@ -984,14 +1068,21 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                             job.error = Some(e.to_string());
                         }
                     }
+                    Ok(())
                 }
             };
 
             if is_async {
-                thread::spawn(run);
-                Ok(json!({"ok": true, "jobId": job_id, "status": "running"}))
+                thread::spawn(move || {
+                    let _ = run();
+                });
+                let admission = admission_rx
+                    .expect("async admission channel")
+                    .recv()
+                    .map_err(|_| "dispatch worker exited before admission".to_string())??;
+                Ok(build_async_dispatch_response(&job_id, admission))
             } else {
-                run();
+                run()?;
                 tool_job_status(&json!({"jobId": job_id}), state)
             }
         }
@@ -1030,6 +1121,7 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
 
+            let enqueued_at_ms = wall_now_ms();
             {
                 let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
                 if jobs.has_active_overlap(&repo_root, &owned_files) {
@@ -1037,23 +1129,45 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                 }
                 jobs.insert(DaemonJob {
                     job_id: job_id.clone(),
-                    status: "running",
+                    status: "queued",
                     result: None,
                     error: None,
                     workspace_root: Some(repo_root.clone()),
                     owned_files: owned_files.clone(),
+                    enqueued_at_ms,
+                    started_at_ms: None,
+                    queue_wait_ms: 0,
                     finished_at_ms: None,
                 });
             }
 
+            let (admission_tx, admission_rx) = if is_async {
+                let (tx, rx) = mpsc::sync_channel::<AdmissionOutcome>(1);
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+
             let run = {
                 let state_bg = Arc::clone(state);
                 let job_id_bg = job_id.clone();
-                move || {
+                move || -> Result<(), String> {
+                    let Some((permits, queue_wait_ms)) = acquire_queued_permit(
+                        &state_bg,
+                        &job_id_bg,
+                        "writer",
+                        enqueued_at_ms,
+                        &admission_tx,
+                        |now_ms| state_bg.scheduler.try_reserve_writer_permits(now_ms),
+                        |_| false,
+                    )?
+                    else {
+                        return Ok(());
+                    };
                     let cancel = AtomicBool::new(false);
                     let budget_spec = DispatchBudgetSpec::logical_default(&job_id_bg);
                     let logical_task_id = budget_spec.logical_task_id.clone();
-                    let wt_t0 = std::time::Instant::now();
+                    let wt_t0 = Instant::now();
                     let mut wt = match IsolatedWorktree::create_for_attempt(
                         &repo_root,
                         &state_bg.worktree_dir,
@@ -1067,20 +1181,22 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                     ) {
                         Ok(w) => w,
                         Err(e) => {
+                            drop(permits);
                             finish_failed(&state_bg, &job_id_bg, e.to_string());
-                            return;
+                            return Ok(());
                         }
                     };
                     if let Err(e) = wt.assert_clean_fresh() {
+                        drop(permits);
                         wt.cleanup();
                         finish_failed(&state_bg, &job_id_bg, e.to_string());
-                        return;
+                        return Ok(());
                     }
                     let _ = wt.set_stamp_task_id(budget_spec.task_id.clone());
                     let worktree_ms = wt_t0.elapsed().as_millis() as u64;
                     let _ = wt.mark_dispatched(None);
                     let task_profile = axon_router::infer_writer_task_profile_key(&owned_files);
-                    let call = state_bg.scheduler.dispatch_cli_writer_with_profile(
+                    let call = state_bg.scheduler.dispatch_cli_writer_with_permits(
                         &job_id_bg,
                         &prompt,
                         wt.worktree_path(),
@@ -1090,6 +1206,8 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                         Some(&budget_spec),
                         worktree_ms,
                         Some(task_profile),
+                        permits,
+                        queue_wait_ms,
                         &cancel,
                     );
                     let receipt = match call {
@@ -1097,7 +1215,7 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                         Err(e) => {
                             wt.cleanup();
                             finish_failed(&state_bg, &job_id_bg, e.to_string());
-                            return;
+                            return Ok(());
                         }
                     };
                     let report = match wt.inspect_changes(&owned_files) {
@@ -1105,7 +1223,7 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                         Err(e) => {
                             wt.cleanup();
                             finish_failed(&state_bg, &job_id_bg, e.to_string());
-                            return;
+                            return Ok(());
                         }
                     };
                     if keep_worktree {
@@ -1143,6 +1261,7 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                                 "costKnown": matches!(receipt.usage.cost, axon_provider::CostVisibility::Known { .. }),
                             },
                             "latencyMs": receipt.latency_ms,
+                            "queueWaitMs": queue_wait_ms,
                             "redactionHits": receipt.redaction_hits,
                             "fullText": full_text,
                             "fullTextChars": total_utf16,
@@ -1154,14 +1273,21 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                             "worktree": report,
                         }));
                     }
+                    Ok(())
                 }
             };
 
             if is_async {
-                thread::spawn(run);
-                Ok(json!({"ok": true, "jobId": job_id, "status": "running"}))
+                thread::spawn(move || {
+                    let _ = run();
+                });
+                let admission = admission_rx
+                    .expect("async admission channel")
+                    .recv()
+                    .map_err(|_| "dispatch worker exited before admission".to_string())??;
+                Ok(build_async_dispatch_response(&job_id, admission))
             } else {
-                run();
+                run()?;
                 tool_job_status(&json!({"jobId": job_id}), state)
             }
         }
@@ -1226,6 +1352,191 @@ fn tool_apply_worktree(args: &Value, state: &DaemonState) -> Result<Value, Strin
     serde_json::to_value(report).map_err(|e| e.to_string())
 }
 
+fn is_queue_turn(
+    queue: &VecDeque<QueuedEntry>,
+    job_id: &str,
+    role: &'static str,
+    openai_free: bool,
+) -> bool {
+    if role == "readonly" && openai_free {
+        queue
+            .iter()
+            .find(|e| e.role == "readonly")
+            .is_some_and(|e| e.job_id == job_id)
+    } else {
+        queue.front().is_some_and(|e| e.job_id == job_id)
+    }
+}
+
+fn remove_from_queue(state: &DaemonState, job_id: &str) {
+    let mut queue = state.queue.lock().unwrap_or_else(|e| e.into_inner());
+    queue.retain(|e| e.job_id != job_id);
+}
+
+fn queue_position(state: &DaemonState, job_id: &str) -> Option<usize> {
+    let queue = state.queue.lock().unwrap_or_else(|e| e.into_inner());
+    queue
+        .iter()
+        .position(|e| e.job_id == job_id)
+        .map(|idx| idx + 1)
+}
+
+fn mark_job_running(state: &DaemonState, job_id: &str, queue_wait_ms: u64) {
+    let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(job) = jobs.map.get_mut(job_id) {
+        job.status = "running";
+        job.started_at_ms = Some(wall_now_ms());
+        job.queue_wait_ms = queue_wait_ms;
+    }
+}
+
+fn remove_job(state: &DaemonState, job_id: &str) {
+    let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    jobs.map.remove(job_id);
+    jobs.order.retain(|id| id != job_id);
+}
+
+fn send_admission(tx: &Option<AdmissionSender>, val: AdmissionOutcome) {
+    if let Some(sender) = tx {
+        let _ = sender.send(val);
+    }
+}
+
+fn build_async_dispatch_response(
+    job_id: &str,
+    (initial_status, queue_pos): (&'static str, Option<usize>),
+) -> Value {
+    let mut resp = json!({
+        "ok": true,
+        "jobId": job_id,
+        "status": initial_status,
+    });
+    if let Some(pos) = queue_pos {
+        resp["queuePosition"] = json!(pos);
+    }
+    resp
+}
+
+fn acquire_queued_permit<P, R, F>(
+    state: &DaemonState,
+    job_id: &str,
+    role: &'static str,
+    enqueued_at_ms: u64,
+    admission_tx: &Option<AdmissionSender>,
+    mut try_reserve: R,
+    mut has_openai_free: F,
+) -> Result<Option<(P, u64)>, String>
+where
+    R: FnMut(u64) -> Result<P, AdmissionCheck>,
+    F: FnMut(u64) -> bool,
+{
+    let policy = &state.scheduler.config().policy;
+    let max_queue_depth = policy.max_queue_depth;
+    let queue_wait_ms = policy.queue_wait_ms;
+
+    {
+        let mut queue = state.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.is_empty() {
+            match try_reserve(enqueued_at_ms) {
+                Ok(permit) => {
+                    drop(queue);
+                    mark_job_running(state, job_id, 0);
+                    send_admission(admission_tx, Ok(("running", None)));
+                    return Ok(Some((permit, 0)));
+                }
+                Err(AdmissionCheck::PermanentUnavailable(msg)) => {
+                    drop(queue);
+                    finish_failed(state, job_id, msg);
+                    send_admission(admission_tx, Ok(("failed", None)));
+                    return Ok(None);
+                }
+                Err(AdmissionCheck::BusyWaitable | AdmissionCheck::ReadyNow) => {}
+            }
+        }
+
+        if max_queue_depth == 0 || queue_wait_ms == 0 {
+            drop(queue);
+            remove_job(state, job_id);
+            let msg = "all eligible slots are busy (queueing disabled)".to_string();
+            send_admission(admission_tx, Err(msg.clone()));
+            return Err(msg);
+        }
+        if queue.len() >= max_queue_depth {
+            let len = queue.len();
+            drop(queue);
+            remove_job(state, job_id);
+            let msg = format!("dispatch queue is full ({len}/{max_queue_depth})");
+            send_admission(admission_tx, Err(msg.clone()));
+            return Err(msg);
+        }
+
+        queue.push_back(QueuedEntry {
+            job_id: job_id.to_string(),
+            role,
+            enqueued_at_ms,
+        });
+        let pos = queue.len();
+        drop(queue);
+        send_admission(admission_tx, Ok(("queued", Some(pos))));
+    }
+
+    let wait_t0 = Instant::now();
+    let deadline = wait_t0 + Duration::from_millis(queue_wait_ms);
+    loop {
+        if state.shutdown.load(Ordering::Acquire) {
+            remove_from_queue(state, job_id);
+            finish_failed(state, job_id, "daemon shutting down".into());
+            state.scheduler.notify_all_waiters();
+            return Ok(None);
+        }
+        if Instant::now() >= deadline {
+            remove_from_queue(state, job_id);
+            finish_failed(
+                state,
+                job_id,
+                format!("queue wait timeout after {queue_wait_ms}ms"),
+            );
+            state.scheduler.notify_all_waiters();
+            return Ok(None);
+        }
+
+        let epoch = state.scheduler.slot_release_epoch();
+        let now_ms = wall_now_ms();
+        {
+            let mut queue = state.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let openai_free = role == "readonly" && has_openai_free(now_ms);
+            if is_queue_turn(&queue, job_id, role, openai_free) {
+                match try_reserve(now_ms) {
+                    Ok(permit) => {
+                        queue.retain(|e| e.job_id != job_id);
+                        drop(queue);
+                        let waited = wait_t0.elapsed().as_millis() as u64;
+                        mark_job_running(state, job_id, waited);
+                        state.scheduler.notify_all_waiters();
+                        return Ok(Some((permit, waited)));
+                    }
+                    Err(AdmissionCheck::PermanentUnavailable(msg)) => {
+                        queue.retain(|e| e.job_id != job_id);
+                        drop(queue);
+                        finish_failed(state, job_id, msg);
+                        state.scheduler.notify_all_waiters();
+                        return Ok(None);
+                    }
+                    Err(AdmissionCheck::BusyWaitable | AdmissionCheck::ReadyNow) => {}
+                }
+            }
+        }
+
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            continue;
+        }
+        let _ = state
+            .scheduler
+            .wait_for_slot_release(epoch, rem.min(Duration::from_millis(200)));
+    }
+}
+
 fn finish_failed(state: &DaemonState, job_id: &str, error: String) {
     let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(job) = jobs.map.get_mut(job_id) {
@@ -1241,30 +1552,57 @@ fn tool_job_status(args: &Value, state: &DaemonState) -> Result<Value, String> {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "missing jobId".to_string())?;
-    let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
-    let job = jobs
-        .map
-        .get(job_id)
-        .ok_or_else(|| format!("unknown jobId `{job_id}`"))?;
-    match job.status {
+    let (id, status, enqueued_at_ms, queue_wait_ms, result, error) = {
+        let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let job = jobs
+            .map
+            .get(job_id)
+            .ok_or_else(|| format!("unknown jobId `{job_id}`"))?;
+        (
+            job.job_id.clone(),
+            job.status,
+            job.enqueued_at_ms,
+            job.queue_wait_ms,
+            job.result.clone(),
+            job.error.clone(),
+        )
+    };
+    match status {
+        "queued" => {
+            let queue_pos = queue_position(state, &id);
+            let queued_ms = wall_now_ms().saturating_sub(enqueued_at_ms);
+            Ok(json!({
+                "ok": true,
+                "job": {
+                    "jobId": id,
+                    "status": "queued",
+                    "queuePosition": queue_pos,
+                    "queuedMs": queued_ms,
+                }
+            }))
+        }
         "running" => Ok(json!({
             "ok": true,
-            "job": { "jobId": job.job_id, "status": "running" }
+            "job": {
+                "jobId": id,
+                "status": "running",
+                "queueWaitMs": queue_wait_ms,
+            }
         })),
         "completed" => Ok(json!({
             "ok": true,
             "job": {
-                "jobId": job.job_id,
+                "jobId": id,
                 "status": "completed",
-                "result": job.result.clone().unwrap_or(Value::Null),
+                "result": result.unwrap_or(Value::Null),
             }
         })),
         _ => Ok(json!({
             "ok": true,
             "job": {
-                "jobId": job.job_id,
+                "jobId": id,
                 "status": "failed",
-                "error": job.error.clone().unwrap_or_else(|| "job failed".into()),
+                "error": error.unwrap_or_else(|| "job failed".into()),
             }
         })),
     }

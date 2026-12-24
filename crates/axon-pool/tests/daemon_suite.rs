@@ -3,7 +3,7 @@
 //! Uses a temporary mock `dispatch.mjs` script, temporary loopback servers, and temporary Git repos.
 //! Zero external network traffic, zero real credentials, standalone pure-Rust daemon.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 
 use axon_pool::{
     CliAccountConfig, CliBudgetState, CliDriver, CostTier, DEFAULT_INLINE_UTF16_LIMIT,
-    DaemonOptions, EndpointConfig, PoolConfig, PoolLedger, PoolPolicy, PoolScheduler,
-    query_daemon_health, query_daemon_status, resolve_node_exe, spawn_daemon,
+    DaemonOptions, DispatchRequest, EndpointConfig, PoolConfig, PoolLedger, PoolPolicy,
+    PoolScheduler, query_daemon_health, query_daemon_status, resolve_node_exe, spawn_daemon,
+    wall_now_ms,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -177,7 +178,7 @@ fn poll_job_done(port: u16, job_id: &str) -> Value {
         let (is_err, val) = mcp_call(port, None, "axon_job_status", json!({"jobId": job_id}));
         assert!(!is_err, "job status error: {val}");
         let status = val["job"]["status"].as_str().unwrap();
-        if status != "running" {
+        if !matches!(status, "running" | "queued") {
             return val["job"].clone();
         }
         assert!(Instant::now() < deadline, "timed out waiting for {job_id}");
@@ -239,6 +240,7 @@ fn daemon_http_health_status_auth_and_shutdown() {
             model: "gemini-4-neon-low".into(),
             rank: 0,
             isolation: "worktree".into(),
+            max_concurrency: 2,
             max_output_tokens: None,
         }],
         ..PoolConfig::default()
@@ -388,6 +390,7 @@ fn daemon_mcp_readonly_failover_and_cost_cap() {
             model: "gemini-4-neon-low".into(),
             rank: 1,
             isolation: "worktree".into(),
+            max_concurrency: 2,
             max_output_tokens: None,
         }],
         ..PoolConfig::default()
@@ -454,6 +457,7 @@ fn daemon_mcp_writer_worktree_and_scope_enforcement() {
             model: "auto".into(),
             rank: 0,
             isolation: "worktree".into(),
+            max_concurrency: 2,
             max_output_tokens: None,
         }],
         ..PoolConfig::default()
@@ -568,6 +572,7 @@ fn daemon_utf16_output_pagination_reassembles_exact_text() {
             model: "gemini-4-neon-low".into(),
             rank: 0,
             isolation: "worktree".into(),
+            max_concurrency: 2,
             max_output_tokens: None,
         }],
         ..PoolConfig::default()
@@ -1258,4 +1263,611 @@ fn mcp_apply_worktree_applies_mod_add_del_and_enforces_safety_guards() {
     assert!(!wt.worktree_path().exists());
 
     handle.stop();
+}
+
+fn write_concurrency_mock_dispatch_script(dir: &Path) -> PathBuf {
+    let script = dir.join("mock_concurrency_dispatch.mjs");
+    let body = r#"
+import fs from 'node:fs';
+import path from 'node:path';
+
+const [action, account, model, workspace] = process.argv.slice(2);
+const readStdinJson = () => {
+  const raw = fs.readFileSync(0, 'utf8');
+  return raw.trim() ? JSON.parse(raw) : '';
+};
+
+const sleepMs = async (prompt) => {
+  const m = /SLEEP_MS:(\d+)/.exec(prompt);
+  if (m) {
+    const ms = Number(m[1]);
+    if (ms > 0) {
+      await new Promise((r) => setTimeout(r, ms));
+    }
+  }
+};
+
+const maybeLog = (prompt, entry) => {
+  const m = /LOG_FILE:([^\r\n]+)/.exec(prompt);
+  if (m) {
+    const logPath = m[1].trim();
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    fs.appendFileSync(logPath, JSON.stringify(entry) + '\n');
+  }
+};
+
+if (action === 'report') {
+  const rawNames = process.env.MOCK_ACCOUNTS || 'acc-a,acc-b,worker-a';
+  const accounts = rawNames
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((name) => ({
+      account: name,
+      ok: true,
+      signedIn: true,
+      remaining: { 'gemini-5h': 0.9, 'gemini-weekly': 0.9 },
+      models: ['gemini-4-neon-low', 'gemini-4-neon-medium'],
+      budget: { state: 'normal' },
+    }));
+  process.stdout.write(JSON.stringify({ action: 'report', ok: true, accounts }) + '\n');
+  process.exit(0);
+}
+
+if (action === 'task') {
+  const prompt = String(readStdinJson());
+  if (prompt.includes('FORCE_TIMEOUT')) {
+    process.stdout.write(
+      JSON.stringify({
+        ok: false,
+        submitted: true,
+        model,
+        error: 'TIMEOUT',
+        stage: 'task',
+        elapsedMs: 10,
+      }) + '\n',
+    );
+    process.exit(1);
+  }
+  if (prompt.includes('FORCE_RATE_LIMIT')) {
+    process.stdout.write(
+      JSON.stringify({
+        ok: false,
+        submitted: true,
+        model,
+        error: 'QUOTA_OR_RATE',
+        stage: 'task',
+        elapsedMs: 10,
+      }) + '\n',
+    );
+    process.exit(1);
+  }
+  const start = Date.now();
+  await sleepMs(prompt);
+  const end = Date.now();
+  const tagMatch = /TAG:([^\s\r\n]+)/.exec(prompt);
+  maybeLog(prompt, {
+    account,
+    action: 'task',
+    startMs: start,
+    endMs: end,
+    promptTag: tagMatch ? tagMatch[1] : null,
+  });
+  process.stdout.write(
+    JSON.stringify({
+      ok: true,
+      submitted: true,
+      model,
+      response: `CLI_OK:${account}:${model}`,
+      truncated: false,
+      elapsedMs: Math.max(0, end - start),
+    }) + '\n',
+  );
+  process.exit(0);
+}
+
+if (action === 'write') {
+  const prompt = String(readStdinJson());
+  const start = Date.now();
+  await sleepMs(prompt);
+  const targetMatch = /TARGET:([^\s\r\n]+)/.exec(prompt);
+  if (targetMatch) {
+    const target = path.join(workspace, targetMatch[1]);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, 'pub fn updated() -> i32 { 42 }\n');
+  } else {
+    const target = path.join(workspace, 'src', 'lib.rs');
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, 'pub fn hello() -> i32 { 42 }\n');
+  }
+  const end = Date.now();
+  maybeLog(prompt, {
+    account,
+    action: 'write',
+    startMs: start,
+    endMs: end,
+  });
+  process.stdout.write(
+    JSON.stringify({
+      ok: true,
+      submitted: true,
+      model,
+      response: `WROTE:${account}:${model}`,
+      toolCalls: 1,
+      elapsedMs: Math.max(0, end - start),
+    }) + '\n',
+  );
+  process.exit(0);
+}
+
+process.stdout.write(JSON.stringify({ ok: false, error: 'BAD_REQUEST', submitted: false }) + '\n');
+process.exit(1);
+"#;
+    fs::write(&script, body).unwrap();
+    script
+}
+
+fn peak_overlap(intervals: &[(u64, u64)]) -> usize {
+    let mut events: Vec<(u64, i32)> = Vec::with_capacity(intervals.len() * 2);
+    for &(start, end) in intervals {
+        events.push((start, 1));
+        events.push((end, -1));
+    }
+    events.sort_by_key(|&(t, delta)| (t, delta));
+    let mut active = 0i32;
+    let mut peak = 0usize;
+    for (_, delta) in events {
+        active += delta;
+        if active > 0 {
+            peak = peak.max(active as usize);
+        }
+    }
+    peak
+}
+
+#[test]
+fn cli_single_account_multi_concurrency_runs_in_parallel() {
+    let tmp = TempDir::new().unwrap();
+    let script = write_concurrency_mock_dispatch_script(tmp.path());
+    let log_file = tmp.path().join("parallel_log.jsonl");
+    let cfg = PoolConfig {
+        policy: PoolPolicy {
+            max_cost_tier: CostTier::FreePool,
+            max_cli_concurrency: 2,
+            max_global_concurrency: 2,
+            allow_external_writer: true,
+            ..PoolPolicy::default()
+        },
+        cli_accounts: vec![CliAccountConfig {
+            account: "worker-a".into(),
+            display_name: "Worker A".into(),
+            enabled: true,
+            model: "gemini-4-neon-low".into(),
+            rank: 0,
+            isolation: "worktree".into(),
+            max_concurrency: 2,
+            max_output_tokens: None,
+        }],
+        ..PoolConfig::default()
+    };
+    let ledger = PoolLedger::open(&tmp.path().join("pool.db")).unwrap();
+    let driver = CliDriver::with_paths(resolve_node_exe(), Some(script));
+    let scheduler = Arc::new(PoolScheduler::with_cli_driver(cfg, ledger, driver).unwrap());
+    let handle = spawn_daemon(
+        make_daemon_opts(tmp.path(), true, DEFAULT_INLINE_UTF16_LIMIT, None),
+        scheduler,
+    )
+    .unwrap();
+    let port = handle.port();
+
+    let (st_err, st) = mcp_call(port, None, "axon_status", json!({}));
+    assert!(!st_err, "axon_status failed: {st}");
+    assert_eq!(st["pool"]["cliAccounts"][0]["maxConcurrency"], 2);
+    assert_eq!(st["pool"]["summary"]["freeReadonlyIdle"], 2);
+    assert_eq!(st["pool"]["summary"]["freeWriterIdle"], 2);
+    assert_eq!(st["pool"]["summary"]["maxCliConcurrency"], 2);
+    assert_eq!(st["pool"]["summary"]["maxGlobalConcurrency"], 2);
+
+    let prompt_1 = format!("SLEEP_MS:400 TAG:job1\nLOG_FILE:{}", log_file.display());
+    let prompt_2 = format!("SLEEP_MS:400 TAG:job2\nLOG_FILE:{}", log_file.display());
+
+    let (e1, d1) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({"prompt": prompt_1, "role": "readonly", "async": true}),
+    );
+    let (e2, d2) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({"prompt": prompt_2, "role": "readonly", "async": true}),
+    );
+    assert!(!e1, "dispatch 1 failed: {d1}");
+    assert!(!e2, "dispatch 2 failed: {d2}");
+
+    let j1 = poll_job_done(port, d1["jobId"].as_str().unwrap());
+    let j2 = poll_job_done(port, d2["jobId"].as_str().unwrap());
+    assert_eq!(j1["status"], "completed", "job1: {j1}");
+    assert_eq!(j2["status"], "completed", "job2: {j2}");
+
+    let raw = fs::read_to_string(&log_file).unwrap();
+    let intervals: Vec<(u64, u64)> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            let v: Value = serde_json::from_str(line).unwrap();
+            (v["startMs"].as_u64().unwrap(), v["endMs"].as_u64().unwrap())
+        })
+        .collect();
+    assert_eq!(intervals.len(), 2, "expected 2 logged runs: {raw}");
+    assert_eq!(
+        peak_overlap(&intervals),
+        2,
+        "expected parallel overlap of 2, got intervals={intervals:?}"
+    );
+
+    handle.stop();
+}
+
+#[test]
+fn cli_multi_account_least_loaded_spreads_across_accounts() {
+    let tmp = TempDir::new().unwrap();
+    let script = write_concurrency_mock_dispatch_script(tmp.path());
+    let cfg = PoolConfig {
+        policy: PoolPolicy {
+            max_cost_tier: CostTier::FreePool,
+            max_cli_concurrency: 4,
+            max_global_concurrency: 4,
+            ..PoolPolicy::default()
+        },
+        cli_accounts: vec![
+            CliAccountConfig {
+                account: "acc-a".into(),
+                display_name: "Account A".into(),
+                enabled: true,
+                model: "gemini-4-neon-low".into(),
+                rank: 1,
+                isolation: "worktree".into(),
+                max_concurrency: 2,
+                max_output_tokens: None,
+            },
+            CliAccountConfig {
+                account: "acc-b".into(),
+                display_name: "Account B".into(),
+                enabled: true,
+                model: "gemini-4-neon-low".into(),
+                rank: 2,
+                isolation: "worktree".into(),
+                max_concurrency: 2,
+                max_output_tokens: None,
+            },
+        ],
+        ..PoolConfig::default()
+    };
+    let ledger = PoolLedger::open(&tmp.path().join("pool.db")).unwrap();
+    let driver = CliDriver::with_paths(resolve_node_exe(), Some(script));
+    let scheduler = Arc::new(PoolScheduler::with_cli_driver(cfg, ledger, driver).unwrap());
+    let handle = spawn_daemon(
+        make_daemon_opts(tmp.path(), false, DEFAULT_INLINE_UTF16_LIMIT, None),
+        scheduler,
+    )
+    .unwrap();
+    let port = handle.port();
+
+    let (e1, d1) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({"prompt": "SLEEP_MS:400 TAG:spread1", "role": "readonly", "async": true}),
+    );
+    let (e2, d2) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({"prompt": "SLEEP_MS:400 TAG:spread2", "role": "readonly", "async": true}),
+    );
+    assert!(!e1, "dispatch 1 failed: {d1}");
+    assert!(!e2, "dispatch 2 failed: {d2}");
+
+    let j1 = poll_job_done(port, d1["jobId"].as_str().unwrap());
+    let j2 = poll_job_done(port, d2["jobId"].as_str().unwrap());
+    assert_eq!(j1["status"], "completed", "job1: {j1}");
+    assert_eq!(j2["status"], "completed", "job2: {j2}");
+
+    let slots: BTreeSet<String> = [
+        j1["result"]["slotId"].as_str().unwrap().to_string(),
+        j2["result"]["slotId"].as_str().unwrap().to_string(),
+    ]
+    .into_iter()
+    .collect();
+    let expected: BTreeSet<String> = ["cli:acc-a".to_string(), "cli:acc-b".to_string()]
+        .into_iter()
+        .collect();
+    assert_eq!(
+        slots, expected,
+        "expected concurrent jobs to spread across both accounts"
+    );
+
+    handle.stop();
+}
+
+#[test]
+fn daemon_fifo_queue_waits_for_slots_and_defers_writer_worktrees() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_temp_git_repo(&repo);
+
+    let script = write_concurrency_mock_dispatch_script(tmp.path());
+    let cfg = PoolConfig {
+        policy: PoolPolicy {
+            max_cost_tier: CostTier::FreePool,
+            max_cli_concurrency: 1,
+            max_global_concurrency: 1,
+            max_queue_depth: 2,
+            queue_wait_ms: 10_000,
+            allow_external_writer: true,
+            ..PoolPolicy::default()
+        },
+        cli_accounts: vec![CliAccountConfig {
+            account: "worker-a".into(),
+            display_name: "Worker A".into(),
+            enabled: true,
+            model: "gemini-4-neon-low".into(),
+            rank: 0,
+            isolation: "worktree".into(),
+            max_concurrency: 1,
+            max_output_tokens: None,
+        }],
+        ..PoolConfig::default()
+    };
+    let ledger = PoolLedger::open(&tmp.path().join("pool.db")).unwrap();
+    let driver = CliDriver::with_paths(resolve_node_exe(), Some(script));
+    let scheduler = Arc::new(PoolScheduler::with_cli_driver(cfg, ledger, driver).unwrap());
+    let handle = spawn_daemon(
+        make_daemon_opts(tmp.path(), true, DEFAULT_INLINE_UTF16_LIMIT, None),
+        scheduler,
+    )
+    .unwrap();
+    let port = handle.port();
+
+    // Job 1: writer on src/lib.rs runs immediately.
+    let (e1, d1) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({
+            "workspaceKey": repo.display().to_string(),
+            "prompt": "SLEEP_MS:900 TARGET:src/lib.rs",
+            "role": "writer",
+            "ownedFiles": ["src/lib.rs"],
+            "isolation": "worktree",
+            "keepWorktree": true,
+            "async": true
+        }),
+    );
+    assert!(!e1, "job 1 dispatch failed: {d1}");
+    assert_eq!(d1["status"], "running", "job 1 should start running: {d1}");
+
+    // Job 2: disjoint writer queues at position 1 and defers worktree creation.
+    let (e2, d2) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({
+            "workspaceKey": repo.display().to_string(),
+            "prompt": "SLEEP_MS:100 TARGET:src/other.rs",
+            "role": "writer",
+            "ownedFiles": ["src/other.rs"],
+            "isolation": "worktree",
+            "keepWorktree": true,
+            "async": true
+        }),
+    );
+    assert!(!e2, "job 2 dispatch failed: {d2}");
+    assert_eq!(d2["status"], "queued", "job 2 should be queued: {d2}");
+    assert_eq!(d2["queuePosition"], 1);
+
+    // Wait briefly for job 1's worktree directory to materialize, while job 2 stays queued.
+    let wt_dir = tmp.path().join("state").join("worktrees");
+    let wt_deadline = Instant::now() + Duration::from_millis(3_000);
+    let mut wt_count = 0usize;
+    while Instant::now() < wt_deadline {
+        wt_count = fs::read_dir(&wt_dir).unwrap().count();
+        if wt_count >= 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        wt_count, 1,
+        "expected exactly 1 worktree while job 2 is queued"
+    );
+
+    let (st_code, api_st) = http_req(port, "GET", "/api/status", None, None);
+    assert_eq!(st_code, 200);
+    assert_eq!(api_st["runningJobs"], 1);
+    assert_eq!(api_st["queuedJobs"], 1);
+    assert_eq!(api_st["activeJobs"], 2);
+    assert_eq!(api_st["maxQueueDepth"], 2);
+
+    // Job 3: readonly queues at position 2.
+    let (e3, d3) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({"prompt": "TAG:queued_ro", "role": "readonly", "async": true}),
+    );
+    assert!(!e3, "job 3 dispatch failed: {d3}");
+    assert_eq!(d3["status"], "queued", "job 3 should be queued: {d3}");
+    assert_eq!(d3["queuePosition"], 2);
+
+    // Job 4: rejected immediately because queue is full (2/2).
+    let (e4, d4) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({"prompt": "TAG:overflow_ro", "role": "readonly", "async": true}),
+    );
+    assert!(e4, "job 4 should fail when queue is full: {d4}");
+    assert!(
+        d4["error"].as_str().unwrap_or("").contains("queue is full"),
+        "expected queue-full error, got: {d4}"
+    );
+
+    let j1 = poll_job_done(port, d1["jobId"].as_str().unwrap());
+    let j2 = poll_job_done(port, d2["jobId"].as_str().unwrap());
+    let j3 = poll_job_done(port, d3["jobId"].as_str().unwrap());
+    assert_eq!(j1["status"], "completed", "job1: {j1}");
+    assert_eq!(j2["status"], "completed", "job2: {j2}");
+    assert_eq!(j3["status"], "completed", "job3: {j3}");
+    assert!(
+        j2["result"]["queueWaitMs"].as_u64().unwrap_or(0) > 0,
+        "job2 should record positive queueWaitMs: {j2}"
+    );
+    assert!(
+        j3["result"]["queueWaitMs"].as_u64().unwrap_or(0) > 0,
+        "job3 should record positive queueWaitMs: {j3}"
+    );
+
+    handle.stop();
+}
+
+#[test]
+fn daemon_queue_wait_timeout_fails_cleanly_without_leaking_queue() {
+    let tmp = TempDir::new().unwrap();
+    let script = write_concurrency_mock_dispatch_script(tmp.path());
+    let cfg = PoolConfig {
+        policy: PoolPolicy {
+            max_cost_tier: CostTier::FreePool,
+            max_cli_concurrency: 1,
+            max_global_concurrency: 1,
+            max_queue_depth: 2,
+            queue_wait_ms: 150,
+            ..PoolPolicy::default()
+        },
+        cli_accounts: vec![CliAccountConfig {
+            account: "worker-a".into(),
+            display_name: "Worker A".into(),
+            enabled: true,
+            model: "gemini-4-neon-low".into(),
+            rank: 0,
+            isolation: "worktree".into(),
+            max_concurrency: 1,
+            max_output_tokens: None,
+        }],
+        ..PoolConfig::default()
+    };
+    let ledger = PoolLedger::open(&tmp.path().join("pool.db")).unwrap();
+    let driver = CliDriver::with_paths(resolve_node_exe(), Some(script));
+    let scheduler = Arc::new(PoolScheduler::with_cli_driver(cfg, ledger, driver).unwrap());
+    let handle = spawn_daemon(
+        make_daemon_opts(tmp.path(), false, DEFAULT_INLINE_UTF16_LIMIT, None),
+        scheduler,
+    )
+    .unwrap();
+    let port = handle.port();
+
+    let (e1, d1) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({"prompt": "SLEEP_MS:650 TAG:holder", "role": "readonly", "async": true}),
+    );
+    assert!(!e1, "job 1 dispatch failed: {d1}");
+    assert_eq!(d1["status"], "running");
+
+    let (e2, d2) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({"prompt": "TAG:waiter", "role": "readonly", "async": true}),
+    );
+    assert!(!e2, "job 2 dispatch failed: {d2}");
+    assert_eq!(d2["status"], "queued");
+
+    let j2 = poll_job_done(port, d2["jobId"].as_str().unwrap());
+    assert_eq!(j2["status"], "failed", "job2 should time out: {j2}");
+    assert!(
+        j2["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("queue wait timeout"),
+        "expected queue wait timeout error: {j2}"
+    );
+
+    let (st_code, api_st) = http_req(port, "GET", "/api/status", None, None);
+    assert_eq!(st_code, 200);
+    assert_eq!(api_st["queuedJobs"], 0);
+
+    let j1 = poll_job_done(port, d1["jobId"].as_str().unwrap());
+    assert_eq!(j1["status"], "completed", "job1 should complete: {j1}");
+
+    handle.stop();
+}
+
+#[test]
+fn cli_multi_concurrency_isolated_timeout_does_not_cooldown_entire_account() {
+    let make_scheduler = |dir: &Path| {
+        let script = write_concurrency_mock_dispatch_script(dir);
+        let cfg = PoolConfig {
+            policy: PoolPolicy {
+                max_cost_tier: CostTier::FreePool,
+                max_cli_concurrency: 2,
+                max_global_concurrency: 2,
+                ..PoolPolicy::default()
+            },
+            cli_accounts: vec![CliAccountConfig {
+                account: "worker-a".into(),
+                display_name: "Worker A".into(),
+                enabled: true,
+                model: "gemini-4-neon-low".into(),
+                rank: 0,
+                isolation: "worktree".into(),
+                max_concurrency: 2,
+                max_output_tokens: None,
+            }],
+            ..PoolConfig::default()
+        };
+        let ledger = PoolLedger::open(&dir.join("pool.db")).unwrap();
+        let driver = CliDriver::with_paths(resolve_node_exe(), Some(script));
+        PoolScheduler::with_cli_driver(cfg, ledger, driver).unwrap()
+    };
+
+    let tmp1 = TempDir::new().unwrap();
+    let scheduler = make_scheduler(tmp1.path());
+    let cancel = AtomicBool::new(false);
+
+    // 1st isolated timeout does NOT freeze the multi-concurrency account.
+    let err1 = scheduler.dispatch_readonly(
+        &DispatchRequest::simple("FORCE_TIMEOUT", CostTier::FreePool),
+        &cancel,
+    );
+    assert!(err1.is_err(), "1st timeout should return Err");
+    let st1 = scheduler.status(wall_now_ms()).unwrap();
+    assert_ne!(st1.cli_accounts[0].driver_state, "cooldown");
+    assert_eq!(st1.eligible_cli_readonly_slots, 2);
+
+    // 2nd consecutive timeout trips cooldown on the account.
+    let err2 = scheduler.dispatch_readonly(
+        &DispatchRequest::simple("FORCE_TIMEOUT", CostTier::FreePool),
+        &cancel,
+    );
+    assert!(err2.is_err(), "2nd timeout should return Err");
+    let st2 = scheduler.status(wall_now_ms()).unwrap();
+    assert_eq!(st2.cli_accounts[0].driver_state, "cooldown");
+    assert_eq!(st2.eligible_cli_readonly_slots, 0);
+
+    // Fresh scheduler: 1st rate-limit error immediately trips cooldown.
+    let tmp2 = TempDir::new().unwrap();
+    let scheduler2 = make_scheduler(tmp2.path());
+    let err3 = scheduler2.dispatch_readonly(
+        &DispatchRequest::simple("FORCE_RATE_LIMIT", CostTier::FreePool),
+        &cancel,
+    );
+    assert!(err3.is_err(), "rate limit should return Err");
+    let st3 = scheduler2.status(wall_now_ms()).unwrap();
+    assert_eq!(st3.cli_accounts[0].driver_state, "cooldown");
+    assert_eq!(st3.eligible_cli_readonly_slots, 0);
 }

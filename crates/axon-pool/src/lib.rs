@@ -40,9 +40,10 @@ pub use ledger::{
 };
 pub use legacy_import::{ImportSummary, import_legacy_preferences};
 pub use scheduler::{
-    BestOfNAttemptSummary, BestOfNCandidateOutcome, BestOfNPlan, BestOfNResult, CliSlotStatus,
-    DispatchBudgetSpec, DispatchReceipt, DispatchRequest, EndpointSlotStatus, PoolScheduler,
-    PoolSchedulingMode, PoolStatusReport, wall_now_ms,
+    AdmissionCheck, BestOfNAttemptSummary, BestOfNCandidateOutcome, BestOfNPlan, BestOfNResult,
+    CliSlotStatus, DispatchBudgetSpec, DispatchReceipt, DispatchRequest, EndpointSlotStatus,
+    PoolScheduler, PoolSchedulingMode, PoolStatusReport, ReadonlyPermit, WriterPermits,
+    wall_now_ms,
 };
 pub use worktree::{
     IsolatedWorktree, ReaperOutcome, WORKTREE_OWNER_STAMP_FILE, WorktreeApplyReport,

@@ -521,6 +521,7 @@ process.exit(1);
             model: "gemini-4-neon-low".into(),
             rank: 1,
             isolation: "worktree".into(),
+            max_concurrency: 2,
             max_output_tokens: None,
         }],
         cli_dispatch_script: Some(script.to_string_lossy().into_owned()),

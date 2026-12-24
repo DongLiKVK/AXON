@@ -110,10 +110,19 @@ fn default_schema_version() -> u32 {
     POOL_CONFIG_SCHEMA_VERSION
 }
 fn default_max_global_concurrency() -> usize {
-    3
+    6
 }
 fn default_max_cli_concurrency() -> usize {
-    3
+    6
+}
+fn default_cli_account_max_concurrency() -> usize {
+    2
+}
+fn default_max_queue_depth() -> usize {
+    32
+}
+fn default_queue_wait_ms() -> u64 {
+    120_000
 }
 fn default_best_of_n() -> usize {
     1
@@ -147,6 +156,8 @@ pub struct PoolPolicy {
     pub outbound_secret_policy: axon_security::l0_redact::OutboundSecretPolicy,
     pub default_best_of_n: usize,
     pub max_best_of_n: usize,
+    pub max_queue_depth: usize,
+    pub queue_wait_ms: u64,
 }
 
 impl Default for PoolPolicy {
@@ -161,6 +172,8 @@ impl Default for PoolPolicy {
             outbound_secret_policy: axon_security::l0_redact::OutboundSecretPolicy::Block,
             default_best_of_n: default_best_of_n(),
             max_best_of_n: default_max_best_of_n(),
+            max_queue_depth: default_max_queue_depth(),
+            queue_wait_ms: default_queue_wait_ms(),
         }
     }
 }
@@ -215,6 +228,8 @@ pub struct CliAccountConfig {
     pub rank: i32,
     #[serde(default = "default_isolation")]
     pub isolation: String,
+    #[serde(default = "default_cli_account_max_concurrency")]
+    pub max_concurrency: usize,
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
 }
@@ -347,6 +362,11 @@ impl PoolConfig {
             if acc.model.trim().is_empty() {
                 return Err(PoolError::InvalidConfig(format!(
                     "cli account `{name}` model must not be empty"
+                )));
+            }
+            if acc.max_concurrency == 0 {
+                return Err(PoolError::InvalidConfig(format!(
+                    "cli account `{name}` max_concurrency must be >= 1"
                 )));
             }
             if acc.max_output_tokens == Some(0) {
@@ -554,6 +574,63 @@ fn is_non_public_ip(ip: IpAddr) -> bool {
                 return is_non_public_ip(IpAddr::V4(mapped));
             }
             v6.is_unspecified() || v6.is_unique_local() || v6.is_unicast_link_local()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_policy_defaults() {
+        let policy = PoolPolicy::default();
+        assert_eq!(policy.max_global_concurrency, 6);
+        assert_eq!(policy.max_cli_concurrency, 6);
+        assert_eq!(policy.max_queue_depth, 32);
+        assert_eq!(policy.queue_wait_ms, 120_000);
+    }
+
+    #[test]
+    fn cli_account_max_concurrency_toml_and_validation() {
+        let default_toml = r#"
+            [[cli_accounts]]
+            account = "acct-default"
+            model = "gemini-4-neon-low"
+        "#;
+        let cfg: PoolConfig = toml::from_str(default_toml).expect("parse default max_concurrency");
+        assert_eq!(cfg.cli_accounts.len(), 1);
+        assert_eq!(cfg.cli_accounts[0].max_concurrency, 2);
+        cfg.validate()
+            .expect("default max_concurrency should validate");
+
+        let explicit_toml = r#"
+            [[cli_accounts]]
+            account = "acct-three"
+            model = "gemini-4-neon-low"
+            max_concurrency = 3
+        "#;
+        let cfg: PoolConfig =
+            toml::from_str(explicit_toml).expect("parse explicit max_concurrency");
+        assert_eq!(cfg.cli_accounts[0].max_concurrency, 3);
+        cfg.validate().expect("max_concurrency = 3 should validate");
+
+        let zero_toml = r#"
+            [[cli_accounts]]
+            account = "acct-zero"
+            model = "gemini-4-neon-low"
+            max_concurrency = 0
+        "#;
+        let cfg: PoolConfig = toml::from_str(zero_toml).expect("parse zero max_concurrency");
+        assert_eq!(cfg.cli_accounts[0].max_concurrency, 0);
+        let err = cfg
+            .validate()
+            .expect_err("max_concurrency = 0 must be rejected");
+        match err {
+            PoolError::InvalidConfig(msg) => {
+                assert_eq!(msg, "cli account `acct-zero` max_concurrency must be >= 1");
+            }
+            other => panic!("expected InvalidConfig, got {other:?}"),
         }
     }
 }

@@ -175,7 +175,7 @@ impl McpClient {
         loop {
             let (is_err, val) = self.call_tool("axon_job_status", json!({"jobId": job_id}));
             assert!(!is_err, "axon_job_status failed: {val}");
-            if val["status"] != "running" {
+            if !matches!(val["status"].as_str(), Some("running" | "queued")) {
                 return val;
             }
             assert!(Instant::now() < deadline, "timed out polling {job_id}");
@@ -214,6 +214,7 @@ fn real_axon_mcp_drives_pure_rust_daemon_end_to_end() {
             model: "gemini-4-neon-low".into(),
             rank: 0,
             isolation: "worktree".into(),
+            max_concurrency: 2,
             max_output_tokens: None,
         }],
         ..PoolConfig::default()
@@ -369,6 +370,7 @@ fn round4_real_daemon_repeat_review_zero_settlement_and_session_isolation() {
             model: "gemini-4-neon-low".into(),
             rank: 0,
             isolation: "worktree".into(),
+            max_concurrency: 2,
             max_output_tokens: None,
         }],
         ..PoolConfig::default()

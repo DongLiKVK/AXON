@@ -59,12 +59,12 @@ pub fn import_legacy_preferences(
         .get("maxGlobalConcurrency")
         .and_then(Value::as_u64)
         .map(|v| (v as usize).max(1))
-        .unwrap_or(3);
+        .unwrap_or(6);
     let max_cli_concurrency = policy_val
         .get("maxCliConcurrency")
         .and_then(Value::as_u64)
         .map(|v| (v as usize).max(1))
-        .unwrap_or(3);
+        .unwrap_or(6);
     let allow_external_writer = policy_val
         .get("allowExternalWriter")
         .and_then(Value::as_bool)
@@ -264,6 +264,11 @@ pub fn import_legacy_preferences(
                     .and_then(Value::as_str)
                     .unwrap_or("worktree")
                     .to_owned(),
+                max_concurrency: obj
+                    .get("maxConcurrency")
+                    .and_then(Value::as_u64)
+                    .map(|v| (v as usize).max(1))
+                    .unwrap_or(2),
                 max_output_tokens: obj
                     .get("maxOutputTokens")
                     .and_then(Value::as_u64)
