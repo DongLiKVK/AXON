@@ -194,6 +194,9 @@ pub fn check_merge_preconditions(
     }
     match status {
         MergeStatus::Applied => {
+            if phase != TaskPhase::Merging {
+                return Err("applied merge requires task to be in merging phase");
+            }
             if unknown_pending_reservations > 0 {
                 return Err(
                     "cannot mark merge applied while task has unknown-cost reservation pending reconciliation",

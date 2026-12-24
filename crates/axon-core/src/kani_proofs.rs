@@ -61,15 +61,15 @@ fn decision(reserved: u64, available: u64, actual: u64) {
     let wide = u128::from(reserved) + u128::from(available);
     let result = decide_settlement(reserved, available, Ok(actual));
     if u128::from(actual) > wide {
-        assert!(
-            result
-                == Err(SettlementHold::Overrun {
-                    actual,
-                    capacity: wide as u64
-                })
-        );
+        assert!(matches!(
+            result,
+            Err(SettlementHold::Overrun {
+                actual: got_actual,
+                capacity,
+            }) if got_actual == actual && capacity == wide as u64
+        ));
     } else {
-        assert!(result == Ok(actual));
+        assert!(matches!(result, Ok(got_actual) if got_actual == actual));
         assert!(u128::from(actual.saturating_sub(reserved)) <= u128::from(available));
     }
     match decide_settlement(reserved, available, Err("?")) {
@@ -917,6 +917,7 @@ fn concrete_witnesses_for_symbolic_inputs() {
         ([0, 1, 2, 3, 5, 8, 11, 9], false),
         ([0, 1, 2, 3, 5, 11, 8, 11], true),
         ([0, 1, 2, 3, 6, 4, 10, 11], false),
+        ([0, 1, 2, 3, 5, 11, 3, 6], true),
     ] {
         let s = delivery_trace(ops);
         assert_eq!(

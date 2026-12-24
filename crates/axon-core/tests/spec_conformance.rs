@@ -425,7 +425,8 @@ mod delivery {
     use super::{RUN, UNIT, assert_model_valid, init_state};
     use axon_core::{
         Command, CoreError, DeliveryStatus as D, Effect, ExecutionStatus as E, FourState,
-        KernelState, MergeStatus as M, VerificationStatus as V, budget::decide_settlement,
+        KernelState, MergeStatus as M, TaskPhase, VerificationStatus as V,
+        budget::decide_settlement,
     };
 
     fn apply(s: &KernelState, cmd: Command) -> KernelState {
@@ -730,6 +731,27 @@ mod delivery {
         assert!(matches!(
             delivered_settled.transition(unknown(), RUN, "ev", None, 10),
             Err(CoreError::ReservationNotActive { .. })
+        ));
+
+        // 4. After delivery (Completed / Delivered), re-applying merge or failing
+        // post-merge verification MUST be rejected without mutating phase or delivery_status.
+        assert_eq!(delivered_settled.tasks["t1"].phase, TaskPhase::Completed);
+        assert_eq!(
+            delivered_settled.tasks["t1"].four_state.delivery_status,
+            D::Delivered
+        );
+        assert!(matches!(
+            delivered_settled.transition(merge("a", M::Applied), RUN, "ev", None, 10),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+        assert_eq!(delivered_settled.tasks["t1"].phase, TaskPhase::Completed);
+        assert_eq!(
+            delivered_settled.tasks["t1"].four_state.delivery_status,
+            D::Delivered
+        );
+        assert!(matches!(
+            delivered_settled.transition(verify("a", V::Failed, true), RUN, "ev", None, 10),
+            Err(CoreError::InvalidTransition { .. })
         ));
     }
 
