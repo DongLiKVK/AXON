@@ -153,7 +153,7 @@ def make_event(args, events):
 # Workspace snapshots are private, replaceable indexes. The journal stays append-only.
 def git(repo, *args, optional=False):
     cmd = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(repo), *args]
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
     if result.returncode and not (optional and result.returncode == 1):
         raise ValueError("Git 查询失败，未推进检查点。请检查仓库和 Git 可用性。")
     return result.stdout.decode("utf-8", errors="replace").rstrip(chr(10))
@@ -194,18 +194,28 @@ def workspace(repo):
         raise ValueError("请指定 Axon 仓库根目录")
     head = git(repo, "rev-parse", "--verify", "--quiet", "HEAD", optional=True)
     dirty = git(repo, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
-    index = {}
-    for line in git(repo, "ls-files", "--stage", "-z").split(chr(0)):
-        meta, _, name = line.partition(chr(9))
-        if name:
-            index[name] = meta
-    files = {}
+    dirty_entries = []
     for line in dirty.split(chr(0)):
-        name = line[3:]
-        if not allowed(name):
+        if len(line) <= 3:
             continue
+        name = line[3:]
+        if allowed(name):
+            dirty_entries.append((line[:2], name))
+    index = {}
+    if dirty_entries:
+        ls_args = (
+            ("--literal-pathspecs", "ls-files", "--stage", "-z", "--", *(name for _, name in dirty_entries))
+            if len(dirty_entries) <= 64
+            else ("ls-files", "--stage", "-z")
+        )
+        for line in git(repo, *ls_args).split(chr(0)):
+            meta, _, name = line.partition(chr(9))
+            if name:
+                index[name] = meta
+    files = {}
+    for status, name in dirty_entries:
         path = repo / name
-        fingerprint = hashlib.sha256((line[:2] + index.get(name, "")).encode())
+        fingerprint = hashlib.sha256((status + index.get(name, "")).encode())
         if regular(repo, path):
             stat = path.stat()
             if stat.st_size <= 4_000_000:

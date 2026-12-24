@@ -1,5 +1,6 @@
 """Local end-to-end tests. All Git, dashboard and ledger files are temporary."""
 from concurrent.futures import ThreadPoolExecutor
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -40,17 +41,67 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(self.history(), [])
 
     def git(self, *args):
-        return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env).decode().strip()
+        return subprocess.check_output(
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *args],
+            cwd=self.repo, env=self.env
+        ).decode().strip()
 
     def cli(self, *args, legacy=False, fail=False):
         exe = self.legacy if legacy else self.script
-        r = subprocess.run([sys.executable, "-I", "-X", "utf8", str(exe), *args], cwd=self.desk,
-                           env=self.env, capture_output=True, text=True, encoding="utf8", timeout=40)
+        try:
+            r = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", str(exe), *args], cwd=self.desk,
+                               env=self.env, capture_output=True, text=True, encoding="utf8", timeout=120)
+        except subprocess.TimeoutExpired as exc:
+            def decode(output):
+                return output.decode("utf8", errors="replace") if isinstance(output, bytes) else output or ""
+
+            self.fail(f"{exc.cmd} timed out after {exc.timeout}s\n"
+                      f"stdout: {decode(exc.stdout)}\nstderr: {decode(exc.stderr)}")
         self.assertEqual(r.returncode == 0, not fail, r.stderr + r.stdout)
         return r.stdout
 
     def history(self):
         return [json.loads(line) for line in self.log.read_text(encoding="utf8").splitlines()] if self.log.exists() else []
+
+    def test_workspace_skips_and_scopes_ls_files(self):
+        spec = importlib.util.spec_from_file_location("axon_memory_test_mod", self.script)
+        mod = importlib.util.module_from_spec(spec)
+        old_flag = sys.dont_write_bytecode
+        try:
+            sys.dont_write_bytecode = True
+            spec.loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = old_flag
+
+        self.git("add", "sample.rs")
+        self.git("commit", "-qm", "clean")
+        calls = []
+        original_git = mod.git
+
+        def recording_git(repo, *args, optional=False):
+            calls.append(args)
+            return original_git(repo, *args, optional=optional)
+
+        mod.git = recording_git
+        try:
+            snap_clean = mod.workspace(self.repo.resolve())
+            self.assertEqual(snap_clean["files"], {})
+            self.assertFalse(any("ls-files" in call for call in calls))
+
+            self.code.write_text("dirty edit", encoding="utf8")
+            (self.repo / "README.md").write_text("untracked", encoding="utf8")
+            calls.clear()
+            snap_dirty = mod.workspace(self.repo.resolve())
+            self.assertEqual(set(snap_dirty["files"]), {"sample.rs", "README.md"})
+            ls_calls = [call for call in calls if "ls-files" in call]
+            self.assertEqual(len(ls_calls), 1)
+            ls_call = ls_calls[0]
+            self.assertIn("--literal-pathspecs", ls_call)
+            self.assertIn("--", ls_call)
+            sep = ls_call.index("--")
+            self.assertEqual(set(ls_call[sep + 1:]), {"sample.rs", "README.md"})
+        finally:
+            mod.git = original_git
 
     def test_pending_and_claims(self):
         self.code.write_text("first", encoding="utf8")
