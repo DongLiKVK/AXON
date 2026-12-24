@@ -2,6 +2,7 @@
 //!
 //! When `--json` is passed, stdout contains strictly one JSON value and diagnostics go to stderr.
 
+mod context_cmd;
 mod daemon_cmd;
 #[cfg(windows)]
 mod governed;
@@ -174,10 +175,10 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Tree-sitter context pruning and dynamic fallback evaluation commands.
+    /// Tree-sitter context evaluation, lossless CLI output folding, and hash-delta file reads.
     Context {
         #[command(subcommand)]
-        action: ContextAction,
+        action: context_cmd::ContextAction,
     },
     /// Concurrent multi-worker DAG delivery commands.
     Swarm {
@@ -304,15 +305,6 @@ enum RouteAction {
     },
     /// Execute a task through a loopback HTTP mock provider using a routing strategy.
     Run(Box<RouteRunArgs>),
-}
-
-#[derive(Debug, Subcommand)]
-enum ContextAction {
-    /// Run real `node --test` evaluation of full vs target-only vs pruned vs fallback context.
-    Eval {
-        #[arg(long)]
-        json: bool,
-    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1026,29 +1018,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Commands::Context { action } => match action {
-            ContextAction::Eval { json } => match axon_context::run_context_eval() {
-                Ok(report) => {
-                    if json {
-                        print_json(&report);
-                    } else {
-                        println!(
-                            "context eval ok={} cache_hits={} cache_invalidations={}",
-                            report.ok, report.cache_hits, report.cache_invalidations
-                        );
-                    }
-                    if report.ok {
-                        ExitCode::SUCCESS
-                    } else {
-                        ExitCode::FAILURE
-                    }
-                }
-                Err(err) => {
-                    eprintln!("axon context eval error: {err}");
-                    ExitCode::FAILURE
-                }
-            },
-        },
+        Commands::Context { action } => context_cmd::run(action),
         Commands::Swarm { action } => match action {
             #[cfg(windows)]
             managed @ (SwarmAction::Run { .. }
