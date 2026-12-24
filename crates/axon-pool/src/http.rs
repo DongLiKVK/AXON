@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -303,6 +303,54 @@ fn scan_outbound_texts<'a>(
     Ok(())
 }
 
+fn connect_any_addr(
+    addrs: &[SocketAddr],
+    host_label: &str,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<TcpStream, PoolError> {
+    if addrs.is_empty() {
+        return Err(PoolError::Http {
+            status: None,
+            message: format!("no address resolved for {host_label}"),
+        });
+    }
+    let mut last_err: Option<std::io::Error> = None;
+    for (idx, addr) in addrs.iter().enumerate() {
+        if cancel.load(Ordering::Acquire) {
+            return Err(PoolError::Cancelled);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(PoolError::Timeout);
+        }
+        let left = (addrs.len() - idx) as u32;
+        let attempt_timeout = if left > 1 {
+            (remaining / left).max(Duration::from_millis(1))
+        } else {
+            remaining
+        };
+        match TcpStream::connect_timeout(addr, attempt_timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(PoolError::Cancelled);
+    }
+    let err = last_err.expect("addrs is non-empty");
+    if err.kind() == ErrorKind::TimedOut || Instant::now() >= deadline {
+        Err(PoolError::Timeout)
+    } else {
+        Err(PoolError::Http {
+            status: None,
+            message: format!("connect {host_label}: {err}"),
+        })
+    }
+}
+
 fn send_openai_json_request(
     base_url: &str,
     key_opt: Option<&str>,
@@ -326,30 +374,21 @@ fn send_openai_json_request(
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_string();
-    let addr = (host_unbracketed.as_str(), parsed.port)
+    let addrs: Vec<SocketAddr> = (host_unbracketed.as_str(), parsed.port)
         .to_socket_addrs()
         .map_err(|e| PoolError::Http {
             status: None,
             message: format!("resolve {}: {}", parsed.host_header(), e),
         })?
-        .next()
-        .ok_or_else(|| PoolError::Http {
-            status: None,
-            message: format!("no address resolved for {}", parsed.host_header()),
-        })?;
-    let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
-        if e.kind() == ErrorKind::TimedOut {
-            PoolError::Timeout
-        } else {
-            PoolError::Http {
-                status: None,
-                message: format!("connect {}: {}", parsed.host_header(), e),
-            }
-        }
-    })?;
+        .collect();
+    let tcp = connect_any_addr(&addrs, &parsed.host_header(), deadline, cancel)?;
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(Duration::from_millis(50)));
-    let _ = tcp.set_write_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1)),
+    ));
 
     let mut transport = if parsed.tls {
         let tls_cfg = build_tls_config()?;
@@ -1210,5 +1249,42 @@ mod tests {
         };
         accumulate_usage(&mut acc_diff, &known_cny, false);
         assert!(matches!(acc_diff.cost, CostVisibility::Unknown { .. }));
+    }
+
+    #[test]
+    fn connect_any_addr_falls_back_past_unreachable_addr_and_checks_cancel() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let good_addr = listener.local_addr().unwrap();
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = closed.local_addr().unwrap();
+        drop(closed);
+
+        let stream = connect_any_addr(
+            &[dead_addr, good_addr],
+            "localhost:test",
+            Instant::now() + Duration::from_secs(5),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), good_addr);
+
+        let empty_err = connect_any_addr(
+            &[],
+            "localhost:test",
+            Instant::now() + Duration::from_secs(5),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(matches!(empty_err, PoolError::Http { status: None, .. }));
+
+        let cancel_err = connect_any_addr(
+            &[good_addr],
+            "localhost:test",
+            Instant::now() + Duration::from_secs(5),
+            &AtomicBool::new(true),
+        )
+        .unwrap_err();
+        assert!(matches!(cancel_err, PoolError::Cancelled));
     }
 }
