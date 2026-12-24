@@ -18,7 +18,7 @@ use axon_pool::{
     CliAccountConfig, CliBudgetState, CliDriver, CostTier, DEFAULT_INLINE_UTF16_LIMIT,
     DaemonOptions, DispatchRequest, EndpointConfig, PoolConfig, PoolLedger, PoolPolicy,
     PoolScheduler, query_daemon_health, query_daemon_status, resolve_node_exe, spawn_daemon,
-    wall_now_ms,
+    wait_daemon_jobs, wall_now_ms,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -1870,4 +1870,185 @@ fn cli_multi_concurrency_isolated_timeout_does_not_cooldown_entire_account() {
     let st3 = scheduler2.status(wall_now_ms()).unwrap();
     assert_eq!(st3.cli_accounts[0].driver_state, "cooldown");
     assert_eq!(st3.eligible_cli_readonly_slots, 0);
+}
+
+#[test]
+fn daemon_jobs_wait_wakes_immediately_on_any_all_unknown_and_timeout() {
+    let tmp = TempDir::new().unwrap();
+    let script = tmp.path().join("mock_wait_dispatch.mjs");
+    let body = r#"
+import fs from 'node:fs';
+
+const [action, _account, model] = process.argv.slice(2);
+const readStdinJson = () => {
+  const raw = fs.readFileSync(0, 'utf8');
+  return raw.trim() ? JSON.parse(raw) : '';
+};
+
+if (action === 'report') {
+  const accounts = [
+    { account: 'worker-a', ok: true, signedIn: true, remaining: { 'gemini-5h': 0.9, 'gemini-weekly': 0.8 }, models: ['gemini-4-neon-low', 'gemini-4-neon-medium'], budget: { state: 'normal' } },
+    { account: 'worker-b', ok: true, signedIn: true, remaining: { 'gemini-5h': 0.9, 'gemini-weekly': 0.8 }, models: ['gemini-4-neon-low', 'gemini-4-neon-medium'], budget: { state: 'normal' } }
+  ];
+  process.stdout.write(JSON.stringify({ action: 'report', ok: true, accounts }) + '\n');
+  process.exit(0);
+}
+
+if (action === 'task') {
+  const prompt = String(readStdinJson());
+  const match = /DELAY_MS=(\d+)/.exec(prompt);
+  const delayMs = match ? Number(match[1]) : 0;
+  await new Promise((r) => setTimeout(r, delayMs));
+  process.stdout.write(JSON.stringify({ ok: true, submitted: true, model, response: 'DONE:' + delayMs, truncated: false, elapsedMs: delayMs }) + '\n');
+  process.exit(0);
+}
+
+process.stdout.write(JSON.stringify({ ok: false, error: 'BAD_REQUEST', submitted: false }) + '\n');
+process.exit(1);
+"#;
+    fs::write(&script, body).unwrap();
+
+    let cfg = PoolConfig {
+        policy: PoolPolicy {
+            max_cost_tier: CostTier::FreePool,
+            max_global_concurrency: 4,
+            max_cli_concurrency: 4,
+            ..PoolPolicy::default()
+        },
+        cli_accounts: vec![
+            CliAccountConfig {
+                account: "worker-a".into(),
+                display_name: "Worker A".into(),
+                enabled: true,
+                model: "gemini-4-neon-low".into(),
+                rank: 0,
+                isolation: "worktree".into(),
+                max_concurrency: 2,
+                max_output_tokens: None,
+            },
+            CliAccountConfig {
+                account: "worker-b".into(),
+                display_name: "Worker B".into(),
+                enabled: true,
+                model: "gemini-4-neon-low".into(),
+                rank: 1,
+                isolation: "worktree".into(),
+                max_concurrency: 2,
+                max_output_tokens: None,
+            },
+        ],
+        ..PoolConfig::default()
+    };
+
+    let ledger = PoolLedger::open(&tmp.path().join("pool.db")).unwrap();
+    let driver = CliDriver::with_paths(resolve_node_exe(), Some(script));
+    let scheduler = Arc::new(PoolScheduler::with_cli_driver(cfg, ledger, driver).unwrap());
+    scheduler
+        .probe_cli_if_needed(true, &AtomicBool::new(false))
+        .unwrap();
+    let handle = spawn_daemon(
+        make_daemon_opts(tmp.path(), false, DEFAULT_INLINE_UTF16_LIMIT, None),
+        scheduler,
+    )
+    .unwrap();
+    let port = handle.port();
+
+    let (e_fast, d_fast) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({
+            "prompt": "DELAY_MS=60 fast",
+            "role": "readonly",
+            "maxCostTier": "free_pool",
+            "async": true
+        }),
+    );
+    assert!(!e_fast, "fast dispatch failed: {d_fast}");
+    let job_fast = d_fast["jobId"].as_str().unwrap().to_string();
+
+    let (e_slow, d_slow) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({
+            "prompt": "DELAY_MS=800 slow",
+            "role": "readonly",
+            "maxCostTier": "free_pool",
+            "async": true
+        }),
+    );
+    assert!(!e_slow, "slow dispatch failed: {d_slow}");
+    let job_slow = d_slow["jobId"].as_str().unwrap().to_string();
+
+    // Test 1 (--any): wakes as soon as job_fast finishes while job_slow is still pending.
+    let started_any = Instant::now();
+    let resp_any =
+        wait_daemon_jobs(port, &[job_fast.clone(), job_slow.clone()], false, 5_000).unwrap();
+    let elapsed_any = started_any.elapsed();
+    assert!(
+        elapsed_any < Duration::from_millis(700),
+        "expected --any to wake before slow job finished, took {elapsed_any:?}: {resp_any}"
+    );
+    assert_eq!(resp_any["ok"], true);
+    assert_eq!(resp_any["mode"], "any");
+    assert_eq!(resp_any["timedOut"], false);
+    assert_eq!(resp_any["shuttingDown"], false);
+    let ready_any = resp_any["ready"].as_array().unwrap();
+    assert!(
+        ready_any.iter().any(|item| {
+            item["jobId"].as_str() == Some(job_fast.as_str())
+                && item["status"].as_str() == Some("completed")
+        }),
+        "expected {job_fast} completed in ready: {resp_any}"
+    );
+    let pending_any = resp_any["pending"].as_array().unwrap();
+    assert!(
+        pending_any.iter().any(|item| {
+            item.as_str() == Some(job_slow.as_str())
+                || item["jobId"].as_str() == Some(job_slow.as_str())
+        }),
+        "expected {job_slow} in pending: {resp_any}"
+    );
+
+    // Test 2 (--all): waits until both jobs are ready.
+    let resp_all =
+        wait_daemon_jobs(port, &[job_fast.clone(), job_slow.clone()], true, 5_000).unwrap();
+    assert_eq!(resp_all["mode"], "all");
+    assert_eq!(resp_all["timedOut"], false);
+    assert_eq!(resp_all["ready"].as_array().unwrap().len(), 2);
+    assert!(resp_all["pending"].as_array().unwrap().is_empty());
+
+    // Test 3 (unknown): returns immediately when all requested jobs are unknown.
+    let started_unknown = Instant::now();
+    let resp_unknown = wait_daemon_jobs(port, &["job_missing".to_string()], false, 5_000).unwrap();
+    let elapsed_unknown = started_unknown.elapsed();
+    assert!(
+        elapsed_unknown < Duration::from_millis(500),
+        "expected unknown wait to return immediately, took {elapsed_unknown:?}: {resp_unknown}"
+    );
+    assert_eq!(resp_unknown["timedOut"], false);
+    assert_eq!(resp_unknown["unknown"], json!(["job_missing"]));
+
+    // Test 4 (timeout): returns timedOut=true when timeout expires before job completes.
+    let (e_timeout, d_timeout) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({
+            "prompt": "DELAY_MS=900 slow2",
+            "role": "readonly",
+            "maxCostTier": "free_pool",
+            "async": true
+        }),
+    );
+    assert!(!e_timeout, "timeout dispatch failed: {d_timeout}");
+    let job_timeout = d_timeout["jobId"].as_str().unwrap().to_string();
+
+    let resp_timeout = wait_daemon_jobs(port, &[job_timeout], false, 120).unwrap();
+    assert_eq!(resp_timeout["timedOut"], true);
+    assert!(resp_timeout["ready"].as_array().unwrap().is_empty());
+    assert_eq!(resp_timeout["pending"].as_array().unwrap().len(), 1);
+
+    handle.stop();
 }

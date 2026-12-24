@@ -1347,6 +1347,59 @@ fn save_state(
     prune_state_dir(state_dir, now_ms, max_state_files);
 }
 
+/// Clear completed or unknown job IDs returned by `axon wait` from the active session's hook state.
+pub fn record_waited_jobs_from_env(done_job_ids: &[String]) {
+    if done_job_ids.is_empty() {
+        return;
+    }
+    let session_id = [
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "CLAUDE_SESSION_ID",
+        "CODEX_SESSION_ID",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        env::var(key)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    let Some(session_id) = session_id else {
+        return;
+    };
+    let state_dir = env::var_os("AXON_HOOK_STATE_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(default_state_dir);
+    let Some(state_dir) = state_dir else {
+        return;
+    };
+    record_waited_jobs(&state_dir, &session_id, done_job_ids, wall_now_ms());
+}
+
+fn record_waited_jobs(state_dir: &Path, session_id: &str, done_job_ids: &[String], now_ms: u64) {
+    if session_id.is_empty() || done_job_ids.is_empty() {
+        return;
+    }
+    let mut state = load_state(state_dir, session_id, now_ms);
+    state
+        .pending_job_ids
+        .retain(|id| !done_job_ids.iter().any(|done| done == id));
+    state.unpolled_async_dispatches = state
+        .unpolled_async_dispatches
+        .saturating_sub(done_job_ids.len() as u64);
+    state.last_axon_activity_at = now_ms;
+    state.stop_nudged = false;
+    state.updated_at = now_ms;
+    save_state(
+        state_dir,
+        session_id,
+        &state,
+        now_ms,
+        DEFAULT_MAX_STATE_FILES,
+    );
+}
+
 fn state_entry_timestamp_ms(path: &Path, meta: &fs::Metadata) -> u64 {
     if meta.len() <= MAX_STATE_FILE_BYTES
         && let Ok(mut file) = File::open(path)
@@ -1636,11 +1689,11 @@ fn build_stop_block_reason(
 
     if host == HookHost::Antigravity {
         format!(
-            "[Axon 异步任务未收口提醒] {summary}。请先调用 axon_job_status 查询任务状态并收口结果；若任务仍在运行，请使用 schedule(DurationSeconds=60, Prompt=\"调用 axon_job_status 检查 Axon 任务进度并收口\") 挂起等待，不要直接结束回合。"
+            "[Axon 异步任务未收口提醒] {summary}。请优先以后台命令运行 `axon wait <jobId...>`（默认 --any，任一任务返回即刻唤醒；建议设 WaitMsBeforeAsync=500），或先调用 axon_job_status 查询并收口结果，不要直接结束回合。"
         )
     } else {
         format!(
-            "[Axon 异步任务未收口提醒] {summary}。请先调用 axon_job_status 查询任务状态并收口结果后再结束回合；若确需直接结束，下一次停止将自动放行。"
+            "[Axon 异步任务未收口提醒] {summary}。请优先运行 `axon wait <jobId...>` 等待任一任务完成，或调用 axon_job_status 查询并收口结果后再结束回合；若确需直接结束，下一次停止将自动放行。"
         )
     }
 }
@@ -3006,7 +3059,7 @@ mod tests {
         });
         assert_eq!(evaluate_event(Some(&user_canceled), &cfg), json!({}));
 
-        // First real Stop triggers decision="continue" with schedule + axon_job_status advice.
+        // First real Stop triggers decision="continue" with axon wait + axon_job_status advice.
         let stop_evt = json!({
             "hookEventName": "Stop",
             "conversationId": "conv-agy-1",
@@ -3023,7 +3076,7 @@ mod tests {
             .and_then(Value::as_str)
             .unwrap_or("");
         assert!(reason.contains("axon_job_status"));
-        assert!(reason.contains("schedule(DurationSeconds=60"));
+        assert!(reason.contains("axon wait"));
 
         // Second consecutive Stop is allowed (stop_nudged == true).
         assert_eq!(evaluate_event(Some(&stop_evt), &cfg), json!({}));
@@ -3236,5 +3289,45 @@ mod tests {
             .unwrap(),
             &env
         ));
+    }
+
+    #[test]
+    fn record_waited_jobs_clears_pending_and_unpolled() {
+        let dir = tempdir().unwrap();
+        let now_ms = 30_000_000_000u64;
+        let seeded = SessionState {
+            axon_dispatches: 2,
+            subagent_allowed: 0,
+            unpolled_async_dispatches: 1,
+            pending_job_ids: vec!["j1".into(), "j2".into()],
+            last_axon_activity_at: now_ms,
+            stop_nudged: true,
+            updated_at: now_ms,
+        };
+        save_state(
+            dir.path(),
+            "sess-wait",
+            &seeded,
+            now_ms,
+            DEFAULT_MAX_STATE_FILES,
+        );
+
+        record_waited_jobs(dir.path(), "sess-wait", &["j1".into()], now_ms + 10);
+        let after_first = load_state(dir.path(), "sess-wait", now_ms + 10);
+        assert_eq!(after_first.pending_job_ids, vec!["j2".to_string()]);
+        assert_eq!(after_first.unpolled_async_dispatches, 0);
+        assert!(!after_first.stop_nudged);
+
+        record_waited_jobs(dir.path(), "sess-wait", &["j2".into()], now_ms + 20);
+        let after_second = load_state(dir.path(), "sess-wait", now_ms + 20);
+        assert!(after_second.pending_job_ids.is_empty());
+        assert_eq!(after_second.unpolled_async_dispatches, 0);
+
+        let cfg = make_test_cfg(HookHost::Codex, dir.path(), now_ms + 30);
+        let stop_evt = json!({
+            "hook_event_name": "Stop",
+            "session_id": "sess-wait"
+        });
+        assert_eq!(evaluate_event(Some(&stop_evt), &cfg), json!({}));
     }
 }

@@ -148,6 +148,27 @@ enum Commands {
         #[command(subcommand)]
         action: daemon_cmd::DaemonAction,
     },
+    /// Wait on one or more async daemon jobs via Condvar long-poll until any (default) or all finish.
+    Wait {
+        /// One or more Axon job IDs returned by `axon_dispatch`.
+        #[arg(required = true, value_name = "JOB_ID")]
+        job_ids: Vec<String>,
+        /// Wait until all specified jobs reach a terminal state.
+        #[arg(long, conflicts_with = "any")]
+        all: bool,
+        /// Wake as soon as any specified job reaches a terminal state (default).
+        #[arg(long, conflicts_with = "all")]
+        any: bool,
+        /// Maximum seconds to wait before returning timedOut=true (clamped to 600).
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+        /// Override daemon loopback port (defaults to AXON_POOL_PORT or 4771).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Accepted for consistency (`axon wait` always emits single-line JSON on stdout).
+        #[arg(long)]
+        json: bool,
+    },
     /// Tree-sitter context pruning and dynamic fallback evaluation commands.
     Context {
         #[command(subcommand)]
@@ -368,7 +389,8 @@ impl Commands {
             }
             | Daemon {
                 action: daemon_cmd::DaemonAction::Status { .. },
-            } => Operation::ReadOnly,
+            }
+            | Wait { .. } => Operation::ReadOnly,
             Daemon { .. } => Operation::TrustedTool,
             Compare { .. } | Soak { .. } => Operation::Swarm,
             Swarm { action } => match action {
@@ -967,6 +989,20 @@ fn main() -> ExitCode {
             Ok(false) => ExitCode::FAILURE,
             Err(err) => {
                 eprintln!("axon daemon error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Commands::Wait {
+            job_ids,
+            all,
+            timeout,
+            port,
+            ..
+        } => match daemon_cmd::run_wait(job_ids, all, timeout, port) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(err) => {
+                eprintln!("error: {err}");
                 ExitCode::FAILURE
             }
         },

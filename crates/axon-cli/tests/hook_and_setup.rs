@@ -1121,7 +1121,7 @@ fn stop_guard_antigravity_continues_once_and_respects_idle_and_poll() {
         assert_eq!(stop1["decision"], "continue", "expected continue: {stop1}");
         let reason = stop1["reason"].as_str().unwrap_or("");
         assert!(reason.contains("axon_job_status"), "{reason}");
-        assert!(reason.contains("schedule"), "{reason}");
+        assert!(reason.contains("axon wait"), "{reason}");
 
         let stop2 = run_hook_json(
             &args,
@@ -1352,4 +1352,169 @@ fn stop_guard_codex_and_claude_track_job_ids_until_terminal() {
         );
         assert_eq!(stop, json!({}));
     }
+}
+
+#[test]
+fn axon_wait_cli_returns_ready_json_and_clears_antigravity_stop_state() {
+    struct MockWaitAndStatusServer {
+        port: u16,
+        wait_path: Arc<Mutex<Option<String>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MockWaitAndStatusServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock wait server");
+            listener
+                .set_nonblocking(true)
+                .expect("set nonblocking mock wait listener");
+            let port = listener.local_addr().unwrap().port();
+            let wait_path = Arc::new(Mutex::new(None));
+            let stop = Arc::new(AtomicBool::new(false));
+            let wait_path_bg = Arc::clone(&wait_path);
+            let stop_bg = Arc::clone(&stop);
+
+            let handle = thread::spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 2048];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let first_line = req.lines().next().unwrap_or("");
+                            let mut parts = first_line.split_whitespace();
+                            let method = parts.next().unwrap_or("");
+                            let target = parts.next().unwrap_or("");
+
+                            if method == "GET" && target.starts_with("/api/jobs/wait?") {
+                                *wait_path_bg.lock().unwrap() = Some(target.to_string());
+                                let body = r#"{"ok":true,"mode":"any","timedOut":false,"shuttingDown":false,"waitedMs":5,"ready":[{"jobId":"j9","status":"completed","result":{"ok":true}}],"pending":[],"unknown":[]}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                                let _ = stream.flush();
+                            } else if method == "GET" && target == "/api/status" {
+                                let body = r#"{"ok":true,"activeJobs":0,"pool":{"readyForDispatch":true,"globalInFlight":0,"maxGlobalConcurrency":3}}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                                let _ = stream.flush();
+                            } else {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                port,
+                wait_path,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for MockWaitAndStatusServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    let server = MockWaitAndStatusServer::start();
+    let state = tempdir().unwrap();
+    let cid = "conv-wait-1";
+    let port = server.port.to_string();
+
+    assert_eq!(
+        run_hook_json(
+            &["--host", "antigravity", "--port", &port],
+            state.path(),
+            &[],
+            &json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": cid,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "axon-rs_pool",
+                        "ToolName": "axon_dispatch",
+                        "Arguments": { "async": true, "prompt": "hi" }
+                    }
+                }
+            }),
+        ),
+        json!({})
+    );
+
+    let out = Command::new(axon_bin())
+        .args(["wait", "j9", "--port", &port])
+        .env("AXON_HOOK_STATE_DIR", state.path())
+        .env("ANTIGRAVITY_CONVERSATION_ID", cid)
+        .env_remove("AXON_POOL_PORT")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "axon wait failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid json from axon wait: {e}; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    assert_eq!(parsed["ok"], true, "{parsed}");
+    assert_eq!(parsed["ready"][0]["jobId"], "j9", "{parsed}");
+
+    let wait_path = server
+        .wait_path
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("expected GET /api/jobs/wait request");
+    assert!(
+        wait_path.contains("ids=j9"),
+        "unexpected wait path: {wait_path}"
+    );
+    assert!(
+        wait_path.contains("mode=any"),
+        "unexpected wait path: {wait_path}"
+    );
+
+    let stop = run_hook_json(
+        &["--host", "antigravity", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hookEventName": "Stop",
+            "conversationId": cid,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }),
+    );
+    assert_eq!(stop, json!({}));
 }

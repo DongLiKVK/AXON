@@ -3,6 +3,7 @@
 //! Wire-compatible with `crates/axon-cli/src/harness/{pool,transport}.rs`:
 //! - `GET /health`
 //! - `GET /api/status`
+//! - `GET /api/jobs/wait`
 //! - `POST /shutdown` (requires `Authorization: Bearer <controlToken>`)
 //! - `POST /mcp` (optional `AXON_MCP_TOKEN` bearer auth):
 //!   `axon_status`, `axon_dispatch`, `axon_job_status`, `axon_read_output`, `axon_apply_worktree`
@@ -16,7 +17,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -108,6 +109,7 @@ pub struct DaemonHandle {
     addr: SocketAddr,
     control_token: String,
     shutdown: Arc<AtomicBool>,
+    job_events: Arc<Condvar>,
     meta_path: PathBuf,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -135,6 +137,7 @@ impl DaemonHandle {
 
     fn trigger_stop(&self) {
         self.shutdown.store(true, Ordering::Release);
+        self.job_events.notify_all();
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(2));
         let _ = fs::remove_file(&self.meta_path);
     }
@@ -176,6 +179,7 @@ struct DaemonState {
     shutdown: Arc<AtomicBool>,
     queue: Mutex<VecDeque<QueuedEntry>>,
     jobs: Mutex<JobStore>,
+    job_events: Arc<Condvar>,
     outputs: Mutex<OutputStore>,
 }
 
@@ -289,6 +293,7 @@ pub fn spawn_daemon(
     let meta_path = runtime_meta_path(&state.state_dir, addr.port());
     let control_token = meta.control_token.clone();
     let shutdown = Arc::clone(&state.shutdown);
+    let job_events = Arc::clone(&state.job_events);
     let meta_path_bg = meta_path.clone();
 
     if probe_on_start {
@@ -307,6 +312,7 @@ pub fn spawn_daemon(
         addr,
         control_token,
         shutdown,
+        job_events,
         meta_path,
         thread: Some(handle),
     })
@@ -372,6 +378,7 @@ fn prepare_daemon(
         .map(|items| items.iter().filter(|o| o.worktree_removed).count())
         .unwrap_or(0);
 
+    let job_events = Arc::new(Condvar::new());
     let state = Arc::new(DaemonState {
         scheduler,
         writer_enabled,
@@ -385,6 +392,7 @@ fn prepare_daemon(
         shutdown: Arc::new(AtomicBool::new(false)),
         queue: Mutex::new(VecDeque::new()),
         jobs: Mutex::new(JobStore::default()),
+        job_events,
         outputs: Mutex::new(OutputStore::default()),
     });
 
@@ -526,6 +534,15 @@ fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) {
                 );
             }
         },
+        ("GET", "/api/jobs/wait") => match handle_wait_jobs(&req.path, &state) {
+            Ok(body) => send_json_response(&mut stream, 200, "OK", &body),
+            Err(msg) => send_json_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                &json!({"ok": false, "error": msg}),
+            ),
+        },
         ("POST", "/api/verify-feedback") => {
             if !check_bearer_header(&req.headers, &state.control_token) {
                 send_json_response(
@@ -628,6 +645,8 @@ fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) {
                 return;
             }
             state.shutdown.store(true, Ordering::Release);
+            drop(state.jobs.lock().unwrap_or_else(|e| e.into_inner()));
+            state.job_events.notify_all();
             state.scheduler.notify_all_waiters();
             send_json_response(
                 &mut stream,
@@ -1068,6 +1087,7 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                             job.error = Some(e.to_string());
                         }
                     }
+                    state_bg.job_events.notify_all();
                     Ok(())
                 }
             };
@@ -1272,6 +1292,7 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                             },
                             "worktree": report,
                         }));
+                        state_bg.job_events.notify_all();
                     }
                     Ok(())
                 }
@@ -1394,6 +1415,7 @@ fn remove_job(state: &DaemonState, job_id: &str) {
     let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
     jobs.map.remove(job_id);
     jobs.order.retain(|id| id != job_id);
+    state.job_events.notify_all();
 }
 
 fn send_admission(tx: &Option<AdmissionSender>, val: AdmissionOutcome) {
@@ -1544,6 +1566,192 @@ fn finish_failed(state: &DaemonState, job_id: &str, error: String) {
         job.error = Some(error);
         job.finished_at_ms = Some(wall_now_ms());
     }
+    state.job_events.notify_all();
+}
+
+fn snapshot_job_for_json(
+    state: &DaemonState,
+    job_id: &str,
+    status: &'static str,
+    enqueued_at_ms: u64,
+    queue_wait_ms: u64,
+    result: Option<Value>,
+    error: Option<String>,
+) -> Value {
+    match status {
+        "queued" => {
+            let queue_pos = queue_position(state, job_id);
+            let queued_ms = wall_now_ms().saturating_sub(enqueued_at_ms);
+            json!({
+                "jobId": job_id,
+                "status": "queued",
+                "queuePosition": queue_pos,
+                "queuedMs": queued_ms,
+            })
+        }
+        "running" => json!({
+            "jobId": job_id,
+            "status": "running",
+            "queueWaitMs": queue_wait_ms,
+        }),
+        "completed" => json!({
+            "jobId": job_id,
+            "status": "completed",
+            "result": result.unwrap_or(Value::Null),
+        }),
+        _ => json!({
+            "jobId": job_id,
+            "status": "failed",
+            "error": error.unwrap_or_else(|| "job failed".into()),
+        }),
+    }
+}
+
+fn handle_wait_jobs(req_path: &str, state: &DaemonState) -> Result<Value, String> {
+    let query = req_path.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let mut ids_param: Option<&str> = None;
+    let mut mode_param: Option<&str> = None;
+    let mut timeout_param: Option<&str> = None;
+    for pair in query.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        match k {
+            "ids" => ids_param = Some(v),
+            "mode" => mode_param = Some(v),
+            "timeoutMs" => timeout_param = Some(v),
+            _ => {}
+        }
+    }
+
+    let raw_ids_str =
+        ids_param.ok_or_else(|| "missing required query parameter `ids`".to_string())?;
+    let decoded_ids = raw_ids_str.replace("%2C", ",").replace("%2c", ",");
+    let raw_ids: Vec<String> = decoded_ids
+        .split(',')
+        .map(|part| part.trim().to_string())
+        .collect();
+    let ids = validate_wait_job_ids(&raw_ids).map_err(|e| e.to_string())?;
+
+    let mode = match mode_param {
+        None | Some("any") => "any",
+        Some("all") => "all",
+        Some(other) => {
+            return Err(format!("invalid mode `{other}` (expected `any` or `all`)"));
+        }
+    };
+
+    let timeout_ms = match timeout_param {
+        None => 300_000u64,
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| format!("invalid timeoutMs `{raw}`"))?
+            .min(600_000),
+    };
+
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_millis(timeout_ms);
+    let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    let (ready_snaps, pending_snaps, unknown, shutting_down, timed_out) = loop {
+        let mut ready_count = 0usize;
+        let mut pending_count = 0usize;
+        let mut unknown_count = 0usize;
+        for id in &ids {
+            match jobs.map.get(id) {
+                Some(job) if matches!(job.status, "queued" | "running") => pending_count += 1,
+                Some(_) => ready_count += 1,
+                None => unknown_count += 1,
+            }
+        }
+        let satisfied = if mode == "any" {
+            ready_count > 0 || unknown_count > 0 || pending_count == 0
+        } else {
+            pending_count == 0
+        };
+        let shutting_down = state.shutdown.load(Ordering::Acquire);
+        let now = Instant::now();
+        if satisfied || shutting_down || now >= deadline {
+            let mut ready = Vec::with_capacity(ready_count);
+            let mut pending = Vec::with_capacity(pending_count);
+            let mut unknown = Vec::with_capacity(unknown_count);
+            for id in &ids {
+                match jobs.map.get(id) {
+                    Some(job) if matches!(job.status, "queued" | "running") => {
+                        pending.push((
+                            job.job_id.clone(),
+                            job.status,
+                            job.enqueued_at_ms,
+                            job.queue_wait_ms,
+                            job.result.clone(),
+                            job.error.clone(),
+                        ));
+                    }
+                    Some(job) => {
+                        ready.push((
+                            job.job_id.clone(),
+                            job.status,
+                            job.enqueued_at_ms,
+                            job.queue_wait_ms,
+                            job.result.clone(),
+                            job.error.clone(),
+                        ));
+                    }
+                    None => unknown.push(id.clone()),
+                }
+            }
+            let timed_out = !satisfied && !shutting_down && now >= deadline;
+            break (ready, pending, unknown, shutting_down, timed_out);
+        }
+        let slice = (deadline - now).min(Duration::from_millis(250));
+        let (g, _) = state
+            .job_events
+            .wait_timeout(jobs, slice)
+            .unwrap_or_else(|e| e.into_inner());
+        jobs = g;
+    };
+    drop(jobs);
+
+    let ready_json: Vec<Value> = ready_snaps
+        .into_iter()
+        .map(
+            |(id, status, enqueued_at_ms, queue_wait_ms, result, error)| {
+                snapshot_job_for_json(
+                    state,
+                    &id,
+                    status,
+                    enqueued_at_ms,
+                    queue_wait_ms,
+                    result,
+                    error,
+                )
+            },
+        )
+        .collect();
+    let pending_json: Vec<Value> = pending_snaps
+        .into_iter()
+        .map(
+            |(id, status, enqueued_at_ms, queue_wait_ms, result, error)| {
+                snapshot_job_for_json(
+                    state,
+                    &id,
+                    status,
+                    enqueued_at_ms,
+                    queue_wait_ms,
+                    result,
+                    error,
+                )
+            },
+        )
+        .collect();
+
+    Ok(json!({
+        "ok": true,
+        "mode": mode,
+        "timedOut": timed_out,
+        "shuttingDown": shutting_down,
+        "waitedMs": t0.elapsed().as_millis() as u64,
+        "ready": ready_json,
+        "pending": pending_json,
+        "unknown": unknown,
+    }))
 }
 
 fn tool_job_status(args: &Value, state: &DaemonState) -> Result<Value, String> {
@@ -1567,45 +1775,19 @@ fn tool_job_status(args: &Value, state: &DaemonState) -> Result<Value, String> {
             job.error.clone(),
         )
     };
-    match status {
-        "queued" => {
-            let queue_pos = queue_position(state, &id);
-            let queued_ms = wall_now_ms().saturating_sub(enqueued_at_ms);
-            Ok(json!({
-                "ok": true,
-                "job": {
-                    "jobId": id,
-                    "status": "queued",
-                    "queuePosition": queue_pos,
-                    "queuedMs": queued_ms,
-                }
-            }))
-        }
-        "running" => Ok(json!({
-            "ok": true,
-            "job": {
-                "jobId": id,
-                "status": "running",
-                "queueWaitMs": queue_wait_ms,
-            }
-        })),
-        "completed" => Ok(json!({
-            "ok": true,
-            "job": {
-                "jobId": id,
-                "status": "completed",
-                "result": result.unwrap_or(Value::Null),
-            }
-        })),
-        _ => Ok(json!({
-            "ok": true,
-            "job": {
-                "jobId": id,
-                "status": "failed",
-                "error": error.unwrap_or_else(|| "job failed".into()),
-            }
-        })),
-    }
+    let job_json = snapshot_job_for_json(
+        state,
+        &id,
+        status,
+        enqueued_at_ms,
+        queue_wait_ms,
+        result,
+        error,
+    );
+    Ok(json!({
+        "ok": true,
+        "job": job_json,
+    }))
 }
 
 fn tool_read_output(args: &Value, state: &DaemonState) -> Result<Value, String> {
@@ -1905,6 +2087,64 @@ pub fn query_daemon_status(port: u16) -> Result<Value, PoolError> {
     loopback_http_json(port, "GET", "/api/status", None, None)
 }
 
+/// Validate and deduplicate job IDs for `GET /api/jobs/wait` (1..=32 ASCII `[A-Za-z0-9_-]+` IDs).
+pub fn validate_wait_job_ids(job_ids: &[String]) -> Result<Vec<String>, PoolError> {
+    let mut unique = Vec::new();
+    for raw in job_ids {
+        let id = raw.trim();
+        if id.is_empty() {
+            return Err(PoolError::InvalidRequest("job id must not be empty".into()));
+        }
+        if !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(PoolError::InvalidRequest(format!(
+                "invalid job id `{id}`: only ASCII alphanumeric, `_`, and `-` are allowed"
+            )));
+        }
+        if !unique.iter().any(|existing: &String| existing == id) {
+            unique.push(id.to_string());
+        }
+    }
+    if unique.is_empty() {
+        return Err(PoolError::InvalidRequest(
+            "ids must contain at least 1 job id".into(),
+        ));
+    }
+    if unique.len() > 32 {
+        return Err(PoolError::InvalidRequest(format!(
+            "ids must contain at most 32 unique job ids (got {})",
+            unique.len()
+        )));
+    }
+    Ok(unique)
+}
+
+/// Long-poll `GET /api/jobs/wait` on `127.0.0.1:<port>` until any/all tracked jobs reach a terminal state.
+pub fn wait_daemon_jobs(
+    port: u16,
+    job_ids: &[String],
+    wait_all: bool,
+    timeout_ms: u64,
+) -> Result<Value, PoolError> {
+    let clean_ids = validate_wait_job_ids(job_ids)?;
+    let mode = if wait_all { "all" } else { "any" };
+    let clamped = timeout_ms.min(600_000);
+    let path = format!(
+        "/api/jobs/wait?ids={}&mode={mode}&timeoutMs={clamped}",
+        clean_ids.join(",")
+    );
+    loopback_http_json_with_timeout(
+        port,
+        "GET",
+        &path,
+        None,
+        None,
+        Duration::from_millis(clamped.saturating_add(15_000)),
+    )
+}
+
 /// Request graceful `POST /shutdown` using the `controlToken` stored in `daemon-<port>.json`.
 pub fn request_daemon_shutdown(port: u16, state_dir: &Path) -> Result<Value, PoolError> {
     let meta_path = runtime_meta_path(state_dir, port);
@@ -1927,13 +2167,31 @@ fn loopback_http_json(
     bearer_token: Option<&str>,
     body: Option<&Value>,
 ) -> Result<Value, PoolError> {
+    loopback_http_json_with_timeout(
+        port,
+        method,
+        path,
+        bearer_token,
+        body,
+        Duration::from_secs(5),
+    )
+}
+
+fn loopback_http_json_with_timeout(
+    port: u16,
+    method: &str,
+    path: &str,
+    bearer_token: Option<&str>,
+    body: Option<&Value>,
+    read_timeout: Duration,
+) -> Result<Value, PoolError> {
     let addr = ("127.0.0.1", port)
         .to_socket_addrs()?
         .next()
         .ok_or_else(|| PoolError::Daemon("failed resolving loopback".into()))?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
         .map_err(|e| PoolError::Daemon(format!("connect 127.0.0.1:{port}: {e}")))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(read_timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let body_bytes = match body {

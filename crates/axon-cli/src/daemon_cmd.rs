@@ -1,4 +1,4 @@
-//! Pure-Rust loopback daemon CLI subcommands (`axon daemon serve|start|status|stop`).
+//! Pure-Rust loopback daemon CLI subcommands (`axon daemon serve|start|status|stop`, `axon wait`).
 
 use std::env;
 use std::path::PathBuf;
@@ -7,10 +7,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use axon_cli::hook_cmd;
 use axon_pool::{
     DEFAULT_DAEMON_PORT, DaemonOptions, PoolConfig, PoolLedger, PoolScheduler, default_config_path,
     default_ledger_path, load_config, query_daemon_health, query_daemon_status,
-    request_daemon_shutdown, serve_daemon,
+    request_daemon_shutdown, serve_daemon, wait_daemon_jobs,
 };
 use clap::Subcommand;
 
@@ -281,4 +282,48 @@ pub(crate) fn run(action: DaemonAction) -> Result<bool, String> {
             Ok(stopped)
         }
     }
+}
+
+pub(crate) fn run_wait(
+    job_ids: Vec<String>,
+    wait_all: bool,
+    timeout_secs: u64,
+    port_override: Option<u16>,
+) -> Result<bool, String> {
+    let port = port_override
+        .filter(|&p| p > 0)
+        .or_else(|| {
+            env::var("AXON_POOL_PORT")
+                .ok()
+                .and_then(|s| s.trim().parse::<u16>().ok())
+                .filter(|&p| p > 0)
+        })
+        .unwrap_or(DEFAULT_DAEMON_PORT);
+    let timeout_ms = timeout_secs.min(600).saturating_mul(1000);
+    let resp = wait_daemon_jobs(port, &job_ids, wait_all, timeout_ms).map_err(|e| e.to_string())?;
+    let mut done_ids = Vec::new();
+    if let Some(arr) = resp.get("ready").and_then(serde_json::Value::as_array) {
+        for item in arr {
+            if let Some(id) = item
+                .get("jobId")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                done_ids.push(id.to_string());
+            }
+        }
+    }
+    if let Some(arr) = resp.get("unknown").and_then(serde_json::Value::as_array) {
+        for item in arr {
+            if let Some(id) = item.as_str().filter(|s| !s.is_empty()) {
+                done_ids.push(id.to_string());
+            }
+        }
+    }
+    hook_cmd::record_waited_jobs_from_env(&done_ids);
+    println!(
+        "{}",
+        serde_json::to_string(&resp).map_err(|e| e.to_string())?
+    );
+    Ok(true)
 }

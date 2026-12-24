@@ -27,7 +27,7 @@ pub use config::{
 pub use daemon::{
     DEFAULT_DAEMON_PORT, DEFAULT_INLINE_UTF16_LIMIT, DaemonHandle, DaemonOptions,
     DaemonRuntimeMeta, query_daemon_health, query_daemon_status, request_daemon_shutdown,
-    runtime_meta_path, serve_daemon, slice_utf16, spawn_daemon,
+    runtime_meta_path, serve_daemon, slice_utf16, spawn_daemon, wait_daemon_jobs,
 };
 pub use http::{
     EndpointCallResult, ParsedUrl, build_tls_config, parse_endpoint_url, post_openai_chat,
