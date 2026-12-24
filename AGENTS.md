@@ -22,3 +22,9 @@
 2. 分析用 `axon_dispatch` 的 `role="readonly"`。长任务设 `async=true`，用 `axon_job_status` 查询 `jobId`，有输出句柄时用 `axon_read_output` 读取正文。核实结果与仓库一致，空回执不算通过。
 3. 修改前记录当前 HEAD 和本地改动。用 `role="writer"`、`isolation="worktree"` 和 `ownedFiles` 限定范围，每个任务独占所改文件。Codex 审阅实际 diff 并在工作树中运行针对性测试。
 4. 需要合入时用 `axon_apply_worktree`，传入原 `workspaceKey`、返回的 `worktreePath`、`ownedFiles`、派工前的 `expectedRepoHead` 以及 `verifyCommand` 和 `postMergeVerifyCommand`。遇到冲突或基线变化先核对，保留用户改动。由 Codex 在目标仓库复测并按上文登记结果。
+
+## AI 高准确率维护与进化铁律
+
+1. **单一事实源导航**：开局优先一次读完自动生成的 `docs/REPO_MAP.md`，精确编辑前查询 `scripts/module_manifest.json` 获取 `fast_verify_cmd`、`budget_headroom` 与 `invariants`；严禁手写易过期的静态模块/架构清文档。
+2. **错误棘轮与裁判只读**：每次真实 bug 修复必须新增至少 1 条最小回归测试且总测试数只增不减；禁止通过弱化断言、删改隐藏测试或触碰裁判黑名单文件（`file_budget.rs`、`test_guard.rs`、`kani_proofs.rs`、`protocol_model_check.rs`、`verification/*.lean`、`check_code_health.py`、`file_budget.json`、`module_manifest.json`、`select.mjs`、`trial.mjs`）换取通过。
+3. **预算收紧与地图同步**：拆分模块或收缩超大文件后，必须运行 `python -I -B -X utf8 scripts/check_code_health.py --tighten` 与 `--sync-map`，并始终带 `-B` 运行 Python 脚本避免在隔离工作树产生 `__pycache__/*.pyc` 越界文件。
