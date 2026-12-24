@@ -3,6 +3,9 @@ resolver = "3"
 members = [
     "axon-protocol",
     "axon-ops-adapter",
+    "axon-cache",
+    "axon-session",
+    "axon-budget",
 ]
 
 [workspace.package]
@@ -20,6 +23,9 @@ all = "warn"
 [workspace.dependencies]
 axon-protocol = { path = "axon-protocol" }
 axon-ops-adapter = { path = "axon-ops-adapter" }
+axon-cache = { path = "axon-cache" }
+axon-session = { path = "axon-session" }
+axon-budget = { path = "axon-budget" }
 
 clap = { version = "4.6", features = ["derive"] }
 http = "1.6"
