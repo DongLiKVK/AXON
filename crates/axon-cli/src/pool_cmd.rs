@@ -104,7 +104,7 @@ pub(crate) fn run(action: PoolAction) -> Result<bool, String> {
                 super::print_json(&report);
             } else {
                 println!(
-                    "pool mode={} config={} max_cost_tier={} ready={} eligible_openai={} eligible_cli_read={} eligible_cli_write={} script_found={} ledger_total={}",
+                    "pool mode={} config={} max_cost_tier={} ready={} eligible_openai={} eligible_cli_read={} eligible_cli_write={} eligible_http_write={} script_found={} ledger_total={}",
                     report.mode,
                     cfg_path.display(),
                     report.max_cost_tier.as_str(),
@@ -112,6 +112,7 @@ pub(crate) fn run(action: PoolAction) -> Result<bool, String> {
                     report.eligible_openai_slots,
                     report.eligible_cli_readonly_slots,
                     report.eligible_cli_writer_slots,
+                    report.eligible_http_writer_slots,
                     report.cli_dispatch_script_found,
                     report.ledger.total_dispatches
                 );

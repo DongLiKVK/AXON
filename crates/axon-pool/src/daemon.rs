@@ -30,7 +30,8 @@ use crate::PoolError;
 use crate::config::CostTier;
 use crate::ledger::{StoredDispatchVerification, VerificationOutcome};
 use crate::scheduler::{
-    AdmissionCheck, DispatchBudgetSpec, DispatchRequest, PoolScheduler, wall_now_ms,
+    AdmissionCheck, DispatchBudgetSpec, DispatchRequest, PoolScheduler, WriterDispatchRequest,
+    wall_now_ms,
 };
 use crate::worktree::{
     IsolatedWorktree, apply_candidate_worktree, paths_overlap, validate_owned_files,
@@ -326,7 +327,13 @@ pub fn serve_daemon(opts: DaemonOptions, scheduler: Arc<PoolScheduler>) -> Resul
     if probe_on_start {
         spawn_startup_probe(&state);
     }
+    let shutdown = Arc::clone(&state.shutdown);
+    let scheduler = Arc::clone(&state.scheduler);
+    let host_monitor = scheduler.start_host_monitor(shutdown);
     run_accept_loop(listener, state);
+    if let Some(h) = host_monitor {
+        let _ = h.join();
+    }
     let _ = fs::remove_file(&meta_path);
     Ok(())
 }
@@ -767,7 +774,17 @@ fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
                                 "allowTruncated": { "type": "boolean", "default": false },
                                 "excludeSlots": { "type": "array", "items": { "type": "string" } },
                                 "excludeModels": { "type": "array", "items": { "type": "string" } },
-                                "excludeFamilies": { "type": "array", "items": { "type": "string" } }
+                                "excludeFamilies": { "type": "array", "items": { "type": "string" } },
+                                "verifyCommand": {
+                                    "type": "string",
+                                    "description": "Optional trusted shell command run by run_verify inside the isolated writer worktree (validated by L0 command guard)."
+                                },
+                                "maxTurns": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 32,
+                                    "description": "Optional maximum tool-calling turns for HTTP writers."
+                                }
                             },
                             "required": ["prompt"]
                         },
@@ -893,12 +910,24 @@ fn tool_status(state: &DaemonState) -> Result<Value, String> {
                 "readyForDispatch": ready,
                 "freeReadonlyIdle": free_read,
                 "freeWriterIdle": free_write,
+                "eligibleHttpWriterSlots": pool.eligible_http_writer_slots,
                 "runningJobs": running_jobs,
                 "queuedJobs": queued_jobs,
                 "maxQueueDepth": max_queue_depth,
                 "maxGlobalConcurrency": pool.max_global_concurrency,
                 "maxCliConcurrency": pool.max_cli_concurrency,
+                "effectiveGlobalConcurrency": pool
+                    .host_guard
+                    .as_ref()
+                    .map_or(pool.max_global_concurrency, |h| h.effective_global_concurrency),
+                "effectiveWriterConcurrency": pool
+                    .host_guard
+                    .as_ref()
+                    .map_or(pool.max_global_concurrency, |h| h.effective_writer_concurrency),
+                "hostPressureState": pool.host_guard.as_ref().map(|h| h.state.as_str()),
+                "hostPressureReason": pool.host_guard.as_ref().and_then(|h| h.reason.as_deref()),
             },
+            "hostGuard": pool.host_guard,
             "endpoints": pool.endpoints,
             "cliAccounts": pool.cli_accounts,
             "ledger": pool.ledger,
@@ -1140,6 +1169,31 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                 .get("keepWorktree")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
+            let verify_command = args
+                .get("verifyCommand")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(ref vcmd) = verify_command {
+                let decision = axon_security::l0_command::check_shell_command(vcmd);
+                if !decision.allowed {
+                    return Err(format!(
+                        "verifyCommand blocked by L0 command guard ({:?}): {}",
+                        decision.rule_id,
+                        decision.reason.unwrap_or_default()
+                    ));
+                }
+            }
+            let max_turns = args
+                .get("maxTurns")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok());
+            if let Some(n) = max_turns
+                && !(1..=32).contains(&n)
+            {
+                return Err("maxTurns must be in 1..=32".into());
+            }
 
             let enqueued_at_ms = wall_now_ms();
             {
@@ -1161,6 +1215,29 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                 });
             }
 
+            let budget_spec = DispatchBudgetSpec::logical_default(&job_id);
+            let logical_task_id = budget_spec.logical_task_id.clone();
+            let task_profile = axon_router::infer_writer_task_profile_key(&owned_files);
+            let writer_req = WriterDispatchRequest {
+                request_id: job_id.clone(),
+                prompt,
+                owned_files,
+                max_cost_tier: requested_tier,
+                model,
+                family,
+                max_tokens,
+                min_output_tokens,
+                exclude_slots,
+                exclude_models,
+                exclude_families,
+                timeout_ms: None,
+                verify_command,
+                max_turns,
+                logical_task_id: Some(logical_task_id),
+                budget: Some(budget_spec),
+                task_profile_key: Some(task_profile.to_string()),
+            };
+
             let (admission_tx, admission_rx) = if is_async {
                 let (tx, rx) = mpsc::sync_channel::<AdmissionOutcome>(1);
                 (Some(tx), Some(rx))
@@ -1178,21 +1255,31 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                         "writer",
                         enqueued_at_ms,
                         &admission_tx,
-                        |now_ms| state_bg.scheduler.try_reserve_writer_permits(now_ms),
-                        |_| false,
+                        |now_ms| {
+                            state_bg
+                                .scheduler
+                                .try_reserve_writer_permit(&writer_req, now_ms)
+                        },
+                        |now_ms| state_bg.scheduler.has_free_http_writer(&writer_req, now_ms),
                     )?
                     else {
                         return Ok(());
                     };
                     let cancel = AtomicBool::new(false);
-                    let budget_spec = DispatchBudgetSpec::logical_default(&job_id_bg);
-                    let logical_task_id = budget_spec.logical_task_id.clone();
+                    let budget_spec = writer_req
+                        .budget
+                        .as_ref()
+                        .expect("writer request budget spec");
+                    let logical_task_id = writer_req
+                        .logical_task_id
+                        .as_deref()
+                        .unwrap_or(budget_spec.logical_task_id.as_str());
                     let wt_t0 = Instant::now();
                     let mut wt = match IsolatedWorktree::create_for_attempt(
                         &repo_root,
                         &state_bg.worktree_dir,
-                        &owned_files,
-                        &logical_task_id,
+                        &writer_req.owned_files,
+                        logical_task_id,
                         &job_id_bg,
                         Some(budget_spec.run_id.as_str()),
                         None,
@@ -1215,17 +1302,11 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                     let _ = wt.set_stamp_task_id(budget_spec.task_id.clone());
                     let worktree_ms = wt_t0.elapsed().as_millis() as u64;
                     let _ = wt.mark_dispatched(None);
-                    let task_profile = axon_router::infer_writer_task_profile_key(&owned_files);
-                    let call = state_bg.scheduler.dispatch_cli_writer_with_permits(
-                        &job_id_bg,
-                        &prompt,
+                    let call = state_bg.scheduler.dispatch_writer_with_permits(
+                        &writer_req,
                         wt.worktree_path(),
-                        model.as_deref(),
-                        None,
-                        Some(logical_task_id.as_str()),
-                        Some(&budget_spec),
+                        wt.base_head(),
                         worktree_ms,
-                        Some(task_profile),
                         permits,
                         queue_wait_ms,
                         &cancel,
@@ -1238,7 +1319,7 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                             return Ok(());
                         }
                     };
-                    let report = match wt.inspect_changes(&owned_files) {
+                    let report = match wt.inspect_changes(&writer_req.owned_files) {
                         Ok(rep) => rep,
                         Err(e) => {
                             wt.cleanup();
@@ -1260,7 +1341,7 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                     if let Some(job) = jobs.map.get_mut(&job_id_bg) {
                         job.finished_at_ms = Some(wall_now_ms());
                         job.status = "completed";
-                        job.result = Some(json!({
+                        let mut obj = json!({
                             "ok": true,
                             "role": "writer",
                             "runId": receipt.run_id,
@@ -1283,6 +1364,7 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                             "latencyMs": receipt.latency_ms,
                             "queueWaitMs": queue_wait_ms,
                             "redactionHits": receipt.redaction_hits,
+                            "routingReason": receipt.routing_reason,
                             "fullText": full_text,
                             "fullTextChars": total_utf16,
                             "fullTextTruncated": truncated,
@@ -1291,7 +1373,14 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                                 "totalChars": total_utf16,
                             },
                             "worktree": report,
-                        }));
+                        });
+                        if let Some(t) = receipt.writer_turns {
+                            obj["writerTurns"] = json!(t);
+                        }
+                        if let Some(vp) = receipt.verify_passed {
+                            obj["verifyPassed"] = json!(vp);
+                        }
+                        job.result = Some(obj);
                         state_bg.job_events.notify_all();
                     }
                     Ok(())
@@ -1377,12 +1466,12 @@ fn is_queue_turn(
     queue: &VecDeque<QueuedEntry>,
     job_id: &str,
     role: &'static str,
-    openai_free: bool,
+    role_fast_lane_free: bool,
 ) -> bool {
-    if role == "readonly" && openai_free {
+    if role_fast_lane_free && matches!(role, "readonly" | "writer") {
         queue
             .iter()
-            .find(|e| e.role == "readonly")
+            .find(|e| e.role == role)
             .is_some_and(|e| e.job_id == job_id)
     } else {
         queue.front().is_some_and(|e| e.job_id == job_id)
@@ -1446,7 +1535,7 @@ fn acquire_queued_permit<P, R, F>(
     enqueued_at_ms: u64,
     admission_tx: &Option<AdmissionSender>,
     mut try_reserve: R,
-    mut has_openai_free: F,
+    mut has_fast_lane_free: F,
 ) -> Result<Option<(P, u64)>, String>
 where
     R: FnMut(u64) -> Result<P, AdmissionCheck>,
@@ -1526,8 +1615,8 @@ where
         let now_ms = wall_now_ms();
         {
             let mut queue = state.queue.lock().unwrap_or_else(|e| e.into_inner());
-            let openai_free = role == "readonly" && has_openai_free(now_ms);
-            if is_queue_turn(&queue, job_id, role, openai_free) {
+            let fast_lane_free = has_fast_lane_free(now_ms);
+            if is_queue_turn(&queue, job_id, role, fast_lane_free) {
                 match try_reserve(now_ms) {
                     Ok(permit) => {
                         queue.retain(|e| e.job_id != job_id);

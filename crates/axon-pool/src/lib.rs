@@ -9,10 +9,13 @@
 pub mod cli_driver;
 pub mod config;
 pub mod daemon;
+pub mod host_guard;
 pub mod http;
+pub mod http_writer;
 pub mod ledger;
 pub mod legacy_import;
 pub mod scheduler;
+mod scheduler_writer;
 pub mod worktree;
 
 pub use cli_driver::{
@@ -29,8 +32,18 @@ pub use daemon::{
     DaemonRuntimeMeta, query_daemon_health, query_daemon_status, request_daemon_shutdown,
     runtime_meta_path, serve_daemon, slice_utf16, spawn_daemon, wait_daemon_jobs,
 };
+pub use host_guard::{
+    CpuTickSample, HostGuard, HostGuardPolicy, HostGuardStatus, HostPressureState,
+    HostResourceSnapshot, compute_hardware_caps, probe_host_resources,
+};
 pub use http::{
-    EndpointCallResult, ParsedUrl, build_tls_config, parse_endpoint_url, post_openai_chat,
+    EndpointCallResult, ParsedUrl, ToolCall, ToolCallResult, ToolChatMessage, ToolFunctionCall,
+    accumulate_usage, build_tls_config, parse_endpoint_url, post_openai_chat,
+    post_openai_chat_with_tools,
+};
+pub use http_writer::{
+    HttpWriterConfig, HttpWriterError, HttpWriterOutcome, VerifyRunOutput, build_writer_tools,
+    execute_verify_command, run_http_tool_writer,
 };
 pub use ledger::{
     DispatchFailureClass, DispatchFinish, DispatchLogEntry, DispatchStart, LedgerSummary,
@@ -42,8 +55,8 @@ pub use legacy_import::{ImportSummary, import_legacy_preferences};
 pub use scheduler::{
     AdmissionCheck, BestOfNAttemptSummary, BestOfNCandidateOutcome, BestOfNPlan, BestOfNResult,
     CliSlotStatus, DispatchBudgetSpec, DispatchReceipt, DispatchRequest, EndpointSlotStatus,
-    PoolScheduler, PoolSchedulingMode, PoolStatusReport, ReadonlyPermit, WriterPermits,
-    wall_now_ms,
+    PoolScheduler, PoolSchedulingMode, PoolStatusReport, ReadonlyPermit, WriterDispatchRequest,
+    WriterPermits, wall_now_ms,
 };
 pub use worktree::{
     IsolatedWorktree, ReaperOutcome, WORKTREE_OWNER_STAMP_FILE, WorktreeApplyReport,

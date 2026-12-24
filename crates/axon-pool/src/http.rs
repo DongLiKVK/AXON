@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use axon_provider::{ChatMessage, CostVisibility, UsageReport};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::PoolError;
@@ -145,6 +146,88 @@ pub struct EndpointCallResult {
     pub latency_ms: u64,
 }
 
+fn default_tool_type() -> String {
+    "function".to_string()
+}
+
+/// Function name and JSON-encoded arguments invoked by a model tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolFunctionCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+/// OpenAI-compatible assistant tool call entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type", default = "default_tool_type")]
+    pub kind: String,
+    pub function: ToolFunctionCall,
+}
+
+/// Multi-turn OpenAI-compatible chat message supporting tool calls and tool results.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolChatMessage {
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+impl ToolChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".to_string(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn assistant(content: Option<String>, tool_calls: Option<Vec<ToolCall>>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content,
+            tool_calls,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".to_string(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.into()),
+        }
+    }
+}
+
+/// Outcome of a single OpenAI-compatible tool-calling chat completion turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallResult {
+    pub response_id: String,
+    pub model: String,
+    pub content: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+    pub finish_reason: String,
+    pub usage: UsageReport,
+    pub latency_ms: u64,
+}
+
 enum Transport {
     Plain(TcpStream),
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
@@ -174,35 +257,23 @@ impl Write for Transport {
     }
 }
 
-/// Execute a non-streaming OpenAI-compatible `POST /v1/chat/completions` call.
-#[allow(clippy::too_many_arguments)]
-pub fn post_openai_chat(
-    base_url: &str,
-    api_key: Option<&str>,
+fn scan_outbound_texts<'a>(
+    texts: impl IntoIterator<Item = &'a str>,
     extra_headers: &BTreeMap<String, String>,
-    model: &str,
-    messages: &[ChatMessage],
-    max_tokens: Option<u32>,
-    timeout_ms: u64,
-    cancel: &AtomicBool,
-) -> Result<EndpointCallResult, PoolError> {
-    if cancel.load(Ordering::Acquire) {
-        return Err(PoolError::Cancelled);
-    }
-    // Defense-in-depth L0 secret scan before opening socket or writing request bytes.
+) -> Result<(), PoolError> {
     let mut hit_count = 0usize;
-    let mut cats = Vec::new();
-    for msg in messages {
+    let mut categories = Vec::new();
+    for text in texts {
         let scan = axon_security::l0_redact::scan_outbound_text(
-            &msg.content,
+            text,
             axon_security::l0_redact::OutboundSecretPolicy::Block,
         );
         if scan.hits > 0 {
             hit_count += scan.hits;
             for c in scan.categories {
                 let s = c.to_string();
-                if !cats.contains(&s) {
-                    cats.push(s);
+                if !categories.contains(&s) {
+                    categories.push(s);
                 }
             }
         }
@@ -216,33 +287,39 @@ pub fn post_openai_chat(
             hit_count += scan.hits;
             for c in scan.categories {
                 let s = c.to_string();
-                if !cats.contains(&s) {
-                    cats.push(s);
+                if !categories.contains(&s) {
+                    categories.push(s);
                 }
             }
         }
     }
     if hit_count > 0 {
-        cats.sort();
+        categories.sort();
         return Err(PoolError::L0SecretBlocked {
             hit_count,
-            categories: cats,
+            categories,
         });
+    }
+    Ok(())
+}
+
+fn send_openai_json_request(
+    base_url: &str,
+    key_opt: Option<&str>,
+    extra_headers: &BTreeMap<String, String>,
+    body_obj: &Value,
+    timeout_ms: u64,
+    cancel: &AtomicBool,
+) -> Result<(Value, u64), PoolError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(PoolError::Cancelled);
     }
     let parsed = parse_endpoint_url(base_url).map_err(PoolError::InvalidConfig)?;
     let t0 = Instant::now();
     let timeout = Duration::from_millis(timeout_ms.max(50));
     let deadline = t0 + timeout;
 
-    let mut body_obj = json!({
-        "model": model,
-        "messages": messages,
-        "stream": false,
-    });
-    if let Some(mt) = max_tokens {
-        body_obj["max_tokens"] = json!(mt);
-    }
-    let body_bytes = serde_json::to_vec(&body_obj)?;
+    let body_bytes = serde_json::to_vec(body_obj)?;
 
     let host_unbracketed = parsed
         .host
@@ -301,7 +378,7 @@ pub fn post_openai_chat(
         }
         req.push_str(&format!("{k}: {v}\r\n"));
     }
-    if let Some(key) = api_key {
+    if let Some(key) = key_opt {
         // Never log or include `key` in any error message.
         req.push_str(&format!("Authorization: Bearer {key}\r\n"));
     }
@@ -368,6 +445,45 @@ pub fn post_openai_chat(
             message: "provider returned error object".into(),
         });
     }
+    Ok((parsed_body, t0.elapsed().as_millis() as u64))
+}
+
+/// Execute a non-streaming OpenAI-compatible `POST /v1/chat/completions` call.
+#[allow(clippy::too_many_arguments)]
+pub fn post_openai_chat(
+    base_url: &str,
+    api_key: Option<&str>,
+    extra_headers: &BTreeMap<String, String>,
+    model: &str,
+    messages: &[ChatMessage],
+    max_tokens: Option<u32>,
+    timeout_ms: u64,
+    cancel: &AtomicBool,
+) -> Result<EndpointCallResult, PoolError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(PoolError::Cancelled);
+    }
+    // Defense-in-depth L0 secret scan before opening socket or writing request bytes.
+    scan_outbound_texts(messages.iter().map(|m| m.content.as_str()), extra_headers)?;
+
+    let mut body_obj = json!({
+        "model": model,
+        "messages": messages,
+        "stream": false,
+    });
+    if let Some(mt) = max_tokens {
+        body_obj["max_tokens"] = json!(mt);
+    }
+
+    let (parsed_body, latency_ms) = send_openai_json_request(
+        base_url,
+        api_key,
+        extra_headers,
+        &body_obj,
+        timeout_ms,
+        cancel,
+    )?;
+
     let choice = parsed_body["choices"]
         .get(0)
         .ok_or_else(|| PoolError::InvalidResponse("missing choices[0]".into()))?;
@@ -389,8 +505,199 @@ pub fn post_openai_chat(
         text,
         finish_reason,
         usage,
-        latency_ms: t0.elapsed().as_millis() as u64,
+        latency_ms,
     })
+}
+
+fn parse_tool_calls(msg_val: &Value) -> Result<Vec<ToolCall>, PoolError> {
+    let Some(raw_calls) = msg_val.get("tool_calls") else {
+        return Ok(Vec::new());
+    };
+    if raw_calls.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = raw_calls.as_array() else {
+        return Err(PoolError::InvalidResponse(
+            "choices[0].message.tool_calls must be an array".into(),
+        ));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            return Err(PoolError::InvalidResponse(
+                "tool_call entry must be an object".into(),
+            ));
+        };
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PoolError::InvalidResponse("tool_call missing non-empty id".into()))?
+            .to_string();
+        let kind = match obj.get("type") {
+            None | Some(Value::Null) => default_tool_type(),
+            Some(Value::String(s)) if !s.is_empty() => s.clone(),
+            _ => {
+                return Err(PoolError::InvalidResponse(
+                    "tool_call has invalid type".into(),
+                ));
+            }
+        };
+        let func = obj
+            .get("function")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                PoolError::InvalidResponse("tool_call missing function object".into())
+            })?;
+        let name = func
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PoolError::InvalidResponse("tool_call.function missing non-empty name".into())
+            })?
+            .to_string();
+        let arguments = match func.get("arguments") {
+            Some(Value::String(s)) => s.clone(),
+            None | Some(Value::Null) => "{}".to_string(),
+            Some(other) => serde_json::to_string(other)?,
+        };
+        out.push(ToolCall {
+            id,
+            kind,
+            function: ToolFunctionCall { name, arguments },
+        });
+    }
+    Ok(out)
+}
+
+/// Execute a non-streaming OpenAI-compatible `POST /v1/chat/completions` call with tool support.
+#[allow(clippy::too_many_arguments)]
+pub fn post_openai_chat_with_tools(
+    base_url: &str,
+    key_opt: Option<&str>,
+    extra_headers: &BTreeMap<String, String>,
+    model: &str,
+    messages: &[ToolChatMessage],
+    tools: &[Value],
+    max_tokens: Option<u32>,
+    timeout_ms: u64,
+    cancel: &AtomicBool,
+) -> Result<ToolCallResult, PoolError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(PoolError::Cancelled);
+    }
+    let mut texts: Vec<&str> = Vec::new();
+    for msg in messages {
+        if let Some(content) = msg.content.as_deref() {
+            texts.push(content);
+        }
+        if let Some(tcs) = &msg.tool_calls {
+            for tc in tcs {
+                texts.push(tc.function.name.as_str());
+                texts.push(tc.function.arguments.as_str());
+            }
+        }
+    }
+    scan_outbound_texts(texts, extra_headers)?;
+
+    let mut body_obj = json!({
+        "model": model,
+        "messages": messages,
+        "stream": false,
+    });
+    if !tools.is_empty() {
+        body_obj["tools"] = json!(tools);
+        body_obj["tool_choice"] = json!("auto");
+    }
+    if let Some(mt) = max_tokens {
+        body_obj["max_tokens"] = json!(mt);
+    }
+
+    let (parsed_body, latency_ms) = send_openai_json_request(
+        base_url,
+        key_opt,
+        extra_headers,
+        &body_obj,
+        timeout_ms,
+        cancel,
+    )?;
+
+    let choice = parsed_body["choices"]
+        .get(0)
+        .ok_or_else(|| PoolError::InvalidResponse("missing choices[0]".into()))?;
+    let msg_val = &choice["message"];
+    let content = msg_val
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let tool_calls = parse_tool_calls(msg_val)?;
+    if content.is_none() && tool_calls.is_empty() {
+        return Err(PoolError::InvalidResponse(
+            "missing choices[0].message.content and tool_calls".into(),
+        ));
+    }
+    let finish_reason = choice["finish_reason"]
+        .as_str()
+        .unwrap_or("stop")
+        .to_string();
+    let response_id = parsed_body["id"].as_str().unwrap_or("").to_string();
+    let resp_model = parsed_body["model"].as_str().unwrap_or(model).to_string();
+    let usage = extract_usage(parsed_body.get("usage"));
+
+    Ok(ToolCallResult {
+        response_id,
+        model: resp_model,
+        content,
+        tool_calls,
+        finish_reason,
+        usage,
+        latency_ms,
+    })
+}
+
+fn add_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.saturating_add(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+/// Accumulate token usage and billing cost across multi-turn tool-calling steps.
+pub fn accumulate_usage(acc: &mut UsageReport, step: &UsageReport, is_first: bool) {
+    if is_first {
+        *acc = step.clone();
+        return;
+    }
+    acc.prompt_tokens = add_opt_u64(acc.prompt_tokens, step.prompt_tokens);
+    acc.completion_tokens = add_opt_u64(acc.completion_tokens, step.completion_tokens);
+    acc.cached_tokens = add_opt_u64(acc.cached_tokens, step.cached_tokens);
+    acc.total_tokens = add_opt_u64(acc.total_tokens, step.total_tokens);
+    acc.usage_known |= step.usage_known;
+    let next_cost = match (&acc.cost, &step.cost) {
+        (
+            CostVisibility::Known {
+                unit: acc_unit,
+                amount: acc_amount,
+            },
+            CostVisibility::Known {
+                unit: step_unit,
+                amount: step_amount,
+            },
+        ) if acc_unit == step_unit => Some(CostVisibility::Known {
+            unit: acc_unit.clone(),
+            amount: acc_amount.saturating_add(*step_amount),
+        }),
+        (CostVisibility::Known { .. }, _) => Some(CostVisibility::Unknown {
+            reason: "partial or mismatched billing cost across tool-calling turns".into(),
+        }),
+        (CostVisibility::Unknown { .. }, _) => None,
+    };
+    if let Some(cost) = next_cost {
+        acc.cost = cost;
+    }
 }
 
 pub fn extract_usage(val: Option<&Value>) -> UsageReport {
@@ -722,5 +1029,186 @@ mod tests {
         assert_eq!(u_hit.prompt_tokens, None);
         assert_eq!(u_hit.cached_tokens, Some(10));
         assert_eq!(u_hit.completion_tokens, None);
+    }
+
+    #[test]
+    fn tool_chat_message_serde_omits_none_fields_and_serializes_tool_result() {
+        let assistant_call = ToolChatMessage::assistant(
+            None,
+            Some(vec![ToolCall {
+                id: "call_1".into(),
+                kind: default_tool_type(),
+                function: ToolFunctionCall {
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"src/lib.rs"}"#.into(),
+                },
+            }]),
+        );
+        let assistant_val = serde_json::to_value(&assistant_call).unwrap();
+        let assistant_obj = assistant_val.as_object().unwrap();
+        assert_eq!(assistant_obj.get("role"), Some(&json!("assistant")));
+        assert!(!assistant_obj.contains_key("content"));
+        assert!(!assistant_obj.contains_key("tool_call_id"));
+        assert_eq!(assistant_obj["tool_calls"][0]["type"], json!("function"));
+        assert_eq!(assistant_obj["tool_calls"][0]["id"], json!("call_1"));
+
+        let tool_res = ToolChatMessage::tool_result("call_1", "file contents");
+        let tool_val = serde_json::to_value(&tool_res).unwrap();
+        let tool_obj = tool_val.as_object().unwrap();
+        assert_eq!(tool_obj.get("role"), Some(&json!("tool")));
+        assert_eq!(tool_obj.get("tool_call_id"), Some(&json!("call_1")));
+        assert_eq!(tool_obj.get("content"), Some(&json!("file contents")));
+        assert!(!tool_obj.contains_key("tool_calls"));
+
+        let sys = ToolChatMessage::system("be concise");
+        assert_eq!(sys.role, "system");
+        assert_eq!(sys.content.as_deref(), Some("be concise"));
+        let usr = ToolChatMessage::user("hello");
+        assert_eq!(usr.role, "user");
+        assert_eq!(usr.content.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn parse_tool_calls_handles_null_content_string_object_and_null_arguments() {
+        let msg = json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+                {
+                    "id": "call_str",
+                    "type": "function",
+                    "function": {
+                        "name": "search",
+                        "arguments": "{\"q\":\"axon\"}"
+                    }
+                },
+                {
+                    "id": "call_obj",
+                    "function": {
+                        "name": "read",
+                        "arguments": { "path": "Cargo.toml" }
+                    }
+                },
+                {
+                    "id": "call_null",
+                    "type": "function",
+                    "function": {
+                        "name": "ping",
+                        "arguments": null
+                    }
+                }
+            ]
+        });
+        assert!(msg.get("content").and_then(Value::as_str).is_none());
+        let calls = parse_tool_calls(&msg).unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].id, "call_str");
+        assert_eq!(calls[0].kind, "function");
+        assert_eq!(calls[0].function.name, "search");
+        assert_eq!(calls[0].function.arguments, "{\"q\":\"axon\"}");
+
+        assert_eq!(calls[1].id, "call_obj");
+        assert_eq!(calls[1].kind, "function");
+        assert_eq!(calls[1].function.name, "read");
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[1].function.arguments).unwrap(),
+            json!({ "path": "Cargo.toml" })
+        );
+
+        assert_eq!(calls[2].id, "call_null");
+        assert_eq!(calls[2].function.name, "ping");
+        assert_eq!(calls[2].function.arguments, "{}");
+
+        assert!(
+            parse_tool_calls(&json!({ "content": "hi" }))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            parse_tool_calls(&json!({ "content": "hi", "tool_calls": null }))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_tool_calls(&json!({ "tool_calls": "not-an-array" })).is_err());
+        assert!(
+            parse_tool_calls(&json!({
+                "tool_calls": [{ "id": "", "function": { "name": "f", "arguments": "{}" } }]
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn accumulate_usage_handles_known_unknown_and_mismatched_costs_and_preserves_none() {
+        let known_usd = |prompt: Option<u64>, completion: Option<u64>, amount: u64| UsageReport {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            cached_tokens: None,
+            total_tokens: None,
+            usage_known: prompt.is_some() || completion.is_some(),
+            cost: CostVisibility::Known {
+                unit: "micro_usd".into(),
+                amount,
+            },
+        };
+        let unknown_cost = |prompt: Option<u64>, completion: Option<u64>| UsageReport {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            cached_tokens: None,
+            total_tokens: None,
+            usage_known: prompt.is_some() || completion.is_some(),
+            cost: CostVisibility::Unknown {
+                reason: "omitted".into(),
+            },
+        };
+
+        // Known + Known (same unit) + None+None preservation
+        let mut acc = UsageReport::unknown("init");
+        accumulate_usage(&mut acc, &known_usd(Some(100), None, 25), true);
+        accumulate_usage(&mut acc, &known_usd(Some(50), Some(20), 15), false);
+        assert!(acc.usage_known);
+        assert_eq!(acc.prompt_tokens, Some(150));
+        assert_eq!(acc.completion_tokens, Some(20));
+        assert_eq!(acc.cached_tokens, None);
+        assert_eq!(acc.total_tokens, None);
+        assert_eq!(
+            acc.cost,
+            CostVisibility::Known {
+                unit: "micro_usd".into(),
+                amount: 40,
+            }
+        );
+
+        // Known + Unknown -> Unknown
+        let mut acc_ku = UsageReport::unknown("init");
+        accumulate_usage(&mut acc_ku, &known_usd(Some(10), Some(5), 100), true);
+        accumulate_usage(&mut acc_ku, &unknown_cost(Some(10), Some(5)), false);
+        assert!(matches!(acc_ku.cost, CostVisibility::Unknown { .. }));
+
+        // Unknown + Known -> Unknown
+        let mut acc_uk = UsageReport::unknown("init");
+        accumulate_usage(&mut acc_uk, &unknown_cost(None, None), true);
+        accumulate_usage(&mut acc_uk, &known_usd(None, None, 100), false);
+        assert!(!acc_uk.usage_known);
+        assert_eq!(acc_uk.prompt_tokens, None);
+        assert_eq!(acc_uk.completion_tokens, None);
+        assert!(matches!(acc_uk.cost, CostVisibility::Unknown { .. }));
+
+        // Known + Known (different unit) -> Unknown
+        let mut acc_diff = UsageReport::unknown("init");
+        accumulate_usage(&mut acc_diff, &known_usd(Some(10), Some(5), 100), true);
+        let known_cny = UsageReport {
+            prompt_tokens: Some(10),
+            completion_tokens: Some(5),
+            cached_tokens: None,
+            total_tokens: None,
+            usage_known: true,
+            cost: CostVisibility::Known {
+                unit: "micro_cny".into(),
+                amount: 50,
+            },
+        };
+        accumulate_usage(&mut acc_diff, &known_cny, false);
+        assert!(matches!(acc_diff.cost, CostVisibility::Unknown { .. }));
     }
 }

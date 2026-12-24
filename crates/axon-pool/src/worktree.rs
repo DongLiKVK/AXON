@@ -1045,7 +1045,7 @@ pub fn validate_owned_files(owned: &[String]) -> Result<Vec<String>, PoolError> 
     axon_core::path::validate_owned_files(owned).map_err(PoolError::InvalidRequest)
 }
 
-fn is_owned_match(candidate: &str, owned: &[String]) -> bool {
+pub(crate) fn is_owned_match(candidate: &str, owned: &[String]) -> bool {
     if cfg!(windows) {
         owned.iter().any(|o| o.eq_ignore_ascii_case(candidate))
     } else {

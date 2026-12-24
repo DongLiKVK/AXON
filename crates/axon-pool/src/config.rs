@@ -115,6 +115,9 @@ fn default_max_global_concurrency() -> usize {
 fn default_max_cli_concurrency() -> usize {
     6
 }
+fn default_max_http_writer_turns() -> usize {
+    8
+}
 fn default_cli_account_max_concurrency() -> usize {
     2
 }
@@ -142,6 +145,24 @@ fn default_endpoint_timeout_ms() -> u64 {
 fn default_isolation() -> String {
     "worktree".to_string()
 }
+fn default_host_max_cpu_percent() -> u8 {
+    90
+}
+fn default_host_max_memory_percent() -> u8 {
+    90
+}
+fn default_host_min_free_memory_mb() -> u64 {
+    1024
+}
+fn default_host_resume_hysteresis_percent() -> u8 {
+    8
+}
+fn default_host_probe_interval_ms() -> u64 {
+    2000
+}
+fn default_host_writer_ram_mb() -> u64 {
+    1024
+}
 
 /// Global scheduling and safety policy for the Rust compute pool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +179,15 @@ pub struct PoolPolicy {
     pub max_best_of_n: usize,
     pub max_queue_depth: usize,
     pub queue_wait_ms: u64,
+    pub max_http_writer_turns: usize,
+    pub max_writer_concurrency: Option<usize>,
+    pub host_guard_enabled: bool,
+    pub host_max_cpu_percent: u8,
+    pub host_max_memory_percent: u8,
+    pub host_min_free_memory_mb: u64,
+    pub host_resume_hysteresis_percent: u8,
+    pub host_probe_interval_ms: u64,
+    pub host_writer_ram_mb: u64,
 }
 
 impl Default for PoolPolicy {
@@ -174,6 +204,29 @@ impl Default for PoolPolicy {
             max_best_of_n: default_max_best_of_n(),
             max_queue_depth: default_max_queue_depth(),
             queue_wait_ms: default_queue_wait_ms(),
+            max_http_writer_turns: default_max_http_writer_turns(),
+            max_writer_concurrency: None,
+            host_guard_enabled: true,
+            host_max_cpu_percent: default_host_max_cpu_percent(),
+            host_max_memory_percent: default_host_max_memory_percent(),
+            host_min_free_memory_mb: default_host_min_free_memory_mb(),
+            host_resume_hysteresis_percent: default_host_resume_hysteresis_percent(),
+            host_probe_interval_ms: default_host_probe_interval_ms(),
+            host_writer_ram_mb: default_host_writer_ram_mb(),
+        }
+    }
+}
+
+impl PoolPolicy {
+    /// Build the runtime [`crate::host_guard::HostGuardPolicy`] derived from this pool policy.
+    pub fn host_guard_policy(&self) -> crate::host_guard::HostGuardPolicy {
+        crate::host_guard::HostGuardPolicy {
+            enabled: self.host_guard_enabled,
+            max_cpu_percent: self.host_max_cpu_percent,
+            max_memory_percent: self.host_max_memory_percent,
+            min_free_memory_mb: self.host_min_free_memory_mb,
+            resume_hysteresis_percent: self.host_resume_hysteresis_percent,
+            writer_ram_mb: self.host_writer_ram_mb,
         }
     }
 }
@@ -213,6 +266,13 @@ pub struct EndpointConfig {
     pub max_output_tokens: Option<u32>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+}
+
+impl EndpointConfig {
+    /// Return true when this endpoint is enabled and advertises tool-calling support for constrained writers.
+    pub fn writer_capable(&self) -> bool {
+        self.enabled && self.supports_tools
+    }
 }
 
 /// Non-secret metadata for a CLI account slot (wired in Phase 2).
@@ -278,6 +338,41 @@ impl PoolConfig {
         if self.policy.max_cli_concurrency == 0 {
             return Err(PoolError::InvalidConfig(
                 "policy.max_cli_concurrency must be >= 1".into(),
+            ));
+        }
+        if !(1..=32).contains(&self.policy.max_http_writer_turns) {
+            return Err(PoolError::InvalidConfig(
+                "policy.max_http_writer_turns must be in 1..=32".into(),
+            ));
+        }
+        if self.policy.max_writer_concurrency == Some(0) {
+            return Err(PoolError::InvalidConfig(
+                "policy.max_writer_concurrency must be >= 1".into(),
+            ));
+        }
+        if !(50..=98).contains(&self.policy.host_max_cpu_percent) {
+            return Err(PoolError::InvalidConfig(
+                "policy.host_max_cpu_percent must be in 50..=98".into(),
+            ));
+        }
+        if !(50..=98).contains(&self.policy.host_max_memory_percent) {
+            return Err(PoolError::InvalidConfig(
+                "policy.host_max_memory_percent must be in 50..=98".into(),
+            ));
+        }
+        if !(1..=25).contains(&self.policy.host_resume_hysteresis_percent) {
+            return Err(PoolError::InvalidConfig(
+                "policy.host_resume_hysteresis_percent must be in 1..=25".into(),
+            ));
+        }
+        if !(500..=30_000).contains(&self.policy.host_probe_interval_ms) {
+            return Err(PoolError::InvalidConfig(
+                "policy.host_probe_interval_ms must be in 500..=30000".into(),
+            ));
+        }
+        if self.policy.host_writer_ram_mb < 128 {
+            return Err(PoolError::InvalidConfig(
+                "policy.host_writer_ram_mb must be >= 128".into(),
             ));
         }
         if !(1..=HARD_MAX_BEST_OF_N).contains(&self.policy.default_best_of_n) {
@@ -589,6 +684,184 @@ mod tests {
         assert_eq!(policy.max_cli_concurrency, 6);
         assert_eq!(policy.max_queue_depth, 32);
         assert_eq!(policy.queue_wait_ms, 120_000);
+        assert_eq!(policy.max_http_writer_turns, 8);
+        assert!(policy.max_writer_concurrency.is_none());
+        assert!(policy.host_guard_enabled);
+        assert_eq!(policy.host_max_cpu_percent, 90);
+        assert_eq!(policy.host_max_memory_percent, 90);
+        assert_eq!(policy.host_min_free_memory_mb, 1024);
+        assert_eq!(policy.host_resume_hysteresis_percent, 8);
+        assert_eq!(policy.host_probe_interval_ms, 2000);
+        assert_eq!(policy.host_writer_ram_mb, 1024);
+    }
+
+    #[test]
+    fn host_guard_policy_validation_and_conversion() {
+        let valid_toml = r#"
+            [policy]
+            host_guard_enabled = false
+            host_max_cpu_percent = 85
+            host_max_memory_percent = 88
+            host_min_free_memory_mb = 2048
+            host_resume_hysteresis_percent = 10
+            host_probe_interval_ms = 5000
+            host_writer_ram_mb = 512
+        "#;
+        let cfg: PoolConfig = toml::from_str(valid_toml).expect("parse valid host guard config");
+        cfg.validate().expect("valid host guard policy should pass");
+
+        assert_eq!(
+            cfg.policy.host_guard_policy(),
+            crate::host_guard::HostGuardPolicy {
+                enabled: false,
+                max_cpu_percent: 85,
+                max_memory_percent: 88,
+                min_free_memory_mb: 2048,
+                resume_hysteresis_percent: 10,
+                writer_ram_mb: 512,
+            }
+        );
+
+        for bad_cpu in [49u8, 99] {
+            let mut bad = cfg.clone();
+            bad.policy.host_max_cpu_percent = bad_cpu;
+            let err = bad
+                .validate()
+                .expect_err("out-of-range host_max_cpu_percent must fail");
+            match err {
+                PoolError::InvalidConfig(msg) => {
+                    assert_eq!(msg, "policy.host_max_cpu_percent must be in 50..=98");
+                }
+                other => panic!("expected InvalidConfig, got {other:?}"),
+            }
+        }
+
+        for bad_mem in [49u8, 99] {
+            let mut bad = cfg.clone();
+            bad.policy.host_max_memory_percent = bad_mem;
+            let err = bad
+                .validate()
+                .expect_err("out-of-range host_max_memory_percent must fail");
+            match err {
+                PoolError::InvalidConfig(msg) => {
+                    assert_eq!(msg, "policy.host_max_memory_percent must be in 50..=98");
+                }
+                other => panic!("expected InvalidConfig, got {other:?}"),
+            }
+        }
+
+        for bad_hyst in [0u8, 26] {
+            let mut bad = cfg.clone();
+            bad.policy.host_resume_hysteresis_percent = bad_hyst;
+            let err = bad
+                .validate()
+                .expect_err("out-of-range host_resume_hysteresis_percent must fail");
+            match err {
+                PoolError::InvalidConfig(msg) => {
+                    assert_eq!(
+                        msg,
+                        "policy.host_resume_hysteresis_percent must be in 1..=25"
+                    );
+                }
+                other => panic!("expected InvalidConfig, got {other:?}"),
+            }
+        }
+
+        for bad_interval in [499u64, 30_001] {
+            let mut bad = cfg.clone();
+            bad.policy.host_probe_interval_ms = bad_interval;
+            let err = bad
+                .validate()
+                .expect_err("out-of-range host_probe_interval_ms must fail");
+            match err {
+                PoolError::InvalidConfig(msg) => {
+                    assert_eq!(msg, "policy.host_probe_interval_ms must be in 500..=30000");
+                }
+                other => panic!("expected InvalidConfig, got {other:?}"),
+            }
+        }
+
+        let mut bad_ram = cfg.clone();
+        bad_ram.policy.host_writer_ram_mb = 127;
+        let err = bad_ram
+            .validate()
+            .expect_err("host_writer_ram_mb < 128 must fail");
+        match err {
+            PoolError::InvalidConfig(msg) => {
+                assert_eq!(msg, "policy.host_writer_ram_mb must be >= 128");
+            }
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn http_writer_policy_validation_and_endpoint_writer_capable() {
+        let valid_toml = r#"
+            [policy]
+            max_http_writer_turns = 12
+            max_writer_concurrency = 4
+
+            [[endpoints]]
+            id = "ep-ready"
+            family = "openai"
+            base_url = "https://api.example.com/v1"
+            model = "gpt-5"
+            supports_tools = true
+
+            [[endpoints]]
+            id = "ep-no-tools"
+            family = "openai"
+            base_url = "https://api.example.com/v1"
+            model = "gpt-5"
+
+            [[endpoints]]
+            id = "ep-disabled"
+            family = "openai"
+            base_url = "https://api.example.com/v1"
+            model = "gpt-5"
+            enabled = false
+            supports_tools = true
+        "#;
+        let cfg: PoolConfig = toml::from_str(valid_toml).expect("parse valid http writer config");
+        assert_eq!(cfg.policy.max_http_writer_turns, 12);
+        assert_eq!(cfg.policy.max_writer_concurrency, Some(4));
+        cfg.validate()
+            .expect("valid http writer policy should pass");
+
+        assert!(cfg.endpoints[0].writer_capable());
+        assert!(!cfg.endpoints[1].writer_capable());
+        assert!(!cfg.endpoints[2].writer_capable());
+
+        for bad_turns in [0usize, 33] {
+            let mut bad = cfg.clone();
+            bad.policy.max_http_writer_turns = bad_turns;
+            let err = bad
+                .validate()
+                .expect_err("out-of-range max_http_writer_turns must fail");
+            match err {
+                PoolError::InvalidConfig(msg) => {
+                    assert_eq!(msg, "policy.max_http_writer_turns must be in 1..=32");
+                }
+                other => panic!("expected InvalidConfig, got {other:?}"),
+            }
+        }
+
+        let zero_concurrency_toml = r#"
+            [policy]
+            max_writer_concurrency = 0
+        "#;
+        let bad_conc: PoolConfig =
+            toml::from_str(zero_concurrency_toml).expect("parse zero max_writer_concurrency");
+        assert_eq!(bad_conc.policy.max_writer_concurrency, Some(0));
+        let err = bad_conc
+            .validate()
+            .expect_err("max_writer_concurrency = 0 must fail");
+        match err {
+            PoolError::InvalidConfig(msg) => {
+                assert_eq!(msg, "policy.max_writer_concurrency must be >= 1");
+            }
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
     }
 
     #[test]

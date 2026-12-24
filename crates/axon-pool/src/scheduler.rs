@@ -27,6 +27,10 @@ use crate::cli_driver::{
 use crate::config::{
     CliAccountConfig, CostTier, EndpointConfig, HARD_MAX_BEST_OF_N, PoolConfig, is_loopback_host,
 };
+use crate::host_guard::{
+    CpuTickSample, HostGuard, HostGuardStatus, HostPressureState, HostResourceSnapshot,
+    probe_host_resources,
+};
 use crate::http::post_openai_chat;
 use crate::ledger::{
     DispatchFailureClass, DispatchFinish, DispatchStart, LedgerSummary, LogicalTaskDeliveryCost,
@@ -35,10 +39,10 @@ use crate::ledger::{
 
 const DEFAULT_FAILURE_THRESHOLD: u32 = 2;
 const DEFAULT_OPEN_DURATION_MS: u64 = 15_000;
-const BASE_COOLDOWN_MS: u64 = 15_000;
-const MAX_COOLDOWN_MS: u64 = 300_000;
-const AUTH_COOLDOWN_MS: u64 = 300_000;
-const RATE_LIMIT_BASE_COOLDOWN_MS: u64 = 20_000;
+pub(crate) const BASE_COOLDOWN_MS: u64 = 15_000;
+pub(crate) const MAX_COOLDOWN_MS: u64 = 300_000;
+pub(crate) const AUTH_COOLDOWN_MS: u64 = 300_000;
+pub(crate) const RATE_LIMIT_BASE_COOLDOWN_MS: u64 = 20_000;
 const CLI_PROBE_TTL_MS: u64 = 60_000;
 pub const DEFAULT_LOGICAL_BUDGET_UNIT: &str = "pool_logical_units";
 pub const DEFAULT_LOGICAL_INITIAL_BUDGET: u64 = 100;
@@ -76,15 +80,15 @@ impl DispatchBudgetSpec {
 
 /// Active kernel reservation minted immediately after concurrency/cooldown admission.
 #[derive(Debug, Clone)]
-struct ActiveKernelAttempt {
-    run_id: String,
-    logical_task_id: String,
-    task_id: String,
-    attempt_id: String,
-    reservation_id: String,
-    budget_unit: String,
-    reserve_amount: u64,
-    dispatched_at_ms: u64,
+pub(crate) struct ActiveKernelAttempt {
+    pub(crate) run_id: String,
+    pub(crate) logical_task_id: String,
+    pub(crate) task_id: String,
+    pub(crate) attempt_id: String,
+    pub(crate) reservation_id: String,
+    pub(crate) budget_unit: String,
+    pub(crate) reserve_amount: u64,
+    pub(crate) dispatched_at_ms: u64,
 }
 
 /// Current wall-clock time in Unix milliseconds.
@@ -263,6 +267,100 @@ pub struct DispatchReceipt {
     pub routing_snapshot_sha256: Option<String>,
     #[serde(default)]
     pub timings: StageTimings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_turns: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_passed: Option<bool>,
+}
+
+/// Request submitted to the constrained writer scheduler (HTTP tool-calling or CLI writer).
+#[derive(Debug, Clone)]
+pub struct WriterDispatchRequest {
+    pub request_id: String,
+    pub prompt: String,
+    pub owned_files: Vec<String>,
+    pub max_cost_tier: CostTier,
+    pub model: Option<String>,
+    pub family: Option<String>,
+    pub max_tokens: Option<u32>,
+    pub min_output_tokens: Option<u32>,
+    pub exclude_slots: Vec<String>,
+    pub exclude_models: Vec<String>,
+    pub exclude_families: Vec<String>,
+    pub timeout_ms: Option<u64>,
+    pub verify_command: Option<String>,
+    pub max_turns: Option<usize>,
+    pub logical_task_id: Option<String>,
+    pub budget: Option<DispatchBudgetSpec>,
+    pub task_profile_key: Option<String>,
+}
+
+impl WriterDispatchRequest {
+    pub fn simple(
+        request_id: impl Into<String>,
+        prompt: impl Into<String>,
+        owned_files: Vec<String>,
+        max_cost_tier: CostTier,
+    ) -> Self {
+        Self {
+            request_id: request_id.into(),
+            prompt: prompt.into(),
+            owned_files,
+            max_cost_tier,
+            model: None,
+            family: None,
+            max_tokens: None,
+            min_output_tokens: None,
+            exclude_slots: Vec::new(),
+            exclude_models: Vec::new(),
+            exclude_families: Vec::new(),
+            timeout_ms: None,
+            verify_command: None,
+            max_turns: None,
+            logical_task_id: None,
+            budget: None,
+            task_profile_key: None,
+        }
+    }
+
+    pub fn to_filter_request(&self) -> DispatchRequest {
+        DispatchRequest {
+            request_id: self.request_id.clone(),
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: self.prompt.clone(),
+            }],
+            model: self.model.clone(),
+            family: self.family.clone(),
+            required_capabilities: Vec::new(),
+            max_cost_tier: self.max_cost_tier,
+            max_tokens: self.max_tokens,
+            min_output_tokens: self.min_output_tokens,
+            allow_truncated: false,
+            exclude_slots: self.exclude_slots.clone(),
+            exclude_models: self.exclude_models.clone(),
+            exclude_families: self.exclude_families.clone(),
+            timeout_ms: self.timeout_ms,
+            logical_task_id: self.logical_task_id.clone(),
+            budget: self.budget.clone(),
+            task_profile_key: self.task_profile_key.clone(),
+            best_of_n: 1,
+        }
+    }
+
+    pub fn effective_task_profile_key(&self) -> String {
+        normalize_task_profile_key(
+            self.task_profile_key
+                .as_deref()
+                .unwrap_or_else(|| axon_router::infer_writer_task_profile_key(&self.owned_files)),
+        )
+    }
+
+    pub fn effective_logical_task_id(&self) -> Option<&str> {
+        self.logical_task_id
+            .as_deref()
+            .or_else(|| self.budget.as_ref().map(|b| b.logical_task_id.as_str()))
+    }
 }
 
 /// Admission and slot-selection plan for bounded same-tier Best-of-N execution.
@@ -343,6 +441,8 @@ pub struct EndpointSlotStatus {
     pub cooldown_until_ms: u64,
     pub eligible_under_policy: bool,
     pub skip_reason: Option<String>,
+    #[serde(default)]
+    pub writer_capable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -385,6 +485,8 @@ pub struct PoolStatusReport {
     pub cli_in_flight: usize,
     pub ready_for_dispatch: bool,
     pub eligible_openai_slots: usize,
+    #[serde(default)]
+    pub eligible_http_writer_slots: usize,
     pub eligible_cli_readonly_slots: usize,
     pub eligible_cli_writer_slots: usize,
     pub cli_dispatch_script_found: bool,
@@ -395,6 +497,8 @@ pub struct PoolStatusReport {
     pub scheduling_mode: PoolSchedulingMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub online_routing: Option<OnlineRoutingDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_guard: Option<HostGuardStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -405,7 +509,7 @@ pub enum AdmissionCheck {
 }
 
 #[derive(Debug)]
-struct SlotNotifyGuard<'a>(&'a PoolScheduler);
+pub(crate) struct SlotNotifyGuard<'a>(pub(crate) &'a PoolScheduler);
 
 impl Drop for SlotNotifyGuard<'_> {
     fn drop(&mut self) {
@@ -421,21 +525,22 @@ pub struct ReadonlyPermit<'a> {
 
 #[derive(Debug)]
 pub struct WriterPermits<'a> {
-    _cli_global_permit: PermitGuard<'a>,
-    _global_permit: PermitGuard<'a>,
-    _notify: SlotNotifyGuard<'a>,
+    pub(crate) _global_permit: PermitGuard<'a>,
+    pub(crate) _writer_permit: PermitGuard<'a>,
+    pub(crate) cli_global_permit: Option<PermitGuard<'a>>,
+    pub(crate) _notify: SlotNotifyGuard<'a>,
 }
 
 #[derive(Debug)]
-struct SlotGuards {
-    limiter: BackpressureLimiter,
-    breaker: CircuitBreaker,
+pub(crate) struct SlotGuards {
+    pub(crate) limiter: BackpressureLimiter,
+    pub(crate) breaker: CircuitBreaker,
 }
 
 #[derive(Debug, Default)]
-struct CliProbeCache {
-    probes: BTreeMap<String, CliAccountProbe>,
-    probed_at_ms: u64,
+pub(crate) struct CliProbeCache {
+    pub(crate) probes: BTreeMap<String, CliAccountProbe>,
+    pub(crate) probed_at_ms: u64,
 }
 
 #[derive(Debug)]
@@ -447,16 +552,18 @@ enum ReadonlyCandidate<'a> {
 /// Cost-capped scheduler managing OpenAI-compatible endpoints, multi-account CLI pool, and SQLite ledger.
 #[derive(Debug)]
 pub struct PoolScheduler {
-    config: PoolConfig,
-    ledger: Mutex<PoolLedger>,
-    global_limiter: BackpressureLimiter,
-    cli_global_limiter: BackpressureLimiter,
-    guards: BTreeMap<String, SlotGuards>,
-    cli_guards: BTreeMap<String, SlotGuards>,
-    cli_driver: CliDriver,
-    cli_probes: Mutex<CliProbeCache>,
-    scheduling_mode: PoolSchedulingMode,
-    online_policy: OnlineRoutingPolicy,
+    pub(crate) config: PoolConfig,
+    pub(crate) ledger: Mutex<PoolLedger>,
+    pub(crate) global_limiter: BackpressureLimiter,
+    pub(crate) writer_limiter: BackpressureLimiter,
+    pub(crate) cli_global_limiter: BackpressureLimiter,
+    pub(crate) guards: BTreeMap<String, SlotGuards>,
+    pub(crate) cli_guards: BTreeMap<String, SlotGuards>,
+    pub(crate) cli_driver: CliDriver,
+    pub(crate) cli_probes: Mutex<CliProbeCache>,
+    pub(crate) scheduling_mode: PoolSchedulingMode,
+    pub(crate) online_policy: OnlineRoutingPolicy,
+    pub(crate) host_guard: Mutex<HostGuard>,
     admission_lock: Mutex<()>,
     slot_notify_epoch: Mutex<u64>,
     slot_notify_cv: Condvar,
@@ -475,7 +582,20 @@ impl PoolScheduler {
     ) -> Result<Self, PoolError> {
         config.validate()?;
         let global_limiter = BackpressureLimiter::new(config.policy.max_global_concurrency);
+        let writer_cap = config
+            .policy
+            .max_writer_concurrency
+            .unwrap_or(config.policy.max_global_concurrency)
+            .max(1);
+        let writer_limiter = BackpressureLimiter::new(writer_cap);
         let cli_global_limiter = BackpressureLimiter::new(config.policy.max_cli_concurrency);
+        let host_guard = Mutex::new(HostGuard::new(
+            config.policy.host_guard_policy(),
+            config.policy.max_global_concurrency,
+            writer_cap,
+            config.policy.max_cli_concurrency,
+            HostResourceSnapshot::static_only(wall_now_ms()),
+        ));
         let mut guards = BTreeMap::new();
         for ep in &config.endpoints {
             guards.insert(
@@ -506,6 +626,7 @@ impl PoolScheduler {
             config,
             ledger: Mutex::new(ledger),
             global_limiter,
+            writer_limiter,
             cli_global_limiter,
             guards,
             cli_guards,
@@ -513,6 +634,7 @@ impl PoolScheduler {
             cli_probes: Mutex::new(CliProbeCache::default()),
             scheduling_mode: PoolSchedulingMode::OnlineFeedback,
             online_policy: OnlineRoutingPolicy::default(),
+            host_guard,
             admission_lock: Mutex::new(()),
             slot_notify_epoch: Mutex::new(0),
             slot_notify_cv: Condvar::new(),
@@ -592,7 +714,56 @@ impl PoolScheduler {
         *guard
     }
 
-    fn cli_load_key(&self, acc: &CliAccountConfig) -> (bool, usize) {
+    pub fn host_guard_status(&self) -> HostGuardStatus {
+        self.host_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status()
+    }
+
+    pub fn update_host_snapshot(&self, snapshot: HostResourceSnapshot) -> HostGuardStatus {
+        let (status, improved) = self
+            .host_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update(snapshot);
+        if improved {
+            self.notify_all_waiters();
+        }
+        status
+    }
+
+    pub fn start_host_monitor(
+        self: &std::sync::Arc<Self>,
+        shutdown: std::sync::Arc<AtomicBool>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        if !self.config.policy.host_guard_enabled {
+            return None;
+        }
+        let scheduler = std::sync::Arc::clone(self);
+        let interval_ms = self.config.policy.host_probe_interval_ms.max(100);
+        std::thread::Builder::new()
+            .name("axon-host-guard".into())
+            .spawn(move || {
+                let mut prev = CpuTickSample {
+                    idle_ticks: 0,
+                    total_ticks: 0,
+                };
+                while !shutdown.load(Ordering::Relaxed) {
+                    let snapshot = probe_host_resources(Some(&mut prev), wall_now_ms());
+                    let _ = scheduler.update_host_snapshot(snapshot);
+                    let mut slept_ms = 0u64;
+                    while slept_ms < interval_ms && !shutdown.load(Ordering::Relaxed) {
+                        let step = (interval_ms - slept_ms).min(100);
+                        std::thread::sleep(Duration::from_millis(step));
+                        slept_ms = slept_ms.saturating_add(step);
+                    }
+                }
+            })
+            .ok()
+    }
+
+    pub(crate) fn cli_load_key(&self, acc: &CliAccountConfig) -> (bool, usize) {
         let cap = acc.max_concurrency.max(1);
         let in_flight = self
             .cli_guards
@@ -601,14 +772,17 @@ impl PoolScheduler {
         (in_flight >= cap, in_flight.saturating_mul(1000) / cap)
     }
 
-    fn openai_load_key(&self, ep: &EndpointConfig) -> (bool, usize) {
+    pub(crate) fn openai_load_key(&self, ep: &EndpointConfig) -> (bool, usize) {
         let cap = ep.max_concurrency.max(1);
         let in_flight = self.guards.get(&ep.id).map_or(0, |g| g.limiter.in_flight());
         (in_flight >= cap, in_flight.saturating_mul(1000) / cap)
     }
 
     pub fn has_free_openai_readonly(&self, req: &DispatchRequest, now_ms: u64) -> bool {
-        if self.global_limiter.in_flight() >= self.config.policy.max_global_concurrency {
+        let hg = self.host_guard_status();
+        if hg.state == HostPressureState::Paused
+            || self.global_limiter.in_flight() >= hg.effective_global_concurrency
+        {
             return false;
         }
         let health = self
@@ -625,6 +799,33 @@ impl PoolScheduler {
         })
     }
 
+    pub fn has_free_http_writer(&self, req: &WriterDispatchRequest, now_ms: u64) -> bool {
+        let hg = self.host_guard_status();
+        if hg.state == HostPressureState::Paused
+            || hg.effective_global_concurrency == 0
+            || hg.effective_writer_concurrency == 0
+            || self.global_limiter.in_flight() >= hg.effective_global_concurrency
+            || self.writer_limiter.in_flight() >= hg.effective_writer_concurrency
+        {
+            return false;
+        }
+        let health = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .load_slot_health()
+            .unwrap_or_default();
+        let filter_req = req.to_filter_request();
+        let ceiling = req.max_cost_tier.min(self.config.policy.max_cost_tier);
+        self.config.endpoints.iter().any(|ep| {
+            ep.writer_capable()
+                && self
+                    .skip_reason_for(ep, ceiling, &filter_req, &health, now_ms)
+                    .is_none()
+                && ep.max_concurrency > self.guards[&ep.id].limiter.in_flight()
+        })
+    }
+
     pub fn try_reserve_readonly_permit(
         &self,
         req: &DispatchRequest,
@@ -634,6 +835,10 @@ impl PoolScheduler {
             .admission_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let hg = self.host_guard_status();
+        if hg.state == HostPressureState::Paused || hg.effective_global_concurrency == 0 {
+            return Err(AdmissionCheck::BusyWaitable);
+        }
         let health = self
             .ledger
             .lock()
@@ -710,9 +915,7 @@ impl PoolScheduler {
         let effective_free_cli = free_cli
             .saturating_sub(pending_cli.saturating_add(overflow_non_cli))
             .min(
-                self.config
-                    .policy
-                    .max_cli_concurrency
+                hg.effective_cli_concurrency
                     .saturating_sub(cli_global_in_flight),
             );
 
@@ -723,7 +926,7 @@ impl PoolScheduler {
             )));
         }
         if (effective_free_openai == 0 && effective_free_cli == 0)
-            || global_in_flight >= self.config.policy.max_global_concurrency
+            || global_in_flight >= hg.effective_global_concurrency
         {
             return Err(AdmissionCheck::BusyWaitable);
         }
@@ -733,6 +936,124 @@ impl PoolScheduler {
             .map_err(|_| AdmissionCheck::BusyWaitable)?;
         Ok(ReadonlyPermit {
             _global_permit: global_permit,
+            _notify: SlotNotifyGuard(self),
+        })
+    }
+
+    pub fn try_reserve_writer_permit(
+        &self,
+        req: &WriterDispatchRequest,
+        now_ms: u64,
+    ) -> Result<WriterPermits<'_>, AdmissionCheck> {
+        let _admission = self
+            .admission_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let hg = self.host_guard_status();
+        let health = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .load_slot_health()
+            .unwrap_or_default();
+        let probes = self
+            .cli_probes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .probes
+            .clone();
+
+        let filter_req = req.to_filter_request();
+        let ceiling = req.max_cost_tier.min(self.config.policy.max_cost_tier);
+        let mut possible_http = 0usize;
+        let mut free_http = 0usize;
+        for ep in &self.config.endpoints {
+            if !ep.writer_capable() {
+                continue;
+            }
+            let skip = self.skip_reason_for(ep, ceiling, &filter_req, &health, now_ms);
+            match skip.as_deref() {
+                None => {
+                    possible_http += 1;
+                    let g = &self.guards[&ep.id];
+                    free_http = free_http
+                        .saturating_add(ep.max_concurrency.saturating_sub(g.limiter.in_flight()));
+                }
+                Some("cooldown") | Some("circuit_open") => {
+                    possible_http += 1;
+                }
+                Some(_) => {}
+            }
+        }
+
+        let mut possible_cli = 0usize;
+        let mut free_cli = 0usize;
+        let family_allows_cli = req
+            .family
+            .as_deref()
+            .is_none_or(|f| f.eq_ignore_ascii_case("gemini"));
+        if family_allows_cli && self.cli_driver.is_available() {
+            for acc in &self.config.cli_accounts {
+                if acc.isolation.eq_ignore_ascii_case("readonly") {
+                    continue;
+                }
+                if self.cli_account_statically_possible(acc, &filter_req, &probes) {
+                    possible_cli += 1;
+                }
+                if self
+                    .cli_skip_reason_for(acc, &filter_req, &health, &probes, now_ms)
+                    .is_none()
+                {
+                    let g = &self.cli_guards[&acc.account];
+                    free_cli = free_cli
+                        .saturating_add(acc.max_concurrency.saturating_sub(g.limiter.in_flight()));
+                }
+            }
+        }
+
+        if possible_http == 0 && possible_cli == 0 {
+            return Err(AdmissionCheck::PermanentUnavailable(format!(
+                "no healthy writer-capable endpoint or CLI account within max_cost_tier={}",
+                ceiling.as_str()
+            )));
+        }
+
+        let global_in_flight = self.global_limiter.in_flight();
+        let writer_in_flight = self.writer_limiter.in_flight();
+        let cli_global_in_flight = self.cli_global_limiter.in_flight();
+        let eff_global = hg.effective_global_concurrency;
+        let eff_writer = hg.effective_writer_concurrency;
+        let eff_cli = hg.effective_cli_concurrency;
+
+        if hg.state == HostPressureState::Paused
+            || eff_global == 0
+            || eff_writer == 0
+            || global_in_flight >= eff_global
+            || writer_in_flight >= eff_writer
+        {
+            return Err(AdmissionCheck::BusyWaitable);
+        }
+
+        let effective_free_cli = free_cli.min(eff_cli.saturating_sub(cli_global_in_flight));
+        if free_http == 0 && effective_free_cli == 0 {
+            return Err(AdmissionCheck::BusyWaitable);
+        }
+
+        let global_permit = self
+            .global_limiter
+            .try_acquire()
+            .map_err(|_| AdmissionCheck::BusyWaitable)?;
+        let writer_permit = match self.writer_limiter.try_acquire() {
+            Ok(p) => p,
+            Err(_) => {
+                drop(global_permit);
+                return Err(AdmissionCheck::BusyWaitable);
+            }
+        };
+        Ok(WriterPermits {
+            _global_permit: global_permit,
+            _writer_permit: writer_permit,
+            cli_global_permit: None,
             _notify: SlotNotifyGuard(self),
         })
     }
@@ -750,6 +1071,7 @@ impl PoolScheduler {
             .admission_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let hg = self.host_guard_status();
         let health = self
             .ledger
             .lock()
@@ -801,9 +1123,17 @@ impl PoolScheduler {
                 "no healthy writer-capable CLI account available".into(),
             ));
         }
+        let eff_global = hg.effective_global_concurrency;
+        let eff_writer = hg.effective_writer_concurrency;
+        let eff_cli = hg.effective_cli_concurrency;
         if effective_free == 0
-            || cli_global_in_flight >= self.config.policy.max_cli_concurrency
-            || self.global_limiter.in_flight() >= self.config.policy.max_global_concurrency
+            || hg.state == HostPressureState::Paused
+            || eff_global == 0
+            || eff_writer == 0
+            || eff_cli == 0
+            || self.global_limiter.in_flight() >= eff_global
+            || self.writer_limiter.in_flight() >= eff_writer
+            || cli_global_in_flight >= eff_cli
         {
             return Err(AdmissionCheck::BusyWaitable);
         }
@@ -811,16 +1141,25 @@ impl PoolScheduler {
             .global_limiter
             .try_acquire()
             .map_err(|_| AdmissionCheck::BusyWaitable)?;
-        let cli_global_permit = match self.cli_global_limiter.try_acquire() {
+        let writer_permit = match self.writer_limiter.try_acquire() {
             Ok(p) => p,
             Err(_) => {
                 drop(global_permit);
                 return Err(AdmissionCheck::BusyWaitable);
             }
         };
+        let cli_global_permit = match self.cli_global_limiter.try_acquire() {
+            Ok(p) => p,
+            Err(_) => {
+                drop(writer_permit);
+                drop(global_permit);
+                return Err(AdmissionCheck::BusyWaitable);
+            }
+        };
         Ok(WriterPermits {
-            _cli_global_permit: cli_global_permit,
             _global_permit: global_permit,
+            _writer_permit: writer_permit,
+            cli_global_permit: Some(cli_global_permit),
             _notify: SlotNotifyGuard(self),
         })
     }
@@ -1438,14 +1777,19 @@ impl PoolScheduler {
         now_ms: u64,
         allow_writer: bool,
     ) -> Result<(u64, u64), PoolError> {
-        let global_free = self
-            .config
-            .policy
-            .max_global_concurrency
-            .saturating_sub(self.global_limiter.in_flight());
+        let hg = self.host_guard_status();
+        if hg.state == HostPressureState::Paused {
+            return Ok((0, 0));
+        }
+        let eff_global = hg.effective_global_concurrency;
+        let eff_writer = hg.effective_writer_concurrency;
+        let eff_cli = hg.effective_cli_concurrency;
+
+        let global_free = eff_global.saturating_sub(self.global_limiter.in_flight());
         if global_free == 0 {
             return Ok((0, 0));
         }
+        let writer_free = eff_writer.saturating_sub(self.writer_limiter.in_flight());
 
         let health = self
             .ledger
@@ -1457,6 +1801,7 @@ impl PoolScheduler {
         let ceiling = CostTier::FreePool.min(self.config.policy.max_cost_tier);
 
         let mut openai_free = 0usize;
+        let mut http_write_free = 0usize;
         for ep in &self.config.endpoints {
             if self
                 .skip_reason_for(ep, ceiling, &dummy, &health, now_ms)
@@ -1465,15 +1810,14 @@ impl PoolScheduler {
                 continue;
             }
             let g = &self.guards[&ep.id];
-            openai_free = openai_free
-                .saturating_add(ep.max_concurrency.saturating_sub(g.limiter.in_flight()));
+            let avail = ep.max_concurrency.saturating_sub(g.limiter.in_flight());
+            openai_free = openai_free.saturating_add(avail);
+            if allow_writer && ep.supports_tools {
+                http_write_free = http_write_free.saturating_add(avail);
+            }
         }
 
-        let cli_global_free = self
-            .config
-            .policy
-            .max_cli_concurrency
-            .saturating_sub(self.cli_global_limiter.in_flight());
+        let cli_global_free = eff_cli.saturating_sub(self.cli_global_limiter.in_flight());
         let mut cli_read_free = 0usize;
         let mut cli_write_free = 0usize;
         if cli_global_free > 0 && self.cli_driver.is_available() {
@@ -1495,7 +1839,10 @@ impl PoolScheduler {
         let cli_write_capped = cli_write_free.min(cli_global_free);
 
         let total_read = openai_free.saturating_add(cli_read_capped).min(global_free);
-        let total_write = cli_write_capped.min(global_free);
+        let total_write = http_write_free
+            .saturating_add(cli_write_capped)
+            .min(writer_free)
+            .min(global_free);
         Ok((total_read as u64, total_write as u64))
     }
 
@@ -1874,13 +2221,17 @@ impl PoolScheduler {
         let global_permit = self.global_limiter.try_acquire().map_err(|_| {
             PoolError::NoEligibleEndpoint("global concurrency limit reached".into())
         })?;
+        let writer_permit = self.writer_limiter.try_acquire().map_err(|_| {
+            PoolError::NoEligibleEndpoint("writer concurrency limit reached".into())
+        })?;
         let cli_global_permit = self
             .cli_global_limiter
             .try_acquire()
             .map_err(|_| PoolError::NoEligibleEndpoint("CLI concurrency limit reached".into()))?;
         let permits = WriterPermits {
-            _cli_global_permit: cli_global_permit,
             _global_permit: global_permit,
+            _writer_permit: writer_permit,
+            cli_global_permit: Some(cli_global_permit),
             _notify: SlotNotifyGuard(self),
         };
         self.dispatch_cli_writer_with_permits(
@@ -2252,6 +2603,8 @@ impl PoolScheduler {
                         routing_reason: route_reason_opt.map(str::to_string),
                         routing_snapshot_sha256: route_snap_opt.map(str::to_string),
                         timings,
+                        writer_turns: None,
+                        verify_passed: None,
                     });
                 }
                 Ok(res) if res.ok => {
@@ -2528,8 +2881,10 @@ impl PoolScheduler {
         let summary = ledger.summary_counts()?;
         drop(ledger);
 
+        let hg = self.host_guard_status();
         let dummy = DispatchRequest::simple("", self.config.policy.max_cost_tier);
         let mut eligible_openai_slots = 0usize;
+        let mut eligible_http_writer_slots = 0usize;
         let mut endpoints = Vec::with_capacity(self.config.endpoints.len());
         let mut online_cands = Vec::with_capacity(self.config.endpoints.len());
         for ep in &self.config.endpoints {
@@ -2545,6 +2900,10 @@ impl PoolScheduler {
             let eligible = skip_reason.is_none();
             if eligible {
                 eligible_openai_slots += 1;
+                if ep.writer_capable() {
+                    eligible_http_writer_slots =
+                        eligible_http_writer_slots.saturating_add(ep.max_concurrency);
+                }
             }
             let key_present = ep
                 .api_key_env
@@ -2588,6 +2947,7 @@ impl PoolScheduler {
                 cooldown_until_ms: slot_health.map_or(0, |h| h.cooldown_until_ms),
                 eligible_under_policy: eligible,
                 skip_reason,
+                writer_capable: ep.writer_capable(),
                 max_output_tokens: ep.max_output_tokens,
                 profile: Some(profile),
             });
@@ -2675,6 +3035,16 @@ impl PoolScheduler {
             eligible_cli_readonly_slots.min(self.config.policy.max_cli_concurrency);
         let eligible_cli_writer_slots =
             eligible_cli_writer_slots.min(self.config.policy.max_cli_concurrency);
+        let writer_cap = if hg.enabled {
+            hg.effective_writer_concurrency
+        } else {
+            self.config
+                .policy
+                .max_writer_concurrency
+                .unwrap_or(self.config.policy.max_global_concurrency)
+                .max(1)
+        };
+        let eligible_http_writer_slots = eligible_http_writer_slots.min(writer_cap);
 
         Ok(PoolStatusReport {
             mode: "rust_pool",
@@ -2686,6 +3056,7 @@ impl PoolScheduler {
             cli_in_flight: self.cli_global_limiter.in_flight(),
             ready_for_dispatch: eligible_openai_slots > 0 || eligible_cli_readonly_slots > 0,
             eligible_openai_slots,
+            eligible_http_writer_slots,
             eligible_cli_readonly_slots,
             eligible_cli_writer_slots,
             cli_dispatch_script_found: script_found,
@@ -2694,6 +3065,7 @@ impl PoolScheduler {
             ledger: summary,
             scheduling_mode: self.scheduling_mode,
             online_routing,
+            host_guard: Some(hg),
         })
     }
 
@@ -3082,6 +3454,8 @@ impl PoolScheduler {
                     routing_reason: route_reason_opt.map(str::to_string),
                     routing_snapshot_sha256: route_snap_opt.map(str::to_string),
                     timings,
+                    writer_turns: None,
+                    verify_passed: None,
                 }))
             }
             Err(err) => {
@@ -3385,6 +3759,8 @@ impl PoolScheduler {
                     routing_reason: route_reason_opt.map(str::to_string),
                     routing_snapshot_sha256: route_snap_opt.map(str::to_string),
                     timings,
+                    writer_turns: None,
+                    verify_passed: None,
                 }))
             }
             Ok(res) if res.ok => {
@@ -3536,7 +3912,7 @@ impl PoolScheduler {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_cli_failure(
+    pub(crate) fn record_cli_failure(
         &self,
         slot_id: &str,
         account: &str,
@@ -3608,7 +3984,7 @@ impl PoolScheduler {
         }
     }
 
-    fn update_cli_probe_after_run(
+    pub(crate) fn update_cli_probe_after_run(
         &self,
         account: &str,
         res: &crate::cli_driver::CliDriverRunResult,
@@ -3625,7 +4001,7 @@ impl PoolScheduler {
         }
     }
 
-    fn mark_probe_blocked_human(&self, account: &str, err_code: &str) {
+    pub(crate) fn mark_probe_blocked_human(&self, account: &str, err_code: &str) {
         let mut cache = self.cli_probes.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = cache.probes.get_mut(account) {
             p.ok = false;
@@ -3634,7 +4010,7 @@ impl PoolScheduler {
         }
     }
 
-    fn cli_account_eligible(
+    pub(crate) fn cli_account_eligible(
         &self,
         acc: &CliAccountConfig,
         health: &BTreeMap<String, SlotHealth>,
@@ -3721,7 +4097,7 @@ impl PoolScheduler {
         true
     }
 
-    fn cli_skip_reason_for(
+    pub(crate) fn cli_skip_reason_for(
         &self,
         acc: &CliAccountConfig,
         req: &DispatchRequest,
@@ -3770,7 +4146,7 @@ impl PoolScheduler {
         None
     }
 
-    fn skip_reason_for(
+    pub(crate) fn skip_reason_for(
         &self,
         ep: &EndpointConfig,
         ceiling: CostTier,
@@ -3845,7 +4221,7 @@ impl PoolScheduler {
     }
 }
 
-fn reserve_kernel_attempt(
+pub(crate) fn reserve_kernel_attempt(
     ledger: &mut PoolLedger,
     spec: &DispatchBudgetSpec,
     attempt_id: &str,
@@ -3916,7 +4292,7 @@ fn reserve_kernel_attempt(
     })
 }
 
-fn release_kernel_attempt(
+pub(crate) fn release_kernel_attempt(
     ledger: &mut PoolLedger,
     ka: &ActiveKernelAttempt,
     reason: &str,
@@ -3950,7 +4326,7 @@ fn release_kernel_attempt(
     Ok(())
 }
 
-fn finalize_kernel_attempt(
+pub(crate) fn finalize_kernel_attempt(
     ledger: &mut PoolLedger,
     ka: &ActiveKernelAttempt,
     exec_status: ExecutionStatus,
@@ -4039,7 +4415,7 @@ fn finalize_kernel_attempt(
     Ok(())
 }
 
-fn classify_cli_failure_reason(code: &str) -> &'static str {
+pub(crate) fn classify_cli_failure_reason(code: &str) -> &'static str {
     let upper = code.to_ascii_uppercase();
     if upper.contains("429") || upper.contains("RATE") || upper.contains("QUOTA") {
         "rate_limited_429"
@@ -4052,7 +4428,7 @@ fn classify_cli_failure_reason(code: &str) -> &'static str {
     }
 }
 
-fn classify_error(
+pub(crate) fn classify_error(
     err: &PoolError,
 ) -> (
     &'static str,
@@ -4171,7 +4547,7 @@ fn classify_error(
     }
 }
 
-fn to_online_tier(tier: CostTier) -> OnlineCostTier {
+pub(crate) fn to_online_tier(tier: CostTier) -> OnlineCostTier {
     match tier {
         CostTier::FreePool => OnlineCostTier::FreePool,
         CostTier::PaidLow => OnlineCostTier::PaidLow,
@@ -4189,7 +4565,7 @@ fn from_online_tier(tier: OnlineCostTier) -> CostTier {
     }
 }
 
-fn to_health_snapshot(h: Option<&SlotHealth>) -> SlotHealthSnapshot {
+pub(crate) fn to_health_snapshot(h: Option<&SlotHealth>) -> SlotHealthSnapshot {
     match h {
         Some(h) => SlotHealthSnapshot {
             consecutive_failures: h.consecutive_failures,
@@ -4200,7 +4576,7 @@ fn to_health_snapshot(h: Option<&SlotHealth>) -> SlotHealthSnapshot {
     }
 }
 
-fn map_observations(
+pub(crate) fn map_observations(
     obs: Option<&Vec<crate::ledger::SlotObservation>>,
 ) -> Vec<SlotObservationSample> {
     let Some(list) = obs else {
