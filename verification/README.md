@@ -62,6 +62,9 @@ In the refactored `crates/axon-core/src/kani_proofs.rs`, six Kani harnesses
 symbolically verify pure production functions directly. This keeps CBMC out of `BTreeMap`,
 `BTreeSet`, `serde_json` and `sha2` x86 hardware intrinsics, avoiding the
 `drop_kvs` unwinding blowup and unsupported intrinsic warnings seen in CI.
+Kani-reachable code also avoids `std::fmt::write`, `Debug::fmt` and `memchr`
+fast paths by using `assert!(==)` / `expect_ok()` in `kani_proofs.rs` and
+string-push helpers in `budget.rs` and `path.rs`.
 
 On ordinary hosts, `crates/axon-core/tests/spec_conformance.rs` compiles the
 same proof entry points and runs them with default inputs. Additional concrete
@@ -96,6 +99,46 @@ operation or timeout leaves verification open. The Linux job checks the
 locked dependency graph before Kani and rejects lockfile changes. Some
 Kani versions do not expose Cargo's `--locked` option. The job checks help
 before forwarding it and propagates all proof failures.
+
+In CI, `formal-and-core-linux` uses `timeout-minutes: 15` and
+`Swatinem/rust-cache@v2` (caching Cargo/target build artifacts only, never
+caching Kani proof verdicts). Before running proofs, a `python3` parity check
+compares the CI harness list against `crates/axon-core/src/kani_proofs.rs`, and
+each of the six harnesses then runs individually under `timeout 180` with a
+per-harness timing and status summary.
+
+### Local pre-push check
+
+On a Linux or WSL2 host, export `HEAD` onto a Linux ext4 filesystem before
+running Kani so Cargo and CBMC avoid cross-filesystem I/O overhead:
+
+```bash
+rm -rf /tmp/axon-kani-work && mkdir -p /tmp/axon-kani-work
+git archive HEAD | tar -x -C /tmp/axon-kani-work
+cd /tmp/axon-kani-work
+export CARGO_TARGET_DIR=/tmp/axon-kani-target
+
+base_args=(--package axon-core)
+if cargo kani --help | grep -q -- '--locked'; then
+  base_args+=(--locked)
+fi
+for h in \
+  proof_budget_ledger_conservation_across_transitions \
+  proof_decide_settlement_conservation_and_bounds \
+  proof_delivery_requires_verified_merged_and_zero_unknown \
+  proof_replay_idempotency_determinism \
+  proof_unknown_hold_cannot_be_spent_by_subsequent_reserve_or_settle \
+  proof_validate_relative_path_never_panics_and_rejects_traversal; do
+  timeout 180 cargo kani "${base_args[@]}" --harness "$h" --exact
+done
+```
+
+On Windows, run the key regression suites before pushing:
+
+```sh
+cargo test --offline --locked -p axon-cli --test hook_and_setup
+cargo test --offline --locked -p axon-pool --test daemon_suite
+```
 
 ## Recovery and concurrency
 

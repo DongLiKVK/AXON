@@ -103,6 +103,13 @@ pub struct Reservation {
     pub updated_at_ms: u64,
 }
 
+fn overflow_context(prefix: &str, unit: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + unit.len());
+    out.push_str(prefix);
+    out.push_str(unit);
+    out
+}
+
 impl BudgetAccount {
     pub fn new(spec: BudgetUnitSpec) -> Result<Self, CoreError> {
         validate_id("budget_unit", &spec.unit)?;
@@ -125,7 +132,7 @@ impl BudgetAccount {
             .checked_add(self.reserved)
             .and_then(|v| v.checked_add(self.settled))
             .ok_or_else(|| CoreError::ArithmeticOverflow {
-                context: format!("conservation check for unit {}", self.unit),
+                context: overflow_context("conservation check for unit ", &self.unit),
             })?;
         if sum != self.initial || self.reserved < self.unknown_held {
             return Err(CoreError::ConservationViolated {
@@ -169,7 +176,7 @@ impl BudgetAccount {
             self.reserved
                 .checked_add(amount)
                 .ok_or_else(|| CoreError::ArithmeticOverflow {
-                    context: format!("reserving {amount} in unit {}", self.unit),
+                    context: overflow_context("reserving in unit ", &self.unit),
                 })?;
         self.available = new_available;
         self.reserved = new_reserved;
@@ -194,12 +201,12 @@ impl BudgetAccount {
                 let refund = held - actual;
                 let avail = self.available.checked_add(refund).ok_or_else(|| {
                     CoreError::ArithmeticOverflow {
-                        context: format!("refunding {refund} in unit {}", self.unit),
+                        context: overflow_context("refunding in unit ", &self.unit),
                     }
                 })?;
                 let settled = self.settled.checked_add(actual).ok_or_else(|| {
                     CoreError::ArithmeticOverflow {
-                        context: format!("settling {actual} in unit {}", self.unit),
+                        context: overflow_context("settling in unit ", &self.unit),
                     }
                 })?;
                 (avail, settled)
@@ -216,7 +223,7 @@ impl BudgetAccount {
                 let avail = self.available - extra;
                 let settled = self.settled.checked_add(actual).ok_or_else(|| {
                     CoreError::ArithmeticOverflow {
-                        context: format!("settling overrun {actual} in unit {}", self.unit),
+                        context: overflow_context("settling overrun in unit ", &self.unit),
                     }
                 })?;
                 (avail, settled)
@@ -240,14 +247,14 @@ impl BudgetAccount {
         }
         let new_count = self.unknown_pending_count.checked_add(1).ok_or_else(|| {
             CoreError::ArithmeticOverflow {
-                context: format!("unknown_pending_count in unit {}", self.unit),
+                context: overflow_context("unknown_pending_count in unit ", &self.unit),
             }
         })?;
         let new_unknown_held =
             self.unknown_held
                 .checked_add(held)
                 .ok_or_else(|| CoreError::ArithmeticOverflow {
-                    context: format!("unknown_held in unit {}", self.unit),
+                    context: overflow_context("unknown_held in unit ", &self.unit),
                 })?;
         if new_unknown_held > self.reserved {
             return Err(CoreError::ConservationViolated {
@@ -308,7 +315,7 @@ impl BudgetAccount {
             self.available
                 .checked_add(held)
                 .ok_or_else(|| CoreError::ArithmeticOverflow {
-                    context: format!("releasing {held} in unit {}", self.unit),
+                    context: overflow_context("releasing in unit ", &self.unit),
                 })?;
         let new_reserved = self.reserved - held;
         if new_reserved < self.unknown_held {

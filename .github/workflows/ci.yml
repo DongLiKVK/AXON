@@ -115,12 +115,13 @@ jobs:
 
   formal-and-core-linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
       - name: Check portable crates and proof mirrors
         run: |
           cargo clippy -p axon-core -p axon-security -p axon-router -p axon-provider --all-targets --locked -- -D warnings
@@ -143,15 +144,92 @@ jobs:
               set -euo pipefail
               cargo metadata --locked --format-version 1 > /dev/null
               git diff --exit-code HEAD -- Cargo.lock
+
               local help
               help="$(cargo-kani --help)"
+              local -a base_args
               if grep -q -- '--locked' <<< "$help"; then
-                cargo-kani "$@"
+                base_args=("$@")
               else
                 test "$3" = "--locked"
-                cargo-kani "$1" "$2"
+                base_args=("$1" "$2")
               fi
+
+              local -a expected_harnesses=(
+                proof_budget_ledger_conservation_across_transitions
+                proof_decide_settlement_conservation_and_bounds
+                proof_delivery_requires_verified_merged_and_zero_unknown
+                proof_replay_idempotency_determinism
+                proof_unknown_hold_cannot_be_spent_by_subsequent_reserve_or_settle
+                proof_validate_relative_path_never_panics_and_rejects_traversal
+              )
+
+              python3 - "${expected_harnesses[@]}" <<'PY'
+            import pathlib
+            import re
+            import sys
+
+            expected = sys.argv[1:]
+            found = []
+            has_proof = False
+            for raw in pathlib.Path("crates/axon-core/src/kani_proofs.rs").read_text(encoding="utf-8").splitlines():
+                s = raw.strip()
+                if not s or s.startswith("//"):
+                    continue
+                if s.startswith("#["):
+                    if "kani::proof" in s:
+                        has_proof = True
+                    continue
+                m = re.match(r"^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b", s)
+                if m and has_proof:
+                    found.append(m.group(1))
+                has_proof = False
+
+            found.sort()
+            if found != expected:
+                print("Kani harness list mismatch!", file=sys.stderr)
+                print(f"Expected ({len(expected)}): {expected}", file=sys.stderr)
+                print(f"Found    ({len(found)}): {found}", file=sys.stderr)
+                sys.exit(1)
+            print(f"Kani harness list verified ({len(found)} harnesses).")
+            PY
+
+              local -a summary=()
+              local failed=0
+              local h start_sec elapsed rc status
+              for h in "${expected_harnesses[@]}"; do
+                echo "::group::[$(date -u +%H:%M:%SZ)] Kani harness: $h"
+                start_sec=$SECONDS
+                set +e
+                timeout 180 cargo-kani "${base_args[@]}" --harness "$h" --exact
+                rc=$?
+                set -e
+                elapsed=$((SECONDS - start_sec))
+                if [ "$rc" -eq 0 ]; then
+                  status="PASS"
+                elif [ "$rc" -eq 124 ]; then
+                  status="TIMEOUT(180s)"
+                  failed=1
+                else
+                  status="FAIL(exit $rc)"
+                  failed=1
+                fi
+                echo "[$(date -u +%H:%M:%SZ)] $h -> $status (${elapsed}s)"
+                echo "::endgroup::"
+                summary+=("$(printf '%-68s %-15s %4ss' "$h" "$status" "$elapsed")")
+              done
+
+              echo ""
+              echo "=== Kani Bounded Proof Summary ==="
+              printf '%-68s %-15s %5s\n' "Harness" "Status" "Time"
+              printf '%-68s %-15s %5s\n' "--------------------------------------------------------------------" "---------------" "-----"
+              local line
+              for line in "${summary[@]}"; do
+                echo "$line"
+              done
+
               git diff --exit-code HEAD -- Cargo.lock
+              exit "$failed"
             }
             run_locked
           args: --package axon-core --locked

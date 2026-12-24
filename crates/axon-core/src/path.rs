@@ -3,12 +3,24 @@
 /// Maximum number of owned files permitted per isolated writer task.
 pub const MAX_OWNED_FILES: usize = 32;
 
+fn path_error(prefix: &str, raw: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + raw.len() + 2);
+    out.push_str(prefix);
+    out.push('`');
+    out.push_str(raw);
+    out.push('`');
+    out
+}
+
 /// Normalize and strictly validate one repository-relative `ownedFiles` entry.
 pub fn normalize_owned_path(raw: &str) -> Result<String, String> {
-    if raw.contains('\0') || raw.chars().any(char::is_control) {
+    if raw.bytes().any(|b| b == 0) || raw.chars().any(char::is_control) {
         return Err("unsafe control char in path".into());
     }
-    let replaced = raw.replace('\\', "/");
+    let mut replaced = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        replaced.push(if ch == '\\' { '/' } else { ch });
+    }
     let mut trimmed = replaced.as_str();
     while let Some(rest) = trimmed.strip_prefix("./") {
         trimmed = rest;
@@ -20,15 +32,15 @@ pub fn normalize_owned_path(raw: &str) -> Result<String, String> {
             && trimmed.as_bytes()[0].is_ascii_alphabetic()
             && trimmed.as_bytes()[1] == b':')
     {
-        return Err(format!("invalid owned path `{raw}`"));
+        return Err(path_error("invalid owned path ", raw));
     }
     let mut parts = Vec::new();
     for part in trimmed.split('/') {
         if part.is_empty() || part == "." || part == ".." {
-            return Err(format!("invalid segment in path `{raw}`"));
+            return Err(path_error("invalid segment in path ", raw));
         }
         if part.ends_with('.') || part.ends_with(' ') || part.eq_ignore_ascii_case(".git") {
-            return Err(format!("disallowed segment in path `{raw}`"));
+            return Err(path_error("disallowed segment in path ", raw));
         }
         let upper = part.to_ascii_uppercase();
         let device = upper.split('.').next().unwrap_or_default();
@@ -37,7 +49,7 @@ pub fn normalize_owned_path(raw: &str) -> Result<String, String> {
                 && device.len() == 4
                 && device.as_bytes()[3].is_ascii_digit())
         {
-            return Err(format!("reserved device name in path `{raw}`"));
+            return Err(path_error("reserved device name in path ", raw));
         }
         parts.push(part);
     }

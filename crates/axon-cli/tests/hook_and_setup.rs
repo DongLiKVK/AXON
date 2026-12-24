@@ -27,9 +27,6 @@ struct MockStatusServer {
 impl MockStatusServer {
     fn start(initial: Value) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock status server");
-        listener
-            .set_nonblocking(true)
-            .expect("set nonblocking mock listener");
         let port = listener.local_addr().unwrap().port();
         let status = Arc::new(Mutex::new(initial));
         let stop = Arc::new(AtomicBool::new(false));
@@ -40,11 +37,26 @@ impl MockStatusServer {
             while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                        let mut buf = [0u8; 2048];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let mut buf = [0u8; 4096];
+                        let mut total = 0;
+                        while total < buf.len() {
+                            match stream.read(&mut buf[total..]) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    total += n;
+                                    if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&buf[..total]);
                         let is_status = req.starts_with("GET /api/status ");
                         if is_status {
                             let body = status_bg.lock().unwrap().to_string();
@@ -60,9 +72,6 @@ impl MockStatusServer {
                                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                             );
                         }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => break,
                 }
@@ -268,7 +277,14 @@ fn case2_free_pool_denies_dev_subagents_and_allows_exempted_types() {
 
     for type_name in ["scout", "worker", "research", "self"] {
         let res = run_hook_json(
-            &["--host", "antigravity", "--port", &port],
+            &[
+                "--host",
+                "antigravity",
+                "--port",
+                &port,
+                "--timeout-ms",
+                "5000",
+            ],
             state.path(),
             &[],
             &json!({
@@ -286,7 +302,14 @@ fn case2_free_pool_denies_dev_subagents_and_allows_exempted_types() {
 
     for type_name in ["browser", "image-generator", "runner"] {
         let res = run_hook_json(
-            &["--host", "antigravity", "--port", &port],
+            &[
+                "--host",
+                "antigravity",
+                "--port",
+                &port,
+                "--timeout-ms",
+                "5000",
+            ],
             state.path(),
             &[],
             &json!({
@@ -316,7 +339,14 @@ fn case3_bypass_flags_and_child_conversations_always_allow() {
 
     assert_eq!(
         run_hook_json(
-            &["--host", "antigravity", "--port", &port],
+            &[
+                "--host",
+                "antigravity",
+                "--port",
+                &port,
+                "--timeout-ms",
+                "5000"
+            ],
             state.path(),
             &[("AXON_HOOK_OFF", "1")],
             &base
@@ -325,7 +355,14 @@ fn case3_bypass_flags_and_child_conversations_always_allow() {
     );
     assert_eq!(
         run_hook_json(
-            &["--host", "antigravity", "--port", &port],
+            &[
+                "--host",
+                "antigravity",
+                "--port",
+                &port,
+                "--timeout-ms",
+                "5000"
+            ],
             state.path(),
             &[("AXON_WORKER", "1")],
             &base
@@ -336,7 +373,14 @@ fn case3_bypass_flags_and_child_conversations_always_allow() {
     is_sub["isSubagent"] = json!(true);
     assert_eq!(
         run_hook_json(
-            &["--host", "antigravity", "--port", &port],
+            &[
+                "--host",
+                "antigravity",
+                "--port",
+                &port,
+                "--timeout-ms",
+                "5000"
+            ],
             state.path(),
             &[],
             &is_sub
@@ -347,7 +391,14 @@ fn case3_bypass_flags_and_child_conversations_always_allow() {
     child_ag["parentConversationId"] = json!("other-parent");
     assert_eq!(
         run_hook_json(
-            &["--host", "antigravity", "--port", &port],
+            &[
+                "--host",
+                "antigravity",
+                "--port",
+                &port,
+                "--timeout-ms",
+                "5000"
+            ],
             state.path(),
             &[],
             &child_ag
@@ -363,7 +414,7 @@ fn case3_bypass_flags_and_child_conversations_always_allow() {
     });
     assert_eq!(
         run_hook_json(
-            &["--host", "claude", "--port", &port],
+            &["--host", "claude", "--port", &port, "--timeout-ms", "5000"],
             state.path(),
             &[],
             &child_snake
@@ -381,7 +432,14 @@ fn case4_ratio_fair_share_and_failed_dispatch_ignored() {
 
     // Error axon_dispatch must NOT unlock allowance.
     let err_post = run_hook_json(
-        &["--host", "antigravity", "--port", &port],
+        &[
+            "--host",
+            "antigravity",
+            "--port",
+            &port,
+            "--timeout-ms",
+            "5000",
+        ],
         state.path(),
         &[],
         &json!({
@@ -396,7 +454,14 @@ fn case4_ratio_fair_share_and_failed_dispatch_ignored() {
     );
     assert_eq!(err_post, json!({}));
     let still_denied = run_hook_json(
-        &["--host", "antigravity", "--port", &port],
+        &[
+            "--host",
+            "antigravity",
+            "--port",
+            &port,
+            "--timeout-ms",
+            "5000",
+        ],
         state.path(),
         &[],
         &json!({
@@ -409,7 +474,14 @@ fn case4_ratio_fair_share_and_failed_dispatch_ignored() {
 
     // Successful axon_dispatch unlocks 2 subagents under default 1:2 ratio.
     let post_ok = run_hook_json(
-        &["--host", "antigravity", "--port", &port],
+        &[
+            "--host",
+            "antigravity",
+            "--port",
+            &port,
+            "--timeout-ms",
+            "5000",
+        ],
         state.path(),
         &[],
         &json!({
@@ -426,7 +498,14 @@ fn case4_ratio_fair_share_and_failed_dispatch_ignored() {
 
     for i in 1..=2 {
         let pre = run_hook_json(
-            &["--host", "antigravity", "--port", &port],
+            &[
+                "--host",
+                "antigravity",
+                "--port",
+                &port,
+                "--timeout-ms",
+                "5000",
+            ],
             state.path(),
             &[],
             &json!({
@@ -437,7 +516,14 @@ fn case4_ratio_fair_share_and_failed_dispatch_ignored() {
         );
         assert_eq!(pre, json!({ "decision": "allow" }), "subagent #{i} allowed");
         run_hook_json(
-            &["--host", "antigravity", "--port", &port],
+            &[
+                "--host",
+                "antigravity",
+                "--port",
+                &port,
+                "--timeout-ms",
+                "5000",
+            ],
             state.path(),
             &[],
             &json!({
@@ -449,7 +535,14 @@ fn case4_ratio_fair_share_and_failed_dispatch_ignored() {
     }
 
     let pre3 = run_hook_json(
-        &["--host", "antigravity", "--port", &port],
+        &[
+            "--host",
+            "antigravity",
+            "--port",
+            &port,
+            "--timeout-ms",
+            "5000",
+        ],
         state.path(),
         &[],
         &json!({
@@ -463,7 +556,16 @@ fn case4_ratio_fair_share_and_failed_dispatch_ignored() {
     // Custom --ratio 1 blocks after 1 allowed subagent even with axon_phase credit.
     let cid2 = "conv-ratio-1";
     run_hook_json(
-        &["--host", "antigravity", "--port", &port, "--ratio", "1"],
+        &[
+            "--host",
+            "antigravity",
+            "--port",
+            &port,
+            "--ratio",
+            "1",
+            "--timeout-ms",
+            "5000",
+        ],
         state.path(),
         &[],
         &json!({
@@ -475,7 +577,16 @@ fn case4_ratio_fair_share_and_failed_dispatch_ignored() {
     );
     assert_eq!(
         run_hook_json(
-            &["--host", "antigravity", "--port", &port, "--ratio", "1"],
+            &[
+                "--host",
+                "antigravity",
+                "--port",
+                &port,
+                "--ratio",
+                "1",
+                "--timeout-ms",
+                "5000",
+            ],
             state.path(),
             &[],
             &json!({
@@ -487,7 +598,16 @@ fn case4_ratio_fair_share_and_failed_dispatch_ignored() {
         json!({ "decision": "allow" })
     );
     run_hook_json(
-        &["--host", "antigravity", "--port", &port, "--ratio", "1"],
+        &[
+            "--host",
+            "antigravity",
+            "--port",
+            &port,
+            "--ratio",
+            "1",
+            "--timeout-ms",
+            "5000",
+        ],
         state.path(),
         &[],
         &json!({
@@ -498,7 +618,16 @@ fn case4_ratio_fair_share_and_failed_dispatch_ignored() {
     );
     assert_eq!(
         run_hook_json(
-            &["--host", "antigravity", "--port", &port, "--ratio", "1"],
+            &[
+                "--host",
+                "antigravity",
+                "--port",
+                &port,
+                "--ratio",
+                "1",
+                "--timeout-ms",
+                "5000",
+            ],
             state.path(),
             &[],
             &json!({
@@ -517,7 +646,14 @@ fn case5_busy_daemon_allows_immediately() {
     let server = MockStatusServer::start(ready_status(3, 3));
     let port = server.port.to_string();
     let res = run_hook_json(
-        &["--host", "antigravity", "--port", &port],
+        &[
+            "--host",
+            "antigravity",
+            "--port",
+            &port,
+            "--timeout-ms",
+            "5000",
+        ],
         state.path(),
         &[],
         &json!({
@@ -530,7 +666,14 @@ fn case5_busy_daemon_allows_immediately() {
 
     server.set_status(json!({ "ok": true, "pool": { "readyForDispatch": false, "globalInFlight": 0, "maxGlobalConcurrency": 3 } }));
     let not_ready = run_hook_json(
-        &["--host", "antigravity", "--port", &port],
+        &[
+            "--host",
+            "antigravity",
+            "--port",
+            &port,
+            "--timeout-ms",
+            "5000",
+        ],
         state.path(),
         &[],
         &json!({
@@ -550,7 +693,7 @@ fn case6_claude_denies_agent_before_dispatch_and_allows_after() {
     let sid = "claude-sess-1";
 
     let pre1 = run_hook_json(
-        &["--host", "claude", "--port", &port],
+        &["--host", "claude", "--port", &port, "--timeout-ms", "5000"],
         state.path(),
         &[],
         &json!({
@@ -565,7 +708,7 @@ fn case6_claude_denies_agent_before_dispatch_and_allows_after() {
 
     // Exempt subagent type allowed even without prior dispatch.
     let exempt = run_hook_json(
-        &["--host", "claude", "--port", &port],
+        &["--host", "claude", "--port", &port, "--timeout-ms", "5000"],
         state.path(),
         &[],
         &json!({
@@ -578,7 +721,7 @@ fn case6_claude_denies_agent_before_dispatch_and_allows_after() {
     assert_eq!(exempt, json!({}));
 
     run_hook_json(
-        &["--host", "claude", "--port", &port],
+        &["--host", "claude", "--port", &port, "--timeout-ms", "5000"],
         state.path(),
         &[],
         &json!({
@@ -589,7 +732,7 @@ fn case6_claude_denies_agent_before_dispatch_and_allows_after() {
         }),
     );
     let pre2 = run_hook_json(
-        &["--host", "claude", "--port", &port],
+        &["--host", "claude", "--port", &port, "--timeout-ms", "5000"],
         state.path(),
         &[],
         &json!({
@@ -610,7 +753,7 @@ fn case7_end_to_end_env_port_and_codex_dsh_hosts() {
 
     // Case 7 equivalent: Antigravity via AXON_POOL_PORT env var
     let ag = run_hook_json(
-        &["--host", "antigravity"],
+        &["--host", "antigravity", "--timeout-ms", "5000"],
         state.path(),
         &[("AXON_POOL_PORT", &port)],
         &json!({
@@ -624,7 +767,7 @@ fn case7_end_to_end_env_port_and_codex_dsh_hosts() {
 
     // Codex spawn_agent / fork_thread
     let cx = run_hook_json(
-        &["--host", "codex", "--port", &port],
+        &["--host", "codex", "--port", &port, "--timeout-ms", "5000"],
         state.path(),
         &[],
         &json!({
@@ -637,7 +780,7 @@ fn case7_end_to_end_env_port_and_codex_dsh_hosts() {
     assert_eq!(cx["hookSpecificOutput"]["permissionDecision"], "deny");
 
     run_hook_json(
-        &["--host", "codex", "--port", &port],
+        &["--host", "codex", "--port", &port, "--timeout-ms", "5000"],
         state.path(),
         &[],
         &json!({
@@ -649,7 +792,7 @@ fn case7_end_to_end_env_port_and_codex_dsh_hosts() {
     );
     assert_eq!(
         run_hook_json(
-            &["--host", "codex", "--port", &port],
+            &["--host", "codex", "--port", &port, "--timeout-ms", "5000"],
             state.path(),
             &[],
             &json!({
@@ -664,7 +807,7 @@ fn case7_end_to_end_env_port_and_codex_dsh_hosts() {
 
     // DSH forwarded subagent event
     let dsh_deny = run_hook_json(
-        &["--host", "dsh", "--port", &port],
+        &["--host", "dsh", "--port", &port, "--timeout-ms", "5000"],
         state.path(),
         &[],
         &json!({ "event": "subagent", "phase": "before", "session_id": "dsh-1" }),
@@ -678,7 +821,7 @@ fn case7_end_to_end_env_port_and_codex_dsh_hosts() {
     );
 
     run_hook_json(
-        &["--host", "dsh", "--port", &port],
+        &["--host", "dsh", "--port", &port, "--timeout-ms", "5000"],
         state.path(),
         &[],
         &json!({
@@ -690,7 +833,7 @@ fn case7_end_to_end_env_port_and_codex_dsh_hosts() {
     );
     assert_eq!(
         run_hook_json(
-            &["--host", "dsh", "--port", &port],
+            &["--host", "dsh", "--port", &port, "--timeout-ms", "5000"],
             state.path(),
             &[],
             &json!({ "event": "subagent", "phase": "before", "session_id": "dsh-1" }),
@@ -763,7 +906,16 @@ fn strict_mode_blocks_source_edits_even_with_dispatch_credit_and_fails_open_when
 
     // Grant axon_dispatch credit first; strict mode must STILL block direct source edits.
     run_hook_json(
-        &["--host", "codex", "--mode", "strict", "--port", &port],
+        &[
+            "--host",
+            "codex",
+            "--mode",
+            "strict",
+            "--port",
+            &port,
+            "--timeout-ms",
+            "5000",
+        ],
         state.path(),
         &[],
         &json!({
@@ -775,7 +927,16 @@ fn strict_mode_blocks_source_edits_even_with_dispatch_credit_and_fails_open_when
     );
 
     let patch_deny = run_hook_json(
-        &["--host", "codex", "--mode", "strict", "--port", &port],
+        &[
+            "--host",
+            "codex",
+            "--mode",
+            "strict",
+            "--port",
+            &port,
+            "--timeout-ms",
+            "5000",
+        ],
         state.path(),
         &[],
         &json!({
@@ -791,7 +952,16 @@ fn strict_mode_blocks_source_edits_even_with_dispatch_credit_and_fails_open_when
     );
 
     let md_allow = run_hook_json(
-        &["--host", "codex", "--mode", "strict", "--port", &port],
+        &[
+            "--host",
+            "codex",
+            "--mode",
+            "strict",
+            "--port",
+            &port,
+            "--timeout-ms",
+            "5000",
+        ],
         state.path(),
         &[],
         &json!({
@@ -804,7 +974,16 @@ fn strict_mode_blocks_source_edits_even_with_dispatch_credit_and_fails_open_when
     assert_eq!(md_allow, json!({}));
 
     let shell_deny = run_hook_json(
-        &["--host", "antigravity", "--mode", "strict", "--port", &port],
+        &[
+            "--host",
+            "antigravity",
+            "--mode",
+            "strict",
+            "--port",
+            &port,
+            "--timeout-ms",
+            "5000",
+        ],
         state.path(),
         &[],
         &json!({
@@ -816,7 +995,16 @@ fn strict_mode_blocks_source_edits_even_with_dispatch_credit_and_fails_open_when
     assert_eq!(shell_deny["decision"], "deny");
 
     let edit_deny = run_hook_json(
-        &["--host", "antigravity", "--mode", "strict", "--port", &port],
+        &[
+            "--host",
+            "antigravity",
+            "--mode",
+            "strict",
+            "--port",
+            &port,
+            "--timeout-ms",
+            "5000",
+        ],
         state.path(),
         &[],
         &json!({
@@ -985,7 +1173,16 @@ fn strict_mode_exempts_ephemeral_scratch_and_saturates_on_active_jobs() {
 
     // Ephemeral scratch script under .local/runs is allowed directly.
     let allow_scratch = run_hook_json(
-        &["--host", "antigravity", "--mode", "strict", "--port", &port],
+        &[
+            "--host",
+            "antigravity",
+            "--mode",
+            "strict",
+            "--port",
+            &port,
+            "--timeout-ms",
+            "5000",
+        ],
         state.path(),
         &[],
         &json!({
@@ -1005,7 +1202,16 @@ fn strict_mode_exempts_ephemeral_scratch_and_saturates_on_active_jobs() {
         "D:/DSH program/axon-rs/.local/runs/../worktrees/e-line/crates/axon-cli/src/main.rs",
     ] {
         let res = run_hook_json(
-            &["--host", "antigravity", "--mode", "strict", "--port", &port],
+            &[
+                "--host",
+                "antigravity",
+                "--mode",
+                "strict",
+                "--port",
+                &port,
+                "--timeout-ms",
+                "5000",
+            ],
             state.path(),
             &[],
             &json!({
@@ -1038,7 +1244,16 @@ fn strict_mode_exempts_ephemeral_scratch_and_saturates_on_active_jobs() {
         }
     }));
     let saturated = run_hook_json(
-        &["--host", "antigravity", "--mode", "strict", "--port", &port],
+        &[
+            "--host",
+            "antigravity",
+            "--mode",
+            "strict",
+            "--port",
+            &port,
+            "--timeout-ms",
+            "5000",
+        ],
         state.path(),
         &[],
         &json!({
@@ -1065,7 +1280,14 @@ fn stop_guard_antigravity_continues_once_and_respects_idle_and_poll() {
         }
     }));
     let port = server.port.to_string();
-    let args = ["--host", "antigravity", "--port", port.as_str()];
+    let args = [
+        "--host",
+        "antigravity",
+        "--port",
+        port.as_str(),
+        "--timeout-ms",
+        "5000",
+    ];
 
     let dispatch_event = |cid: &str| {
         json!({
@@ -1239,6 +1461,8 @@ fn stop_guard_codex_and_claude_track_job_ids_until_terminal() {
             "strict",
             "--port",
             port.as_str(),
+            "--timeout-ms",
+            "5000",
         ];
         assert_eq!(
             run_hook_json(
@@ -1280,6 +1504,8 @@ fn stop_guard_codex_and_claude_track_job_ids_until_terminal() {
             "strict",
             "--port",
             port.as_str(),
+            "--timeout-ms",
+            "5000",
         ];
         run_hook_json(
             &codex_args,
@@ -1316,6 +1542,8 @@ fn stop_guard_codex_and_claude_track_job_ids_until_terminal() {
             "strict",
             "--port",
             port.as_str(),
+            "--timeout-ms",
+            "5000",
         ];
         run_hook_json(
             &claude_args,
@@ -1366,9 +1594,6 @@ fn axon_wait_cli_returns_ready_json_and_clears_antigravity_stop_state() {
     impl MockWaitAndStatusServer {
         fn start() -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock wait server");
-            listener
-                .set_nonblocking(true)
-                .expect("set nonblocking mock wait listener");
             let port = listener.local_addr().unwrap().port();
             let wait_path = Arc::new(Mutex::new(None));
             let stop = Arc::new(AtomicBool::new(false));
@@ -1379,12 +1604,26 @@ fn axon_wait_cli_returns_ready_json_and_clears_antigravity_stop_state() {
                 while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            if stop_bg.load(Ordering::Acquire) {
+                                break;
+                            }
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                            let mut buf = [0u8; 2048];
-                            let n = stream.read(&mut buf).unwrap_or(0);
-                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let mut buf = [0u8; 4096];
+                            let mut total = 0;
+                            while total < buf.len() {
+                                match stream.read(&mut buf[total..]) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        total += n;
+                                        if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let req = String::from_utf8_lossy(&buf[..total]);
                             let first_line = req.lines().next().unwrap_or("");
                             let mut parts = first_line.split_whitespace();
                             let method = parts.next().unwrap_or("");
@@ -1414,9 +1653,6 @@ fn axon_wait_cli_returns_ready_json_and_clears_antigravity_stop_state() {
                                     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                                 );
                             }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
                         }
                         Err(_) => break,
                     }
@@ -1449,7 +1685,14 @@ fn axon_wait_cli_returns_ready_json_and_clears_antigravity_stop_state() {
 
     assert_eq!(
         run_hook_json(
-            &["--host", "antigravity", "--port", &port],
+            &[
+                "--host",
+                "antigravity",
+                "--port",
+                &port,
+                "--timeout-ms",
+                "5000"
+            ],
             state.path(),
             &[],
             &json!({
@@ -1506,7 +1749,14 @@ fn axon_wait_cli_returns_ready_json_and_clears_antigravity_stop_state() {
     );
 
     let stop = run_hook_json(
-        &["--host", "antigravity", "--port", &port],
+        &[
+            "--host",
+            "antigravity",
+            "--port",
+            &port,
+            "--timeout-ms",
+            "5000",
+        ],
         state.path(),
         &[],
         &json!({
@@ -1531,7 +1781,14 @@ fn post_tool_use_axon_wait_reconciles_ready_and_unknown_without_clearing_pending
         }
     }));
     let port = server.port.to_string();
-    let args = ["--host", "antigravity", "--port", port.as_str()];
+    let args = [
+        "--host",
+        "antigravity",
+        "--port",
+        port.as_str(),
+        "--timeout-ms",
+        "5000",
+    ];
     let state = tempdir().unwrap();
     let cid = "conv-axon-wait-reconcile";
 
