@@ -20,7 +20,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -178,7 +178,11 @@ type AdmissionSender = mpsc::SyncSender<AdmissionOutcome>;
 
 #[derive(Debug)]
 struct DaemonState {
-    scheduler: Arc<PoolScheduler>,
+    scheduler: RwLock<Arc<PoolScheduler>>,
+    config_path: PathBuf,
+    db_path: PathBuf,
+    secret_store: Arc<crate::secrets::SecretStore>,
+    admin_lock: Mutex<()>,
     writer_enabled: bool,
     state_dir: PathBuf,
     worktree_dir: PathBuf,
@@ -227,6 +231,12 @@ struct DaemonJob {
     last_event: Option<String>,
     cancel_flag: Arc<AtomicBool>,
     cancel_requested_at_ms: Option<u64>,
+}
+
+impl DaemonState {
+    fn scheduler(&self) -> Arc<PoolScheduler> {
+        Arc::clone(&self.scheduler.read().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -357,9 +367,7 @@ pub fn serve_daemon(opts: DaemonOptions, scheduler: Arc<PoolScheduler>) -> Resul
     if probe_on_start {
         spawn_startup_probe(&state);
     }
-    let shutdown = Arc::clone(&state.shutdown);
-    let scheduler = Arc::clone(&state.scheduler);
-    let host_monitor = scheduler.start_host_monitor(shutdown);
+    let host_monitor = spawn_daemon_host_monitor(&state);
     run_accept_loop(listener, state);
     if let Some(h) = host_monitor {
         let _ = h.join();
@@ -368,8 +376,37 @@ pub fn serve_daemon(opts: DaemonOptions, scheduler: Arc<PoolScheduler>) -> Resul
     Ok(())
 }
 
+fn spawn_daemon_host_monitor(state: &Arc<DaemonState>) -> Option<thread::JoinHandle<()>> {
+    let policy = state.scheduler().config().policy.clone();
+    if !policy.host_guard_enabled {
+        return None;
+    }
+    let state_bg = Arc::clone(state);
+    let interval_ms = policy.host_probe_interval_ms.max(100);
+    thread::Builder::new()
+        .name("axon-daemon-host-guard".into())
+        .spawn(move || {
+            let mut prev = crate::host_guard::CpuTickSample {
+                idle_ticks: 0,
+                total_ticks: 0,
+            };
+            while !state_bg.shutdown.load(Ordering::Relaxed) {
+                let snapshot =
+                    crate::host_guard::probe_host_resources(Some(&mut prev), wall_now_ms());
+                let _ = state_bg.scheduler().update_host_snapshot(snapshot);
+                let mut slept_ms = 0u64;
+                while slept_ms < interval_ms && !state_bg.shutdown.load(Ordering::Relaxed) {
+                    let step = (interval_ms - slept_ms).min(100);
+                    thread::sleep(Duration::from_millis(step));
+                    slept_ms = slept_ms.saturating_add(step);
+                }
+            }
+        })
+        .ok()
+}
+
 fn spawn_startup_probe(state: &Arc<DaemonState>) {
-    let scheduler_bg = Arc::clone(&state.scheduler);
+    let scheduler_bg = state.scheduler();
     let shutdown_bg = Arc::clone(&state.shutdown);
     let _ = thread::Builder::new()
         .name("axon-daemon-startup-probe".into())
@@ -417,9 +454,20 @@ fn prepare_daemon(
         .map(|items| items.iter().filter(|o| o.worktree_removed).count())
         .unwrap_or(0);
 
+    if !scheduler.secret_store().is_persistent() {
+        scheduler
+            .secret_store()
+            .bind_path_and_load(crate::secrets::secrets_path_for_state_dir(&opts.state_dir))?;
+    }
+    let secret_store = Arc::clone(scheduler.secret_store());
+
     let job_events = Arc::new(Condvar::new());
     let state = Arc::new(DaemonState {
-        scheduler,
+        scheduler: RwLock::new(scheduler),
+        config_path: opts.config_path,
+        db_path: opts.db_path,
+        secret_store,
+        admin_lock: Mutex::new(()),
         writer_enabled,
         state_dir: opts.state_dir,
         worktree_dir: opts.worktree_dir,
@@ -550,47 +598,233 @@ fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) {
                 }),
             );
         }
-        ("GET", "/api/status") => match state.scheduler.status(wall_now_ms()) {
-            Ok(pool) => {
-                let (active_jobs, running_jobs, queued_jobs, total_jobs) = {
-                    let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                    (
-                        jobs.active_count(),
-                        jobs.running_count(),
-                        jobs.queued_count(),
-                        jobs.map.len(),
-                    )
-                };
-                send_json_response(
+        ("GET", "/api/status") => {
+            let sched = state.scheduler();
+            match sched.status(wall_now_ms()) {
+                Ok(pool) => {
+                    let (active_jobs, running_jobs, queued_jobs, total_jobs) = {
+                        let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                        (
+                            jobs.active_count(),
+                            jobs.running_count(),
+                            jobs.queued_count(),
+                            jobs.map.len(),
+                        )
+                    };
+                    send_json_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        &json!({
+                            "ok": true,
+                            "mode": "rust_daemon",
+                            "port": state.bind_addr.port(),
+                            "pid": std::process::id(),
+                            "dashboardUrl": format!("http://127.0.0.1:{}/", state.bind_addr.port()),
+                            "writerEnabled": state.writer_enabled,
+                            "activeJobs": active_jobs,
+                            "runningJobs": running_jobs,
+                            "queuedJobs": queued_jobs,
+                            "maxQueueDepth": sched.config().policy.max_queue_depth,
+                            "totalJobs": total_jobs,
+                            "startupReapedWorktrees": state.startup_reaped_worktrees,
+                            "pool": pool,
+                        }),
+                    );
+                }
+                Err(e) => {
+                    send_json_response(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &json!({"ok": false, "error": e.to_string()}),
+                    );
+                }
+            }
+        }
+        ("GET", "/api/endpoints") => {
+            if let Err((status, reason, body)) = check_ui_or_control_auth(&req.headers, &state) {
+                send_json_response_with_headers(
+                    &mut stream,
+                    status,
+                    reason,
+                    "Cache-Control: no-store\r\n",
+                    &body,
+                );
+                return;
+            }
+            let sched = state.scheduler();
+            let body = crate::endpoint_admin::list_endpoints_payload(sched.config(), &sched);
+            send_json_response_with_headers(
+                &mut stream,
+                200,
+                "OK",
+                "Cache-Control: no-store\r\n",
+                &body,
+            );
+        }
+        ("POST", "/api/endpoints/models") => {
+            if let Err((status, reason, body)) = check_ui_or_control_auth(&req.headers, &state) {
+                send_json_response_with_headers(
+                    &mut stream,
+                    status,
+                    reason,
+                    "Cache-Control: no-store\r\n",
+                    &body,
+                );
+                return;
+            }
+            let sched = state.scheduler();
+            match crate::endpoint_admin::fetch_models_action(
+                &req.body,
+                sched.config(),
+                &sched,
+                &state.shutdown,
+            ) {
+                Ok(body) => send_json_response_with_headers(
                     &mut stream,
                     200,
                     "OK",
+                    "Cache-Control: no-store\r\n",
+                    &body,
+                ),
+                Err((status, reason, msg)) => send_json_response_with_headers(
+                    &mut stream,
+                    status,
+                    reason,
+                    "Cache-Control: no-store\r\n",
+                    &json!({"ok": false, "error": msg}),
+                ),
+            }
+        }
+        ("POST", "/api/endpoints") => {
+            if let Err((status, reason, body)) = check_ui_or_control_auth(&req.headers, &state) {
+                send_json_response_with_headers(
+                    &mut stream,
+                    status,
+                    reason,
+                    "Cache-Control: no-store\r\n",
+                    &body,
+                );
+                return;
+            }
+            let _admin = state.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let sched = state.scheduler();
+            let (next_cfg, id, created) = match crate::endpoint_admin::upsert_endpoint_action(
+                &req.body,
+                sched.config(),
+                &state.secret_store,
+            ) {
+                Ok(res) => res,
+                Err((status, reason, msg)) => {
+                    send_json_response_with_headers(
+                        &mut stream,
+                        status,
+                        reason,
+                        "Cache-Control: no-store\r\n",
+                        &json!({"ok": false, "error": msg}),
+                    );
+                    return;
+                }
+            };
+            let max_tier = next_cfg.policy.max_cost_tier.as_str().to_string();
+            match reload_daemon_scheduler(&state, next_cfg) {
+                Ok(()) => send_json_response_with_headers(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "Cache-Control: no-store\r\n",
                     &json!({
                         "ok": true,
-                        "mode": "rust_daemon",
-                        "port": state.bind_addr.port(),
-                        "pid": std::process::id(),
-                        "dashboardUrl": format!("http://127.0.0.1:{}/", state.bind_addr.port()),
-                        "writerEnabled": state.writer_enabled,
-                        "activeJobs": active_jobs,
-                        "runningJobs": running_jobs,
-                        "queuedJobs": queued_jobs,
-                        "maxQueueDepth": state.scheduler.config().policy.max_queue_depth,
-                        "totalJobs": total_jobs,
-                        "startupReapedWorktrees": state.startup_reaped_worktrees,
-                        "pool": pool,
+                        "id": id,
+                        "created": created,
+                        "maxCostTier": max_tier,
                     }),
-                );
-            }
-            Err(e) => {
-                send_json_response(
+                ),
+                Err(msg) => send_json_response_with_headers(
                     &mut stream,
                     500,
                     "Internal Server Error",
-                    &json!({"ok": false, "error": e.to_string()}),
-                );
+                    "Cache-Control: no-store\r\n",
+                    &json!({"ok": false, "error": msg}),
+                ),
             }
-        },
+        }
+        ("DELETE", p) if p.starts_with("/api/endpoints/") => {
+            if let Err((status, reason, body)) = check_ui_or_control_auth(&req.headers, &state) {
+                send_json_response_with_headers(
+                    &mut stream,
+                    status,
+                    reason,
+                    "Cache-Control: no-store\r\n",
+                    &body,
+                );
+                return;
+            }
+            let raw_id = p.strip_prefix("/api/endpoints/").unwrap_or("");
+            if raw_id.is_empty() || raw_id.contains('/') {
+                send_json_response_with_headers(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    "Cache-Control: no-store\r\n",
+                    &json!({"ok": false, "error": "无效的端点 ID 路径"}),
+                );
+                return;
+            }
+            let decoded_id = match percent_decode_path_segment(raw_id) {
+                Ok(id) => id,
+                Err(msg) => {
+                    send_json_response_with_headers(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "Cache-Control: no-store\r\n",
+                        &json!({"ok": false, "error": msg}),
+                    );
+                    return;
+                }
+            };
+            let _admin = state.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let sched = state.scheduler();
+            let next_cfg = match crate::endpoint_admin::delete_endpoint_action(
+                &decoded_id,
+                sched.config(),
+                &state.secret_store,
+            ) {
+                Ok(cfg) => cfg,
+                Err((status, reason, msg)) => {
+                    send_json_response_with_headers(
+                        &mut stream,
+                        status,
+                        reason,
+                        "Cache-Control: no-store\r\n",
+                        &json!({"ok": false, "error": msg}),
+                    );
+                    return;
+                }
+            };
+            match reload_daemon_scheduler(&state, next_cfg) {
+                Ok(()) => send_json_response_with_headers(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "Cache-Control: no-store\r\n",
+                    &json!({
+                        "ok": true,
+                        "deleted": true,
+                        "id": decoded_id,
+                    }),
+                ),
+                Err(msg) => send_json_response_with_headers(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    "Cache-Control: no-store\r\n",
+                    &json!({"ok": false, "error": msg}),
+                ),
+            }
+        }
         ("GET", "/api/jobs") => match handle_list_jobs(&req.path, &state) {
             Ok(body) => send_json_response_with_headers(
                 &mut stream,
@@ -686,7 +920,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) {
                 baseline_tests_run,
                 verify_ms,
             };
-            match state.scheduler.record_verification(request_id, &update) {
+            match state.scheduler().record_verification(request_id, &update) {
                 Ok(updated) => send_json_response(
                     &mut stream,
                     200,
@@ -719,7 +953,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) {
             state.shutdown.store(true, Ordering::Release);
             drop(state.jobs.lock().unwrap_or_else(|e| e.into_inner()));
             state.job_events.notify_all();
-            state.scheduler.notify_all_waiters();
+            state.scheduler().notify_all_waiters();
             send_json_response(
                 &mut stream,
                 200,
@@ -1140,16 +1374,16 @@ fn daemon_tools_list() -> Vec<Value> {
 
 fn tool_status(state: &DaemonState) -> Result<Value, String> {
     let now_ms = wall_now_ms();
-    let pool = state.scheduler.status(now_ms).map_err(|e| e.to_string())?;
-    let (free_read, free_write) = state
-        .scheduler
+    let sched = state.scheduler();
+    let pool = sched.status(now_ms).map_err(|e| e.to_string())?;
+    let (free_read, free_write) = sched
         .free_lane_counts(now_ms, state.writer_enabled)
         .map_err(|e| e.to_string())?;
     let (running_jobs, queued_jobs) = {
         let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
         (jobs.running_count(), jobs.queued_count())
     };
-    let max_queue_depth = state.scheduler.config().policy.max_queue_depth;
+    let max_queue_depth = sched.config().policy.max_queue_depth;
     let ready = free_read > 0 || free_write > 0;
     Ok(json!({
         "ok": true,
@@ -1202,11 +1436,12 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
         .unwrap_or("free_pool");
     let requested_tier =
         CostTier::parse(tier_str).ok_or_else(|| format!("invalid maxCostTier `{tier_str}`"))?;
-    if requested_tier > state.scheduler.config().policy.max_cost_tier {
+    let sched_policy_tier = state.scheduler().config().policy.max_cost_tier;
+    if requested_tier > sched_policy_tier {
         return Err(format!(
             "requested maxCostTier `{}` exceeds policy ceiling `{}`",
             requested_tier.as_str(),
-            state.scheduler.config().policy.max_cost_tier.as_str()
+            sched_policy_tier.as_str()
         ));
     }
     let model = args
@@ -1315,29 +1550,29 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                 let job_id_bg = job_id.clone();
                 let cancel_bg = Arc::clone(&cancel_flag);
                 move || -> Result<(), String> {
+                    let sched = state_bg.scheduler();
                     let Some((permit, queue_wait_ms)) = acquire_queued_permit(
                         &state_bg,
+                        &sched,
                         &job_id_bg,
                         "readonly",
                         enqueued_at_ms,
                         &cancel_bg,
                         &admission_tx,
-                        |now_ms| state_bg.scheduler.try_reserve_readonly_permit(&req, now_ms),
-                        |now_ms| state_bg.scheduler.has_free_openai_readonly(&req, now_ms),
+                        |now_ms| sched.try_reserve_readonly_permit(&req, now_ms),
+                        |now_ms| sched.has_free_openai_readonly(&req, now_ms),
                     )?
                     else {
                         return Ok(());
                     };
                     let observer = make_live_observer(&state_bg, &job_id_bg);
-                    let outcome = state_bg
-                        .scheduler
-                        .dispatch_readonly_with_permit_and_observer(
-                            &req,
-                            permit,
-                            queue_wait_ms,
-                            &cancel_bg,
-                            Some(observer),
-                        );
+                    let outcome = sched.dispatch_readonly_with_permit_and_observer(
+                        &req,
+                        permit,
+                        queue_wait_ms,
+                        &cancel_bg,
+                        Some(observer),
+                    );
                     if matches!(outcome, Err(PoolError::Cancelled))
                         || cancel_bg.load(Ordering::Acquire)
                     {
@@ -1563,19 +1798,17 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                 let job_id_bg = job_id.clone();
                 let cancel_bg = Arc::clone(&cancel_flag);
                 move || -> Result<(), String> {
+                    let sched = state_bg.scheduler();
                     let Some((permits, queue_wait_ms)) = acquire_queued_permit(
                         &state_bg,
+                        &sched,
                         &job_id_bg,
                         "writer",
                         enqueued_at_ms,
                         &cancel_bg,
                         &admission_tx,
-                        |now_ms| {
-                            state_bg
-                                .scheduler
-                                .try_reserve_writer_permit(&writer_req, now_ms)
-                        },
-                        |now_ms| state_bg.scheduler.has_free_http_writer(&writer_req, now_ms),
+                        |now_ms| sched.try_reserve_writer_permit(&writer_req, now_ms),
+                        |now_ms| sched.has_free_http_writer(&writer_req, now_ms),
                     )?
                     else {
                         return Ok(());
@@ -1640,18 +1873,16 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
                     let worktree_ms = wt_t0.elapsed().as_millis() as u64;
                     let _ = wt.mark_dispatched(None);
                     let observer = make_live_observer(&state_bg, &job_id_bg);
-                    let call = state_bg
-                        .scheduler
-                        .dispatch_writer_with_permits_and_observer(
-                            &writer_req,
-                            wt.worktree_path(),
-                            wt.base_head(),
-                            worktree_ms,
-                            permits,
-                            queue_wait_ms,
-                            &cancel_bg,
-                            Some(observer),
-                        );
+                    let call = sched.dispatch_writer_with_permits_and_observer(
+                        &writer_req,
+                        wt.worktree_path(),
+                        wt.base_head(),
+                        worktree_ms,
+                        permits,
+                        queue_wait_ms,
+                        &cancel_bg,
+                        Some(observer),
+                    );
                     let receipt = match call {
                         Ok(r) => {
                             if cancel_bg.load(Ordering::Acquire) {
@@ -1911,6 +2142,7 @@ fn build_async_dispatch_response(
 #[allow(clippy::too_many_arguments)]
 fn acquire_queued_permit<P, R, F>(
     state: &DaemonState,
+    sched: &PoolScheduler,
     job_id: &str,
     role: &'static str,
     enqueued_at_ms: u64,
@@ -1923,7 +2155,7 @@ where
     R: FnMut(u64) -> Result<P, AdmissionCheck>,
     F: FnMut(u64) -> bool,
 {
-    let policy = &state.scheduler.config().policy;
+    let policy = &sched.config().policy;
     let max_queue_depth = policy.max_queue_depth;
     let queue_wait_ms = policy.queue_wait_ms;
 
@@ -1985,13 +2217,13 @@ where
         if state.shutdown.load(Ordering::Acquire) {
             remove_from_queue(state, job_id);
             finish_failed(state, job_id, "daemon shutting down".into());
-            state.scheduler.notify_all_waiters();
+            sched.notify_all_waiters();
             return Ok(None);
         }
         if cancel_flag.load(Ordering::Acquire) {
             remove_from_queue(state, job_id);
             finish_cancelled(state, job_id);
-            state.scheduler.notify_all_waiters();
+            sched.notify_all_waiters();
             return Ok(None);
         }
         if Instant::now() >= deadline {
@@ -2001,11 +2233,11 @@ where
                 job_id,
                 format!("queue wait timeout after {queue_wait_ms}ms"),
             );
-            state.scheduler.notify_all_waiters();
+            sched.notify_all_waiters();
             return Ok(None);
         }
 
-        let epoch = state.scheduler.slot_release_epoch();
+        let epoch = sched.slot_release_epoch();
         let now_ms = wall_now_ms();
         {
             let mut queue = state.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -2017,14 +2249,14 @@ where
                         drop(queue);
                         let waited = wait_t0.elapsed().as_millis() as u64;
                         mark_job_running(state, job_id, waited);
-                        state.scheduler.notify_all_waiters();
+                        sched.notify_all_waiters();
                         return Ok(Some((permit, waited)));
                     }
                     Err(AdmissionCheck::PermanentUnavailable(msg)) => {
                         queue.retain(|e| e.job_id != job_id);
                         drop(queue);
                         finish_failed(state, job_id, msg);
-                        state.scheduler.notify_all_waiters();
+                        sched.notify_all_waiters();
                         return Ok(None);
                     }
                     Err(AdmissionCheck::BusyWaitable | AdmissionCheck::ReadyNow) => {}
@@ -2036,9 +2268,7 @@ where
         if rem.is_zero() {
             continue;
         }
-        let _ = state
-            .scheduler
-            .wait_for_slot_release(epoch, rem.min(Duration::from_millis(200)));
+        let _ = sched.wait_for_slot_release(epoch, rem.min(Duration::from_millis(200)));
     }
 }
 
@@ -2711,7 +2941,8 @@ fn handle_list_jobs(req_path: &str, state: &DaemonState) -> Result<Value, String
         ));
     }
 
-    if let Ok(rows) = state.scheduler.recent_dispatches(limit) {
+    let sched = state.scheduler();
+    if let Ok(rows) = sched.recent_dispatches(limit) {
         for row in rows {
             if seen_ids.contains(&row.request_id) {
                 continue;
@@ -2771,8 +3002,8 @@ fn handle_list_jobs(req_path: &str, state: &DaemonState) -> Result<Value, String
     recent_entries.truncate(limit);
     let recent_json: Vec<Value> = recent_entries.into_iter().map(|(_, v)| v).collect();
 
-    let pool = state.scheduler.status(now_ms).map_err(|e| e.to_string())?;
-    let max_queue_depth = state.scheduler.config().policy.max_queue_depth;
+    let pool = sched.status(now_ms).map_err(|e| e.to_string())?;
+    let max_queue_depth = sched.config().policy.max_queue_depth;
     let uptime_ms = now_ms.saturating_sub(state.started_at_ms);
 
     Ok(json!({
@@ -2799,6 +3030,7 @@ fn handle_list_jobs(req_path: &str, state: &DaemonState) -> Result<Value, String
             "readyForDispatch": pool.ready_for_dispatch,
             "maxGlobalConcurrency": pool.max_global_concurrency,
             "globalInFlight": pool.global_in_flight,
+            "maxCostTier": pool.max_cost_tier,
         },
         "hostGuard": pool.host_guard,
         "ledger": pool.ledger,
@@ -3058,21 +3290,8 @@ fn handle_job_cancel(
     headers: &HashMap<String, String>,
     state: &DaemonState,
 ) -> (u16, &'static str, Value) {
-    if !check_bearer_header(headers, &state.control_token) {
-        if !check_ui_token_header(headers, &state.ui_token) {
-            return (
-                401,
-                "Unauthorized",
-                json!({"ok": false, "error": "invalid or missing UI token"}),
-            );
-        }
-        if !is_safe_loopback_origin(headers, state.bind_addr.port()) {
-            return (
-                403,
-                "Forbidden",
-                json!({"ok": false, "error": "cross-origin cancel request rejected"}),
-            );
-        }
+    if let Err(err) = check_ui_or_control_auth(headers, state) {
+        return err;
     }
 
     let now = wall_now_ms();
@@ -3120,7 +3339,7 @@ fn handle_job_cancel(
         Some("queued") => {
             remove_from_queue(state, job_id);
             finish_cancelled(state, job_id);
-            state.scheduler.notify_all_waiters();
+            state.scheduler().notify_all_waiters();
             (
                 200,
                 "OK",
@@ -3415,6 +3634,79 @@ pub fn slice_utf16(
     let next = offset + taken_utf16;
     let has_more = next < total;
     Ok((chunk, total, has_more, has_more.then_some(next)))
+}
+
+fn check_ui_or_control_auth(
+    headers: &HashMap<String, String>,
+    state: &DaemonState,
+) -> Result<(), (u16, &'static str, Value)> {
+    if !check_bearer_header(headers, &state.control_token) {
+        if !check_ui_token_header(headers, &state.ui_token) {
+            return Err((
+                401,
+                "Unauthorized",
+                json!({"ok": false, "error": "invalid or missing UI token"}),
+            ));
+        }
+        if !is_safe_loopback_origin(headers, state.bind_addr.port()) {
+            return Err((
+                403,
+                "Forbidden",
+                json!({"ok": false, "error": "cross-origin request rejected"}),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reload_daemon_scheduler(
+    state: &DaemonState,
+    next_cfg: crate::config::PoolConfig,
+) -> Result<(), String> {
+    crate::config::save_config(&state.config_path, &next_cfg)
+        .map_err(|e| format!("保存配置失败: {e}"))?;
+    let ledger = crate::ledger::PoolLedger::open(&state.db_path)
+        .map_err(|e| format!("打开账本数据库失败: {e}"))?;
+    let old = state.scheduler();
+    let new_sched = PoolScheduler::with_cli_driver(next_cfg, ledger, old.cli_driver().clone())
+        .map_err(|e| format!("重建调度器失败: {e}"))?
+        .with_scheduling_mode(old.scheduling_mode())
+        .with_online_policy(old.online_policy().clone())
+        .with_secret_store(Arc::clone(&state.secret_store));
+    new_sched.inherit_runtime_state_from(&old);
+    if new_sched.config().policy.host_guard_enabled {
+        let snapshot = crate::host_guard::probe_host_resources(None, wall_now_ms());
+        let _ = new_sched.update_host_snapshot(snapshot);
+    }
+    *state.scheduler.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(new_sched);
+    old.notify_all_waiters();
+    state.job_events.notify_all();
+    Ok(())
+}
+
+fn percent_decode_path_segment(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("无效的 URL 编码".into());
+            }
+            let hi = (bytes[i + 1] as char)
+                .to_digit(16)
+                .ok_or_else(|| "无效的 URL 编码".to_string())?;
+            let lo = (bytes[i + 2] as char)
+                .to_digit(16)
+                .ok_or_else(|| "无效的 URL 编码".to_string())?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "端点 ID 不是有效的 UTF-8".to_string())
 }
 
 fn check_bearer_header(headers: &HashMap<String, String>, expected_token: &str) -> bool {

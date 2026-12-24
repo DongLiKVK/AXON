@@ -642,7 +642,7 @@ pub(crate) fn is_loopback_host(raw_url: &str) -> bool {
     h == "localhost" || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-fn is_metadata_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_metadata_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.octets() == [169, 254, 169, 254],
         IpAddr::V6(v6) => {
@@ -654,7 +654,7 @@ fn is_metadata_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn is_non_public_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_non_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             v4.is_private()

@@ -701,7 +701,7 @@ impl PoolScheduler {
             let key_present = ep
                 .api_key_env
                 .as_deref()
-                .is_none_or(|name| env::var_os(name).is_some_and(|v| !v.is_empty()));
+                .is_none_or(|name| self.has_api_key(name));
             let samples = map_observations(observations.get(&ep.id));
             let hs = to_health_snapshot(slot_health);
             let profile = build_slot_profile(

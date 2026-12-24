@@ -45,12 +45,41 @@ impl ParsedUrl {
             "/v1/chat/completions".to_string()
         } else if trimmed.ends_with("/chat/completions") {
             trimmed.to_string()
-        } else if trimmed.ends_with("/v1") {
+        } else if has_version_or_compat_suffix(trimmed) {
             format!("{trimmed}/chat/completions")
         } else {
             format!("{trimmed}/v1/chat/completions")
         }
     }
+
+    pub fn models_candidate_paths(&self) -> Vec<String> {
+        let trimmed = self.path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            vec!["/v1/models".to_string(), "/models".to_string()]
+        } else if trimmed.ends_with("/models") {
+            vec![trimmed.to_string()]
+        } else if let Some(prefix) = trimmed.strip_suffix("/chat/completions") {
+            let p = prefix.trim_end_matches('/');
+            if p.is_empty() {
+                vec!["/v1/models".to_string(), "/models".to_string()]
+            } else {
+                vec![format!("{p}/models")]
+            }
+        } else if has_version_or_compat_suffix(trimmed) {
+            vec![format!("{trimmed}/models")]
+        } else {
+            vec![format!("{trimmed}/v1/models"), format!("{trimmed}/models")]
+        }
+    }
+}
+
+fn has_version_or_compat_suffix(trimmed: &str) -> bool {
+    trimmed.ends_with("/v1")
+        || trimmed.ends_with("/v2")
+        || trimmed.ends_with("/v3")
+        || trimmed.ends_with("/v4")
+        || trimmed.ends_with("/openai")
+        || trimmed.contains("/v1beta")
 }
 
 /// Strict parser accepting only `http://` or `https://` without embedded userinfo, query, or fragment.
@@ -133,6 +162,274 @@ pub fn build_tls_config() -> Result<Arc<ClientConfig>, PoolError> {
         Ok(Arc::new(cfg))
     });
     cached.clone().map_err(PoolError::Tls)
+}
+
+/// Outcome of an OpenAI-compatible `GET /v1/models` discovery call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsListResult {
+    pub models: Vec<String>,
+    pub fetched_path: String,
+    pub latency_ms: u64,
+}
+
+/// Fetch available model IDs from an OpenAI-compatible `/v1/models` endpoint.
+pub fn fetch_openai_models(
+    base_url: &str,
+    api_key: Option<&str>,
+    extra_headers: &BTreeMap<String, String>,
+    allow_private_network: bool,
+    timeout_ms: u64,
+    cancel: &AtomicBool,
+) -> Result<ModelsListResult, PoolError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(PoolError::Cancelled);
+    }
+    crate::config::validate_endpoint_url(base_url, allow_private_network)
+        .map_err(PoolError::InvalidConfig)?;
+    let parsed = parse_endpoint_url(base_url).map_err(PoolError::InvalidConfig)?;
+    let candidates = parsed.models_candidate_paths();
+    let is_google_compat = parsed
+        .host
+        .eq_ignore_ascii_case("generativelanguage.googleapis.com");
+    let explicit_loopback = crate::config::is_loopback_host(base_url);
+
+    let t0 = Instant::now();
+    let timeout = Duration::from_millis(timeout_ms.max(50));
+    let deadline = t0 + timeout;
+
+    let mut last_err: Option<PoolError> = None;
+    for (idx, path) in candidates.iter().enumerate() {
+        let has_next = idx + 1 < candidates.len();
+        match send_openai_get_json_request(
+            &parsed,
+            path,
+            api_key,
+            extra_headers,
+            explicit_loopback,
+            allow_private_network,
+            deadline,
+            cancel,
+        ) {
+            Ok(body) => {
+                let models = extract_model_ids(&body, is_google_compat)?;
+                return Ok(ModelsListResult {
+                    models,
+                    fetched_path: path.clone(),
+                    latency_ms: t0.elapsed().as_millis() as u64,
+                });
+            }
+            Err(PoolError::Http {
+                status: Some(404), ..
+            }) if has_next => {
+                last_err = Some(PoolError::Http {
+                    status: Some(404),
+                    message: format!("404 on {path}"),
+                });
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| PoolError::InvalidResponse("no /models path succeeded".into())))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_openai_get_json_request(
+    parsed: &ParsedUrl,
+    request_path: &str,
+    key_opt: Option<&str>,
+    extra_headers: &BTreeMap<String, String>,
+    explicit_loopback: bool,
+    allow_private_network: bool,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<Value, PoolError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(PoolError::Cancelled);
+    }
+    let host_unbracketed = parsed
+        .host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let resolved: Vec<SocketAddr> = (host_unbracketed.as_str(), parsed.port)
+        .to_socket_addrs()
+        .map_err(|e| PoolError::Http {
+            status: None,
+            message: format!("resolve {}: {}", parsed.host_header(), e),
+        })?
+        .collect();
+
+    let mut safe_addrs = Vec::with_capacity(resolved.len());
+    for addr in resolved {
+        let ip = addr.ip();
+        if crate::config::is_metadata_ip(ip) {
+            return Err(PoolError::InvalidConfig(format!(
+                "resolved cloud metadata IP `{ip}` is blocked"
+            )));
+        }
+        if !explicit_loopback
+            && !allow_private_network
+            && (ip.is_loopback() || crate::config::is_non_public_ip(ip))
+        {
+            return Err(PoolError::InvalidConfig(format!(
+                "domain resolved to private/loopback IP `{ip}` (enable allowPrivateNetwork if intentional)"
+            )));
+        }
+        safe_addrs.push(addr);
+    }
+
+    let tcp = connect_any_addr(&safe_addrs, &parsed.host_header(), deadline, cancel)?;
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(Duration::from_millis(50)));
+    let _ = tcp.set_write_timeout(Some(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1)),
+    ));
+
+    let mut transport = if parsed.tls {
+        let tls_cfg = build_tls_config()?;
+        let server_name = ServerName::try_from(host_unbracketed)
+            .map_err(|_| PoolError::Tls("invalid TLS server name".into()))?;
+        let conn = ClientConnection::new(tls_cfg, server_name)
+            .map_err(|e| PoolError::Tls(format!("TLS init failed: {e}")))?;
+        Transport::Tls(Box::new(StreamOwned::new(conn, tcp)))
+    } else {
+        Transport::Plain(tcp)
+    };
+
+    let mut req = format!(
+        "GET {request_path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
+        parsed.host_header(),
+    );
+    for (k, v) in extra_headers {
+        let lower = k.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host" | "content-type" | "content-length" | "connection" | "authorization" | "accept"
+        ) {
+            continue;
+        }
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(key) = key_opt {
+        req.push_str(&format!("Authorization: Bearer {key}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    transport
+        .write_all(req.as_bytes())
+        .and_then(|()| transport.flush())
+        .map_err(|e| PoolError::Http {
+            status: None,
+            message: format!("request write failed: {e}"),
+        })?;
+
+    let mut reader = BufReader::new(transport);
+    let status_line = read_line_bounded(&mut reader, deadline, cancel)?;
+    let status = parse_status_code(&status_line)?;
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    loop {
+        let line = read_line_bounded(&mut reader, deadline, cancel)?;
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "content-length" {
+                content_length = val.parse::<usize>().ok();
+            } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+        }
+    }
+
+    let raw_body = if is_chunked {
+        read_chunked(&mut reader, deadline, cancel)?
+    } else if let Some(len) = content_length {
+        if len > MAX_RESPONSE_BYTES {
+            return Err(PoolError::InvalidResponse(
+                "response exceeds 8 MiB limit".into(),
+            ));
+        }
+        read_exact_with_deadline(&mut reader, len, deadline, cancel)?
+    } else {
+        read_to_eof_bounded(&mut reader, deadline, cancel)?
+    };
+
+    if !(200..300).contains(&status) {
+        let excerpt = String::from_utf8_lossy(&raw_body[..raw_body.len().min(240)]).to_string();
+        return Err(PoolError::Http {
+            status: Some(status),
+            message: excerpt,
+        });
+    }
+
+    let parsed_body: Value = serde_json::from_slice(&raw_body)
+        .map_err(|e| PoolError::InvalidResponse(format!("invalid JSON body: {e}")))?;
+    if !parsed_body["error"].is_null() {
+        let err_msg = parsed_body["error"]["message"]
+            .as_str()
+            .or_else(|| parsed_body["error"].as_str())
+            .unwrap_or("provider returned error object");
+        return Err(PoolError::Http {
+            status: Some(status),
+            message: err_msg.chars().take(200).collect(),
+        });
+    }
+    Ok(parsed_body)
+}
+
+fn extract_model_ids(
+    body: &Value,
+    strip_google_models_prefix: bool,
+) -> Result<Vec<String>, PoolError> {
+    let items = body
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| body.get("models").and_then(Value::as_array))
+        .or_else(|| body.as_array())
+        .ok_or_else(|| {
+            PoolError::InvalidResponse(
+                "response does not contain a `data` or `models` array".into(),
+            )
+        })?;
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(items.len().min(2000));
+    for item in items {
+        let raw_id = item
+            .as_str()
+            .or_else(|| item.get("id").and_then(Value::as_str))
+            .or_else(|| item.get("name").and_then(Value::as_str));
+        let Some(raw) = raw_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let normalized = if strip_google_models_prefix {
+            raw.strip_prefix("models/").unwrap_or(raw)
+        } else {
+            raw
+        };
+        if !normalized.is_empty() && normalized.len() <= 256 && seen.insert(normalized.to_string())
+        {
+            out.push(normalized.to_string());
+            if out.len() >= 2000 {
+                break;
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    Ok(out)
 }
 
 /// Outcome of a single OpenAI-compatible HTTP/HTTPS call.
@@ -1286,5 +1583,80 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(cancel_err, PoolError::Cancelled));
+    }
+
+    #[test]
+    fn models_candidate_paths_cover_common_relay_layouts() {
+        assert_eq!(
+            parse_endpoint_url("https://relay.example.com")
+                .unwrap()
+                .models_candidate_paths(),
+            vec!["/v1/models", "/models"]
+        );
+        assert_eq!(
+            parse_endpoint_url("https://relay.example.com/v1")
+                .unwrap()
+                .models_candidate_paths(),
+            vec!["/v1/models"]
+        );
+        assert_eq!(
+            parse_endpoint_url("https://relay.example.com/api")
+                .unwrap()
+                .models_candidate_paths(),
+            vec!["/api/v1/models", "/api/models"]
+        );
+        assert_eq!(
+            parse_endpoint_url("https://relay.example.com/v1/chat/completions")
+                .unwrap()
+                .models_candidate_paths(),
+            vec!["/v1/models"]
+        );
+        assert_eq!(
+            parse_endpoint_url("https://relay.example.com/v1/models")
+                .unwrap()
+                .models_candidate_paths(),
+            vec!["/v1/models"]
+        );
+        assert_eq!(
+            parse_endpoint_url("https://generativelanguage.googleapis.com/v1beta/openai")
+                .unwrap()
+                .models_candidate_paths(),
+            vec!["/v1beta/openai/models"]
+        );
+    }
+
+    #[test]
+    fn extract_model_ids_parses_dedups_sorts_and_strips_google_prefix() {
+        let openai = json!({
+            "object": "list",
+            "data": [
+                { "id": "Zeta-1" },
+                { "id": "alpha-2" },
+                { "id": "alpha-2" },
+                { "id": "  " }
+            ]
+        });
+        assert_eq!(
+            extract_model_ids(&openai, false).unwrap(),
+            vec!["alpha-2", "Zeta-1"]
+        );
+
+        let google = json!({
+            "models": [
+                { "name": "models/gemini-2.5-pro" },
+                "models/gemini-2.5-flash"
+            ]
+        });
+        assert_eq!(
+            extract_model_ids(&google, true).unwrap(),
+            vec!["gemini-2.5-flash", "gemini-2.5-pro"]
+        );
+
+        let array = json!(["m-b", "m-a"]);
+        assert_eq!(
+            extract_model_ids(&array, false).unwrap(),
+            vec!["m-a", "m-b"]
+        );
+        assert!(extract_model_ids(&json!({"ok": true}), false).is_err());
     }
 }

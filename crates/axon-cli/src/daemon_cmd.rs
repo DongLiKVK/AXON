@@ -101,7 +101,17 @@ pub(crate) fn run(action: DaemonAction) -> Result<bool, String> {
             };
             let ledger =
                 PoolLedger::open(&db_path).map_err(|e| format!("{}: {e}", db_path.display()))?;
-            let scheduler = Arc::new(PoolScheduler::new(cfg, ledger).map_err(|e| e.to_string())?);
+            let secrets = Arc::new(
+                axon_pool::SecretStore::load_or_create(axon_pool::secrets_path_for_state_dir(
+                    &state_dir,
+                ))
+                .map_err(|e| e.to_string())?,
+            );
+            let scheduler = Arc::new(
+                PoolScheduler::new(cfg, ledger)
+                    .map_err(|e| e.to_string())?
+                    .with_secret_store(secrets),
+            );
             let opts = DaemonOptions {
                 host,
                 port,

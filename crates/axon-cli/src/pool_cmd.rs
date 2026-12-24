@@ -1,6 +1,7 @@
 //! Pure-Rust compute pool CLI subcommands (`axon pool status|import-legacy|dispatch|verify-feedback`).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use axon_pool::legacy_import::default_legacy_preferences_path;
@@ -96,7 +97,15 @@ pub(crate) fn run(action: PoolAction) -> Result<bool, String> {
             };
             let ledger =
                 PoolLedger::open(&db_path).map_err(|e| format!("{}: {e}", db_path.display()))?;
-            let scheduler = PoolScheduler::new(cfg, ledger).map_err(|e| e.to_string())?;
+            let secrets = Arc::new(
+                axon_pool::SecretStore::load_or_create(axon_pool::secrets_path_for_config(
+                    &cfg_path,
+                ))
+                .map_err(|e| e.to_string())?,
+            );
+            let scheduler = PoolScheduler::new(cfg, ledger)
+                .map_err(|e| e.to_string())?
+                .with_secret_store(secrets);
             let report = scheduler
                 .status_with_probe(wall_now_ms(), probe)
                 .map_err(|e| e.to_string())?;
@@ -176,7 +185,15 @@ pub(crate) fn run(action: PoolAction) -> Result<bool, String> {
             let cfg = load_config(&cfg_path).map_err(|e| format!("{}: {e}", cfg_path.display()))?;
             let ledger =
                 PoolLedger::open(&db_path).map_err(|e| format!("{}: {e}", db_path.display()))?;
-            let scheduler = PoolScheduler::new(cfg, ledger).map_err(|e| e.to_string())?;
+            let secrets = Arc::new(
+                axon_pool::SecretStore::load_or_create(axon_pool::secrets_path_for_config(
+                    &cfg_path,
+                ))
+                .map_err(|e| e.to_string())?,
+            );
+            let scheduler = PoolScheduler::new(cfg, ledger)
+                .map_err(|e| e.to_string())?
+                .with_secret_store(secrets);
             let mut req = DispatchRequest::simple(prompt, tier);
             req.model = model;
             req.family = family;

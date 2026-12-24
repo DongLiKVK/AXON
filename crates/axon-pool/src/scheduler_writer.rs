@@ -1,7 +1,6 @@
 //! Unified constrained writer dispatch across HTTP tool-calling endpoints and CLI accounts.
 
 use std::collections::BTreeMap;
-use std::env;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -304,9 +303,9 @@ impl PoolScheduler {
                     };
 
                     let key_opt = match &ep.api_key_env {
-                        Some(env_name) => match env::var(env_name) {
-                            Ok(v) if !v.is_empty() => Some(v),
-                            _ => {
+                        Some(env_name) => match self.resolve_api_key(env_name) {
+                            Some(v) => Some(v),
+                            None => {
                                 guards.breaker.record_failure(is_probe, false);
                                 last_err = Some(PoolError::MissingEnvVar(env_name.clone()));
                                 drop(slot_permit);

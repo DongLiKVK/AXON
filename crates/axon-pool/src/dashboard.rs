@@ -116,6 +116,30 @@ section{margin-bottom:20px}
 .diff-del{color:var(--rd);background:var(--rd-bg)}
 .diff-hunk{color:var(--bl)}
 .errbox{padding:9px 11px;border-radius:8px;background:var(--rd-bg);border:1px solid var(--rd);color:var(--rd);font:12px/1.4 var(--mono);white-space:pre-wrap;word-break:break-word}
+.okbox{padding:9px 11px;border-radius:8px;background:var(--em-bg);border:1px solid var(--em);color:var(--em);font:12px/1.4 var(--sans);white-space:pre-wrap;word-break:break-word}
+.warnbox{padding:8px 10px;border-radius:8px;background:var(--am-bg);border:1px solid var(--am);color:var(--am);font:12px/1.4 var(--sans)}
+.ep-editor{background:var(--card);border:1px solid var(--bl);border-radius:12px;padding:15px 16px;margin-bottom:14px;display:flex;flex-direction:column;gap:12px}
+.ep-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}
+.field{display:flex;flex-direction:column;gap:4px;min-width:0}
+.field label{font-size:12px;color:var(--mut);font-weight:500}
+.field input[type="text"],.field input[type="password"],.field input[type="number"],.field select{width:100%;font:13px/1.4 var(--sans);color:var(--txt);background:var(--bg);border:1px solid var(--bdr);border-radius:8px;padding:7px 10px;outline:none}
+.field input:focus,.field select:focus{border-color:var(--bl)}
+.field input[readonly]{opacity:.72;cursor:not-allowed}
+.inp-row{display:flex;gap:6px;align-items:center}
+.inp-row>input{flex:1;min-width:0}
+.chk-row{display:flex;flex-wrap:wrap;gap:14px;align-items:center;font-size:12px;color:var(--txt)}
+.chk-row label{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+.model-box{background:var(--elev);border:1px solid var(--bdr);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+.model-list{display:flex;flex-wrap:wrap;gap:6px;max-height:210px;overflow:auto;padding:2px 0}
+.mitem{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:7px;font:12px/1.3 var(--mono);background:var(--card);border:1px solid var(--bdr);color:var(--txt);max-width:100%}
+.mitem.primary{border-color:var(--em);background:var(--em-bg);color:var(--em)}
+.mitem.allowed:not(.primary){border-color:var(--bl);background:var(--bl-bg);color:var(--bl)}
+.mitem button{padding:1px 5px;font-size:11px;border-radius:5px;border:none;background:transparent;color:inherit;cursor:pointer}
+.mitem button:hover{background:rgba(128,128,128,.18)}
+.mitem input[type="checkbox"]{margin:0;cursor:pointer}
+.card-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding-top:4px;border-top:1px solid var(--bdr);margin-top:auto}
+.card-actions button{padding:4px 8px;font-size:11px}
+button:disabled{opacity:.55;cursor:wait}
 details{font-size:12px;color:var(--mut)}
 details summary{cursor:pointer;color:var(--txt);margin-bottom:6px}
 footer{margin-top:26px;padding-top:14px;border-top:1px solid var(--bdr);text-align:center;font-size:12px;color:var(--mut)}
@@ -140,7 +164,7 @@ footer{margin-top:26px;padding-top:14px;border-top:1px solid var(--bdr);text-ali
   </header>
   <div id="errBanner" class="banner"></div>
   <section><div class="sec-hd"><h2>正在执行与排队中的子代理</h2><span id="activeCount" class="meta"></span></div><div id="activeHost"></div></section>
-  <section><div class="sec-hd"><h2>算力池槽位状态</h2><span id="slotMeta" class="meta"></span></div><div id="slotHost"></div></section>
+  <section><div class="sec-hd"><h2>算力池槽位状态</h2><div class="ctrl-row"><span id="slotMeta" class="meta"></span><button id="addEpBtn" class="active" type="button">+ 添加中转站 API</button></div></div><div id="epEditorHost"></div><div id="slotHost"></div></section>
   <section><div class="sec-hd"><h2>最近交付记录</h2><div id="filterTabs" class="chips"></div></div><div id="recentHost"></div></section>
   <footer>AXON / 本地仅回环展示 · 自动刷新 1.5s · 不包含完整提示词或凭据</footer>
 </div>
@@ -150,8 +174,9 @@ footer{margin-top:26px;padding-top:14px;border-top:1px solid var(--bdr);text-ali
 const CFG={port:__AXON_PORT__,token:"__AXON_UI_TOKEN__"};
 const STAGES={queued:"排队中",creating_worktree:"创建隔离工作树",probing_slots:"探测可用槽位",models:"读取模型列表",usage:"检查账号额度",running_model:"模型执行中",running:"模型执行中",thinking:"思考中",tool:"调用工具",text:"生成输出",verifying:"运行验证命令",quota_after:"收尾额度采样",inspecting_changes:"核查工作树改动",cancelling:"终止中",completed:"已完成",failed:"失败",cancelled:"已取消"};
 const FILTERS=[["all","全部"],["writer","写入"],["readonly","只读"],["failed","失败/取消"]];
-const expandedIds=new Set(),loadedOutputs=new Map(),loadedDiffs=new Map(),cancelArmed=new Map();
+const expandedIds=new Set(),loadedOutputs=new Map(),loadedDiffs=new Map(),cancelArmed=new Map(),deleteArmed=new Map();
 let showAllEndpoints=false,activeFilter="all",paused=false,pollTimer=null,lastData=null,clockSkewMs=0;
+let globalMaxCostTier="free_pool",epEditorState=null;
 
 const $=id=>document.getElementById(id);
 const el=(tag,cls,txt)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(txt!==undefined&&txt!==null)n.textContent=String(txt);return n;};
@@ -286,8 +311,9 @@ function renderActive(d){
 function renderSlots(d){
   const host=$("slotHost");host.replaceChildren();
   const sl=d.slots||{},clis=(sl.cliAccounts||[]).filter(a=>a.enabled!==false),eps=sl.endpoints||[];
+  if(sl.maxCostTier)globalMaxCostTier=sl.maxCostTier;
   const priEps=eps.filter(e=>e.enabled&&(e.eligibleUnderPolicy||e.inFlight>0)),hidEps=eps.filter(e=>!e.enabled||(!e.eligibleUnderPolicy&&!e.inFlight));
-  $("slotMeta").textContent="并发 "+(sl.globalInFlight||0)+"/"+(sl.maxGlobalConcurrency||"-");
+  $("slotMeta").textContent="并发 "+(sl.globalInFlight||0)+"/"+(sl.maxGlobalConcurrency||"-")+" · 成本上限 "+globalMaxCostTier;
   const grid=el("div","slot-grid");
   for(const a of clis){
     const c=el("div","card"),r1=el("div","row"),ch=el("div","chips");
@@ -310,19 +336,369 @@ function renderSlots(d){
     r1.append(el("strong","",e.displayName||e.id),el("span","pill "+stCls,(e.inFlight||0)+"/"+(e.maxConcurrency||1)));
     if(e.model)ch.append(el("span","chip",e.model));
     if(e.costTier)ch.append(el("span","chip",e.costTier));
+    ch.append(el("span","chip",e.keyPresent===false?"缺密钥":"密钥已就绪"));
+    if(e.writerCapable)ch.append(el("span","chip","支持写入"));
     const p50=e.profile&&(e.profile.p50LatencyMs??e.profile.latencyP50Ms);
     if(p50!=null)ch.append(el("span","chip","P50 "+Math.round(p50)+"ms"));
     c.append(r1,ch);
-    if(e.skipReason)c.append(el("div","meta","受限："+e.skipReason));
+    if(!e.enabled)c.append(el("div","meta","状态：已停用"));
+    else if(e.skipReason)c.append(el("div","meta","受限："+e.skipReason));
+    const act=el("div","card-actions");
+    const editBtn=el("button","","编辑 / 获取模型");
+    editBtn.type="button";editBtn.onclick=()=>openEditEndpoint(e.id);
+    const togBtn=el("button","",e.enabled?"停用":"启用");
+    togBtn.type="button";togBtn.onclick=()=>toggleEndpointEnabled(e.id,!e.enabled);
+    act.append(editBtn,togBtn);
+    if(deleteArmed.has(e.id)){
+      const okDel=el("button","danger","确认删除?");okDel.type="button";okDel.onclick=()=>doDeleteEndpoint(e.id);
+      const keep=el("button","","保留");keep.type="button";
+      keep.onclick=()=>{const t=deleteArmed.get(e.id);if(t)clearTimeout(t);deleteArmed.delete(e.id);if(lastData)renderSlots(lastData);};
+      act.append(okDel,keep);
+    }else{
+      const delBtn=el("button","","删除");delBtn.type="button";
+      delBtn.onclick=()=>{deleteArmed.set(e.id,setTimeout(()=>{deleteArmed.delete(e.id);if(lastData)renderSlots(lastData);},4000));if(lastData)renderSlots(lastData);};
+      act.append(delBtn);
+    }
+    c.append(act);
     grid.append(c);
   }
-  if(!grid.childNodes.length)host.append(el("div","empty","暂无已启用的算力槽位。"));else host.append(grid);
+  if(!grid.childNodes.length)host.append(el("div","empty","暂无已启用的算力槽位。可点击右上角「+ 添加中转站 API」接入。"));else host.append(grid);
   if(hidEps.length){
     const w=el("div","");w.style.marginTop="10px";
     const btn=el("button","",showAllEndpoints?("收起未启用/受限端点 ("+hidEps.length+")"):("显示未启用/受限端点 ("+hidEps.length+")"));
+    btn.type="button";
     btn.onclick=()=>{showAllEndpoints=!showAllEndpoints;if(lastData)renderSlots(lastData);};
     w.append(btn);host.append(w);
   }
+}
+
+function uiHeaders(withJson){
+  const h={"X-Axon-Ui-Token":CFG.token};
+  if(withJson)h["Content-Type"]="application/json";
+  return h;
+}
+
+async function fetchEndpointsMeta(){
+  const r=await fetch("/api/endpoints",{cache:"no-store",headers:uiHeaders(false)});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok||!d.ok)throw new Error(d.error||("HTTP "+r.status));
+  if(d.maxCostTier)globalMaxCostTier=d.maxCostTier;
+  return d;
+}
+
+function openCreateEndpoint(){
+  epEditorState={
+    mode:"create",id:"",displayName:"",baseUrl:"",apiKey:"",apiKeyEnv:"",clearApiKey:false,
+    keyPresent:false,keyStoredInVault:false,showKey:false,model:"",allowedModels:[],
+    fetchedModels:[],modelFilter:"",fetchMsg:"",fetchOk:null,fetching:false,
+    family:"openai",costTier:"free_pool",maxConcurrency:2,rank:60,
+    enabled:true,supportsTools:true,allowPrivateNetwork:false,saving:false,saveMsg:"",saveOk:null
+  };
+  renderEpEditor();
+}
+
+async function openEditEndpoint(id){
+  try{
+    const d=await fetchEndpointsMeta();
+    const ep=(d.endpoints||[]).find(x=>x.id===id);
+    if(!ep)throw new Error("未找到端点 "+id);
+    const allowed=Array.isArray(ep.allowedModels)?ep.allowedModels.slice():[];
+    epEditorState={
+      mode:"update",id:ep.id||"",displayName:ep.displayName||"",baseUrl:ep.baseUrl||"",
+      apiKey:"",apiKeyEnv:ep.apiKeyEnv||"",clearApiKey:false,
+      keyPresent:Boolean(ep.keyPresent),keyStoredInVault:Boolean(ep.keyStoredInVault),showKey:false,
+      model:ep.model||"",allowedModels:allowed,fetchedModels:allowed.slice(),
+      modelFilter:"",fetchMsg:"",fetchOk:null,fetching:false,
+      family:ep.family||"openai",costTier:ep.costTier||"free_pool",
+      maxConcurrency:ep.maxConcurrency||2,rank:ep.rank!=null?ep.rank:60,
+      enabled:ep.enabled!==false,supportsTools:Boolean(ep.supportsTools),
+      allowPrivateNetwork:Boolean(ep.allowPrivateNetwork),saving:false,saveMsg:"",saveOk:null
+    };
+    renderEpEditor();
+  }catch(e){
+    epEditorState={
+      mode:"error",saveMsg:"读取端点配置失败："+e.message,saveOk:false
+    };
+    renderEpEditor();
+  }
+}
+
+async function toggleEndpointEnabled(id,nextEnabled){
+  try{
+    const d=await fetchEndpointsMeta();
+    const ep=(d.endpoints||[]).find(x=>x.id===id);
+    if(!ep)throw new Error("未找到端点 "+id);
+    const payload={
+      mode:"update",id:ep.id,displayName:ep.displayName,enabled:nextEnabled,family:ep.family,
+      baseUrl:ep.baseUrl,apiKey:"",apiKeyEnv:ep.apiKeyEnv||"",clearApiKey:false,
+      model:ep.model,allowedModels:ep.allowedModels||[],costTier:ep.costTier,
+      maxConcurrency:ep.maxConcurrency||2,rank:ep.rank!=null?ep.rank:60,
+      supportsTools:Boolean(ep.supportsTools),allowPrivateNetwork:Boolean(ep.allowPrivateNetwork)
+    };
+    const r=await fetch("/api/endpoints",{method:"POST",headers:uiHeaders(true),body:JSON.stringify(payload)});
+    const out=await r.json().catch(()=>({}));
+    if(!r.ok||!out.ok)throw new Error(out.error||("HTTP "+r.status));
+    await pollNow();
+  }catch(e){setConn(false,"切换端点状态失败: "+e.message);}
+}
+
+async function doDeleteEndpoint(id){
+  const t=deleteArmed.get(id);if(t){clearTimeout(t);deleteArmed.delete(id);}
+  try{
+    const r=await fetch("/api/endpoints/"+encodeURIComponent(id),{method:"DELETE",headers:uiHeaders(false)});
+    const out=await r.json().catch(()=>({}));
+    if(!r.ok||!out.ok)throw new Error(out.error||("HTTP "+r.status));
+    if(epEditorState&&epEditorState.id===id){epEditorState=null;renderEpEditor();}
+    await pollNow();
+  }catch(e){setConn(false,"删除端点失败: "+e.message);}
+}
+
+function updateTierHint(hintEl){
+  if(!epEditorState||!hintEl)return;
+  if(epEditorState.costTier!=="free_pool"&&globalMaxCostTier==="free_pool"){
+    hintEl.style.display="block";
+    hintEl.textContent="提示：当前全局成本上限为 free_pool，保存后该 "+epEditorState.costTier+" 端点会保留在列表中但暂不参与默认自动派单；如需日常直接使用，可选 free_pool。";
+  }else{
+    hintEl.style.display="none";
+    hintEl.textContent="";
+  }
+}
+
+function renderModelPicker(boxHost,modelInput){
+  const s=epEditorState;if(!s||!boxHost)return;
+  boxHost.replaceChildren();
+  const poolSet=new Set();
+  for(const m of s.fetchedModels||[])if(m)poolSet.add(m);
+  for(const m of s.allowedModels||[])if(m)poolSet.add(m);
+  if(s.model)poolSet.add(s.model);
+  const allModels=Array.from(poolSet);
+  if(!allModels.length)return;
+  const kw=(s.modelFilter||"").trim().toLowerCase();
+  const filtered=kw?allModels.filter(m=>m.toLowerCase().includes(kw)):allModels;
+  const allowedSet=new Set(s.allowedModels||[]);
+
+  const hd=el("div","row");
+  const filterInp=el("input","");filterInp.type="text";filterInp.placeholder="筛选模型名称...";
+  filterInp.value=s.modelFilter||"";filterInp.style.cssText="flex:1;min-width:160px;font:12px/1.3 var(--sans);color:var(--txt);background:var(--bg);border:1px solid var(--bdr);border-radius:7px;padding:5px 8px";
+  filterInp.oninput=()=>{
+    s.modelFilter=filterInp.value;
+    renderModelPicker(boxHost,modelInput);
+    const nextInp=boxHost.querySelector("input[type='text']");
+    if(nextInp){nextInp.focus();nextInp.setSelectionRange(nextInp.value.length,nextInp.value.length);}
+  };
+  const acts=el("div","chips");
+  const info=el("span","meta","显示 "+Math.min(filtered.length,200)+"/"+filtered.length+"（共 "+allModels.length+" · 已选允许 "+allowedSet.size+"）");
+  const selAllBtn=el("button","","全选当前筛选");selAllBtn.type="button";
+  selAllBtn.onclick=()=>{
+    const next=new Set(s.allowedModels||[]);
+    filtered.forEach(m=>next.add(m));
+    s.allowedModels=Array.from(next);
+    renderModelPicker(boxHost,modelInput);
+  };
+  const onlyPriBtn=el("button","","仅保留主模型");onlyPriBtn.type="button";
+  onlyPriBtn.onclick=()=>{
+    s.allowedModels=s.model?[s.model]:[];
+    renderModelPicker(boxHost,modelInput);
+  };
+  acts.append(info,selAllBtn,onlyPriBtn);
+  hd.append(filterInp,acts);
+  boxHost.append(hd);
+
+  const list=el("div","model-list");
+  for(const m of filtered.slice(0,200)){
+    const isPri=s.model===m,isAllowed=allowedSet.has(m);
+    const item=el("span","mitem"+(isPri?" primary":isAllowed?" allowed":""));
+    const chk=el("input","");chk.type="checkbox";chk.checked=isAllowed;chk.title="加入或移出允许列表";
+    chk.onchange=()=>{
+      const next=new Set(s.allowedModels||[]);
+      if(chk.checked)next.add(m);else next.delete(m);
+      s.allowedModels=Array.from(next);
+      renderModelPicker(boxHost,modelInput);
+    };
+    const pickBtn=el("button","",m+(isPri?" [主模型]":""));pickBtn.type="button";pickBtn.title="点击设为主模型";
+    pickBtn.onclick=()=>{
+      s.model=m;
+      if(modelInput)modelInput.value=m;
+      const next=new Set(s.allowedModels||[]);next.add(m);s.allowedModels=Array.from(next);
+      renderModelPicker(boxHost,modelInput);
+    };
+    item.append(chk,pickBtn);
+    list.append(item);
+  }
+  boxHost.append(list);
+}
+
+function renderEpEditor(){
+  const host=$("epEditorHost");host.replaceChildren();
+  const s=epEditorState;if(!s)return;
+  if(s.mode==="error"){
+    const box=el("div","ep-editor");
+    box.append(el("div","errbox",s.saveMsg||"打开编辑框失败"));
+    const close=el("button","","关闭");close.type="button";close.onclick=()=>{epEditorState=null;renderEpEditor();};
+    const row=el("div","chips");row.append(close);box.append(row);host.append(box);return;
+  }
+
+  const card=el("div","ep-editor");
+  const hdr=el("div","row");
+  hdr.append(el("strong","",s.mode==="create"?"添加第三方中转站 API":"编辑中转站 API · "+s.id));
+  const xBtn=el("button","","取消关闭");xBtn.type="button";xBtn.onclick=()=>{epEditorState=null;renderEpEditor();};
+  hdr.append(xBtn);
+  card.append(hdr);
+
+  const g1=el("div","ep-grid");
+  const makeField=(lbl,inp)=>{const f=el("div","field"),l=el("label","",lbl);f.append(l,inp);return f;};
+
+  const nameInp=el("input","");nameInp.type="text";nameInp.placeholder="如：主力中转站";nameInp.value=s.displayName;
+  nameInp.oninput=()=>{s.displayName=nameInp.value;};
+  const idInp=el("input","");idInp.type="text";idInp.placeholder="留空自动生成（如 relay-demo）";idInp.value=s.id;
+  if(s.mode==="update")idInp.readOnly=true;
+  idInp.oninput=()=>{s.id=idInp.value;};
+  const urlInp=el("input","");urlInp.type="text";urlInp.placeholder="如 api.example.com/v1（可省略协议头，远端默认 TLS）";urlInp.value=s.baseUrl;
+  urlInp.oninput=()=>{s.baseUrl=urlInp.value;};
+  g1.append(makeField("显示名称",nameInp),makeField("端点 ID（可选）",idInp),makeField("中转站 Base URL",urlInp));
+  card.append(g1);
+
+  const keyWrap=el("div","inp-row");
+  const keyInp=el("input","");keyInp.type=s.showKey?"text":"password";keyInp.autocomplete="off";
+  keyInp.placeholder=(s.mode==="update"&&s.keyPresent)?"已配置密钥（留空保持原密钥，输入新值则覆盖）":"粘贴 API Key（仅存本机私有密钥仓，不写入 pool.toml）";
+  keyInp.value=s.apiKey;
+  keyInp.oninput=()=>{s.apiKey=keyInp.value;};
+  const toggleKeyBtn=el("button","",s.showKey?"隐藏":"显示");toggleKeyBtn.type="button";
+  toggleKeyBtn.onclick=()=>{s.showKey=!s.showKey;keyInp.type=s.showKey?"text":"password";toggleKeyBtn.textContent=s.showKey?"隐藏":"显示";};
+  keyWrap.append(keyInp,toggleKeyBtn);
+
+  const modelInp=el("input","");modelInp.type="text";modelInp.placeholder="可手动填写，或点击下方模型列表自动填入";modelInp.value=s.model;
+  modelInp.oninput=()=>{s.model=modelInp.value;};
+
+  const g2=el("div","ep-grid");
+  g2.append(makeField("API Key",keyWrap),makeField("默认主模型 (model)",modelInp));
+  card.append(g2);
+
+  if(s.mode==="update"&&s.keyPresent){
+    const clrRow=el("div","chk-row"),clrLbl=el("label",""),clrChk=el("input","");
+    clrChk.type="checkbox";clrChk.checked=s.clearApiKey;
+    clrChk.onchange=()=>{s.clearApiKey=clrChk.checked;};
+    clrLbl.append(clrChk,el("span","","清空已存密钥（同时移除密钥仓记录）"));
+    clrRow.append(clrLbl);card.append(clrRow);
+  }
+
+  const fetchRow=el("div","chips");
+  const fetchBtn=el("button","active",s.fetching?"正在拉取模型...":"手动获取模型");
+  fetchBtn.type="button";fetchBtn.id="fetchModelsBtn";fetchBtn.disabled=s.fetching;
+  const fetchStatus=el("span","meta",s.fetchMsg||"点击「手动获取模型」调用中转站 /v1/models 接口");
+  if(s.fetchOk===true)fetchStatus.style.color="var(--em)";
+  else if(s.fetchOk===false)fetchStatus.style.color="var(--rd)";
+  const pickerBox=el("div","model-box");
+  const refreshPicker=()=>{
+    const has=((s.fetchedModels||[]).length>0)||((s.allowedModels||[]).length>0)||Boolean(s.model);
+    pickerBox.style.display=has?"flex":"none";
+    if(has)renderModelPicker(pickerBox,modelInp);
+  };
+  fetchBtn.onclick=async()=>{
+    s.fetching=true;s.fetchMsg="正在向中转站请求模型列表...";s.fetchOk=null;
+    fetchBtn.disabled=true;fetchBtn.textContent="正在拉取模型...";
+    fetchStatus.style.color="var(--mut)";fetchStatus.textContent=s.fetchMsg;
+    try{
+      const body={
+        baseUrl:s.baseUrl.trim(),
+        apiKey:s.apiKey.trim(),
+        endpointId:s.mode==="update"?s.id:null,
+        apiKeyEnv:s.apiKeyEnv.trim()||null,
+        allowPrivateNetwork:Boolean(s.allowPrivateNetwork)
+      };
+      const r=await fetch("/api/endpoints/models",{method:"POST",headers:uiHeaders(true),body:JSON.stringify(body)});
+      const d=await r.json().catch(()=>({}));
+      if(!r.ok||!d.ok)throw new Error(d.error||("HTTP "+r.status));
+      s.fetchedModels=Array.isArray(d.models)?d.models:[];
+      if(s.fetchedModels.length&&!s.model){
+        s.model=s.fetchedModels[0];modelInp.value=s.model;
+      }
+      s.fetchOk=true;
+      s.fetchMsg="已获取 "+s.fetchedModels.length+" 个模型 · "+(d.latencyMs||0)+"ms（"+(d.fetchedPath||"/v1/models")+"）";
+      fetchStatus.style.color="var(--em)";fetchStatus.textContent=s.fetchMsg;
+      refreshPicker();
+    }catch(e){
+      s.fetchOk=false;s.fetchMsg="获取失败："+e.message;
+      fetchStatus.style.color="var(--rd)";fetchStatus.textContent=s.fetchMsg;
+    }finally{
+      s.fetching=false;fetchBtn.disabled=false;fetchBtn.textContent="手动获取模型";
+    }
+  };
+  fetchRow.append(fetchBtn,fetchStatus);
+  card.append(fetchRow,pickerBox);
+  refreshPicker();
+
+  const g3=el("div","ep-grid");
+  const famSel=el("select","");
+  [["openai","openai · OpenAI 兼容通用中转"],["deepseek","deepseek"],["gemini","gemini"],["anthropic","anthropic"]].forEach(([v,lbl])=>{
+    const o=el("option","",lbl);o.value=v;if(s.family===v)o.selected=true;famSel.append(o);
+  });
+  famSel.onchange=()=>{s.family=famSel.value;};
+
+  const tierSel=el("select","");
+  [["free_pool","free_pool · 免费池/自有额度（默认可调度）"],["paid_low","paid_low · 低价付费档"],["paid_mid","paid_mid · 中价付费档"],["paid_high","paid_high · 高价付费档"]].forEach(([v,lbl])=>{
+    const o=el("option","",lbl);o.value=v;if(s.costTier===v)o.selected=true;tierSel.append(o);
+  });
+  const tierHint=el("div","warnbox","");
+  tierSel.onchange=()=>{s.costTier=tierSel.value;updateTierHint(tierHint);};
+
+  const concInp=el("input","");concInp.type="number";concInp.min="1";concInp.max="32";concInp.value=String(s.maxConcurrency||2);
+  concInp.oninput=()=>{s.maxConcurrency=Math.max(1,Math.min(32,parseInt(concInp.value,10)||1));};
+  const rankInp=el("input","");rankInp.type="number";rankInp.value=String(s.rank!=null?s.rank:60);
+  rankInp.oninput=()=>{s.rank=parseInt(rankInp.value,10)||0;};
+  g3.append(makeField("协议族 (family)",famSel),makeField("费用档位 (costTier)",tierSel),makeField("并发上限 (1..32)",concInp),makeField("路由优先级 (rank)",rankInp));
+  card.append(g3,tierHint);
+  updateTierHint(tierHint);
+
+  const chks=el("div","chk-row");
+  const addChk=(lbl,checked,onChange)=>{const l=el("label",""),i=el("input","");i.type="checkbox";i.checked=checked;i.onchange=()=>onChange(i.checked);l.append(i,el("span","",lbl));chks.append(l);};
+  addChk("启用该端点",s.enabled,v=>{s.enabled=v;});
+  addChk("支持工具调用 / Writer 写入",s.supportsTools,v=>{s.supportsTools=v;});
+  addChk("允许局域网私有 IP",s.allowPrivateNetwork,v=>{s.allowPrivateNetwork=v;});
+  card.append(chks);
+
+  const adv=el("details","");
+  const envInp=el("input","");envInp.type="text";envInp.placeholder="留空自动生成 AXON_RELAY_..._API_KEY";envInp.value=s.apiKeyEnv||"";
+  envInp.oninput=()=>{s.apiKeyEnv=envInp.value;};
+  adv.append(el("summary","","高级选项：绑定已有环境变量名 (apiKeyEnv)"),makeField("环境变量名",envInp));
+  card.append(adv);
+
+  const msgBox=el("div","errbox","");msgBox.style.display=s.saveMsg?"block":"none";
+  if(s.saveMsg){msgBox.className=s.saveOk?"okbox":"errbox";msgBox.textContent=s.saveMsg;}
+  card.append(msgBox);
+
+  const foot=el("div","chips");
+  const saveBtn=el("button","active",s.saving?"正在保存...":"保存并立即生效");
+  saveBtn.type="button";saveBtn.id="saveEpBtn";saveBtn.disabled=s.saving;
+  const closeBtn=el("button","","取消关闭");closeBtn.type="button";closeBtn.id="closeEpBtn";
+  closeBtn.onclick=()=>{epEditorState=null;renderEpEditor();};
+  saveBtn.onclick=async()=>{
+    s.saving=true;saveBtn.disabled=true;saveBtn.textContent="正在保存...";
+    msgBox.style.display="none";
+    try{
+      const payload={
+        mode:s.mode,id:s.id.trim()||null,displayName:s.displayName.trim(),
+        enabled:Boolean(s.enabled),family:s.family,baseUrl:s.baseUrl.trim(),
+        apiKey:s.apiKey.trim(),apiKeyEnv:s.apiKeyEnv.trim()||null,
+        clearApiKey:Boolean(s.clearApiKey),model:s.model.trim(),
+        allowedModels:s.allowedModels||[],costTier:s.costTier,
+        maxConcurrency:s.maxConcurrency||2,rank:s.rank!=null?s.rank:60,
+        supportsTools:Boolean(s.supportsTools),allowPrivateNetwork:Boolean(s.allowPrivateNetwork)
+      };
+      const r=await fetch("/api/endpoints",{method:"POST",headers:uiHeaders(true),body:JSON.stringify(payload)});
+      const out=await r.json().catch(()=>({}));
+      if(!r.ok||!out.ok)throw new Error(out.error||("HTTP "+r.status));
+      epEditorState=null;renderEpEditor();
+      await pollNow();
+    }catch(e){
+      s.saveMsg="保存失败："+e.message;s.saveOk=false;
+      msgBox.className="errbox";msgBox.textContent=s.saveMsg;msgBox.style.display="block";
+      s.saving=false;saveBtn.disabled=false;saveBtn.textContent="保存并立即生效";
+    }
+  };
+  foot.append(saveBtn,closeBtn);
+  card.append(foot);
+  host.append(card);
 }
 
 async function loadOutput(jobId,append){
@@ -418,6 +794,7 @@ function schedulePoll(){if(pollTimer){clearInterval(pollTimer);pollTimer=null;}i
 $("pauseBtn").onclick=()=>{paused=!paused;$("pauseBtn").textContent=paused?"恢复刷新":"暂停自动刷新";schedulePoll();};
 $("refreshBtn").onclick=pollNow;
 $("themeBtn").onclick=toggleTheme;
+$("addEpBtn").onclick=openCreateEndpoint;
 document.addEventListener("visibilitychange",()=>{schedulePoll();if(!document.hidden&&!paused)pollNow();});
 setInterval(()=>{const now=nowServerMs();document.querySelectorAll("[data-tick-base]").forEach(n=>updateTickEl(n,now));},1000);
 applyTheme(getTheme());renderFilterTabs();pollNow();schedulePoll();
@@ -449,5 +826,17 @@ mod tests {
         assert!(!html.contains("http://"));
         assert!(!html.contains("https://"));
         assert!(!html.contains("//cdn"));
+    }
+
+    #[test]
+    fn renders_relay_endpoint_management_and_model_fetch_controls() {
+        let html = render_dashboard_html(4771, "tok");
+        assert!(html.contains("+ 添加中转站 API"));
+        assert!(html.contains("id=\"epEditorHost\""));
+        assert!(html.contains("手动获取模型"));
+        assert!(html.contains("/api/endpoints/models"));
+        assert!(html.contains("/api/endpoints"));
+        assert!(html.contains("编辑 / 获取模型"));
+        assert!(html.contains("保存并立即生效"));
     }
 }

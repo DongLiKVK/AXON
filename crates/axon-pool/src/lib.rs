@@ -10,6 +10,7 @@ pub mod cli_driver;
 pub mod config;
 pub mod daemon;
 pub mod dashboard;
+pub mod endpoint_admin;
 pub mod host_guard;
 pub mod http;
 pub mod http_writer;
@@ -17,6 +18,7 @@ pub mod ledger;
 pub mod legacy_import;
 pub mod scheduler;
 mod scheduler_writer;
+pub mod secrets;
 pub mod worktree;
 
 pub use cli_driver::{
@@ -39,9 +41,9 @@ pub use host_guard::{
     HostResourceSnapshot, compute_hardware_caps, probe_host_resources,
 };
 pub use http::{
-    EndpointCallResult, ParsedUrl, ToolCall, ToolCallResult, ToolChatMessage, ToolFunctionCall,
-    accumulate_usage, build_tls_config, parse_endpoint_url, post_openai_chat,
-    post_openai_chat_with_tools,
+    EndpointCallResult, ModelsListResult, ParsedUrl, ToolCall, ToolCallResult, ToolChatMessage,
+    ToolFunctionCall, accumulate_usage, build_tls_config, fetch_openai_models, parse_endpoint_url,
+    post_openai_chat, post_openai_chat_with_tools,
 };
 pub use http_writer::{
     HttpWriterConfig, HttpWriterError, HttpWriterOutcome, VerifyRunOutput, build_writer_tools,
@@ -59,6 +61,9 @@ pub use scheduler::{
     CliSlotStatus, DispatchBudgetSpec, DispatchLiveCallback, DispatchLiveEvent, DispatchReceipt,
     DispatchRequest, EndpointSlotStatus, PoolScheduler, PoolSchedulingMode, PoolStatusReport,
     ReadonlyPermit, WriterDispatchRequest, WriterPermits, wall_now_ms,
+};
+pub use secrets::{
+    SECRET_STORE_SCHEMA_VERSION, SecretStore, secrets_path_for_config, secrets_path_for_state_dir,
 };
 pub use worktree::{
     IsolatedWorktree, ReaperOutcome, WORKTREE_OWNER_STAMP_FILE, WorktreeApplyReport,

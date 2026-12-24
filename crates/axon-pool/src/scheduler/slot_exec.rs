@@ -137,9 +137,9 @@ impl PoolScheduler {
         };
 
         let api_key = match &ep.api_key_env {
-            Some(env_name) => match env::var(env_name) {
-                Ok(v) if !v.is_empty() => Some(v),
-                _ => {
+            Some(env_name) => match self.resolve_api_key(env_name) {
+                Some(v) => Some(v),
+                None => {
                     guards.breaker.record_failure(is_probe, false);
                     if let Some(ref ka) = kernel_attempt {
                         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
@@ -1171,7 +1171,7 @@ impl PoolScheduler {
             }
         }
         if let Some(env_name) = ep.api_key_env.as_deref()
-            && !env::var_os(env_name).is_some_and(|v| !v.is_empty())
+            && !self.has_api_key(env_name)
         {
             return Some(format!("missing_env:{env_name}"));
         }

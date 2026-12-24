@@ -1,7 +1,6 @@
 //! Cost-capped, circuit-breaking scheduler for the pure-Rust AXON compute pool.
 
 use std::collections::BTreeMap;
-use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -594,6 +593,7 @@ pub struct PoolScheduler {
     pub(crate) cli_guards: BTreeMap<String, SlotGuards>,
     pub(crate) cli_driver: CliDriver,
     pub(crate) cli_probes: Mutex<CliProbeCache>,
+    pub(crate) secret_store: Arc<crate::secrets::SecretStore>,
     pub(crate) scheduling_mode: PoolSchedulingMode,
     pub(crate) online_policy: OnlineRoutingPolicy,
     pub(crate) host_guard: Mutex<HostGuard>,
@@ -665,6 +665,7 @@ impl PoolScheduler {
             cli_guards,
             cli_driver,
             cli_probes: Mutex::new(CliProbeCache::default()),
+            secret_store: Arc::new(crate::secrets::SecretStore::empty()),
             scheduling_mode: PoolSchedulingMode::OnlineFeedback,
             online_policy: OnlineRoutingPolicy::default(),
             host_guard,
@@ -713,6 +714,35 @@ impl PoolScheduler {
 
     pub fn config(&self) -> &PoolConfig {
         &self.config
+    }
+
+    /// Attach a shared [`crate::secrets::SecretStore`] used for endpoint key resolution.
+    pub fn with_secret_store(mut self, store: Arc<crate::secrets::SecretStore>) -> Self {
+        self.secret_store = store;
+        self
+    }
+
+    /// Return the active [`crate::secrets::SecretStore`] bound to this scheduler.
+    pub fn secret_store(&self) -> &Arc<crate::secrets::SecretStore> {
+        &self.secret_store
+    }
+
+    /// Resolve an endpoint API key from the secret vault first, then process env.
+    pub fn resolve_api_key(&self, env_name: &str) -> Option<String> {
+        self.secret_store.resolve(env_name)
+    }
+
+    /// Return true when an endpoint API key is available in vault or process env.
+    pub fn has_api_key(&self, env_name: &str) -> bool {
+        self.secret_store.has_key(env_name)
+    }
+
+    /// Carry cached CLI probe results across scheduler hot-reloads.
+    pub(crate) fn inherit_runtime_state_from(&self, prev: &PoolScheduler) {
+        let prev_probes = prev.cli_probes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cur_probes = self.cli_probes.lock().unwrap_or_else(|e| e.into_inner());
+        cur_probes.probes = prev_probes.probes.clone();
+        cur_probes.probed_at_ms = prev_probes.probed_at_ms;
     }
 
     pub fn cli_driver(&self) -> &CliDriver {
