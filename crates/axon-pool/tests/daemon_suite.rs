@@ -758,7 +758,7 @@ fn daemon_mcp_streamable_http_handshake_and_schemas() {
     assert_eq!(list_code, 200);
     let list_json: Value = serde_json::from_slice(&list_body).unwrap();
     let tools = list_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 8);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
@@ -768,7 +768,9 @@ fn daemon_mcp_streamable_http_handshake_and_schemas() {
             "axon_job_status",
             "axon_wait",
             "axon_read_output",
-            "axon_apply_worktree"
+            "axon_apply_worktree",
+            "axon_mission",
+            "axon_mission_watch"
         ]
     );
     for tool in tools {
@@ -794,13 +796,14 @@ fn daemon_mcp_streamable_http_handshake_and_schemas() {
         );
         let ann = &tool["annotations"];
         match name {
-            "axon_status" | "axon_job_status" | "axon_wait" | "axon_read_output" => {
+            "axon_status" | "axon_job_status" | "axon_wait" | "axon_read_output"
+            | "axon_mission_watch" => {
                 assert_eq!(ann["readOnlyHint"], true, "{name}");
                 assert_eq!(ann["destructiveHint"], false, "{name}");
                 assert_eq!(ann["idempotentHint"], true, "{name}");
                 assert_eq!(ann["openWorldHint"], false, "{name}");
             }
-            "axon_dispatch" => {
+            "axon_dispatch" | "axon_mission" => {
                 assert_eq!(ann["readOnlyHint"], false, "{name}");
                 assert_eq!(ann["destructiveHint"], false, "{name}");
                 assert_eq!(ann["idempotentHint"], false, "{name}");
@@ -2189,7 +2192,7 @@ fn daemon_mcp_structured_content_matches_output_schema() {
         assert!(!req.is_empty(), "{name} outputSchema.required empty");
         required_by_tool.insert(name, req);
     }
-    assert_eq!(required_by_tool.len(), 6);
+    assert_eq!(required_by_tool.len(), 8);
 
     let assert_structured_ok = |tool: &str, env: &Value| -> Value {
         let result = &env["result"];

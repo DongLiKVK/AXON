@@ -1,0 +1,836 @@
+//! v4.1 Phase 3 mission execution loop, cost/approval gating, staging, audit, and landing.
+
+mod planning;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::PoolError;
+use crate::build_cache::{
+    BuildCachePool, attach_readonly_node_modules, detach_readonly_node_modules,
+};
+use crate::fast_path::{
+    FastPathDecision, PublicApiGuard, evaluate_direct_fast_path, extract_seed_patch,
+    verify_public_api_guard,
+};
+use crate::merge_queue::{
+    MergeLandingOutcome, MergeLandingRequest, RepoMergeQueueRegistry, UndoTarget,
+    default_protected_branches, land_staging_mission, safe_undo_mission,
+};
+use crate::mission::{
+    ApprovalChoice, MAX_REPLAN_ROUNDS, MAX_TRANSIENT_RETRIES, MissionManager, MissionPhase,
+    MissionRecord, SteerMode,
+};
+use crate::mission_audit::{
+    AuditNextStep, MAX_AUDIT_ROUNDS, audit_exclude_families, build_review_audit_prompt,
+    decide_audit_next_step, parse_audit_verdict, should_run_review_audit,
+};
+use crate::scheduler::{
+    DispatchBudgetSpec, DispatchReceipt, DispatchRequest, PoolScheduler, WriterDispatchRequest,
+    wall_now_ms,
+};
+use crate::staging::{
+    WaveStagingCommit, archive_and_reset_staging, commit_wave_to_staging, init_staging_ref,
+    mission_branch_name, update_ref,
+};
+use crate::test_guard::{
+    TestAuditReport, audit_test_anti_dilution, validate_mission_verify_command,
+};
+use crate::worktree::IsolatedWorktree;
+
+use planning::*;
+
+const VERIFY_TIMEOUT_MS: u64 = 120_000;
+const COST_GATE_KIND: &str = "cost_gate";
+
+/// Borrowed runtime dependencies required to start or control missions.
+#[derive(Debug, Clone)]
+pub struct MissionRuntime<'a> {
+    pub scheduler: &'a Arc<PoolScheduler>,
+    pub missions: &'a Arc<MissionManager>,
+    pub build_cache: &'a Arc<BuildCachePool>,
+    pub merge_queues: &'a Arc<RepoMergeQueueRegistry>,
+    pub worktree_dir: &'a Path,
+    pub daemon_epoch: &'a str,
+    pub writer_enabled: bool,
+}
+
+/// Owned runtime bundle moved into background mission execution threads.
+#[derive(Debug, Clone)]
+pub(super) struct OwnedMissionRuntime {
+    pub(super) scheduler: Arc<PoolScheduler>,
+    pub(super) missions: Arc<MissionManager>,
+    pub(super) build_cache: Arc<BuildCachePool>,
+    pub(super) merge_queues: Arc<RepoMergeQueueRegistry>,
+    pub(super) worktree_dir: PathBuf,
+    pub(super) daemon_epoch: String,
+}
+
+impl OwnedMissionRuntime {
+    fn from_ref(rt: &MissionRuntime<'_>) -> Self {
+        Self {
+            scheduler: Arc::clone(rt.scheduler),
+            missions: Arc::clone(rt.missions),
+            build_cache: Arc::clone(rt.build_cache),
+            merge_queues: Arc::clone(rt.merge_queues),
+            worktree_dir: rt.worktree_dir.to_path_buf(),
+            daemon_epoch: rt.daemon_epoch.to_string(),
+        }
+    }
+}
+
+/// Input parameters for starting a new v4.1 mission.
+#[derive(Debug, Clone)]
+pub struct MissionRunInput {
+    pub session_id: String,
+    pub workspace_key: String,
+    pub prompt: String,
+    pub focus_files: Vec<String>,
+    pub verify_command: Option<String>,
+    pub is_high_risk: bool,
+}
+
+/// Start a new mission: validate inputs, run `<30ms` fast-path gate, check v4.1 cost gate,
+/// and either save a checkpoint or spawn the background execution pipeline.
+pub fn start_mission(rt: &MissionRuntime<'_>, input: MissionRunInput) -> Result<Value, String> {
+    let session_id = require_non_empty(&input.session_id, "session_id")?;
+    let prompt = require_non_empty(&input.prompt, "prompt")?;
+    if let Some(ref cmd) = input.verify_command {
+        validate_mission_verify_command(cmd)?;
+    }
+    if !rt.writer_enabled {
+        return Err("writer lane is disabled on this daemon".to_string());
+    }
+    let (repo_root, base_head) = resolve_git_repo_head(&input.workspace_key)?;
+    let mission_id = format!("m_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let fp = evaluate_direct_fast_path(&repo_root, &prompt, &input.focus_files);
+    let fast_path_used = matches!(fp, FastPathDecision::Direct { .. });
+    let now = wall_now_ms();
+    let mut rec = MissionRecord {
+        mission_id: mission_id.clone(),
+        session_id: session_id.clone(),
+        workspace_root: repo_root.to_string_lossy().into_owned(),
+        prompt,
+        focus_files: input.focus_files,
+        verify_command: input.verify_command,
+        base_head: Some(base_head),
+        phase: MissionPhase::Queued,
+        stage_summary: "queued".to_string(),
+        fast_path_used,
+        created_at_ms: now,
+        updated_at_ms: now,
+        ..MissionRecord::default()
+    };
+
+    if let Some(na) = check_cost_gate(rt, &mission_id, &session_id) {
+        rec.phase = MissionPhase::CheckpointSaved;
+        rec.stage_summary = "awaiting cost gate approval".to_string();
+        rec.needs_action = Some(na.clone());
+        rt.missions.insert_mission(rec.clone());
+        save_checkpoint(rt.scheduler, &rec, "needs_action")?;
+        return Ok(json!({
+            "ok": true, "missionId": mission_id, "state": "needs_action",
+            "phase": "checkpoint_saved", "fastPathUsed": fast_path_used, "needsAction": na
+        }));
+    }
+
+    let cancel = rt.missions.insert_mission(rec);
+    spawn_mission_worker(rt, mission_id.clone(), input.is_high_risk, Some(fp), cancel);
+    Ok(json!({
+        "ok": true, "missionId": mission_id, "state": "running",
+        "fastPathUsed": fast_path_used, "phase": "queued"
+    }))
+}
+
+/// Steer an active or paused mission (`Amend` keeps staging ref; `Restart` archives & resets it).
+pub fn steer_mission(
+    rt: &MissionRuntime<'_>,
+    mission_id: &str,
+    session_id: &str,
+    prompt: &str,
+    mode: SteerMode,
+) -> Result<Value, String> {
+    let _ = require_non_empty(session_id, "session_id")?;
+    let note = require_non_empty(prompt, "prompt")?;
+    let rec = rt
+        .missions
+        .get(mission_id)
+        .ok_or_else(|| format!("unknown mission `{mission_id}`"))?;
+    if let Some(flag) = rt.missions.cancel_flag(mission_id) {
+        flag.store(true, Ordering::SeqCst);
+    }
+    rt.missions.push_steering_note(mission_id, note);
+    let summary = match mode {
+        SteerMode::Amend => "steering amendment queued (staging preserved)".to_string(),
+        SteerMode::Restart => {
+            let repo = Path::new(&rec.workspace_root);
+            let head = rec.base_head.as_deref().unwrap_or("HEAD");
+            let (_, new_ref) = archive_and_reset_staging(repo, mission_id, wall_now_ms(), head)
+                .map_err(|e| e.to_string())?;
+            let _ = release_leases(rt.scheduler, mission_id);
+            rt.missions.update(mission_id, |r| {
+                r.staging_ref = Some(new_ref);
+                r.changed_files.clear();
+            });
+            "steering restart applied (staging archived and reset)".to_string()
+        }
+    };
+    let updated = rt
+        .missions
+        .update(mission_id, |r| r.stage_summary = summary.clone())
+        .unwrap_or(rec);
+    Ok(json!({
+        "ok": true, "missionId": mission_id, "mode": mode.as_str(),
+        "phase": updated.phase.as_str(), "stageSummary": summary
+    }))
+}
+
+/// Pause a mission, cancelling any in-flight attempt and persisting a checkpoint with leases freed.
+pub fn pause_mission(
+    rt: &MissionRuntime<'_>,
+    mission_id: &str,
+    session_id: &str,
+) -> Result<Value, String> {
+    let _ = require_non_empty(session_id, "session_id")?;
+    let rec = rt
+        .missions
+        .get(mission_id)
+        .ok_or_else(|| format!("unknown mission `{mission_id}`"))?;
+    if let Some(flag) = rt.missions.cancel_flag(mission_id) {
+        flag.store(true, Ordering::SeqCst);
+    }
+    let updated = rt
+        .missions
+        .update(mission_id, |r| {
+            r.phase = MissionPhase::CheckpointSaved;
+            r.stage_summary = "paused by user".to_string();
+        })
+        .unwrap_or(rec);
+    save_checkpoint(rt.scheduler, &updated, "paused")?;
+    Ok(json!({
+        "ok": true, "missionId": mission_id, "state": "needs_action", "phase": "checkpoint_saved"
+    }))
+}
+
+/// Resume a checkpointed mission after cost approval or user clarification.
+pub fn resume_mission(
+    rt: &MissionRuntime<'_>,
+    mission_id: &str,
+    session_id: &str,
+    approval: Option<ApprovalChoice>,
+    clarification_reply: Option<&str>,
+) -> Result<Value, String> {
+    let sid = require_non_empty(session_id, "session_id")?;
+    ensure_record_loaded(rt, mission_id)?;
+    let day = today_day_key();
+    if approval == Some(ApprovalChoice::Deny) {
+        rt.missions
+            .grant_approval(mission_id, &sid, ApprovalChoice::Deny, COST_GATE_KIND, &day);
+        let _ = release_leases(rt.scheduler, mission_id);
+        let _ = delete_checkpoint(rt.scheduler, mission_id);
+        rt.missions.update(mission_id, |r| {
+            r.phase = MissionPhase::Cancelled;
+            r.needs_action = None;
+            r.stage_summary = "cost gate denied by user".to_string();
+        });
+        return Ok(json!({
+            "ok": true, "missionId": mission_id, "state": "terminal", "phase": "cancelled"
+        }));
+    }
+    if let Some(choice) = approval {
+        rt.missions
+            .grant_approval(mission_id, &sid, choice, COST_GATE_KIND, &day);
+    }
+    if let Some(reply) = clarification_reply.map(str::trim).filter(|s| !s.is_empty()) {
+        rt.missions
+            .push_steering_note(mission_id, reply.to_string());
+    }
+    let _ = delete_checkpoint(rt.scheduler, mission_id);
+    let cancel = reset_and_queue(rt, mission_id, "resumed")?;
+    spawn_mission_worker(rt, mission_id.to_string(), false, None, cancel);
+    Ok(json!({ "ok": true, "missionId": mission_id, "state": "running", "phase": "queued" }))
+}
+
+/// Rework a completed or failed mission with optional follow-up instructions.
+pub fn rework_mission(
+    rt: &MissionRuntime<'_>,
+    mission_id: &str,
+    session_id: &str,
+    prompt: Option<&str>,
+) -> Result<Value, String> {
+    let _ = require_non_empty(session_id, "session_id")?;
+    ensure_record_loaded(rt, mission_id)?;
+    if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        rt.missions.push_steering_note(mission_id, p.to_string());
+    }
+    let cancel = reset_and_queue(rt, mission_id, "rework queued")?;
+    spawn_mission_worker(rt, mission_id.to_string(), false, None, cancel);
+    Ok(json!({ "ok": true, "missionId": mission_id, "state": "running", "phase": "queued" }))
+}
+
+/// Safely undo a landed mission commit (via `git revert`) or landed mission branch.
+pub fn undo_mission(
+    rt: &MissionRuntime<'_>,
+    mission_id: &str,
+    session_id: &str,
+) -> Result<Value, String> {
+    let _ = require_non_empty(session_id, "session_id")?;
+    let rec = rt
+        .missions
+        .get(mission_id)
+        .ok_or_else(|| format!("unknown mission `{mission_id}`"))?;
+    let target = match rec.phase {
+        MissionPhase::Merged => UndoTarget::MergedCommit {
+            commit_sha: rec
+                .landing_ref
+                .clone()
+                .ok_or("missing landing_ref for merged mission")?,
+        },
+        MissionPhase::LandedOnBranch => UndoTarget::LandedBranch {
+            branch: rec.landing_branch.clone().ok_or("missing landing_branch")?,
+        },
+        _ => return Err("mission has no landed commit or branch to undo".to_string()),
+    };
+    let outcome = safe_undo_mission(
+        rt.merge_queues,
+        Path::new(&rec.workspace_root),
+        rt.worktree_dir,
+        mission_id,
+        &target,
+        rec.verify_command.as_deref(),
+        VERIFY_TIMEOUT_MS,
+        None,
+        wall_now_ms(),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(json!({ "ok": true, "missionId": mission_id, "outcome": outcome }))
+}
+
+/// Cancel a mission, release all file leases, remove any checkpoint, and mark `Cancelled`.
+pub fn cancel_mission(
+    rt: &MissionRuntime<'_>,
+    mission_id: &str,
+    session_id: &str,
+) -> Result<Value, String> {
+    let _ = require_non_empty(session_id, "session_id")?;
+    if rt.missions.get(mission_id).is_none() {
+        return Err(format!("unknown mission `{mission_id}`"));
+    }
+    if let Some(flag) = rt.missions.cancel_flag(mission_id) {
+        flag.store(true, Ordering::SeqCst);
+    }
+    let _ = release_leases(rt.scheduler, mission_id);
+    let _ = delete_checkpoint(rt.scheduler, mission_id);
+    rt.missions.update(mission_id, |r| {
+        r.phase = MissionPhase::Cancelled;
+        r.needs_action = None;
+        r.stage_summary = "cancelled".to_string();
+    });
+    Ok(json!({ "ok": true, "missionId": mission_id, "state": "terminal", "phase": "cancelled" }))
+}
+
+fn spawn_mission_worker(
+    rt: &MissionRuntime<'_>,
+    mission_id: String,
+    is_high_risk: bool,
+    fp: Option<FastPathDecision>,
+    cancel: Arc<AtomicBool>,
+) {
+    let owned = OwnedMissionRuntime::from_ref(rt);
+    thread::spawn(move || {
+        if let Err(err) = execute_mission_pipeline(&owned, &mission_id, is_high_risk, fp, &cancel) {
+            let _ = release_leases(&owned.scheduler, &mission_id);
+            let is_cancelled = cancel.load(Ordering::SeqCst);
+            owned.missions.update(&mission_id, |r| {
+                if !r.phase.is_terminal() && r.phase != MissionPhase::CheckpointSaved {
+                    r.phase = if is_cancelled {
+                        MissionPhase::Cancelled
+                    } else {
+                        MissionPhase::Failed
+                    };
+                    r.error = Some(err.clone());
+                    r.stage_summary = if is_cancelled {
+                        "cancelled".to_string()
+                    } else {
+                        err
+                    };
+                }
+            });
+        }
+    });
+}
+
+fn execute_mission_pipeline(
+    rt: &OwnedMissionRuntime,
+    mission_id: &str,
+    is_high_risk: bool,
+    initial_fp: Option<FastPathDecision>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let rec = rt
+        .missions
+        .get(mission_id)
+        .ok_or("mission record missing")?;
+    let repo_root = PathBuf::from(&rec.workspace_root);
+    let base_head = rec.base_head.clone().ok_or("missing base_head")?;
+    let habits = load_repo_habits(&repo_root);
+    let base_prompt = build_mission_prompt(
+        &rec.prompt,
+        &rt.missions.take_steering_notes(mission_id),
+        habits.as_deref(),
+    );
+    let staging_ref = match rec.staging_ref.clone() {
+        Some(existing) => existing,
+        None => init_staging_ref(&repo_root, mission_id, &base_head).map_err(|e| e.to_string())?,
+    };
+    rt.missions.update(mission_id, |r| {
+        r.staging_ref = Some(staging_ref);
+        r.phase = MissionPhase::Routing;
+        r.progress_pct = 10;
+        r.stage_summary = "routing target files".to_string();
+    });
+    let fp = initial_fp
+        .unwrap_or_else(|| evaluate_direct_fast_path(&repo_root, &base_prompt, &rec.focus_files));
+    let TargetPlan {
+        files: mut owned_files,
+        mut api_guard,
+    } = match resolve_target_files(rt, &rec, &fp, &base_prompt, cancel)? {
+        Some(plan) => plan,
+        None => return Ok(()),
+    };
+    if !acquire_leases_with_retry(rt, &repo_root, mission_id, &owned_files, cancel)? {
+        return Ok(());
+    }
+    let cache_guard = rt
+        .build_cache
+        .acquire(&repo_root)
+        .map_err(|e| e.to_string())?;
+    let (wave, audit_rep, writer_fam, writer_verified) = match run_writer_with_replan(
+        rt,
+        &rec,
+        &repo_root,
+        &base_head,
+        &base_prompt,
+        &mut owned_files,
+        &mut api_guard,
+        cancel,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = release_leases(&rt.scheduler, mission_id);
+            return Err(err);
+        }
+    };
+    let diverged = run_audit_loop(
+        rt,
+        &rec,
+        &repo_root,
+        &base_head,
+        &owned_files,
+        &wave,
+        &audit_rep,
+        writer_fam.as_deref(),
+        habits.as_deref(),
+        is_high_risk,
+        cancel,
+    )?;
+    let _ = release_leases(&rt.scheduler, mission_id);
+    if diverged {
+        return Ok(());
+    }
+    land_and_finalize(
+        rt,
+        &rec,
+        &repo_root,
+        &base_head,
+        &audit_rep,
+        writer_verified,
+        cache_guard.cargo_target_dir(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_writer_with_replan(
+    rt: &OwnedMissionRuntime,
+    rec: &MissionRecord,
+    repo_root: &Path,
+    base_head: &str,
+    prompt: &str,
+    owned_files: &mut Vec<String>,
+    api_guard: &mut Option<PublicApiGuard>,
+    cancel: &AtomicBool,
+) -> Result<(WaveStagingCommit, TestAuditReport, Option<String>, bool), String> {
+    let mut replan_round = 0u32;
+    let mut active_prompt = prompt.to_string();
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("cancelled".to_string());
+        }
+        rt.missions.update(&rec.mission_id, |r| {
+            r.phase = MissionPhase::Executing;
+            r.progress_pct = 35;
+            r.stage_summary = format!("executing writer ({} file(s))", owned_files.len());
+        });
+        let (wt, receipt) = run_isolated_writer(
+            rt,
+            rec,
+            repo_root,
+            base_head,
+            &active_prompt,
+            owned_files,
+            cancel,
+        )?;
+        let inspect = wt.inspect_changes(owned_files);
+        let report = match inspect {
+            Ok(rep) => rep,
+            Err(err) => {
+                wt.cleanup();
+                return Err(err.to_string());
+            }
+        };
+        if let Some(guard) = api_guard.as_ref()
+            && !verify_public_api_guard(wt.worktree_path(), guard).map_err(|e| e.to_string())?
+        {
+            let seed = extract_seed_patch(
+                wt.worktree_path(),
+                &guard.file_path,
+                "public_api_changed",
+                8192,
+            )
+            .map_err(|e| e.to_string())?;
+            wt.cleanup();
+            let _ = release_leases(&rt.scheduler, &rec.mission_id);
+            replan_round += 1;
+            if replan_round > MAX_REPLAN_ROUNDS {
+                return Err("public API changed and replan round limit exceeded".to_string());
+            }
+            rt.missions.update(&rec.mission_id, |r| {
+                r.phase = MissionPhase::ReplanWithSeed;
+                r.replan_rounds = replan_round;
+                r.stage_summary = format!("replanning with seed patch (round {replan_round})");
+            });
+            active_prompt = format!(
+                "{prompt}\n\n## Seed Patch (public API changed)\n{}",
+                seed.seed_patch
+            );
+            *owned_files = plan_files_readonly(rt, repo_root, &active_prompt, owned_files, cancel)?;
+            *api_guard = None;
+            if !acquire_leases_with_retry(rt, repo_root, &rec.mission_id, owned_files, cancel)? {
+                return Err("lease contended during replan".to_string());
+            }
+            continue;
+        }
+        let mut all_changed = report.changed_files;
+        all_changed.extend(report.untracked_files);
+        all_changed.sort();
+        all_changed.dedup();
+        let test_audit =
+            audit_test_anti_dilution(repo_root, base_head, wt.worktree_path(), &all_changed)
+                .map_err(|e| e.to_string())?;
+        if !test_audit.passed {
+            wt.cleanup();
+            let msg = test_audit
+                .violations
+                .iter()
+                .map(|v| format!("{}: {}", v.file_path, v.detail))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!("test anti-dilution guard rejected changes: {msg}"));
+        }
+        let msg = format!("axon({}): wave commit", rec.mission_id);
+        let wave = commit_wave_to_staging(
+            repo_root,
+            &rt.worktree_dir,
+            &rec.mission_id,
+            wt.worktree_path(),
+            owned_files,
+            &msg,
+        );
+        wt.cleanup();
+        let wave = wave.map_err(|e| e.to_string())?;
+        push_trace(
+            &rt.missions,
+            &rec.mission_id,
+            &receipt,
+            "stage_committed",
+            owned_files.first().cloned(),
+        );
+        rt.missions.update(&rec.mission_id, |r| {
+            r.phase = MissionPhase::StageCommitted;
+            r.progress_pct = 70;
+            r.changed_files = wave.changed_files.clone();
+            r.stage_summary = "wave committed to staging".to_string();
+        });
+        return Ok((
+            wave,
+            test_audit,
+            Some(receipt.family),
+            receipt.verify_passed.unwrap_or(false),
+        ));
+    }
+}
+
+fn run_isolated_writer(
+    rt: &OwnedMissionRuntime,
+    rec: &MissionRecord,
+    repo_root: &Path,
+    base_head: &str,
+    prompt: &str,
+    owned_files: &[String],
+    cancel: &AtomicBool,
+) -> Result<(IsolatedWorktree, DispatchReceipt), String> {
+    let tier = effective_cost_tier(rt, &rec.mission_id, &rec.session_id);
+    let mut last_err = String::from("writer failed");
+    for attempt in 0..=MAX_TRANSIENT_RETRIES {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("cancelled".to_string());
+        }
+        let mut wreq = WriterDispatchRequest::simple(
+            format!("{}_w{}", rec.mission_id, attempt),
+            prompt.to_string(),
+            owned_files.to_vec(),
+            tier,
+        );
+        wreq.budget = Some(DispatchBudgetSpec::logical_default(&wreq.request_id));
+        wreq.verify_command = rec.verify_command.clone();
+        wreq.logical_task_id = Some(rec.mission_id.clone());
+        let (permits, wait_ms) = wait_for_writer_permit(&rt.scheduler, &wreq, cancel)?;
+        let t0 = Instant::now();
+        let wt = IsolatedWorktree::create_for_owned(repo_root, &rt.worktree_dir, owned_files)
+            .map_err(|e| e.to_string())?;
+        let wt_ms = t0.elapsed().as_millis() as u64;
+        let _ = attach_readonly_node_modules(repo_root, wt.worktree_path());
+        let res = rt.scheduler.dispatch_writer_with_permits(
+            &wreq,
+            wt.worktree_path(),
+            base_head,
+            wt_ms,
+            permits,
+            wait_ms,
+            cancel,
+        );
+        let _ = detach_readonly_node_modules(wt.worktree_path());
+        match res {
+            Ok(receipt) => return Ok((wt, receipt)),
+            Err(err) => {
+                wt.cleanup();
+                last_err = err.to_string();
+                if matches!(
+                    err,
+                    PoolError::Cancelled
+                        | PoolError::L0SecretBlocked { .. }
+                        | PoolError::InvalidRequest(_)
+                ) || attempt == MAX_TRANSIENT_RETRIES
+                {
+                    return Err(last_err);
+                }
+                rt.missions.update(&rec.mission_id, |r| {
+                    r.phase = MissionPhase::ShortBackoff;
+                    r.stage_summary = format!("retrying writer (attempt {})", attempt + 1);
+                });
+                thread::sleep(Duration::from_millis(250 * u64::from(attempt + 1)));
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_audit_loop(
+    rt: &OwnedMissionRuntime,
+    rec: &MissionRecord,
+    repo_root: &Path,
+    base_head: &str,
+    owned_files: &[String],
+    wave: &WaveStagingCommit,
+    audit_rep: &TestAuditReport,
+    writer_family: Option<&str>,
+    habits: Option<&str>,
+    is_high_risk: bool,
+    cancel: &AtomicBool,
+) -> Result<bool, String> {
+    let run_mode = rt.scheduler.config().mission.run_mode;
+    if !should_run_review_audit(
+        run_mode,
+        is_high_risk,
+        audit_rep.touched_existing_tests,
+        wave.changed_files.len(),
+    ) {
+        return Ok(false);
+    }
+    let mut same_slot_fix_used = false;
+    let mut diff_summary = wave.diff_summary.clone();
+    let mut current_sha = wave.commit_sha.clone();
+    for round in 1..=MAX_AUDIT_ROUNDS {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("cancelled".to_string());
+        }
+        rt.missions.update(&rec.mission_id, |r| {
+            r.phase = MissionPhase::ReviewAudit;
+            r.audit_rounds = round;
+            r.progress_pct = 80;
+            r.stage_summary = format!("running independent review audit (round {round})");
+        });
+        let audit_prompt = build_review_audit_prompt(
+            &rec.prompt,
+            &diff_summary,
+            audit_rep.touched_existing_tests,
+            habits,
+        );
+        let mut req = DispatchRequest::simple(
+            audit_prompt,
+            effective_cost_tier(rt, &rec.mission_id, &rec.session_id),
+        );
+        req.budget = Some(DispatchBudgetSpec::logical_default(&req.request_id));
+        req.exclude_families = audit_exclude_families(writer_family);
+        let Ok(receipt) = rt.scheduler.dispatch_readonly(&req, cancel) else {
+            return Ok(false);
+        };
+        let verdict = parse_audit_verdict(&receipt.text);
+        let at_highest = round >= MAX_AUDIT_ROUNDS;
+        match decide_audit_next_step(&verdict, same_slot_fix_used, round, at_highest) {
+            AuditNextStep::CommitToStaging => return Ok(false),
+            AuditNextStep::SameSlotFix { feedback } | AuditNextStep::Escalate { feedback } => {
+                let is_fix = !same_slot_fix_used;
+                same_slot_fix_used = true;
+                rt.missions.update(&rec.mission_id, |r| {
+                    r.phase = if is_fix {
+                        MissionPhase::SameSlotFix
+                    } else {
+                        MissionPhase::Escalate
+                    };
+                    r.same_slot_fix_used = true;
+                    r.stage_summary = "applying review audit feedback".to_string();
+                });
+                let fix_prompt = format!("{}\n\n## Review Audit Feedback\n{feedback}", rec.prompt);
+                let (wt, _) = run_isolated_writer(
+                    rt,
+                    rec,
+                    repo_root,
+                    base_head,
+                    &fix_prompt,
+                    owned_files,
+                    cancel,
+                )?;
+                let msg = format!("axon({}): audit fix round {round}", rec.mission_id);
+                let next_wave = commit_wave_to_staging(
+                    repo_root,
+                    &rt.worktree_dir,
+                    &rec.mission_id,
+                    wt.worktree_path(),
+                    owned_files,
+                    &msg,
+                );
+                wt.cleanup();
+                let next_wave = next_wave.map_err(|e| e.to_string())?;
+                diff_summary = next_wave.diff_summary;
+                current_sha = next_wave.commit_sha;
+            }
+            AuditNextStep::LandOnBranchDiverged { summary, .. } => {
+                let branch = mission_branch_name(&rec.mission_id).map_err(|e| e.to_string())?;
+                update_ref(repo_root, &format!("refs/heads/{branch}"), &current_sha)
+                    .map_err(|e| e.to_string())?;
+                rt.missions.update(&rec.mission_id, |r| {
+                    r.phase = MissionPhase::LandedOnBranch;
+                    r.progress_pct = 100;
+                    r.landing_ref = Some(current_sha.clone());
+                    r.landing_branch = Some(branch.clone());
+                    r.outcome = Some("review_diverged".to_string());
+                    r.undo_command = Some(format!("git branch -D {branch}"));
+                    r.stage_summary =
+                        format!("landed on branch `{branch}` (review_diverged: {summary})");
+                });
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn land_and_finalize(
+    rt: &OwnedMissionRuntime,
+    rec: &MissionRecord,
+    repo_root: &Path,
+    base_head: &str,
+    audit_rep: &TestAuditReport,
+    writer_verified: bool,
+    cargo_target_dir: &Path,
+) -> Result<(), String> {
+    rt.missions.update(&rec.mission_id, |r| {
+        r.phase = MissionPhase::Merging;
+        r.progress_pct = 90;
+        r.stage_summary = "merging staging ref".to_string();
+    });
+    let req = MergeLandingRequest {
+        mission_id: rec.mission_id.clone(),
+        repo_root: repo_root.to_path_buf(),
+        worktree_base_dir: rt.worktree_dir.clone(),
+        base_head: base_head.to_string(),
+        commit_message: format!("axon({}): mission landing", rec.mission_id),
+        protected_branches: default_protected_branches(),
+        verify_command: rec.verify_command.clone(),
+        verify_timeout_ms: VERIFY_TIMEOUT_MS,
+        cargo_target_dir: Some(cargo_target_dir.to_path_buf()),
+        now_ms: wall_now_ms(),
+    };
+    let outcome = land_staging_mission(&rt.merge_queues, &req, None).map_err(|e| e.to_string())?;
+    match outcome {
+        MergeLandingOutcome::Merged {
+            commit_sha,
+            changed_files,
+            branch,
+            ..
+        } => {
+            let vlevel = compute_verification_level(
+                rec.verify_command.is_some(),
+                true,
+                audit_rep,
+                &changed_files,
+            );
+            rt.missions.update(&rec.mission_id, |r| {
+                r.phase = MissionPhase::Merged;
+                r.progress_pct = 100;
+                r.outcome = Some("merged".to_string());
+                r.verification_level = Some(vlevel);
+                r.changed_files = changed_files;
+                r.landing_ref = Some(commit_sha.clone());
+                r.landing_branch = Some(branch);
+                r.undo_command = Some(format!("git revert --no-edit {commit_sha}"));
+                r.stage_summary = format!("merged {commit_sha}");
+            });
+        }
+        MergeLandingOutcome::LandedOnBranch {
+            branch,
+            commit_sha,
+            reason,
+            detail,
+            changed_files,
+        } => {
+            let verified = writer_verified && reason != "post_merge_verify_failed";
+            let vlevel = compute_verification_level(
+                rec.verify_command.is_some(),
+                verified,
+                audit_rep,
+                &changed_files,
+            );
+            rt.missions.update(&rec.mission_id, |r| {
+                r.phase = MissionPhase::LandedOnBranch;
+                r.progress_pct = 100;
+                r.outcome = Some(reason.clone());
+                r.verification_level = Some(vlevel);
+                r.changed_files = changed_files;
+                r.landing_ref = Some(commit_sha);
+                r.landing_branch = Some(branch.clone());
+                r.undo_command = Some(format!("git branch -D {branch}"));
+                r.stage_summary = format!("landed on `{branch}` ({reason}: {detail})");
+            });
+        }
+    }
+    Ok(())
+}

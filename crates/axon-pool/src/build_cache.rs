@@ -117,7 +117,9 @@ impl BuildCachePool {
                 if let Some(idx) = Self::take_free_slot(&mut state) {
                     break Some(idx);
                 }
-                let Some(rem) = timeout.checked_sub(start.elapsed()).filter(|d| !d.is_zero())
+                let Some(rem) = timeout
+                    .checked_sub(start.elapsed())
+                    .filter(|d| !d.is_zero())
                 else {
                     break None;
                 };
@@ -203,7 +205,9 @@ pub fn is_reparse_or_symlink(path: &Path) -> bool {
         (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
     #[cfg(not(windows))]
-    { false }
+    {
+        false
+    }
 }
 
 /// Attach `<repo_root>/node_modules` into `<worktree_path>/node_modules` as a junction (Windows)
@@ -249,7 +253,10 @@ pub fn attach_readonly_node_modules(
         Ok(true)
     }
     #[cfg(not(any(windows, unix)))]
-    { let _ = (&src, &dst); Ok(false) }
+    {
+        let _ = (&src, &dst);
+        Ok(false)
+    }
 }
 
 /// Detach `<worktree_path>/node_modules` only when it is a symlink or NTFS junction.
@@ -260,11 +267,19 @@ pub fn detach_readonly_node_modules(worktree_path: &Path) -> Result<bool, PoolEr
         return Ok(false);
     }
     #[cfg(windows)]
-    { fs::remove_dir(&dst)?; Ok(true) }
+    {
+        fs::remove_dir(&dst)?;
+        Ok(true)
+    }
     #[cfg(unix)]
-    { fs::remove_file(&dst)?; Ok(true) }
+    {
+        fs::remove_file(&dst)?;
+        Ok(true)
+    }
     #[cfg(not(any(windows, unix)))]
-    { Ok(false) }
+    {
+        Ok(false)
+    }
 }
 
 #[cfg(test)]
@@ -280,19 +295,36 @@ mod tests {
         let repo = tmp.path().join("repo");
         fs::create_dir_all(&repo).expect("create repo");
         let pool = Arc::new(BuildCachePool::new(base.clone(), 2));
-        assert_eq!((pool.base_dir(), pool.slot_count(), pool.in_use_count()), (base.as_path(), 2, 0));
+        assert_eq!(
+            (pool.base_dir(), pool.slot_count(), pool.in_use_count()),
+            (base.as_path(), 2, 0)
+        );
 
-        let g0 = pool.try_acquire(&repo).expect("try_acquire").expect("slot 0");
+        let g0 = pool
+            .try_acquire(&repo)
+            .expect("try_acquire")
+            .expect("slot 0");
         let g1 = pool.acquire(&repo).expect("acquire 1");
-        assert_eq!((g0.slot_index(), g1.slot_index(), pool.in_use_count()), (0, 1, 2));
+        assert_eq!(
+            (g0.slot_index(), g1.slot_index(), pool.in_use_count()),
+            (0, 1, 2)
+        );
         assert!(g0.cargo_target_dir().is_dir());
         assert_eq!(g1.cargo_target_dir(), pool.slot_dir(&repo, 1).as_path());
         assert!(pool.try_acquire(&repo).expect("full").is_none());
-        assert!(pool.acquire_timeout(&repo, Duration::from_millis(15)).expect("timeout").is_none());
+        assert!(
+            pool.acquire_timeout(&repo, Duration::from_millis(15))
+                .expect("timeout")
+                .is_none()
+        );
 
         let (pool_c, repo_c) = (Arc::clone(&pool), repo.clone());
         let waiter = thread::spawn(move || {
-            pool_c.acquire_timeout(&repo_c, Duration::from_secs(2)).expect("wait").expect("slot").slot_index()
+            pool_c
+                .acquire_timeout(&repo_c, Duration::from_secs(2))
+                .expect("wait")
+                .expect("slot")
+                .slot_index()
         });
         thread::sleep(Duration::from_millis(20));
         drop(g0);

@@ -205,10 +205,7 @@ impl SqliteStore {
     }
 
     /// Delete all leases belonging to daemon epochs other than `current_daemon_epoch`.
-    pub fn reap_stale_epoch_leases(
-        &self,
-        current_daemon_epoch: &str,
-    ) -> Result<usize, StoreError> {
+    pub fn reap_stale_epoch_leases(&self, current_daemon_epoch: &str) -> Result<usize, StoreError> {
         if self.read_only {
             return Err(read_only_err());
         }

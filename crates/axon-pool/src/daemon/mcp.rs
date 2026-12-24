@@ -55,6 +55,8 @@ pub(super) fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Optio
                 "axon_wait" => tool_wait(args, state),
                 "axon_read_output" => tool_read_output(args, state),
                 "axon_apply_worktree" => tool_apply_worktree(args, state),
+                "axon_mission" => super::mission_mcp::tool_mission(args, state),
+                "axon_mission_watch" => super::mission_mcp::tool_mission_watch(args, state),
                 _ => Err(format!("unknown tool `{name}`")),
             };
             let (is_error, json_val) = match payload {
@@ -141,26 +143,18 @@ fn daemon_status_output_schema() -> Value {
 }
 
 fn daemon_tools_list() -> Vec<Value> {
-    vec![
+    let mut tools = vec![
         json!({
             "name": "axon_status",
             "description": "Inspect pure-Rust compute pool readiness, available free_pool slots, and writerEnabled status. Call first (read-only, no extra prompts) before dispatching work.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "workspaceKey": {
-                        "type": "string",
-                        "description": "Optional workspace root path."
-                    }
+                    "workspaceKey": { "type": "string", "description": "Optional workspace root path." }
                 }
             },
             "outputSchema": daemon_status_output_schema(),
-            "annotations": {
-                "readOnlyHint": true,
-                "destructiveHint": false,
-                "idempotentHint": true,
-                "openWorldHint": false
-            }
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         }),
         json!({
             "name": "axon_dispatch",
@@ -339,14 +333,11 @@ fn daemon_tools_list() -> Vec<Value> {
                     "verified": { "type": "boolean" }
                 }
             },
-            "annotations": {
-                "readOnlyHint": false,
-                "destructiveHint": false,
-                "idempotentHint": false,
-                "openWorldHint": false
-            }
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
         }),
-    ]
+    ];
+    tools.extend(super::mission_mcp::mission_tools_list());
+    tools
 }
 
 fn tool_status(state: &DaemonState) -> Result<Value, String> {

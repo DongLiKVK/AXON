@@ -12,6 +12,7 @@ pub mod config;
 pub mod daemon;
 pub mod dashboard;
 pub mod endpoint_admin;
+pub mod fast_path;
 pub mod file_budget;
 pub mod host_guard;
 pub mod http;
@@ -19,10 +20,14 @@ pub mod http_writer;
 pub mod ledger;
 pub mod legacy_import;
 pub mod merge_queue;
+pub mod mission;
+pub mod mission_audit;
+pub mod mission_exec;
 pub mod scheduler;
 mod scheduler_writer;
 pub mod secrets;
 pub mod staging;
+pub mod test_guard;
 pub mod worktree;
 
 pub use axon_store::{MissionCheckpointRow, WaveLeaseAcquisition, WaveLeaseRecord};
@@ -45,6 +50,10 @@ pub use daemon::{
     DEFAULT_DAEMON_PORT, DEFAULT_INLINE_UTF16_LIMIT, DaemonHandle, DaemonOptions,
     DaemonRuntimeMeta, query_daemon_health, query_daemon_status, request_daemon_shutdown,
     runtime_meta_path, serve_daemon, slice_utf16, spawn_daemon, wait_daemon_jobs,
+};
+pub use fast_path::{
+    FastPathDecision, PublicApiGuard, SeedPatchHandoff, evaluate_direct_fast_path,
+    extract_seed_patch, verify_public_api_guard,
 };
 pub use host_guard::{
     CpuTickSample, HostGuard, HostGuardPolicy, HostGuardStatus, HostPressureState,
@@ -70,6 +79,21 @@ pub use merge_queue::{
     MergeLandingOutcome, MergeLandingRequest, RepoMergeQueueRegistry, UndoOutcome, UndoTarget,
     default_protected_branches, land_staging_mission, safe_undo_mission,
 };
+pub use mission::{
+    ApprovalChoice, MAX_ESCALATION_STEPS, MAX_MISSION_EVENTS, MAX_MISSION_RECORDS,
+    MAX_REPLAN_ROUNDS, MAX_SAME_SLOT_AUDIT_FIX, MAX_TRANSIENT_RETRIES, MissionAction, MissionEvent,
+    MissionManager, MissionPhase, MissionRecord, MissionWatchResponse, NeedsActionPayload,
+    SteerMode, TaskTraceEntry, VerificationLevel, WatchState,
+};
+pub use mission_audit::{
+    AuditNextStep, AuditVerdict, MAX_AUDIT_ROUNDS, audit_exclude_families,
+    build_review_audit_prompt, decide_audit_next_step, parse_audit_verdict,
+    prefer_heterogeneous_family, should_run_review_audit,
+};
+pub use mission_exec::{
+    MissionRunInput, MissionRuntime, cancel_mission, pause_mission, resume_mission, rework_mission,
+    start_mission, steer_mission, undo_mission,
+};
 pub use scheduler::{
     AdmissionCheck, BestOfNAttemptSummary, BestOfNCandidateOutcome, BestOfNPlan, BestOfNResult,
     CliSlotStatus, DispatchBudgetSpec, DispatchLiveCallback, DispatchLiveEvent, DispatchReceipt,
@@ -84,6 +108,10 @@ pub use staging::{
     WaveStagingCommit, archive_and_reset_staging, archive_staging_ref, commit_wave_to_staging,
     extract_diff_summary, init_staging_ref, mission_branch_name, staging_ref_name,
     undo_branch_name,
+};
+pub use test_guard::{
+    FileTestMetrics, TestAuditReport, TestAuditViolation, analyze_test_metrics,
+    audit_test_anti_dilution, is_test_file_path, validate_mission_verify_command,
 };
 pub use worktree::{
     IsolatedWorktree, ReaperOutcome, WORKTREE_OWNER_STAMP_FILE, WorktreeApplyReport,

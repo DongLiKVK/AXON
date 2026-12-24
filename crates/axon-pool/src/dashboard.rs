@@ -163,6 +163,7 @@ footer{margin-top:26px;padding-top:14px;border-top:1px solid var(--bdr);text-ali
     </div>
   </header>
   <div id="errBanner" class="banner"></div>
+  <section><div class="sec-hd"><h2>任务编排 (Missions)</h2><div class="chips"><span id="missionSsePill" class="pill">SSE 连接中</span><span id="missionCount" class="meta"></span></div></div><div id="missionHost"></div></section>
   <section><div class="sec-hd"><h2>正在执行与排队中的子代理</h2><span id="activeCount" class="meta"></span></div><div id="activeHost"></div></section>
   <section><div class="sec-hd"><h2>算力池槽位状态</h2><div class="ctrl-row"><span id="slotMeta" class="meta"></span><button id="addEpBtn" class="active" type="button">+ 添加中转站 API</button></div></div><div id="epEditorHost"></div><div id="slotHost"></div></section>
   <section><div class="sec-hd"><h2>最近交付记录</h2><div id="filterTabs" class="chips"></div></div><div id="recentHost"></div></section>
@@ -177,6 +178,8 @@ const FILTERS=[["all","全部"],["writer","写入"],["readonly","只读"],["fail
 const expandedIds=new Set(),loadedOutputs=new Map(),loadedDiffs=new Map(),cancelArmed=new Map(),deleteArmed=new Map();
 let showAllEndpoints=false,activeFilter="all",paused=false,pollTimer=null,lastData=null,clockSkewMs=0;
 let globalMaxCostTier="free_pool",epEditorState=null;
+const missionsMap=new Map();
+let missionOrder=[],missionEs=null,missionSseOk=false;
 
 const $=id=>document.getElementById(id);
 const el=(tag,cls,txt)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(txt!==undefined&&txt!==null)n.textContent=String(txt);return n;};
@@ -780,6 +783,91 @@ function renderRecent(d){
   host.append(tbl);
 }
 
+const M_PHASES={queued:"排队中",routing:"路由规划",checkpoint_saved:"等待确认",executing:"执行中",classify:"结果分类",short_backoff:"短暂重试",slot_cooldown:"槽位冷却",replan_with_seed:"重规划",escalate:"升级槽位",review_audit:"审查验收",same_slot_fix:"同槽修复",stage_committed:"暂存提交",merging:"合并落地",merged:"已合并",landed_on_branch:"已落分支",failed:"已失败",cancelled:"已取消"};
+function mPhaseCls(p){
+  if(p==="merged"||p==="landed_on_branch")return "ok";
+  if(p==="failed")return "rd";
+  if(p==="checkpoint_saved"||p==="cancelled"||p==="escalate"||p==="replan_with_seed")return "am";
+  return "bl";
+}
+function upsertMissions(list){
+  missionOrder=[];
+  for(const m of (list||[])){
+    if(!m||!m.missionId)continue;
+    missionsMap.set(m.missionId,m);
+    missionOrder.push(m.missionId);
+  }
+}
+function renderMissions(){
+  const host=$("missionHost");if(!host)return;
+  host.replaceChildren();
+  const list=missionOrder.map(id=>missionsMap.get(id)).filter(Boolean).slice(0,12);
+  $("missionCount").textContent=list.length?("共 "+list.length+" 项"):"暂无任务";
+  if(!list.length){host.append(el("div","empty","当前没有任务编排记录。"));return;}
+  const grid=el("div","grid");
+  for(const m of list){
+    const c=el("div","card"),top=el("div","row"),left=el("div","chips");
+    left.append(el("span","chip",m.missionId),el("span","pill "+mPhaseCls(m.phase),M_PHASES[m.phase]||m.phase||"执行中"));
+    const pct=Math.max(0,Math.min(100,Number(m.progressPct||0)));
+    top.append(left,el("span","meta",pct+"%"));c.append(top);
+    const br=el("div","bar"),fill=el("i",m.phase==="failed"?"low":m.phase==="checkpoint_saved"?"warn":"");
+    fill.style.width=pct+"%";br.append(fill);c.append(br);
+    if(m.stageSummary)c.append(el("div","title",m.stageSummary));
+    const ch=el("div","chips"),fc=Array.isArray(m.changedFiles)?m.changedFiles.length:0;
+    ch.append(el("span","chip","变更 "+fc+" 个文件"));
+    if(m.verificationLevel)ch.append(el("span","chip",m.verificationLevel));
+    if(m.landingRef)ch.append(el("span","chip",m.landingRef));
+    c.append(ch);
+    if(m.needsAction&&m.needsAction.promptForUser){
+      const opts=Array.isArray(m.needsAction.options)&&m.needsAction.options.length?(" ["+m.needsAction.options.join(" / ")+"]"):"";
+      c.append(el("div","warnbox","需要处理 ("+(m.needsAction.actionType||"action")+")："+m.needsAction.promptForUser+opts));
+    }
+    grid.append(c);
+  }
+  host.append(grid);
+}
+async function fetchMissions(){
+  try{
+    const r=await fetch("/api/missions",{cache:"no-store"});
+    if(!r.ok)return;
+    const d=await r.json();
+    if(d&&Array.isArray(d.missions)){upsertMissions(d.missions);renderMissions();}
+  }catch(_){}
+}
+function setMissionSsePill(cls,txt){
+  const p=$("missionSsePill");if(!p)return;
+  p.className="pill "+cls;p.textContent=txt;
+}
+function connectMissionSse(){
+  if(typeof EventSource==="undefined"){setMissionSsePill("am","轮询模式");fetchMissions();return;}
+  if(missionEs){try{missionEs.close();}catch(_){}}
+  try{
+    const es=new EventSource("/api/missions/events");
+    missionEs=es;
+    es.onopen=()=>{missionSseOk=true;setMissionSsePill("ok","SSE 实时");};
+    es.addEventListener("snapshot",ev=>{
+      try{
+        const d=JSON.parse(ev.data||"{}");
+        upsertMissions(d.missions||[]);renderMissions();
+      }catch(_){}
+    });
+    es.addEventListener("mission",ev=>{
+      try{
+        const e=JSON.parse(ev.data||"{}");
+        if(!e.missionId)return;
+        const cur=missionsMap.get(e.missionId)||{missionId:e.missionId,changedFiles:[]};
+        cur.phase=e.phase||cur.phase;cur.progressPct=e.progressPct!=null?e.progressPct:cur.progressPct;
+        cur.stageSummary=e.stageSummary||cur.stageSummary;
+        missionsMap.set(e.missionId,cur);
+        if(!missionOrder.includes(e.missionId))missionOrder.unshift(e.missionId);
+        renderMissions();
+        if(e.watchState==="needs_action"||e.watchState==="terminal")fetchMissions();
+      }catch(_){}
+    });
+    es.onerror=()=>{missionSseOk=false;setMissionSsePill("am","轮询降级");fetchMissions();};
+  }catch(_){missionSseOk=false;setMissionSsePill("am","轮询模式");fetchMissions();}
+}
+
 async function pollNow(){
   try{
     const r=await fetch("/api/jobs?limit=60",{cache:"no-store"});
@@ -787,6 +875,7 @@ async function pollNow(){
     const d=await r.json();
     if(d.nowMs)clockSkewMs=d.nowMs-Date.now();
     lastData=d;setConn(true);renderTop(d);renderActive(d);renderSlots(d);renderRecent(d);
+    if(!missionSseOk)fetchMissions();
   }catch(e){setConn(false,e.message);}
 }
 function schedulePoll(){if(pollTimer){clearInterval(pollTimer);pollTimer=null;}if(!paused)pollTimer=setInterval(pollNow,document.hidden?5000:1500);}
@@ -797,7 +886,7 @@ $("themeBtn").onclick=toggleTheme;
 $("addEpBtn").onclick=openCreateEndpoint;
 document.addEventListener("visibilitychange",()=>{schedulePoll();if(!document.hidden&&!paused)pollNow();});
 setInterval(()=>{const now=nowServerMs();document.querySelectorAll("[data-tick-base]").forEach(n=>updateTickEl(n,now));},1000);
-applyTheme(getTheme());renderFilterTabs();pollNow();schedulePoll();
+applyTheme(getTheme());renderFilterTabs();connectMissionSse();pollNow();schedulePoll();
 })();
 </script>
 </body>

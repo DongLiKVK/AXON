@@ -31,7 +31,6 @@ pub(super) fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) 
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_nodelay(true);
-
     let req = match read_http_request(&mut stream) {
         Ok(Some(r)) => r,
         Ok(None) => return,
@@ -45,8 +44,10 @@ pub(super) fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) 
             return;
         }
     };
-
     let route_path = req.path.split('?').next().unwrap_or(&req.path);
+    if super::mission_http::try_handle_mission_route(&req.method, route_path, &mut stream, &state) {
+        return;
+    }
     match (req.method.as_str(), route_path) {
         ("GET", "/" | "/dashboard") => {
             let html =
@@ -63,64 +64,8 @@ pub(super) fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) 
                 html.as_bytes(),
             );
         }
-        ("GET", "/health") => {
-            send_json_response(
-                &mut stream,
-                200,
-                "OK",
-                &json!({
-                    "ok": true,
-                    "mode": "rust_daemon",
-                    "port": state.bind_addr.port(),
-                    "pid": std::process::id(),
-                    "writerEnabled": state.writer_enabled,
-                }),
-            );
-        }
-        ("GET", "/api/status") => {
-            let sched = state.scheduler();
-            match sched.status(wall_now_ms()) {
-                Ok(pool) => {
-                    let (active_jobs, running_jobs, queued_jobs, total_jobs) = {
-                        let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                        (
-                            jobs.active_count(),
-                            jobs.running_count(),
-                            jobs.queued_count(),
-                            jobs.map.len(),
-                        )
-                    };
-                    send_json_response(
-                        &mut stream,
-                        200,
-                        "OK",
-                        &json!({
-                            "ok": true,
-                            "mode": "rust_daemon",
-                            "port": state.bind_addr.port(),
-                            "pid": std::process::id(),
-                            "dashboardUrl": format!("http://127.0.0.1:{}/", state.bind_addr.port()),
-                            "writerEnabled": state.writer_enabled,
-                            "activeJobs": active_jobs,
-                            "runningJobs": running_jobs,
-                            "queuedJobs": queued_jobs,
-                            "maxQueueDepth": sched.config().policy.max_queue_depth,
-                            "totalJobs": total_jobs,
-                            "startupReapedWorktrees": state.startup_reaped_worktrees,
-                            "pool": pool,
-                        }),
-                    );
-                }
-                Err(e) => {
-                    send_json_response(
-                        &mut stream,
-                        500,
-                        "Internal Server Error",
-                        &json!({"ok": false, "error": e.to_string()}),
-                    );
-                }
-            }
-        }
+        ("GET", "/health") => handle_health(&mut stream, &state),
+        ("GET", "/api/status") => handle_api_status(&mut stream, &state),
         ("GET", "/api/endpoints") => {
             if let Err((status, reason, body)) = check_ui_or_control_auth(&req.headers, &state) {
                 send_json_response_with_headers(
@@ -511,6 +456,67 @@ pub(super) fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) 
         }
     }
 }
+
+fn handle_health(stream: &mut TcpStream, state: &DaemonState) {
+    send_json_response(
+        stream,
+        200,
+        "OK",
+        &json!({
+            "ok": true,
+            "mode": "rust_daemon",
+            "port": state.bind_addr.port(),
+            "pid": std::process::id(),
+            "writerEnabled": state.writer_enabled,
+        }),
+    );
+}
+
+fn handle_api_status(stream: &mut TcpStream, state: &DaemonState) {
+    let sched = state.scheduler();
+    match sched.status(wall_now_ms()) {
+        Ok(pool) => {
+            let (active_jobs, running_jobs, queued_jobs, total_jobs) = {
+                let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    jobs.active_count(),
+                    jobs.running_count(),
+                    jobs.queued_count(),
+                    jobs.map.len(),
+                )
+            };
+            send_json_response(
+                stream,
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "mode": "rust_daemon",
+                    "port": state.bind_addr.port(),
+                    "pid": std::process::id(),
+                    "dashboardUrl": format!("http://127.0.0.1:{}/", state.bind_addr.port()),
+                    "writerEnabled": state.writer_enabled,
+                    "activeJobs": active_jobs,
+                    "runningJobs": running_jobs,
+                    "queuedJobs": queued_jobs,
+                    "maxQueueDepth": sched.config().policy.max_queue_depth,
+                    "totalJobs": total_jobs,
+                    "startupReapedWorktrees": state.startup_reaped_worktrees,
+                    "pool": pool,
+                }),
+            );
+        }
+        Err(e) => {
+            send_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &json!({"ok": false, "error": e.to_string()}),
+            );
+        }
+    }
+}
+
 pub(super) fn check_ui_or_control_auth(
     headers: &HashMap<String, String>,
     state: &DaemonState,
@@ -742,7 +748,7 @@ fn send_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: &
     send_json_response_with_headers(stream, status, reason, "", body);
 }
 
-fn send_json_response_with_headers(
+pub(super) fn send_json_response_with_headers(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,

@@ -93,9 +93,19 @@ pub enum UndoTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UndoOutcome {
-    RevertedOnMain { revert_commit_sha: String, target_commit_sha: String },
-    BranchDeleted { branch: String, archived_ref: Option<String> },
-    UndoBranchCreated { branch: String, conflict_files: Vec<String>, reason: String },
+    RevertedOnMain {
+        revert_commit_sha: String,
+        target_commit_sha: String,
+    },
+    BranchDeleted {
+        branch: String,
+        archived_ref: Option<String>,
+    },
+    UndoBranchCreated {
+        branch: String,
+        conflict_files: Vec<String>,
+        reason: String,
+    },
 }
 
 /// Return default protected branch names (empty so local dev and tests can fast-forward `main`).
@@ -118,10 +128,13 @@ pub fn land_staging_mission(
     let _guard = repo_mutex.lock().unwrap_or_else(|e| e.into_inner());
 
     let staging_ref = staging_ref_name(&req.mission_id)?;
-    let staging_sha = ref_exists(&req.repo_root, &staging_ref)?
-        .ok_or_else(|| PoolError::Worktree(format!("staging ref `{staging_ref}` does not exist")))?;
+    let staging_sha = ref_exists(&req.repo_root, &staging_ref)?.ok_or_else(|| {
+        PoolError::Worktree(format!("staging ref `{staging_ref}` does not exist"))
+    })?;
     if staging_sha == req.base_head {
-        return Err(PoolError::Worktree("staging ref has no commits beyond base_head".into()));
+        return Err(PoolError::Worktree(
+            "staging ref has no commits beyond base_head".into(),
+        ));
     }
 
     let current_head = resolve_head_commit(&req.repo_root)?;
@@ -131,8 +144,12 @@ pub fn land_staging_mission(
         &["diff", "--name-only", "-z", &req.base_head, &staging_sha],
     )?);
 
-    let merge_wt =
-        create_temp_detached_worktree(&req.repo_root, &req.worktree_base_dir, "mrg", &current_head)?;
+    let merge_wt = create_temp_detached_worktree(
+        &req.repo_root,
+        &req.worktree_base_dir,
+        "mrg",
+        &current_head,
+    )?;
     let (mut prepared_sha, mut prepared_changed) = match prepare_squash_commit(
         merge_wt.path(),
         &staging_sha,
@@ -141,7 +158,13 @@ pub fn land_staging_mission(
     )? {
         Ok(prepared) => prepared,
         Err(detail) => {
-            return land_on_mission_branch(req, &staging_sha, "merge_conflict", detail, changed_files);
+            return land_on_mission_branch(
+                req,
+                &staging_sha,
+                "merge_conflict",
+                detail,
+                changed_files,
+            );
         }
     };
 
@@ -156,7 +179,11 @@ pub fn land_staging_mission(
         Ok(used) => used,
         Err(detail) => {
             return land_on_mission_branch(
-                req, &prepared_sha, "post_merge_verify_failed", detail, prepared_changed,
+                req,
+                &prepared_sha,
+                "post_merge_verify_failed",
+                detail,
+                prepared_changed,
             );
         }
     };
@@ -173,7 +200,13 @@ pub fn land_staging_mission(
 
     let branch = current_branch.unwrap_or_default();
     if let Err(err) = git_bytes(&req.repo_root, &["merge", "--ff-only", &prepared_sha]) {
-        return land_on_mission_branch(req, &prepared_sha, "ff_only_failed", err.to_string(), prepared_changed);
+        return land_on_mission_branch(
+            req,
+            &prepared_sha,
+            "ff_only_failed",
+            err.to_string(),
+            prepared_changed,
+        );
     }
 
     let _ = archive_staging_ref(&req.repo_root, &req.mission_id, req.now_ms)?;
@@ -205,19 +238,29 @@ pub fn safe_undo_mission(
         UndoTarget::LandedBranch { branch } => {
             let full_ref = full_branch_ref(branch);
             let archived_ref = if let Some(sha) = ref_exists(repo_root, &full_ref)? {
-                let archive =
-                    format!("{}/undo-{mission_id}-{now_ms}", ARCHIVE_REF_PREFIX.trim_end_matches('/'));
+                let archive = format!(
+                    "{}/undo-{mission_id}-{now_ms}",
+                    ARCHIVE_REF_PREFIX.trim_end_matches('/')
+                );
                 update_ref(repo_root, &archive, &sha)?;
                 delete_ref(repo_root, &full_ref)?;
                 Some(archive)
             } else {
                 None
             };
-            Ok(UndoOutcome::BranchDeleted { branch: branch.clone(), archived_ref })
+            Ok(UndoOutcome::BranchDeleted {
+                branch: branch.clone(),
+                archived_ref,
+            })
         }
         UndoTarget::MergedCommit { commit_sha } => undo_merged_commit(
-            repo_root, worktree_base_dir, mission_id, commit_sha,
-            verify_command, verify_timeout_ms, cargo_target_dir,
+            repo_root,
+            worktree_base_dir,
+            mission_id,
+            commit_sha,
+            verify_command,
+            verify_timeout_ms,
+            cargo_target_dir,
         ),
     }
 }
@@ -228,14 +271,33 @@ fn prepare_squash_commit(
     commit_message: &str,
     fallback_changed: &[String],
 ) -> Result<Result<(String, Vec<String>), String>, PoolError> {
-    if let Err(err) = git_bytes(merge_wt_path, &["merge", "--squash", "--no-commit", staging_sha]) {
+    if let Err(err) = git_bytes(
+        merge_wt_path,
+        &["merge", "--squash", "--no-commit", staging_sha],
+    ) {
         return Ok(Err(err.to_string()));
     }
-    let staged = parse_nul_paths(&git_bytes(merge_wt_path, &["diff", "--cached", "--name-only", "-z"])?);
-    let prepared_changed = if staged.is_empty() { fallback_changed.to_vec() } else { staged };
+    let staged = parse_nul_paths(&git_bytes(
+        merge_wt_path,
+        &["diff", "--cached", "--name-only", "-z"],
+    )?);
+    let prepared_changed = if staged.is_empty() {
+        fallback_changed.to_vec()
+    } else {
+        staged
+    };
     git_bytes(
         merge_wt_path,
-        &["-c", DAEMON_NAME_CFG, "-c", DAEMON_EMAIL_CFG, "commit", "-m", commit_message, "--no-verify"],
+        &[
+            "-c",
+            DAEMON_NAME_CFG,
+            "-c",
+            DAEMON_EMAIL_CFG,
+            "commit",
+            "-m",
+            commit_message,
+            "--no-verify",
+        ],
     )?;
     Ok(Ok((resolve_head_commit(merge_wt_path)?, prepared_changed)))
 }
@@ -251,8 +313,12 @@ fn run_post_merge_verify(
     let Some(vcmd) = req.verify_command.as_deref() else {
         return Ok(Ok(false));
     };
-    let (ok, output) =
-        run_verify_in_dir(merge_wt_path, vcmd, req.verify_timeout_ms, req.cargo_target_dir.as_deref())?;
+    let (ok, output) = run_verify_in_dir(
+        merge_wt_path,
+        vcmd,
+        req.verify_timeout_ms,
+        req.cargo_target_dir.as_deref(),
+    )?;
     if ok {
         return Ok(Ok(false));
     }
@@ -268,7 +334,16 @@ fn run_post_merge_verify(
     git_bytes(merge_wt_path, &["add", "-A"])?;
     git_bytes(
         merge_wt_path,
-        &["-c", DAEMON_NAME_CFG, "-c", DAEMON_EMAIL_CFG, "commit", "--amend", "--no-edit", "--no-verify"],
+        &[
+            "-c",
+            DAEMON_NAME_CFG,
+            "-c",
+            DAEMON_EMAIL_CFG,
+            "commit",
+            "--amend",
+            "--no-edit",
+            "--no-verify",
+        ],
     )?;
     *prepared_sha = resolve_head_commit(merge_wt_path)?;
     let amended_files = parse_nul_paths(&git_bytes(
@@ -278,8 +353,12 @@ fn run_post_merge_verify(
     if !amended_files.is_empty() {
         *prepared_changed = amended_files;
     }
-    let (retry_ok, retry_out) =
-        run_verify_in_dir(merge_wt_path, vcmd, req.verify_timeout_ms, req.cargo_target_dir.as_deref())?;
+    let (retry_ok, retry_out) = run_verify_in_dir(
+        merge_wt_path,
+        vcmd,
+        req.verify_timeout_ms,
+        req.cargo_target_dir.as_deref(),
+    )?;
     Ok(if retry_ok { Ok(true) } else { Err(retry_out) })
 }
 
@@ -291,20 +370,35 @@ fn check_main_landing_guards(
     changed_files: &[String],
 ) -> Result<Option<(&'static str, String)>, PoolError> {
     let Some(branch) = current_branch else {
-        return Ok(Some(("detached_head", "repository HEAD is detached".into())));
+        return Ok(Some((
+            "detached_head",
+            "repository HEAD is detached".into(),
+        )));
     };
     if protected_branches.iter().any(|b| b == branch) {
-        return Ok(Some(("protected_branch", format!("branch `{branch}` is protected"))));
+        return Ok(Some((
+            "protected_branch",
+            format!("branch `{branch}` is protected"),
+        )));
     }
     if let Some(op) = has_in_progress_git_op(repo_root)? {
-        return Ok(Some(("git_op_in_progress", format!("in-progress git operation: {op}"))));
+        return Ok(Some((
+            "git_op_in_progress",
+            format!("in-progress git operation: {op}"),
+        )));
     }
     if resolve_head_commit(repo_root)? != expected_head {
-        return Ok(Some(("head_moved", "HEAD moved before fast-forward merge".into())));
+        return Ok(Some((
+            "head_moved",
+            "HEAD moved before fast-forward merge".into(),
+        )));
     }
     let overlap = check_no_dirty_overlap(repo_root, changed_files)?;
     if !overlap.is_empty() {
-        return Ok(Some(("dirty_main_overlap", format!("dirty working tree overlaps: {}", overlap.join(", ")))));
+        return Ok(Some((
+            "dirty_main_overlap",
+            format!("dirty working tree overlaps: {}", overlap.join(", ")),
+        )));
     }
     Ok(None)
 }
@@ -339,41 +433,82 @@ fn undo_merged_commit(
 ) -> Result<UndoOutcome, PoolError> {
     let current_head = resolve_head_commit(repo_root)?;
     let current_branch = resolve_current_branch(repo_root);
-    let undo_wt = create_temp_detached_worktree(repo_root, worktree_base_dir, "undo", &current_head)?;
+    let undo_wt =
+        create_temp_detached_worktree(repo_root, worktree_base_dir, "undo", &current_head)?;
 
     let revert_args = [
-        "-c", "core.hooksPath=/dev/null", "-c", DAEMON_NAME_CFG, "-c", DAEMON_EMAIL_CFG,
-        "revert", "--no-edit", commit_sha,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        DAEMON_NAME_CFG,
+        "-c",
+        DAEMON_EMAIL_CFG,
+        "revert",
+        "--no-edit",
+        commit_sha,
     ];
     if git_bytes(undo_wt.path(), &revert_args).is_err() {
         let conflict_files = parse_nul_paths(
-            &git_bytes(undo_wt.path(), &["diff", "--name-only", "--diff-filter=U", "-z"]).unwrap_or_default(),
+            &git_bytes(
+                undo_wt.path(),
+                &["diff", "--name-only", "--diff-filter=U", "-z"],
+            )
+            .unwrap_or_default(),
         );
         let _ = git_bytes(undo_wt.path(), &["revert", "--abort"]);
-        return create_undo_branch(repo_root, mission_id, &current_head, conflict_files, "revert_conflict");
+        return create_undo_branch(
+            repo_root,
+            mission_id,
+            &current_head,
+            conflict_files,
+            "revert_conflict",
+        );
     }
 
     let revert_sha = resolve_head_commit(undo_wt.path())?;
     let reverted_files = parse_nul_paths(&git_bytes(
         undo_wt.path(),
-        &["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", &revert_sha],
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "-z",
+            &revert_sha,
+        ],
     )?);
 
     if let Some(cmd) = verify_command {
         let (ok, _) = run_verify_in_dir(undo_wt.path(), cmd, verify_timeout_ms, cargo_target_dir)?;
         if !ok {
-            return create_undo_branch(repo_root, mission_id, &revert_sha, Vec::new(), "undo_verify_failed");
+            return create_undo_branch(
+                repo_root,
+                mission_id,
+                &revert_sha,
+                Vec::new(),
+                "undo_verify_failed",
+            );
         }
     }
 
     if let Some((reason, _)) = check_main_landing_guards(
-        repo_root, current_branch.as_deref(), &[], &current_head, &reverted_files,
+        repo_root,
+        current_branch.as_deref(),
+        &[],
+        &current_head,
+        &reverted_files,
     )? {
         return create_undo_branch(repo_root, mission_id, &revert_sha, Vec::new(), reason);
     }
 
     if git_bytes(repo_root, &["merge", "--ff-only", &revert_sha]).is_err() {
-        return create_undo_branch(repo_root, mission_id, &revert_sha, Vec::new(), "ff_only_failed");
+        return create_undo_branch(
+            repo_root,
+            mission_id,
+            &revert_sha,
+            Vec::new(),
+            "ff_only_failed",
+        );
     }
 
     Ok(UndoOutcome::RevertedOnMain {
@@ -391,7 +526,11 @@ fn create_undo_branch(
 ) -> Result<UndoOutcome, PoolError> {
     let branch = undo_branch_name(mission_id)?;
     update_ref(repo_root, &full_branch_ref(&branch), commit_sha)?;
-    Ok(UndoOutcome::UndoBranchCreated { branch, conflict_files, reason: reason.to_string() })
+    Ok(UndoOutcome::UndoBranchCreated {
+        branch,
+        conflict_files,
+        reason: reason.to_string(),
+    })
 }
 
 fn build_verify_command(dir: &Path, trimmed: &str, cargo_target_dir: Option<&Path>) -> Command {
@@ -400,7 +539,10 @@ fn build_verify_command(dir: &Path, trimmed: &str, cargo_target_dir: Option<&Pat
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut c = Command::new("cmd");
-        c.arg("/S").arg("/C").raw_arg(format!("\"{trimmed}\"")).creation_flags(CREATE_NO_WINDOW);
+        c.arg("/S")
+            .arg("/C")
+            .raw_arg(format!("\"{trimmed}\""))
+            .creation_flags(CREATE_NO_WINDOW);
         c
     };
     #[cfg(not(windows))]
@@ -434,7 +576,9 @@ fn run_verify_in_dir(
 ) -> Result<(bool, String), PoolError> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
-        return Err(PoolError::InvalidRequest("verify command must not be empty".into()));
+        return Err(PoolError::InvalidRequest(
+            "verify command must not be empty".into(),
+        ));
     }
     let decision = check_shell_command(trimmed);
     if !decision.allowed {
@@ -512,11 +656,16 @@ fn drain_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
 }
 
 fn resolve_head_commit(repo_root: &Path) -> Result<String, PoolError> {
-    Ok(git_text(repo_root, &["rev-parse", "--verify", "HEAD^{commit}"])?)
+    Ok(git_text(
+        repo_root,
+        &["rev-parse", "--verify", "HEAD^{commit}"],
+    )?)
 }
 
 fn resolve_current_branch(repo_root: &Path) -> Option<String> {
-    git_text(repo_root, &["symbolic-ref", "--short", "-q", "HEAD"]).ok().filter(|s| !s.is_empty())
+    git_text(repo_root, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 fn parse_nul_paths(raw: &[u8]) -> Vec<String> {

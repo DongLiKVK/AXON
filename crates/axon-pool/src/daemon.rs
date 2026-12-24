@@ -35,6 +35,8 @@ mod dispatch;
 mod http_api;
 mod jobs_api;
 mod mcp;
+mod mission_http;
+mod mission_mcp;
 
 pub use client::{
     query_daemon_health, query_daemon_status, request_daemon_shutdown, validate_wait_job_ids,
@@ -200,6 +202,7 @@ struct DaemonState {
     build_cache: Arc<crate::build_cache::BuildCachePool>,
     #[allow(dead_code)]
     merge_queues: Arc<crate::merge_queue::RepoMergeQueueRegistry>,
+    missions: Arc<crate::mission::MissionManager>,
     startup_reaped_worktrees: usize,
     shutdown: Arc<AtomicBool>,
     queue: Mutex<VecDeque<QueuedEntry>>,
@@ -423,11 +426,7 @@ fn spawn_startup_probe(state: &Arc<DaemonState>) {
         });
 }
 
-fn reap_startup_state(
-    worktree_dir: &Path,
-    scheduler: &PoolScheduler,
-    daemon_epoch: &str,
-) -> usize {
+fn reap_startup_state(worktree_dir: &Path, scheduler: &PoolScheduler, daemon_epoch: &str) -> usize {
     if let Ok(ledger) = scheduler.ledger.lock() {
         let _ = ledger.reap_stale_epoch_leases(daemon_epoch);
     }
@@ -488,7 +487,8 @@ fn prepare_daemon(
     };
     write_runtime_meta(&runtime_meta_path(&opts.state_dir, bound_port), &meta)?;
 
-    let startup_reaped_worktrees = reap_startup_state(&opts.worktree_dir, &scheduler, &daemon_epoch);
+    let startup_reaped_worktrees =
+        reap_startup_state(&opts.worktree_dir, &scheduler, &daemon_epoch);
     let build_cache = build_daemon_cache_pool(&opts.state_dir, &scheduler);
     let merge_queues = Arc::new(crate::merge_queue::RepoMergeQueueRegistry::new());
 
@@ -517,6 +517,7 @@ fn prepare_daemon(
         daemon_epoch,
         build_cache,
         merge_queues,
+        missions: Arc::new(crate::mission::MissionManager::new()),
         startup_reaped_worktrees,
         shutdown: Arc::new(AtomicBool::new(false)),
         queue: Mutex::new(VecDeque::new()),
