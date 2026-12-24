@@ -68,6 +68,22 @@ pub struct WorktreeChangeReport {
     pub untracked_files: Vec<String>,
 }
 
+/// Summary returned after applying verified candidate changes back to a target workspace.
+///
+/// Always reports `verified: false`; the caller must run independent tests and diff review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeApplyReport {
+    pub ok: bool,
+    pub workspace_key: String,
+    pub worktree_path: String,
+    pub repo_head: String,
+    pub applied_files: Vec<String>,
+    pub deleted_files: Vec<String>,
+    pub cleaned_up: bool,
+    pub verified: bool,
+}
+
 /// Handle to a detached Git worktree created strictly for one writer attempt.
 #[derive(Debug, Clone)]
 pub struct IsolatedWorktree {
@@ -705,6 +721,318 @@ pub fn sweep_abandoned_writer_worktrees(
         }
     }
     Ok(outcomes)
+}
+
+/// Apply candidate edits from an isolated worktree back to `workspace_root`.
+///
+/// Safety guarantees:
+/// - `worktree_path` must canonicalize strictly inside `allowed_worktree_base`.
+/// - Every changed, untracked, or deleted entry must match `owned_files`.
+/// - If `expected_repo_head` is supplied (7+ ASCII hex chars), target `HEAD` must match (exact or prefix).
+/// - Rejects symlinks/reparse points in either candidate or target paths, in-progress Git ops, and dirty target `ownedFiles`.
+/// - Snapshots affected target files before mutating and restores on any I/O error.
+/// - Always returns `verified: false` (caller must independently test and review).
+pub fn apply_candidate_worktree(
+    workspace_root: &Path,
+    worktree_path: &Path,
+    allowed_worktree_base: &Path,
+    owned_files: &[String],
+    expected_repo_head: Option<&str>,
+    cleanup_worktree: bool,
+) -> Result<WorktreeApplyReport, PoolError> {
+    let normalized_owned = validate_owned_files(owned_files)?;
+
+    let canon_base = allowed_worktree_base
+        .canonicalize()
+        .map_err(|_| PoolError::Worktree("cannot resolve daemon worktree base dir".into()))?;
+    let canon_wt = worktree_path
+        .canonicalize()
+        .map_err(|_| PoolError::Worktree("cannot resolve candidate worktreePath".into()))?;
+    if !canon_wt.starts_with(&canon_base) || canon_wt == canon_base {
+        return Err(PoolError::Worktree(
+            "candidate worktreePath escapes daemon worktree dir".into(),
+        ));
+    }
+
+    let canon_workspace = workspace_root
+        .canonicalize()
+        .map_err(|_| PoolError::Worktree("cannot resolve workspaceKey".into()))?;
+    let toplevel = git_out(
+        &canon_workspace,
+        "toplevel",
+        &["rev-parse", "--path-format=absolute", "--show-toplevel"],
+    )?;
+    let canon_top = Path::new(toplevel.trim_end_matches(['\r', '\n']))
+        .canonicalize()
+        .map_err(|_| PoolError::Worktree("cannot resolve git toplevel".into()))?;
+    if canon_top != canon_workspace || canon_workspace.parent().is_none() {
+        return Err(PoolError::Worktree(
+            "workspaceKey must be a Git repository root".into(),
+        ));
+    }
+    if let Some(op) = axon_store::worktree_git::has_in_progress_git_op(&canon_workspace)
+        .map_err(|e| PoolError::Worktree(format!("git state check failed: {e}")))?
+    {
+        return Err(PoolError::Worktree(format!(
+            "refusing apply during in-progress git operation: {op}"
+        )));
+    }
+
+    let repo_head = git_out(
+        &canon_workspace,
+        "HEAD",
+        &["rev-parse", "--verify", "HEAD^{commit}"],
+    )?
+    .trim()
+    .to_string();
+    if !matches!(repo_head.len(), 40 | 64) || !repo_head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(PoolError::Worktree("invalid repository HEAD".into()));
+    }
+    if let Some(raw_exp) = expected_repo_head {
+        let exp = raw_exp.trim();
+        if exp.len() < 7 || !exp.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(PoolError::InvalidRequest(
+                "expectedRepoHead must be at least 7 ASCII hex characters".into(),
+            ));
+        }
+        let repo_lower = repo_head.to_ascii_lowercase();
+        let exp_lower = exp.to_ascii_lowercase();
+        if !repo_lower.starts_with(&exp_lower) {
+            return Err(PoolError::Worktree(format!(
+                "repository HEAD mismatch: expected prefix `{exp}`, actual `{repo_head}`"
+            )));
+        }
+    }
+
+    let raw_status = git_out(
+        &canon_wt,
+        "status",
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
+
+    let mut writes: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut deletes: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    for entry in raw_status.split_terminator('\0') {
+        if entry.len() < 4 || entry.as_bytes()[2] != b' ' {
+            return Err(PoolError::Worktree("unexpected git status entry".into()));
+        }
+        let code = &entry[..2];
+        let norm = normalize_owned_path(&entry[3..])?;
+        if !is_owned_match(&norm, &normalized_owned) {
+            return Err(PoolError::Worktree(format!(
+                "candidate modified out-of-scope file `{norm}`"
+            )));
+        }
+        if !seen.insert(norm.clone()) {
+            continue;
+        }
+        let cand_path = canon_wt.join(&norm);
+        ensure_no_symlink_components(&canon_wt, &norm, "candidate")?;
+        match fs::symlink_metadata(&cand_path) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(PoolError::Worktree(format!(
+                        "candidate path `{norm}` is a symlink or reparse point"
+                    )));
+                }
+                if !meta.is_file() {
+                    return Err(PoolError::Worktree(format!(
+                        "candidate path `{norm}` is not a regular file"
+                    )));
+                }
+                let bytes = fs::read(&cand_path)?;
+                writes.push((norm, bytes));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && code.contains('D') => {
+                deletes.push(norm);
+            }
+            Err(err) => {
+                return Err(PoolError::Worktree(format!(
+                    "cannot inspect candidate file `{norm}`: {err}"
+                )));
+            }
+        }
+    }
+
+    writes.sort_by(|a, b| a.0.cmp(&b.0));
+    deletes.sort();
+
+    if writes.is_empty() && deletes.is_empty() {
+        return Err(PoolError::Worktree("writer produced no changes".into()));
+    }
+
+    let mut affected: Vec<String> = writes
+        .iter()
+        .map(|(p, _)| p.clone())
+        .chain(deletes.iter().cloned())
+        .collect();
+    affected.sort();
+    affected.dedup();
+
+    // Target dirty-tree guard scoped to affected files.
+    let mut status_args: Vec<&str> = vec![
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--",
+    ];
+    for p in &affected {
+        status_args.push(p.as_str());
+    }
+    let target_dirty = git_out(&canon_workspace, "target status", &status_args)?;
+    if !target_dirty.is_empty() {
+        return Err(PoolError::Worktree(
+            "target workspace has uncommitted changes in ownedFiles".into(),
+        ));
+    }
+
+    // Ensure no symlink/reparse point exists along affected target paths and snapshot originals.
+    let mut snapshots: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(affected.len());
+    for rel in &affected {
+        ensure_no_symlink_components(&canon_workspace, rel, "target")?;
+        let target_path = canon_workspace.join(rel);
+        match fs::symlink_metadata(&target_path) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(PoolError::Worktree(format!(
+                        "target path `{rel}` is a symlink or reparse point"
+                    )));
+                }
+                if !meta.is_file() {
+                    return Err(PoolError::Worktree(format!(
+                        "target path `{rel}` is not a regular file"
+                    )));
+                }
+                let old_bytes = fs::read(&target_path)?;
+                snapshots.push((target_path, Some(old_bytes)));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                snapshots.push((target_path, None));
+            }
+            Err(err) => {
+                return Err(PoolError::Worktree(format!(
+                    "cannot inspect target file `{rel}`: {err}"
+                )));
+            }
+        }
+    }
+
+    let apply_res: Result<(), std::io::Error> = (|| {
+        for (rel, bytes) in &writes {
+            let dest = canon_workspace.join(rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&dest, bytes)?;
+        }
+        for rel in &deletes {
+            let dest = canon_workspace.join(rel);
+            match fs::remove_file(&dest) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = apply_res {
+        for (path, orig) in snapshots.into_iter().rev() {
+            match orig {
+                Some(bytes) => {
+                    let _ = fs::write(&path, bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+        return Err(PoolError::Worktree(format!(
+            "failed applying candidate changes (restored target snapshots): {err}"
+        )));
+    }
+
+    let mut cleaned_up = false;
+    if cleanup_worktree {
+        let wt_str = dos_git_path(&canon_wt)?;
+        let removed_ok = git_out(
+            &canon_workspace,
+            "worktree remove",
+            &["worktree", "remove", "--force", &wt_str],
+        )
+        .is_ok();
+        if let Some(wrapper) = canon_wt.parent()
+            && wrapper != canon_base
+            && wrapper.parent() == Some(canon_base.as_path())
+        {
+            let _ = fs::remove_dir_all(wrapper);
+        }
+        cleaned_up = removed_ok && !canon_wt.exists();
+    }
+
+    let applied_files = writes.into_iter().map(|(p, _)| p).collect();
+    Ok(WorktreeApplyReport {
+        ok: true,
+        workspace_key: dos_git_path(&canon_workspace)?,
+        worktree_path: dos_git_path(&canon_wt)?,
+        repo_head,
+        applied_files,
+        deleted_files: deletes,
+        cleaned_up,
+        verified: false,
+    })
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_no_symlink_components(root: &Path, rel: &str, label: &str) -> Result<(), PoolError> {
+    let mut cur = root.to_path_buf();
+    for seg in rel.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(PoolError::Worktree(format!(
+                        "{label} path `{rel}` traverses a symlink or reparse point"
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(PoolError::Worktree(format!(
+                    "cannot inspect {label} path `{rel}`: {err}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Normalize and strictly validate one repository-relative `ownedFiles` entry.

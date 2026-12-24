@@ -956,3 +956,87 @@ fn setup_http_flow_enables_and_revokes_codex_backup_and_hooks() {
         orig_codex_hooks
     );
 }
+
+#[test]
+fn strict_mode_exempts_ephemeral_scratch_and_saturates_on_active_jobs() {
+    let state = tempdir().unwrap();
+    let server = MockStatusServer::start(json!({
+        "ok": true,
+        "activeJobs": 0,
+        "pool": {
+            "readyForDispatch": true,
+            "globalInFlight": 0,
+            "maxGlobalConcurrency": 3,
+        }
+    }));
+    let port = server.port.to_string();
+
+    // Ephemeral scratch script under .local/runs is allowed directly.
+    let allow_scratch = run_hook_json(
+        &["--host", "antigravity", "--mode", "strict", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "scratch-ok",
+            "toolCall": {
+                "name": "write_file",
+                "args": { "Path": "D:/DSH program/axon-rs/.local/runs/20261224/check.py" }
+            }
+        }),
+    );
+    assert_eq!(allow_scratch, json!({ "decision": "allow" }));
+
+    // Source files inside .local/worktrees and traversal escapes MUST stay denied.
+    for blocked in [
+        "D:/DSH program/axon-rs/.local/worktrees/e-line/crates/axon-cli/src/main.rs",
+        "D:/DSH program/axon-rs/.local/runs/../worktrees/e-line/crates/axon-cli/src/main.rs",
+    ] {
+        let res = run_hook_json(
+            &["--host", "antigravity", "--mode", "strict", "--port", &port],
+            state.path(),
+            &[],
+            &json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "scratch-deny",
+                "toolCall": {
+                    "name": "write_file",
+                    "args": { "Path": blocked }
+                }
+            }),
+        );
+        assert_eq!(res["decision"], "deny", "expected deny for {blocked}");
+        assert!(
+            res["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("axon_apply_worktree"),
+            "expected axon_apply_worktree hint in reason: {res}"
+        );
+    }
+
+    // activeJobs == maxGlobalConcurrency saturates pool even if globalInFlight lags behind.
+    server.set_status(json!({
+        "ok": true,
+        "activeJobs": 3,
+        "pool": {
+            "readyForDispatch": true,
+            "globalInFlight": 1,
+            "maxGlobalConcurrency": 3,
+        }
+    }));
+    let saturated = run_hook_json(
+        &["--host", "antigravity", "--mode", "strict", "--port", &port],
+        state.path(),
+        &[],
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "sat-ag",
+            "toolCall": {
+                "name": "write_file",
+                "args": { "Path": "crates/axon-cli/src/main.rs" }
+            }
+        }),
+    );
+    assert_eq!(saturated, json!({ "decision": "allow" }));
+}

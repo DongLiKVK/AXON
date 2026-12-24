@@ -45,9 +45,10 @@ pub use scheduler::{
     PoolSchedulingMode, PoolStatusReport, wall_now_ms,
 };
 pub use worktree::{
-    IsolatedWorktree, ReaperOutcome, WORKTREE_OWNER_STAMP_FILE, WorktreeChangeReport,
-    WorktreeOwnerStamp, dos_git_path, normalize_owned_path, reap_abandoned_writer_worktree,
-    sweep_abandoned_writer_worktrees, validate_owned_files,
+    IsolatedWorktree, ReaperOutcome, WORKTREE_OWNER_STAMP_FILE, WorktreeApplyReport,
+    WorktreeChangeReport, WorktreeOwnerStamp, apply_candidate_worktree, dos_git_path,
+    normalize_owned_path, reap_abandoned_writer_worktree, sweep_abandoned_writer_worktrees,
+    validate_owned_files,
 };
 
 use thiserror::Error;

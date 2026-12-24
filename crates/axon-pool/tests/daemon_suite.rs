@@ -721,7 +721,7 @@ fn daemon_mcp_streamable_http_handshake_and_schemas() {
     assert_eq!(notif_code, 202);
     assert!(notif_body.is_empty());
 
-    // 3. tools/list returns 4 tools with complete object inputSchema
+    // 3. tools/list returns 5 tools with complete object inputSchema
     let (list_code, _, list_body) = http_raw_req(
         port,
         "POST",
@@ -735,7 +735,7 @@ fn daemon_mcp_streamable_http_handshake_and_schemas() {
     assert_eq!(list_code, 200);
     let list_json: Value = serde_json::from_slice(&list_body).unwrap();
     let tools = list_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
@@ -743,7 +743,8 @@ fn daemon_mcp_streamable_http_handshake_and_schemas() {
             "axon_status",
             "axon_dispatch",
             "axon_job_status",
-            "axon_read_output"
+            "axon_read_output",
+            "axon_apply_worktree"
         ]
     );
     for tool in tools {
@@ -763,6 +764,12 @@ fn daemon_mcp_streamable_http_handshake_and_schemas() {
                 assert_eq!(ann["destructiveHint"], false, "{name}");
                 assert_eq!(ann["idempotentHint"], false, "{name}");
                 assert_eq!(ann["openWorldHint"], true, "{name}");
+            }
+            "axon_apply_worktree" => {
+                assert_eq!(ann["readOnlyHint"], false, "{name}");
+                assert_eq!(ann["destructiveHint"], false, "{name}");
+                assert_eq!(ann["idempotentHint"], false, "{name}");
+                assert_eq!(ann["openWorldHint"], false, "{name}");
             }
             other => panic!("unexpected daemon tool {other}"),
         }
@@ -1056,4 +1063,199 @@ fn verify_feedback_endpoint_requires_control_token_and_preserves_cost_and_status
     assert_eq!(rows[0].status, "completed");
     assert_eq!(rows[0].cost_amount, Some(9));
     assert_eq!(rows[0].latency_ms, 37);
+}
+
+#[test]
+fn mcp_apply_worktree_applies_mod_add_del_and_enforces_safety_guards() {
+    fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn call_apply(port: u16, id: u64, args: Value) -> (bool, Value) {
+        let (code, _, body) = http_raw_req(
+            port,
+            "POST",
+            "/mcp",
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "axon_apply_worktree",
+                    "arguments": args
+                }
+            })),
+        );
+        assert_eq!(code, 200);
+        let env: Value = serde_json::from_slice(&body).unwrap();
+        let is_err = env["result"]["isError"].as_bool().unwrap_or(true);
+        let text = env["result"]["content"][0]["text"].as_str().unwrap_or("{}");
+        let inner: Value = serde_json::from_str(text).unwrap();
+        (is_err, inner)
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let wt_base = tmp.path().join("wts");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(&wt_base).unwrap();
+
+    run_git(&repo, &["init"]);
+    run_git(&repo, &["config", "user.name", "Axon Test"]);
+    run_git(&repo, &["config", "user.email", "test@axon.invalid"]);
+    std::fs::write(repo.join("src/mod.rs"), "pub fn a() -> u32 { 1 }\n").unwrap();
+    std::fs::write(repo.join("src/old.rs"), "pub fn old() {}\n").unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+    let head = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    let ledger = PoolLedger::open(&tmp.path().join("apply.db")).unwrap();
+    let scheduler = Arc::new(PoolScheduler::new(PoolConfig::default(), ledger).unwrap());
+    let handle = spawn_daemon(
+        DaemonOptions {
+            host: "127.0.0.1".into(),
+            port: 0,
+            state_dir: tmp.path().join("state"),
+            worktree_dir: wt_base.clone(),
+            config_path: tmp.path().join("pool.toml"),
+            db_path: tmp.path().join("apply.db"),
+            allow_writer: true,
+            probe_on_start: false,
+            inline_utf16_limit: DEFAULT_INLINE_UTF16_LIMIT,
+            mcp_token: None,
+        },
+        scheduler,
+    )
+    .unwrap();
+
+    // 1. Reject worktreePath outside daemon worktree_dir
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let (err_out, out_val) = call_apply(
+        handle.port(),
+        1,
+        json!({
+            "workspaceKey": repo,
+            "worktreePath": outside,
+            "ownedFiles": ["src/mod.rs"],
+            "expectedRepoHead": head,
+        }),
+    );
+    assert!(err_out, "expected escape rejection: {out_val}");
+
+    // 2. Create real candidate worktree inside daemon worktree_dir
+    let wt = axon_pool::IsolatedWorktree::create_for_owned(
+        &repo,
+        &wt_base,
+        &[
+            "src/mod.rs".into(),
+            "src/new.rs".into(),
+            "src/old.rs".into(),
+        ],
+    )
+    .unwrap();
+    std::fs::write(
+        wt.worktree_path().join("src/mod.rs"),
+        "pub fn a() -> u32 { 2 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        wt.worktree_path().join("src/new.rs"),
+        "pub fn added() -> bool { true }\n",
+    )
+    .unwrap();
+    std::fs::remove_file(wt.worktree_path().join("src/old.rs")).unwrap();
+    std::fs::write(wt.worktree_path().join("src/extra.rs"), "// out of scope\n").unwrap();
+
+    // 3. Reject out-of-scope candidate edit
+    let (err_scope, scope_val) = call_apply(
+        handle.port(),
+        2,
+        json!({
+            "workspaceKey": repo,
+            "worktreePath": wt.worktree_path(),
+            "ownedFiles": ["src/mod.rs", "src/new.rs", "src/old.rs"],
+            "expectedRepoHead": head,
+        }),
+    );
+    assert!(err_scope, "expected out-of-scope rejection: {scope_val}");
+    std::fs::remove_file(wt.worktree_path().join("src/extra.rs")).unwrap();
+
+    // 4. Reject expectedRepoHead mismatch without mutating target repo
+    let (err_head, head_val) = call_apply(
+        handle.port(),
+        3,
+        json!({
+            "workspaceKey": repo,
+            "worktreePath": wt.worktree_path(),
+            "ownedFiles": ["src/mod.rs", "src/new.rs", "src/old.rs"],
+            "expectedRepoHead": "deadbeefdeadbeef",
+        }),
+    );
+    assert!(err_head, "expected HEAD mismatch rejection: {head_val}");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("src/mod.rs")).unwrap(),
+        "pub fn a() -> u32 { 1 }\n"
+    );
+
+    // 5. Reject dirty target ownedFiles without clobbering user WIP
+    std::fs::write(repo.join("src/mod.rs"), "// user wip\n").unwrap();
+    let (err_dirty, dirty_val) = call_apply(
+        handle.port(),
+        4,
+        json!({
+            "workspaceKey": repo,
+            "worktreePath": wt.worktree_path(),
+            "ownedFiles": ["src/mod.rs", "src/new.rs", "src/old.rs"],
+            "expectedRepoHead": head,
+        }),
+    );
+    assert!(err_dirty, "expected dirty target rejection: {dirty_val}");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("src/mod.rs")).unwrap(),
+        "// user wip\n"
+    );
+    run_git(&repo, &["checkout", "--", "src/mod.rs"]);
+
+    // 6. Clean apply succeeds (modify + add + delete), reports verified:false, cleans up worktree
+    let (err_ok, ok_val) = call_apply(
+        handle.port(),
+        5,
+        json!({
+            "workspaceKey": repo,
+            "worktreePath": wt.worktree_path(),
+            "ownedFiles": ["src/mod.rs", "src/new.rs", "src/old.rs"],
+            "expectedRepoHead": &head[..10],
+            "cleanupWorktree": true,
+        }),
+    );
+    assert!(!err_ok, "expected clean apply ok: {ok_val}");
+    assert_eq!(ok_val["ok"], true);
+    assert_eq!(ok_val["verified"], false);
+    assert_eq!(ok_val["cleanedUp"], true);
+    assert_eq!(ok_val["appliedFiles"], json!(["src/mod.rs", "src/new.rs"]));
+    assert_eq!(ok_val["deletedFiles"], json!(["src/old.rs"]));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("src/mod.rs")).unwrap(),
+        "pub fn a() -> u32 { 2 }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("src/new.rs")).unwrap(),
+        "pub fn added() -> bool { true }\n"
+    );
+    assert!(!repo.join("src/old.rs").exists());
+    assert!(!wt.worktree_path().exists());
+
+    handle.stop();
 }

@@ -21,7 +21,7 @@ use tempfile::Builder;
 /// Default loopback port of the Axon compute pool daemon.
 pub const DEFAULT_PORT: u16 = 4771;
 /// Default loopback probe timeout in milliseconds.
-pub const DEFAULT_TIMEOUT_MS: u64 = 200;
+pub const DEFAULT_TIMEOUT_MS: u64 = 800;
 /// Default fair-share ratio (allowed overflow subagents per Axon dispatch).
 pub const DEFAULT_RATIO: u32 = 2;
 /// Maximum allowed stdin event size (2 MiB).
@@ -1046,7 +1046,12 @@ fn probe_pool(port: u16, timeout_ms: u64) -> Option<PoolProbe> {
         .and_then(|p| p.get("globalInFlight"))
         .and_then(value_as_u64_lossy)
         .unwrap_or(0);
-    let free_slots = max_conc.saturating_sub(in_flight);
+    let active_jobs = body
+        .get("activeJobs")
+        .and_then(value_as_u64_lossy)
+        .unwrap_or(0);
+    let effective_in_flight = in_flight.max(active_jobs);
+    let free_slots = max_conc.saturating_sub(effective_in_flight);
     Some(PoolProbe {
         ready,
         max_conc,
@@ -1134,12 +1139,12 @@ fn build_subagent_deny_reason(
 fn build_strict_deny_reason(host: HookHost, pool: &PoolProbe, detail: &str) -> String {
     if host == HookHost::Antigravity {
         format!(
-            "[Axon 严格主控门禁] 本机 Axon 算力池有 {}/{} 个空闲槽位。{detail}请改用 call_mcp_tool(ServerName=\"axon-rs_pool\", ToolName=\"axon_dispatch\", Arguments={{ role: \"writer\", isolation: \"worktree\", keepWorktree: true, ownedFiles: [...], maxCostTier: \"free_pool\", async: true }})。临时旁路可设 AXON_HOOK_OFF=1。",
+            "[Axon 严格主控门禁] 本机 Axon 算力池有 {}/{} 个空闲槽位。{detail}请改用 call_mcp_tool(ServerName=\"axon-rs_pool\", ToolName=\"axon_dispatch\", Arguments={{ role: \"writer\", isolation: \"worktree\", keepWorktree: true, ownedFiles: [...], maxCostTier: \"free_pool\", async: true }})，验收后可用 axon_apply_worktree 合入；.local/runs/、.local/scratch/、.local/tmp/ 下的临时验证脚本可直接写入。临时旁路可设 AXON_HOOK_OFF=1。",
             pool.free_slots, pool.max_conc
         )
     } else {
         format!(
-            "[Axon 严格主控门禁] 本机 Axon 算力池有 {}/{} 个空闲槽位。{detail}请改用 axon_status / axon_dispatch（role=\"writer\", isolation=\"worktree\", keepWorktree=true, ownedFiles=[...], maxCostTier=\"free_pool\", async=true）。临时旁路可设 AXON_HOOK_OFF=1。",
+            "[Axon 严格主控门禁] 本机 Axon 算力池有 {}/{} 个空闲槽位。{detail}请改用 axon_status / axon_dispatch（role=\"writer\", isolation=\"worktree\", keepWorktree=true, ownedFiles=[...], maxCostTier=\"free_pool\", async=true），验收后可用 axon_apply_worktree 合入；.local/runs/、.local/scratch/、.local/tmp/ 下的临时验证脚本可直接写入。临时旁路可设 AXON_HOOK_OFF=1。",
             pool.free_slots, pool.max_conc
         )
     }
@@ -1222,6 +1227,34 @@ fn is_github_workflow_yaml(normalized_lower: &str) -> bool {
     !idx.is_empty() && !idx.contains('/') && (idx.ends_with(".yml") || idx.ends_with(".yaml"))
 }
 
+fn is_ephemeral_scratch_path(lower: &str) -> bool {
+    let segs: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
+    if segs
+        .iter()
+        .any(|s| matches!(*s, ".." | "worktrees" | ".axon-worktrees"))
+    {
+        return false;
+    }
+    for (i, seg) in segs.iter().enumerate() {
+        if *seg == ".local"
+            && matches!(segs.get(i + 1).copied(), Some("runs" | "scratch" | "tmp"))
+            && i + 2 < segs.len()
+        {
+            return true;
+        }
+        if *seg == ".gemini"
+            && segs.get(i + 1).copied() == Some("antigravity")
+            && segs.get(i + 2).copied() == Some("brain")
+            && segs.get(i + 3).is_some_and(|s| !s.is_empty())
+            && segs.get(i + 4).copied() == Some("scratch")
+            && i + 5 < segs.len()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` when `raw_path` represents a source, test, or build file.
 pub fn is_dev_code_path(raw_path: &str, from_diff: bool) -> bool {
     let normalized = normalize_path_str(raw_path, from_diff);
@@ -1230,6 +1263,9 @@ pub fn is_dev_code_path(raw_path: &str, from_diff: bool) -> bool {
     }
     let lower = normalized.to_ascii_lowercase();
     if NULL_TARGETS.contains(&lower.as_str()) {
+        return false;
+    }
+    if is_ephemeral_scratch_path(&lower) {
         return false;
     }
     if is_github_workflow_yaml(&lower) {
@@ -2194,10 +2230,29 @@ mod tests {
             "src/",
             "..",
             ".",
+            ".local/runs/r1/check.py",
+            "D:\\DSH program\\axon-rs\\.local\\runs\\id\\bench.py",
+            ".local/scratch/helper.mjs",
+            ".local/tmp/probe.ps1",
+            "C:\\Users\\Administrator\\.gemini\\antigravity\\brain\\abc\\scratch\\render.py",
         ] {
             assert!(
                 !is_dev_code_path(safe, false),
                 "expected non-dev path: {safe}"
+            );
+        }
+
+        for blocked_local in [
+            ".local/worktrees/e-line/crates/axon-cli/src/main.rs",
+            "D:\\DSH program\\axon-rs\\.local\\worktrees\\e-line\\src\\lib.rs",
+            ".local/runs/../worktrees/e-line/src/main.rs",
+            ".local/runs/x/../../src/main.rs",
+            ".local/sneaky.rs",
+            ".local/runs/worktrees/a.rs",
+        ] {
+            assert!(
+                is_dev_code_path(blocked_local, false),
+                "expected blocked dev path: {blocked_local}"
             );
         }
     }

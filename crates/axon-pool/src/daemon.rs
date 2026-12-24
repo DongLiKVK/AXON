@@ -5,7 +5,7 @@
 //! - `GET /api/status`
 //! - `POST /shutdown` (requires `Authorization: Bearer <controlToken>`)
 //! - `POST /mcp` (optional `AXON_MCP_TOKEN` bearer auth):
-//!   `axon_status`, `axon_dispatch`, `axon_job_status`, `axon_read_output`
+//!   `axon_status`, `axon_dispatch`, `axon_job_status`, `axon_read_output`, `axon_apply_worktree`
 //!
 //! Uses only `std::net::TcpListener` and OS threads (zero new dependencies, zero `unsafe`).
 
@@ -29,7 +29,9 @@ use crate::PoolError;
 use crate::config::CostTier;
 use crate::ledger::{StoredDispatchVerification, VerificationOutcome};
 use crate::scheduler::{DispatchBudgetSpec, DispatchRequest, PoolScheduler, wall_now_ms};
-use crate::worktree::{IsolatedWorktree, paths_overlap, validate_owned_files};
+use crate::worktree::{
+    IsolatedWorktree, apply_candidate_worktree, paths_overlap, validate_owned_files,
+};
 
 pub const DEFAULT_DAEMON_PORT: u16 = 4771;
 pub const DEFAULT_INLINE_UTF16_LIMIT: usize = 16_000;
@@ -47,7 +49,8 @@ Whenever `free_pool` slots are ready on a trusted workspace, prefer `axon_dispat
 investigation, independent review, or parallel analysis and save lead quota. \
 Use `role: \"writer\"` (`isolation: \"worktree\"`, disjoint `ownedFiles`, `keepWorktree: true`) \
 only when `writerEnabled` is true; writers never auto-merge, so the lead must inspect diffs \
-and run tests before accepting. Poll `axon_job_status` for terminal receipts, read truncated \
+and run tests before accepting, then may apply verified candidate edits with `axon_apply_worktree`. \
+Poll `axon_job_status` for terminal receipts, read truncated \
 outputs with `axon_read_output`, and never accept empty receipts. Never transmit secrets or \
 credentials, forbid worker recursion, never escalate past `free_pool` without explicit user \
 approval, and fall back locally if unavailable or L0-blocked.";
@@ -746,6 +749,27 @@ fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
                             "idempotentHint": true,
                             "openWorldHint": false
                         }
+                    },
+                    {
+                        "name": "axon_apply_worktree",
+                        "description": "Apply verified candidate edits from a retained isolated writer worktree back into workspaceKey (confined to daemon worktree dir, ownedFiles-scoped, dirty-tree guarded, optional expectedRepoHead check). Always returns verified:false.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "workspaceKey": { "type": "string", "minLength": 1 },
+                                "worktreePath": { "type": "string", "minLength": 1 },
+                                "ownedFiles": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 },
+                                "expectedRepoHead": { "type": "string", "minLength": 7 },
+                                "cleanupWorktree": { "type": "boolean", "default": true }
+                            },
+                            "required": ["workspaceKey", "worktreePath", "ownedFiles"]
+                        },
+                        "annotations": {
+                            "readOnlyHint": false,
+                            "destructiveHint": false,
+                            "idempotentHint": false,
+                            "openWorldHint": false
+                        }
                     }
                 ]
             }
@@ -760,6 +784,7 @@ fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
                 "axon_dispatch" => tool_dispatch_arc(args, state),
                 "axon_job_status" => tool_job_status(args, state),
                 "axon_read_output" => tool_read_output(args, state),
+                "axon_apply_worktree" => tool_apply_worktree(args, state),
                 _ => Err(format!("unknown tool `{name}`")),
             };
             let (is_error, json_val) = match payload {
@@ -1142,6 +1167,63 @@ fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Result<Value, St
         }
         other => Err(format!("unsupported role `{other}`")),
     }
+}
+
+fn tool_apply_worktree(args: &Value, state: &DaemonState) -> Result<Value, String> {
+    if !state.writer_enabled {
+        return Err("writer lane is disabled on this daemon".into());
+    }
+    let workspace_raw = args
+        .get("workspaceKey")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "axon_apply_worktree requires workspaceKey".to_string())?;
+    let worktree_raw = args
+        .get("worktreePath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "axon_apply_worktree requires worktreePath".to_string())?;
+    let owned_raw: Vec<String> = args
+        .get("ownedFiles")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let owned_files = validate_owned_files(&owned_raw).map_err(|e| e.to_string())?;
+    let expected_repo_head = args
+        .get("expectedRepoHead")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cleanup_worktree = args
+        .get("cleanupWorktree")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let repo_root = Path::new(workspace_raw)
+        .canonicalize()
+        .map_err(|_| "cannot resolve workspaceKey".to_string())?;
+    {
+        let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.has_active_overlap(&repo_root, &owned_files) {
+            return Err("ownedFiles overlap with an active writer job".into());
+        }
+    }
+
+    let report = apply_candidate_worktree(
+        &repo_root,
+        Path::new(worktree_raw),
+        &state.worktree_dir,
+        &owned_files,
+        expected_repo_head,
+        cleanup_worktree,
+    )
+    .map_err(|e| e.to_string())?;
+    serde_json::to_value(report).map_err(|e| e.to_string())
 }
 
 fn finish_failed(state: &DaemonState, job_id: &str, error: String) {
