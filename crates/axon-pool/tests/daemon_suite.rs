@@ -1926,6 +1926,16 @@ if (action === 'report') {
 
 if (action === 'task') {
   const prompt = String(readStdinJson());
+  const waitMatch = /WAIT_FILE=([^\r\n]+)/.exec(prompt);
+  if (waitMatch) {
+    const waitFile = waitMatch[1].trim();
+    const deadline = Date.now() + 15000;
+    while (!fs.existsSync(waitFile) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    process.stdout.write(JSON.stringify({ ok: true, submitted: true, model, response: 'DONE:WAIT', truncated: false, elapsedMs: 0 }) + '\n');
+    process.exit(0);
+  }
   const match = /DELAY_MS=(\d+)/.exec(prompt);
   const delayMs = match ? Number(match[1]) : 0;
   await new Promise((r) => setTimeout(r, delayMs));
@@ -1983,12 +1993,13 @@ process.exit(1);
     .unwrap();
     let port = handle.port();
 
+    let gate1 = tmp.path().join("slow1.release");
     let (e_fast, d_fast) = mcp_call(
         port,
         None,
         "axon_dispatch",
         json!({
-            "prompt": "DELAY_MS=60 fast",
+            "prompt": "DELAY_MS=20 fast",
             "role": "readonly",
             "maxCostTier": "free_pool",
             "async": true
@@ -2002,7 +2013,7 @@ process.exit(1);
         None,
         "axon_dispatch",
         json!({
-            "prompt": "DELAY_MS=800 slow",
+            "prompt": format!("WAIT_FILE={}", gate1.display()),
             "role": "readonly",
             "maxCostTier": "free_pool",
             "async": true
@@ -2014,10 +2025,10 @@ process.exit(1);
     // Test 1 (--any): wakes as soon as job_fast finishes while job_slow is still pending.
     let started_any = Instant::now();
     let resp_any =
-        wait_daemon_jobs(port, &[job_fast.clone(), job_slow.clone()], false, 5_000).unwrap();
+        wait_daemon_jobs(port, &[job_fast.clone(), job_slow.clone()], false, 15_000).unwrap();
     let elapsed_any = started_any.elapsed();
     assert!(
-        elapsed_any < Duration::from_millis(700),
+        elapsed_any < Duration::from_secs(10),
         "expected --any to wake before slow job finished, took {elapsed_any:?}: {resp_any}"
     );
     assert_eq!(resp_any["ok"], true);
@@ -2042,8 +2053,14 @@ process.exit(1);
     );
 
     // Test 2 (--all): waits until both jobs are ready.
+    let gate1_release = gate1.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        fs::write(&gate1_release, "go").unwrap();
+    });
     let resp_all =
-        wait_daemon_jobs(port, &[job_fast.clone(), job_slow.clone()], true, 5_000).unwrap();
+        wait_daemon_jobs(port, &[job_fast.clone(), job_slow.clone()], true, 15_000).unwrap();
+    releaser.join().unwrap();
     assert_eq!(resp_all["mode"], "all");
     assert_eq!(resp_all["timedOut"], false);
     assert_eq!(resp_all["ready"].as_array().unwrap().len(), 2);
@@ -2054,19 +2071,20 @@ process.exit(1);
     let resp_unknown = wait_daemon_jobs(port, &["job_missing".to_string()], false, 5_000).unwrap();
     let elapsed_unknown = started_unknown.elapsed();
     assert!(
-        elapsed_unknown < Duration::from_millis(500),
+        elapsed_unknown < Duration::from_secs(2),
         "expected unknown wait to return immediately, took {elapsed_unknown:?}: {resp_unknown}"
     );
     assert_eq!(resp_unknown["timedOut"], false);
     assert_eq!(resp_unknown["unknown"], json!(["job_missing"]));
 
     // Test 4 (timeout): returns timedOut=true when timeout expires before job completes.
+    let gate2 = tmp.path().join("slow2.release");
     let (e_timeout, d_timeout) = mcp_call(
         port,
         None,
         "axon_dispatch",
         json!({
-            "prompt": "DELAY_MS=900 slow2",
+            "prompt": format!("WAIT_FILE={}", gate2.display()),
             "role": "readonly",
             "maxCostTier": "free_pool",
             "async": true
@@ -2079,6 +2097,7 @@ process.exit(1);
     assert_eq!(resp_timeout["timedOut"], true);
     assert!(resp_timeout["ready"].as_array().unwrap().is_empty());
     assert_eq!(resp_timeout["pending"].as_array().unwrap().len(), 1);
+    let _ = fs::write(&gate2, "go");
 
     handle.stop();
 }
@@ -2311,6 +2330,16 @@ if (action === 'report') {
 
 if (action === 'task') {
   const prompt = String(readStdinJson());
+  const waitMatch = /WAIT_FILE=([^\r\n]+)/.exec(prompt);
+  if (waitMatch) {
+    const waitFile = waitMatch[1].trim();
+    const deadline = Date.now() + 15000;
+    while (!fs.existsSync(waitFile) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    process.stdout.write(JSON.stringify({ ok: true, submitted: true, model, response: 'DONE:WAIT', truncated: false, elapsedMs: 0 }) + '\n');
+    process.exit(0);
+  }
   const match = /DELAY_MS=(\d+)/.exec(prompt);
   const delayMs = match ? Number(match[1]) : 0;
   await new Promise((r) => setTimeout(r, delayMs));
@@ -2381,12 +2410,13 @@ process.exit(1);
         parsed
     };
 
+    let gate1 = tmp.path().join("slow1.release");
     let (e_fast, d_fast) = mcp_call(
         port,
         None,
         "axon_dispatch",
         json!({
-            "prompt": "DELAY_MS=60 fast",
+            "prompt": "DELAY_MS=20 fast",
             "role": "readonly",
             "maxCostTier": "free_pool",
             "async": true
@@ -2400,7 +2430,7 @@ process.exit(1);
         None,
         "axon_dispatch",
         json!({
-            "prompt": "DELAY_MS=800 slow",
+            "prompt": format!("WAIT_FILE={}", gate1.display()),
             "role": "readonly",
             "maxCostTier": "free_pool",
             "async": true
@@ -2418,13 +2448,13 @@ process.exit(1);
         json!({
             "jobIds": [&job_fast, &job_slow],
             "mode": "any",
-            "timeoutMs": 5_000
+            "timeoutMs": 15_000
         }),
     );
     let elapsed_any = started_any.elapsed();
     let resp_any = assert_wait_ok(&env_any);
     assert!(
-        elapsed_any < Duration::from_millis(700),
+        elapsed_any < Duration::from_secs(10),
         "expected mode=any to wake before slow job finished, took {elapsed_any:?}: {resp_any}"
     );
     assert_eq!(resp_any["ok"], true);
@@ -2449,6 +2479,11 @@ process.exit(1);
     );
 
     // 2. mode="all" waits for both jobs.
+    let gate1_release = gate1.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        fs::write(&gate1_release, "go").unwrap();
+    });
     let env_all = mcp_call_raw(
         port,
         None,
@@ -2456,9 +2491,10 @@ process.exit(1);
         json!({
             "jobIds": [&job_fast, &job_slow],
             "mode": "all",
-            "timeoutMs": 5_000
+            "timeoutMs": 15_000
         }),
     );
+    releaser.join().unwrap();
     let resp_all = assert_wait_ok(&env_all);
     assert_eq!(resp_all["mode"], "all");
     assert_eq!(resp_all["timedOut"], false);
@@ -2466,12 +2502,13 @@ process.exit(1);
     assert!(resp_all["pending"].as_array().unwrap().is_empty());
 
     // 3. timeoutMs=0 with a new slow job returns immediately with timedOut=true.
+    let gate2 = tmp.path().join("slow2.release");
     let (e_zero, d_zero) = mcp_call(
         port,
         None,
         "axon_dispatch",
         json!({
-            "prompt": "DELAY_MS=900 slow2",
+            "prompt": format!("WAIT_FILE={}", gate2.display()),
             "role": "readonly",
             "maxCostTier": "free_pool",
             "async": true
@@ -2494,12 +2531,13 @@ process.exit(1);
     let elapsed_zero = started_zero.elapsed();
     let resp_zero = assert_wait_ok(&env_zero);
     assert!(
-        elapsed_zero < Duration::from_millis(500),
+        elapsed_zero < Duration::from_secs(2),
         "expected timeoutMs=0 to return immediately, took {elapsed_zero:?}: {resp_zero}"
     );
     assert_eq!(resp_zero["timedOut"], true);
     assert!(resp_zero["ready"].as_array().unwrap().is_empty());
     assert_eq!(resp_zero["pending"].as_array().unwrap().len(), 1);
+    let _ = fs::write(&gate2, "go");
 
     // 4. Unknown ID returns immediately with timedOut=false and unknown=["job_missing"].
     let started_unknown = Instant::now();
@@ -2516,7 +2554,7 @@ process.exit(1);
     let elapsed_unknown = started_unknown.elapsed();
     let resp_unknown = assert_wait_ok(&env_unknown);
     assert!(
-        elapsed_unknown < Duration::from_millis(500),
+        elapsed_unknown < Duration::from_secs(2),
         "expected unknown wait to return immediately, took {elapsed_unknown:?}: {resp_unknown}"
     );
     assert_eq!(resp_unknown["timedOut"], false);

@@ -51,10 +51,15 @@ run-wide zero count is only asserted in the single-task model.
 
 ## Bounded Rust checks
 
-`crates/axon-core/src/kani_proofs.rs` is compiled under `cfg(kani)` in the
-library and included directly by the integration test on ordinary hosts.
-The same proof entry points run with default inputs plus a separate set of
-concrete witnesses. A passing Rust test checks API compatibility and examples.
+In the refactored `crates/axon-core/src/kani_proofs.rs`, six Kani harnesses
+symbolically verify pure production functions directly. This keeps CBMC out of `BTreeMap`,
+`BTreeSet`, `serde_json` and `sha2` x86 hardware intrinsics, avoiding the
+`drop_kvs` unwinding blowup and unsupported intrinsic warnings seen in CI.
+
+On ordinary hosts, `crates/axon-core/tests/spec_conformance.rs` compiles the
+same proof entry points and runs them with default inputs. Additional concrete
+witnesses exercise the full `KernelState`, `BTreeMap`, `serde_json`,
+`replay_events` and `state_hash()`.
 A symbolic proof requires a successful Kani result for every harness.
 
 ```bash
@@ -72,12 +77,12 @@ git diff --exit-code HEAD -- Cargo.lock
 
 | Harness subject | Quantification and limits |
 | --- | --- |
-| Settlement decision | Three arbitrary `u64` values, unknown cost, saturating capacity compared with a `u128` sum |
-| Ledger | One initialization, task and reservation, then settlement, release or unknown and reconciliation. Includes signed storage range checks |
-| Frozen funds | Two tasks on one unit, one frozen hold and one ordinary reservation and settlement |
-| Delivery | Real `KernelState`, one dispatched attempt, eight symbolic choices from twelve commands. The caller issues delivery only for a settled reservation. Every accepted step checks the four statuses, baseline, post-check and pending counts |
-| Path normalization | Zero to six bytes. Invalid UTF-8 is rejected before the production `normalize_owned_path(&str)` call. Checks normalized segments, leading roots and drive prefixes. An embedded pair of dots in a filename is legal |
-| Replay | Two events with symbolic initial amount and timestamp, independent replays, canonical hashes and duplicate application |
+| Settlement decision | `decide_settlement` checks unknown cost and saturating capacity against a `u128` sum for three arbitrary `u64` inputs |
+| Ledger | `BudgetAccount` methods preserve conservation across reservation, settlement, release and reconciliation of unknown costs. `unwind(32)` |
+| Frozen funds | Ordinary reservation and settlement on a `BudgetAccount` cannot consume an unknown hold. `unwind(32)` |
+| Delivery | `FourState::check_invariants` and `state::check_*_preconditions` check status consistency and the verification, merge and post-check requirements for delivery. `unwind(32)` |
+| Path normalization | For valid UTF-8 inputs of zero to six bytes, `normalize_owned_path` returns only relative paths without drive prefixes, backslashes or empty, `.` or `..` segments on success. `unwind(24)` |
+| Replay | `state::classify_envelope_sequence` distinguishes duplicate, next and out-of-order sequences, including the `u64::MAX` and `env.seq == 0` boundaries. `unwind(32)` |
 
 The unwinding bounds include library code. An insufficient bound, unsupported
 operation or timeout leaves verification open. The Linux job checks the

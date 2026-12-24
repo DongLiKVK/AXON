@@ -20,6 +20,211 @@ pub enum ApplyOutcome {
     DuplicateIgnored,
 }
 
+/// Result of validating an incoming event envelope's run ID and sequence number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvelopeSequenceDecision {
+    ApplyNext { expected_seq: u64 },
+    DuplicateIgnored,
+}
+
+/// Pure classifier for an incoming event envelope's run ID and sequence number.
+pub fn classify_envelope_sequence(
+    initialized: bool,
+    state_run_id: &str,
+    last_seq: u64,
+    env_run_id: &str,
+    env_seq: u64,
+    existing_digest_matches: bool,
+) -> Result<EnvelopeSequenceDecision, CoreError> {
+    if initialized && env_run_id != state_run_id {
+        return Err(CoreError::RunIdMismatch {
+            expected: state_run_id.to_string(),
+            actual: env_run_id.to_string(),
+        });
+    }
+
+    if env_seq == 0 {
+        let expected = last_seq
+            .checked_add(1)
+            .ok_or_else(|| CoreError::ArithmeticOverflow {
+                context: "expected sequence".to_string(),
+            })?;
+        return Err(CoreError::OutOfOrderSequence {
+            run_id: env_run_id.to_string(),
+            expected,
+            actual: 0,
+        });
+    }
+
+    if env_seq <= last_seq {
+        return if existing_digest_matches {
+            Ok(EnvelopeSequenceDecision::DuplicateIgnored)
+        } else {
+            Err(CoreError::SequenceConflict {
+                run_id: env_run_id.to_string(),
+                seq: env_seq,
+            })
+        };
+    }
+
+    let expected = last_seq
+        .checked_add(1)
+        .ok_or_else(|| CoreError::ArithmeticOverflow {
+            context: "expected sequence".to_string(),
+        })?;
+    if env_seq != expected {
+        return Err(CoreError::OutOfOrderSequence {
+            run_id: env_run_id.to_string(),
+            expected,
+            actual: env_seq,
+        });
+    }
+
+    Ok(EnvelopeSequenceDecision::ApplyNext {
+        expected_seq: expected,
+    })
+}
+
+/// Pure precondition check for [`Command::FinishExecution`].
+pub fn check_execution_finish_preconditions(
+    phase: TaskPhase,
+    attempt_exec: ExecutionStatus,
+    status: ExecutionStatus,
+) -> Result<(), &'static str> {
+    if phase != TaskPhase::Running || attempt_exec != ExecutionStatus::Running {
+        return Err("attempt is not currently running");
+    }
+    match status {
+        ExecutionStatus::NotStarted => Err("invalid terminal execution status: NotStarted"),
+        ExecutionStatus::Running => Err("invalid terminal execution status: Running"),
+        ExecutionStatus::Succeeded
+        | ExecutionStatus::Failed
+        | ExecutionStatus::TimedOut
+        | ExecutionStatus::Cancelled => Ok(()),
+    }
+}
+
+/// Pure precondition check for [`Command::RecordVerification`].
+pub fn check_verification_preconditions(
+    phase: TaskPhase,
+    attempt_exec: ExecutionStatus,
+    status: VerificationStatus,
+    exit_code: Option<i32>,
+    tests_run: u32,
+    tests_failed: u32,
+) -> Result<(), &'static str> {
+    if phase != TaskPhase::Verifying || attempt_exec != ExecutionStatus::Succeeded {
+        return Err("verification requires a succeeded active attempt in verifying phase");
+    }
+    if status == VerificationStatus::NotRun {
+        return Err("recorded verification status must be passed or failed");
+    }
+    if status == VerificationStatus::Passed
+        && (exit_code != Some(0) || tests_run == 0 || tests_failed > 0)
+    {
+        return Err(
+            "verification cannot be passed unless exit_code==0, tests_run>0, tests_failed==0",
+        );
+    }
+    Ok(())
+}
+
+/// Pure precondition check for [`Command::RecordBaselineCheck`].
+pub fn check_baseline_check_preconditions(
+    phase: TaskPhase,
+    attempt_verif: VerificationStatus,
+    clean: bool,
+    commits_match: bool,
+) -> Result<(), &'static str> {
+    if phase != TaskPhase::Merging || attempt_verif != VerificationStatus::Passed {
+        return Err("baseline check requires passed verification in merging phase");
+    }
+    if clean && !commits_match {
+        return Err("baseline cannot be clean when observed_commit != baseline_commit");
+    }
+    Ok(())
+}
+
+/// Pure precondition check for [`Command::RecordMerge`].
+pub fn check_merge_preconditions(
+    phase: TaskPhase,
+    attempt_verif: VerificationStatus,
+    attempt_baseline_clean: Option<bool>,
+    attempt_merge: MergeStatus,
+    status: MergeStatus,
+    has_merged_commit: bool,
+) -> Result<(), &'static str> {
+    if attempt_verif != VerificationStatus::Passed {
+        return Err("merge requires passed verification for the active attempt");
+    }
+    match status {
+        MergeStatus::Applied => {
+            if attempt_baseline_clean != Some(true) {
+                return Err("cannot mark merge applied without clean baseline check");
+            }
+            if !has_merged_commit {
+                return Err("applied merge requires merged_commit");
+            }
+            Ok(())
+        }
+        MergeStatus::Conflict | MergeStatus::Drifted | MergeStatus::Failed => Ok(()),
+        MergeStatus::RolledBack => {
+            if phase != TaskPhase::Reverifying && attempt_merge != MergeStatus::Applied {
+                return Err("rolled_back merge status requires a previously applied merge");
+            }
+            Ok(())
+        }
+        MergeStatus::Pending => Err("invalid recorded merge status: Pending"),
+        MergeStatus::NotApplicable => Err("invalid recorded merge status: NotApplicable"),
+    }
+}
+
+/// Pure precondition check for [`Command::RecordPostMergeVerification`].
+pub fn check_post_merge_preconditions(
+    phase: TaskPhase,
+    attempt_merge: MergeStatus,
+    status: VerificationStatus,
+    exit_code: Option<i32>,
+    tests_run: u32,
+    tests_failed: u32,
+) -> Result<(), &'static str> {
+    if phase != TaskPhase::Reverifying || attempt_merge != MergeStatus::Applied {
+        return Err("post-merge verification requires an applied merge in reverifying phase");
+    }
+    if status == VerificationStatus::NotRun {
+        return Err("post-merge verification status must be passed or failed");
+    }
+    if status == VerificationStatus::Passed
+        && (exit_code != Some(0) || tests_run == 0 || tests_failed > 0)
+    {
+        return Err(
+            "post-merge verification cannot pass unless exit_code==0, tests_run>0, tests_failed==0",
+        );
+    }
+    Ok(())
+}
+
+/// Pure precondition check for [`Command::RecordDelivery`].
+pub fn check_delivery_preconditions(
+    execution_status: ExecutionStatus,
+    verification_status: VerificationStatus,
+    baseline_clean: Option<bool>,
+    merge_status: MergeStatus,
+    post_merge_verification_status: VerificationStatus,
+) -> Result<(), &'static str> {
+    if execution_status != ExecutionStatus::Succeeded
+        || verification_status != VerificationStatus::Passed
+        || baseline_clean != Some(true)
+        || merge_status != MergeStatus::Applied
+        || post_merge_verification_status != VerificationStatus::Passed
+    {
+        return Err(
+            "cannot mark delivered unless execution, verification, baseline check, merge, and post-merge verification all passed",
+        );
+    }
+    Ok(())
+}
+
 /// Result of executing a command against [`KernelState`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransitionOutput {
@@ -395,44 +600,24 @@ impl KernelState {
         validate_id("event_id", &env.event_id)?;
 
         let digest = envelope_digest(env)?;
+        let existing_matches = env.seq <= self.last_seq
+            && self
+                .event_digests
+                .get(&env.seq)
+                .is_some_and(|existing| existing == &digest);
 
-        if self.initialized && env.run_id != self.run_id {
-            return Err(CoreError::RunIdMismatch {
-                expected: self.run_id.clone(),
-                actual: env.run_id.clone(),
-            });
-        }
-
-        if env.seq == 0 {
-            return Err(CoreError::OutOfOrderSequence {
-                run_id: env.run_id.clone(),
-                expected: self.last_seq + 1,
-                actual: 0,
-            });
-        }
-
-        if env.seq <= self.last_seq {
-            return match self.event_digests.get(&env.seq) {
-                Some(existing) if existing == &digest => Ok(ApplyOutcome::DuplicateIgnored),
-                _ => Err(CoreError::SequenceConflict {
-                    run_id: env.run_id.clone(),
-                    seq: env.seq,
-                }),
-            };
-        }
-
-        let expected =
-            self.last_seq
-                .checked_add(1)
-                .ok_or_else(|| CoreError::ArithmeticOverflow {
-                    context: "expected sequence".to_string(),
-                })?;
-        if env.seq != expected {
-            return Err(CoreError::OutOfOrderSequence {
-                run_id: env.run_id.clone(),
-                expected,
-                actual: env.seq,
-            });
+        match classify_envelope_sequence(
+            self.initialized,
+            &self.run_id,
+            self.last_seq,
+            &env.run_id,
+            env.seq,
+            existing_matches,
+        )? {
+            EnvelopeSequenceDecision::DuplicateIgnored => {
+                return Ok(ApplyOutcome::DuplicateIgnored);
+            }
+            EnvelopeSequenceDecision::ApplyNext { .. } => {}
         }
 
         self.apply_payload(&env.run_id, env.timestamp_ms, &env.payload)?;
@@ -699,24 +884,17 @@ impl KernelState {
                 self.require_initialized(run_id)?;
                 let task = self.require_task(&task_id)?;
                 let attempt = self.require_attempt(&task_id, &attempt_id)?;
-                if task.phase != TaskPhase::Running
-                    || task.active_attempt_id.as_deref() != Some(attempt_id.as_str())
-                    || attempt.execution_status != ExecutionStatus::Running
-                {
+                if task.active_attempt_id.as_deref() != Some(attempt_id.as_str()) {
                     return Err(CoreError::InvalidTransition {
                         task_id,
                         reason: "attempt is not currently running".into(),
                     });
                 }
-                if matches!(
-                    status,
-                    ExecutionStatus::NotStarted | ExecutionStatus::Running
-                ) {
-                    return Err(CoreError::InvalidTransition {
-                        task_id,
-                        reason: format!("invalid terminal execution status: {status:?}"),
-                    });
-                }
+                check_execution_finish_preconditions(task.phase, attempt.execution_status, status)
+                    .map_err(|reason| CoreError::InvalidTransition {
+                        task_id: task_id.clone(),
+                        reason: reason.into(),
+                    })?;
                 let effects = if status == ExecutionStatus::Succeeded {
                     vec![Effect::RunVerification {
                         task_id: task_id.clone(),
@@ -747,10 +925,7 @@ impl KernelState {
                 self.require_initialized(run_id)?;
                 let task = self.require_task(&task_id)?;
                 let attempt = self.require_attempt(&task_id, &attempt_id)?;
-                if task.phase != TaskPhase::Verifying
-                    || task.active_attempt_id.as_deref() != Some(attempt_id.as_str())
-                    || attempt.execution_status != ExecutionStatus::Succeeded
-                {
+                if task.active_attempt_id.as_deref() != Some(attempt_id.as_str()) {
                     return Err(CoreError::InvalidTransition {
                         task_id,
                         reason:
@@ -758,22 +933,18 @@ impl KernelState {
                                 .into(),
                     });
                 }
-                if status == VerificationStatus::NotRun {
-                    return Err(CoreError::InvalidTransition {
-                        task_id,
-                        reason: "recorded verification status must be passed or failed".into(),
-                    });
-                }
-                if status == VerificationStatus::Passed
-                    && (exit_code != Some(0) || tests_run == 0 || tests_failed > 0)
-                {
-                    return Err(CoreError::InvalidTransition {
-                        task_id,
-                        reason:
-                            "verification cannot be passed unless exit_code==0, tests_run>0, tests_failed==0"
-                                .into(),
-                    });
-                }
+                check_verification_preconditions(
+                    task.phase,
+                    attempt.execution_status,
+                    status,
+                    exit_code,
+                    tests_run,
+                    tests_failed,
+                )
+                .map_err(|reason| CoreError::InvalidTransition {
+                    task_id: task_id.clone(),
+                    reason: reason.into(),
+                })?;
                 let effects = if status == VerificationStatus::Passed {
                     vec![Effect::CheckBaseline {
                         task_id: task_id.clone(),
@@ -807,23 +978,23 @@ impl KernelState {
                 validate_id("observed_commit", &observed_commit)?;
                 let task = self.require_task(&task_id)?;
                 let attempt = self.require_attempt(&task_id, &attempt_id)?;
-                if task.phase != TaskPhase::Merging
-                    || task.active_attempt_id.as_deref() != Some(attempt_id.as_str())
-                    || attempt.verification_status != VerificationStatus::Passed
-                {
+                if task.active_attempt_id.as_deref() != Some(attempt_id.as_str()) {
                     return Err(CoreError::InvalidTransition {
                         task_id,
                         reason: "baseline check requires passed verification in merging phase"
                             .into(),
                     });
                 }
-                if clean && observed_commit != attempt.baseline_commit {
-                    return Err(CoreError::InvalidTransition {
-                        task_id,
-                        reason: "baseline cannot be clean when observed_commit != baseline_commit"
-                            .into(),
-                    });
-                }
+                check_baseline_check_preconditions(
+                    task.phase,
+                    attempt.verification_status,
+                    clean,
+                    observed_commit == attempt.baseline_commit,
+                )
+                .map_err(|reason| CoreError::InvalidTransition {
+                    task_id: task_id.clone(),
+                    reason: reason.into(),
+                })?;
                 let effects = if clean {
                     vec![Effect::MergeCandidate {
                         task_id: task_id.clone(),
@@ -859,23 +1030,26 @@ impl KernelState {
                 self.require_initialized(run_id)?;
                 let task = self.require_task(&task_id)?;
                 let attempt = self.require_attempt(&task_id, &attempt_id)?;
-                if task.active_attempt_id.as_deref() != Some(attempt_id.as_str())
-                    || attempt.verification_status != VerificationStatus::Passed
-                {
+                if task.active_attempt_id.as_deref() != Some(attempt_id.as_str()) {
                     return Err(CoreError::InvalidTransition {
                         task_id,
                         reason: "merge requires passed verification for the active attempt".into(),
                     });
                 }
+                check_merge_preconditions(
+                    task.phase,
+                    attempt.verification_status,
+                    attempt.baseline_clean,
+                    attempt.merge_status,
+                    status,
+                    merged_commit.is_some(),
+                )
+                .map_err(|reason| CoreError::InvalidTransition {
+                    task_id: task_id.clone(),
+                    reason: reason.into(),
+                })?;
                 match status {
                     MergeStatus::Applied => {
-                        if attempt.baseline_clean != Some(true) {
-                            return Err(CoreError::InvalidTransition {
-                                task_id,
-                                reason: "cannot mark merge applied without clean baseline check"
-                                    .into(),
-                            });
-                        }
                         let commit =
                             merged_commit
                                 .clone()
@@ -921,29 +1095,17 @@ impl KernelState {
                             }],
                         ))
                     }
-                    MergeStatus::RolledBack => {
-                        if task.phase != TaskPhase::Reverifying
-                            && attempt.merge_status != MergeStatus::Applied
-                        {
-                            return Err(CoreError::InvalidTransition {
-                                task_id,
-                                reason:
-                                    "rolled_back merge status requires a previously applied merge"
-                                        .into(),
-                            });
-                        }
-                        Ok((
-                            vec![EventPayload::MergeRecorded {
-                                task_id,
-                                attempt_id,
-                                status,
-                                merged_commit,
-                                patch_path,
-                                diagnostic,
-                            }],
-                            vec![],
-                        ))
-                    }
+                    MergeStatus::RolledBack => Ok((
+                        vec![EventPayload::MergeRecorded {
+                            task_id,
+                            attempt_id,
+                            status,
+                            merged_commit,
+                            patch_path,
+                            diagnostic,
+                        }],
+                        vec![],
+                    )),
                     MergeStatus::Pending | MergeStatus::NotApplicable => {
                         Err(CoreError::InvalidTransition {
                             task_id,
@@ -964,10 +1126,7 @@ impl KernelState {
                 self.require_initialized(run_id)?;
                 let task = self.require_task(&task_id)?;
                 let attempt = self.require_attempt(&task_id, &attempt_id)?;
-                if task.phase != TaskPhase::Reverifying
-                    || task.active_attempt_id.as_deref() != Some(attempt_id.as_str())
-                    || attempt.merge_status != MergeStatus::Applied
-                {
+                if task.active_attempt_id.as_deref() != Some(attempt_id.as_str()) {
                     return Err(CoreError::InvalidTransition {
                         task_id,
                         reason:
@@ -975,22 +1134,18 @@ impl KernelState {
                                 .into(),
                     });
                 }
-                if status == VerificationStatus::NotRun {
-                    return Err(CoreError::InvalidTransition {
-                        task_id,
-                        reason: "post-merge verification status must be passed or failed".into(),
-                    });
-                }
-                if status == VerificationStatus::Passed
-                    && (exit_code != Some(0) || tests_run == 0 || tests_failed > 0)
-                {
-                    return Err(CoreError::InvalidTransition {
-                        task_id,
-                        reason:
-                            "post-merge verification cannot pass unless exit_code==0, tests_run>0, tests_failed==0"
-                                .into(),
-                    });
-                }
+                check_post_merge_preconditions(
+                    task.phase,
+                    attempt.merge_status,
+                    status,
+                    exit_code,
+                    tests_run,
+                    tests_failed,
+                )
+                .map_err(|reason| CoreError::InvalidTransition {
+                    task_id: task_id.clone(),
+                    reason: reason.into(),
+                })?;
                 let effects = if status == VerificationStatus::Failed {
                     vec![Effect::RollbackMerge {
                         task_id: task_id.clone(),
@@ -1026,19 +1181,17 @@ impl KernelState {
                         reason: "delivery must reference the active attempt".into(),
                     });
                 }
-                if attempt.execution_status != ExecutionStatus::Succeeded
-                    || attempt.verification_status != VerificationStatus::Passed
-                    || attempt.baseline_clean != Some(true)
-                    || attempt.merge_status != MergeStatus::Applied
-                    || attempt.post_merge_verification_status != VerificationStatus::Passed
-                {
-                    return Err(CoreError::InvalidTransition {
-                        task_id,
-                        reason:
-                            "cannot mark delivered unless execution, verification, baseline check, merge, and post-merge verification all passed"
-                                .into(),
-                    });
-                }
+                check_delivery_preconditions(
+                    attempt.execution_status,
+                    attempt.verification_status,
+                    attempt.baseline_clean,
+                    attempt.merge_status,
+                    attempt.post_merge_verification_status,
+                )
+                .map_err(|reason| CoreError::InvalidTransition {
+                    task_id: task_id.clone(),
+                    reason: reason.into(),
+                })?;
                 Ok((
                     vec![EventPayload::DeliveryRecorded {
                         task_id,

@@ -16,6 +16,8 @@ function resolveAxonBin() {
   const repo = fileURLToPath(new URL('../../', import.meta.url));
   for (const candidate of [
     process.env.AXON_TEST_BIN,
+    process.env.CARGO_TARGET_DIR && path.join(process.env.CARGO_TARGET_DIR, 'debug', executable),
+    process.env.CARGO_TARGET_DIR && path.join(process.env.CARGO_TARGET_DIR, 'release', executable),
     path.join(repo, 'target', 'release', executable),
     path.join(repo, 'target', 'debug', executable),
   ]) {
