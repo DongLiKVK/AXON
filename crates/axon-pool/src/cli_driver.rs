@@ -866,6 +866,8 @@ fn spawn_dispatch_json(
             cmd.env(key, val);
         }
     }
+    // Mark spawned CLI workers so host PreToolUse/Stop hooks never self-block.
+    cmd.env("AXON_WORKER", "1");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1069,5 +1071,31 @@ mod tests {
             resolve_dispatch_script_from(None, Some(&script_str)),
             Some(script)
         );
+    }
+
+    #[test]
+    fn spawn_dispatch_json_injects_axon_worker_and_strips_ambient_env() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let script = tmp.path().join("echo_env.mjs");
+        std::fs::write(
+            &script,
+            "process.stdout.write(JSON.stringify({ ok: true, worker: process.env.AXON_WORKER || '', leaked: process.env.AXON_TEST_SECRET_LEAK || process.env.CARGO_PKG_NAME || '' }) + '\\n');\n",
+        )
+        .unwrap();
+
+        let (doc, code) = spawn_dispatch_json(
+            &resolve_node_exe(),
+            &script,
+            &[],
+            None,
+            10_000,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        assert_eq!(code, Some(0));
+        assert_eq!(doc["ok"], true);
+        assert_eq!(doc["worker"], "1");
+        assert_eq!(doc["leaked"], "");
     }
 }

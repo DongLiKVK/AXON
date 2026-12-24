@@ -9,7 +9,7 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axon_core::sha256_hex;
@@ -54,6 +54,12 @@ const TERMINAL_JOB_STATUSES: &[&str] = &[
 pub const STATE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// Maximum number of session state JSON files retained in the state directory.
 pub const DEFAULT_MAX_STATE_FILES: usize = 128;
+/// Stamp filename written in a parent `wt_*` directory to mark an Axon worker worktree.
+const WORKTREE_OWNER_STAMP_FILE: &str = "axon-pool-worktree-owner.json";
+/// Maximum ancestor depth walked when checking for a stamped Axon worker worktree.
+const MAX_WORKTREE_ANCESTOR_DEPTH: usize = 16;
+/// Maximum bytes accepted for a worktree owner stamp JSON file.
+const MAX_WORKTREE_STAMP_BYTES: u64 = 64 * 1024;
 
 const GATED_ANTIGRAVITY_TYPES: &[&str] = &["scout", "worker", "research", "self"];
 const EXEMPT_SUBAGENT_TYPES: &[&str] = &["browser", "image-generator", "runner"];
@@ -850,6 +856,92 @@ fn is_child_or_bypassed(obj: &serde_json::Map<String, Value>, env: &EvalEnv) -> 
         .unwrap_or("");
     if !parent_sid.is_empty() && parent_sid != sid {
         return true;
+    }
+
+    if is_axon_worker_worktree(obj) {
+        return true;
+    }
+
+    false
+}
+
+fn is_axon_worker_worktree(obj: &serde_json::Map<String, Value>) -> bool {
+    if let Some(cwd) = obj.get("cwd").and_then(Value::as_str).map(str::trim)
+        && !cwd.is_empty()
+        && path_is_stamped_axon_worktree(Path::new(cwd))
+    {
+        return true;
+    }
+
+    if let Some(paths) = obj
+        .get("workspacePaths")
+        .or_else(|| obj.get("workspace_paths"))
+        .and_then(Value::as_array)
+    {
+        for raw in paths {
+            if let Some(p) = raw.as_str().map(str::trim)
+                && !p.is_empty()
+                && path_is_stamped_axon_worktree(Path::new(p))
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn path_is_stamped_axon_worktree(path: &Path) -> bool {
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+
+    for anc in path.ancestors().take(MAX_WORKTREE_ANCESTOR_DEPTH) {
+        if anc.file_name().and_then(|s| s.to_str()) != Some("repo") {
+            continue;
+        }
+        let Some(parent) = anc.parent() else {
+            continue;
+        };
+        if !parent
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with("wt_"))
+        {
+            continue;
+        }
+        let stamp_path = parent.join(WORKTREE_OWNER_STAMP_FILE);
+        let Ok(meta) = fs::symlink_metadata(&stamp_path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_WORKTREE_STAMP_BYTES {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&stamp_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let Some(map) = val.as_object() else {
+            continue;
+        };
+        let has_attempt_id = map
+            .get("attemptId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let has_worktree_path = map
+            .get("worktreePath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if has_attempt_id && has_worktree_path {
+            return true;
+        }
     }
 
     false
@@ -3027,5 +3119,122 @@ mod tests {
         });
         assert_eq!(evaluate_event(Some(&done_poll), &cfg), json!({}));
         assert_eq!(evaluate_event(Some(&stop_evt), &cfg), json!({}));
+    }
+
+    #[test]
+    fn axon_worker_worktree_stamp_bypasses_hooks_safely() {
+        let dir = tempdir().unwrap();
+        let env = EvalEnv {
+            axon_hook_off: false,
+            axon_worker: false,
+            pool_port: None,
+            state_dir_override: None,
+        };
+
+        let wt_ok = dir.path().join("wt_job_abc123");
+        let repo_ok = wt_ok.join("repo");
+        let nested_ok = repo_ok.join("crates").join("a");
+        fs::create_dir_all(&nested_ok).unwrap();
+        fs::write(
+            wt_ok.join(WORKTREE_OWNER_STAMP_FILE),
+            json!({
+                "attemptId": "job_abc123",
+                "worktreePath": repo_ok.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let repo_ok_str = repo_ok.to_string_lossy().to_string();
+        let nested_ok_str = nested_ok.to_string_lossy().to_string();
+
+        assert!(is_child_or_bypassed(
+            json!({ "cwd": repo_ok_str }).as_object().unwrap(),
+            &env
+        ));
+        assert!(is_child_or_bypassed(
+            json!({ "cwd": nested_ok_str }).as_object().unwrap(),
+            &env
+        ));
+        assert!(is_child_or_bypassed(
+            json!({ "workspacePaths": [repo_ok_str] })
+                .as_object()
+                .unwrap(),
+            &env
+        ));
+
+        // Missing stamp file.
+        let repo_nostamp = dir.path().join("wt_job_nostamp").join("repo");
+        fs::create_dir_all(&repo_nostamp).unwrap();
+        assert!(!is_child_or_bypassed(
+            json!({ "cwd": repo_nostamp.to_string_lossy() })
+                .as_object()
+                .unwrap(),
+            &env
+        ));
+
+        // Malformed stamp: missing attemptId.
+        let wt_badfields = dir.path().join("wt_job_badfields");
+        let repo_badfields = wt_badfields.join("repo");
+        fs::create_dir_all(&repo_badfields).unwrap();
+        fs::write(
+            wt_badfields.join(WORKTREE_OWNER_STAMP_FILE),
+            json!({ "worktreePath": repo_badfields.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+        assert!(!is_child_or_bypassed(
+            json!({ "cwd": repo_badfields.to_string_lossy() })
+                .as_object()
+                .unwrap(),
+            &env
+        ));
+
+        // Malformed stamp: invalid JSON.
+        let wt_badjson = dir.path().join("wt_job_badjson");
+        let repo_badjson = wt_badjson.join("repo");
+        fs::create_dir_all(&repo_badjson).unwrap();
+        fs::write(
+            wt_badjson.join(WORKTREE_OWNER_STAMP_FILE),
+            "{not valid json",
+        )
+        .unwrap();
+        assert!(!is_child_or_bypassed(
+            json!({ "cwd": repo_badjson.to_string_lossy() })
+                .as_object()
+                .unwrap(),
+            &env
+        ));
+
+        // ParentDir traversal rejected.
+        let traversal = repo_ok.join("..").join("repo");
+        assert!(!is_child_or_bypassed(
+            json!({ "cwd": traversal.to_string_lossy() })
+                .as_object()
+                .unwrap(),
+            &env
+        ));
+
+        // Regular worktree path without wt_*/repo + stamp.
+        assert!(!is_child_or_bypassed(
+            json!({ "cwd": ".local/worktrees/e-line" })
+                .as_object()
+                .unwrap(),
+            &env
+        ));
+
+        // Stamp path passed only in toolCall.args.Path must NOT trigger bypass.
+        assert!(!is_child_or_bypassed(
+            json!({
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {
+                        "Path": repo_ok.join("src").join("lib.rs").to_string_lossy()
+                    }
+                }
+            })
+            .as_object()
+            .unwrap(),
+            &env
+        ));
     }
 }
