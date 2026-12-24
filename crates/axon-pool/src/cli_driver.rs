@@ -11,11 +11,12 @@ use std::env;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::PoolError;
@@ -24,10 +25,14 @@ use crate::worktree::dos_git_path;
 pub const CLI_RESERVE_THRESHOLD: f64 = 0.10;
 pub const CLI_CONSERVE_THRESHOLD: f64 = 0.25;
 pub const DEFAULT_CLI_MODEL: &str = "gemini-4-neon-low";
+pub const AXON_PROGRESS_PREFIX: &str = "@@AXON_PROGRESS ";
+pub const AXON_PROGRESS_ENV: &str = "AXON_PROGRESS_STDERR";
 
 const MAX_READONLY_PROMPT_BYTES: usize = 16_384;
 const MAX_WRITER_PROMPT_BYTES: usize = 65_536;
 const MAX_CHILD_STREAM_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PROGRESS_LINE_BYTES: usize = 1024;
+const MAX_PROGRESS_LINE_SCRATCH_BYTES: usize = 4096;
 const PROBE_TIMEOUT_MS: u64 = 60_000;
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -121,6 +126,29 @@ pub struct CliDriverRunResult {
     pub stage: Option<String>,
 }
 
+/// Sanitized streaming progress event emitted on `stderr` with prefix `@@AXON_PROGRESS `.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliProgressEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts_ms: Option<u64>,
+}
+
+/// Thread-safe callback invoked live while `dispatch.mjs` emits progress events on `stderr`.
+pub type CliProgressCallback = Arc<dyn Fn(CliProgressEvent) + Send + Sync>;
+
 /// Process-boundary driver for the standalone `dispatch.mjs` CLI dispatcher.
 #[derive(Debug, Clone)]
 pub struct CliDriver {
@@ -172,6 +200,7 @@ impl CliDriver {
             None,
             PROBE_TIMEOUT_MS,
             cancel,
+            None,
         )?;
         let Some(arr) = doc.get("accounts").and_then(Value::as_array) else {
             let err = doc
@@ -199,6 +228,20 @@ impl CliDriver {
         timeout_ms: u64,
         cancel: &AtomicBool,
     ) -> Result<CliDriverRunResult, PoolError> {
+        self.run_readonly_with_progress(account, model, prompt, timeout_ms, cancel, None)
+    }
+
+    /// Run a read-only CLI prompt via `node dispatch.mjs task <account> <model>`, optionally
+    /// streaming sanitized progress events from `stderr`.
+    pub fn run_readonly_with_progress(
+        &self,
+        account: &str,
+        model: &str,
+        prompt: &str,
+        timeout_ms: u64,
+        cancel: &AtomicBool,
+        progress: Option<CliProgressCallback>,
+    ) -> Result<CliDriverRunResult, PoolError> {
         validate_account_name(account)?;
         validate_cli_model(model)?;
         validate_cli_prompt(prompt, false)?;
@@ -215,6 +258,7 @@ impl CliDriver {
             Some(prompt),
             timeout_ms,
             cancel,
+            progress,
         )?;
         Ok(parse_run_result(
             account,
@@ -235,6 +279,30 @@ impl CliDriver {
         timeout_ms: u64,
         cancel: &AtomicBool,
     ) -> Result<CliDriverRunResult, PoolError> {
+        self.run_writer_with_progress(
+            account,
+            model,
+            workspace_dir,
+            prompt,
+            timeout_ms,
+            cancel,
+            None,
+        )
+    }
+
+    /// Run an isolated workspace writer prompt via `node dispatch.mjs write <account> <model> <dir>`,
+    /// optionally streaming sanitized progress events from `stderr`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_writer_with_progress(
+        &self,
+        account: &str,
+        model: &str,
+        workspace_dir: &Path,
+        prompt: &str,
+        timeout_ms: u64,
+        cancel: &AtomicBool,
+        progress: Option<CliProgressCallback>,
+    ) -> Result<CliDriverRunResult, PoolError> {
         validate_account_name(account)?;
         validate_cli_model(model)?;
         validate_cli_prompt(prompt, true)?;
@@ -252,6 +320,7 @@ impl CliDriver {
             Some(prompt),
             timeout_ms,
             cancel,
+            progress,
         )?;
         Ok(parse_run_result(
             account,
@@ -839,6 +908,59 @@ fn sanitize_error_token(raw: &str) -> String {
     }
 }
 
+/// Parse and strictly sanitize a single `stderr` progress line prefixed with `@@AXON_PROGRESS `.
+pub fn parse_progress_line(line: &str) -> Option<CliProgressEvent> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if !trimmed.starts_with(AXON_PROGRESS_PREFIX) || trimmed.len() > MAX_PROGRESS_LINE_BYTES {
+        return None;
+    }
+    let val = serde_json::from_str::<Value>(&trimmed[AXON_PROGRESS_PREFIX.len()..]).ok()?;
+    let obj = val.as_object()?;
+    let stage = obj
+        .get("stage")
+        .and_then(Value::as_str)
+        .and_then(|s| sanitize_progress_token(s, 32, false));
+    let model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|m| validate_cli_model(m).is_ok())
+        .map(str::to_string);
+    let tool_calls = obj.get("toolCalls").and_then(Value::as_u64);
+    let tool_name = obj
+        .get("toolName")
+        .and_then(Value::as_str)
+        .and_then(|s| sanitize_progress_token(s, 48, true));
+    let step_state = obj
+        .get("stepState")
+        .and_then(Value::as_str)
+        .and_then(|s| sanitize_progress_token(s, 24, false));
+    let bytes = obj.get("bytes").and_then(Value::as_u64);
+    let ts_ms = obj.get("tsMs").and_then(Value::as_u64);
+    Some(CliProgressEvent {
+        stage,
+        model,
+        tool_calls,
+        tool_name,
+        step_state,
+        bytes,
+        ts_ms,
+    })
+}
+
+fn sanitize_progress_token(raw: &str, max_len: usize, allow_dot_colon: bool) -> Option<String> {
+    let token: String = raw
+        .trim()
+        .chars()
+        .filter(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '-')
+                || (allow_dot_colon && matches!(c, '.' | ':'))
+        })
+        .take(max_len)
+        .collect();
+    if token.is_empty() { None } else { Some(token) }
+}
+
 fn spawn_dispatch_json(
     node_exe: &Path,
     script_path: &Path,
@@ -846,6 +968,7 @@ fn spawn_dispatch_json(
     stdin_prompt: Option<&str>,
     timeout_ms: u64,
     cancel: &AtomicBool,
+    progress: Option<CliProgressCallback>,
 ) -> Result<(Value, Option<i32>), PoolError> {
     if cancel.load(Ordering::Acquire) {
         return Err(PoolError::Cancelled);
@@ -868,6 +991,9 @@ fn spawn_dispatch_json(
     }
     // Mark spawned CLI workers so host PreToolUse/Stop hooks never self-block.
     cmd.env("AXON_WORKER", "1");
+    if progress.is_some() {
+        cmd.env(AXON_PROGRESS_ENV, "1");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -894,7 +1020,10 @@ fn spawn_dispatch_json(
     }
 
     let stdout_handle = child.stdout.take().map(spawn_bounded_reader);
-    let stderr_handle = child.stderr.take().map(spawn_bounded_reader);
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|r| spawn_stderr_progress_reader(r, progress));
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
 
     let status = loop {
@@ -960,6 +1089,63 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(mut reader: R) -> thread::Join
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
+            }
+        }
+        out
+    })
+}
+
+fn spawn_stderr_progress_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    progress: Option<CliProgressCallback>,
+) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        let mut line_buf = Vec::new();
+        let mut discard_line = false;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let chunk = &buf[..n];
+                    let remaining = MAX_CHILD_STREAM_BYTES.saturating_sub(out.len());
+                    if remaining > 0 {
+                        out.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                    if let Some(cb) = progress.as_ref() {
+                        for &b in chunk {
+                            if b == b'\n' {
+                                if !discard_line && !line_buf.is_empty() {
+                                    let line = String::from_utf8_lossy(&line_buf);
+                                    if let Some(ev) = parse_progress_line(&line) {
+                                        cb(ev);
+                                    }
+                                }
+                                line_buf.clear();
+                                discard_line = false;
+                            } else if !discard_line {
+                                if line_buf.len() < MAX_PROGRESS_LINE_SCRATCH_BYTES {
+                                    line_buf.push(b);
+                                } else {
+                                    line_buf.clear();
+                                    discard_line = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if let Some(cb) = progress.as_ref()
+            && !discard_line
+            && !line_buf.is_empty()
+        {
+            let line = String::from_utf8_lossy(&line_buf);
+            if let Some(ev) = parse_progress_line(&line) {
+                cb(ev);
             }
         }
         out
@@ -1090,6 +1276,7 @@ mod tests {
             None,
             10_000,
             &AtomicBool::new(false),
+            None,
         )
         .unwrap();
 
@@ -1097,5 +1284,125 @@ mod tests {
         assert_eq!(doc["ok"], true);
         assert_eq!(doc["worker"], "1");
         assert_eq!(doc["leaked"], "");
+    }
+
+    #[test]
+    fn parse_progress_line_valid_and_sanitizes_fields() {
+        let valid = r#"@@AXON_PROGRESS {"stage":"tool_exec","model":"gemini-4-neon-low","toolCalls":3,"toolName":"mcp:fs.read_file","stepState":"running","bytes":512,"tsMs":1700000000123,"prompt":"secret","args":{"k":"v"},"response":"hidden"}"#;
+        let ev = parse_progress_line(&format!("{valid}\r\n")).expect("valid progress line");
+        assert_eq!(
+            ev,
+            CliProgressEvent {
+                stage: Some("tool_exec".into()),
+                model: Some("gemini-4-neon-low".into()),
+                tool_calls: Some(3),
+                tool_name: Some("mcp:fs.read_file".into()),
+                step_state: Some("running".into()),
+                bytes: Some(512),
+                ts_ms: Some(1_700_000_000_123),
+            }
+        );
+
+        let dirty = format!(
+            r#"@@AXON_PROGRESS {{"stage":"bad!@#{}","model":"orchestrator-neon","toolName":"a b/{}","stepState":"ok$%^&{}","toolCalls":-1}}"#,
+            "s".repeat(40),
+            "t".repeat(60),
+            "x".repeat(30),
+        );
+        let sanitized = parse_progress_line(&dirty).expect("sanitized progress line");
+        assert_eq!(sanitized.stage.as_deref().map(str::len), Some(32));
+        assert!(sanitized.stage.as_deref().unwrap().starts_with("bads"));
+        assert_eq!(sanitized.model, None);
+        assert_eq!(sanitized.tool_name.as_deref().map(str::len), Some(48));
+        assert!(sanitized.tool_name.as_deref().unwrap().starts_with("abt"));
+        assert_eq!(sanitized.step_state.as_deref().map(str::len), Some(24));
+        assert!(sanitized.step_state.as_deref().unwrap().starts_with("okx"));
+        assert_eq!(sanitized.tool_calls, None);
+
+        // Empty-after-sanitization fields become None.
+        let empty_tokens = r#"@@AXON_PROGRESS {"stage":"!!!","model":"unknown-model-1","toolName":"   ","stepState":"$$$"}"#;
+        let ev_empty = parse_progress_line(empty_tokens).expect("empty sanitized tokens");
+        assert_eq!(ev_empty, CliProgressEvent::default());
+
+        // Non-progress, non-object, and overlong lines are rejected.
+        assert_eq!(parse_progress_line(r#"{"stage":"init"}"#), None);
+        assert_eq!(parse_progress_line("@@AXON_PROGRESS [1,2,3]"), None);
+        assert_eq!(parse_progress_line("@@AXON_PROGRESS not-json"), None);
+        let overlong = format!(
+            r#"@@AXON_PROGRESS {{"stage":"{}"}}"#,
+            "a".repeat(MAX_PROGRESS_LINE_BYTES)
+        );
+        assert_eq!(parse_progress_line(&overlong), None);
+    }
+
+    #[test]
+    fn stderr_progress_reader_handles_split_chunks_and_eof() {
+        struct ChunkedReader {
+            chunks: Vec<Vec<u8>>,
+            idx: usize,
+        }
+
+        impl Read for ChunkedReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.idx >= self.chunks.len() {
+                    return Ok(0);
+                }
+                let src = &self.chunks[self.idx];
+                let n = src.len().min(buf.len());
+                buf[..n].copy_from_slice(&src[..n]);
+                if n == src.len() {
+                    self.idx += 1;
+                } else {
+                    self.chunks[self.idx] = src[n..].to_vec();
+                }
+                Ok(n)
+            }
+        }
+
+        let overlong_noise = format!("{}\n", "z".repeat(MAX_PROGRESS_LINE_SCRATCH_BYTES + 128));
+        let chunks = vec![
+            b"plain stderr noise\n@@AXON_PRO".to_vec(),
+            b"GRESS {\"stage\":\"spawn\",\"model\":\"gemini-4-neon-low\",\"tsMs\":10}\r\n".to_vec(),
+            overlong_noise.into_bytes(),
+            b"@@AXON_PROGRESS {\"stage\":\"tool\",\"toolCalls\":2,\"toolName\":\"fs.read\"}\n"
+                .to_vec(),
+            b"@@AXON_PROGRESS {\"stage\":\"done\",\"stepState\":\"ok\",\"bytes\":42}".to_vec(),
+        ];
+        let expected_len: usize = chunks.iter().map(Vec::len).sum();
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let cb: CliProgressCallback = Arc::new(move |ev| {
+            sink.lock().unwrap().push(ev);
+        });
+
+        let handle = spawn_stderr_progress_reader(ChunkedReader { chunks, idx: 0 }, Some(cb));
+        let raw = handle.join().unwrap();
+        assert_eq!(raw.len(), expected_len);
+
+        let collected = events.lock().unwrap().clone();
+        assert_eq!(
+            collected,
+            vec![
+                CliProgressEvent {
+                    stage: Some("spawn".into()),
+                    model: Some("gemini-4-neon-low".into()),
+                    ts_ms: Some(10),
+                    ..Default::default()
+                },
+                CliProgressEvent {
+                    stage: Some("tool".into()),
+                    tool_calls: Some(2),
+                    tool_name: Some("fs.read".into()),
+                    ..Default::default()
+                },
+                CliProgressEvent {
+                    stage: Some("done".into()),
+                    step_state: Some("ok".into()),
+                    bytes: Some(42),
+                    ..Default::default()
+                },
+            ]
+        );
     }
 }

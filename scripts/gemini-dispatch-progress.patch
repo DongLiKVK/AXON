@@ -1,0 +1,153 @@
+diff --git a/dispatch.mjs b/dispatch.mjs
+--- a/dispatch.mjs
++++ b/dispatch.mjs
+@@ -126,12 +126,48 @@
+   return env;
+ }
+ 
+-export function capture(spec, input, options, timeoutMs, signal) {
++const PROGRESS_ENABLED = process.env.AXON_PROGRESS_STDERR === '1';
++function emitProgress(event) {
++  if (!PROGRESS_ENABLED || !event || typeof event !== 'object') return;
++  try {
++    const line = '@@AXON_PROGRESS ' + JSON.stringify({ ...event, tsMs: Date.now() }) + '\n';
++    if (line.length <= 1024) process.stderr.write(line);
++  } catch {}
++}
++const sanitizeToken = (v, re, max) =>
++  typeof v === 'string' ? v.replace(re, '').slice(0, max) || undefined : undefined;
++
++export function capture(spec, input, options, timeoutMs, signal, onProgress) {
+   return new Promise(resolve => {
+     if (signal?.aborted) return resolve({ fault: 'CANCELLED' });
+     const child = spawn(spec.file, spec.args, { ...options, windowsHide: true, shell: false, stdio: 'pipe' });
+     const out = [], err = [];
+-    let total = 0, fault;
++    let total = 0, outBytes = 0, lineBuf = '', toolCalls = 0, lastBeat = 0, fault;
++    const inspectStreamLine = rawLine => {
++      if (!onProgress) return;
++      const trimmed = rawLine.trim();
++      if (!trimmed.startsWith('{')) return;
++      try {
++        const ev = JSON.parse(trimmed);
++        const su = ev?.step_update;
++        if (!su) return;
++        if (su.step_type === 'tool') {
++          const state = sanitizeToken(su.state, /[^A-Za-z0-9_-]/g, 24);
++          if (state === 'DONE') toolCalls += 1;
++          const rawName = su.tool_name ?? su.name ?? su.tool_call?.name;
++          const toolName = sanitizeToken(rawName, /[^A-Za-z0-9_.:-]/g, 48);
++          onProgress({ stage: 'tool', toolCalls, toolName, stepState: state, bytes: outBytes });
++          lastBeat = Date.now();
++        } else {
++          const now = Date.now();
++          if (now - lastBeat >= 1500) {
++            const stage = su.step_type === 'thinking' ? 'thinking' : 'text';
++            onProgress({ stage, toolCalls, bytes: outBytes });
++            lastBeat = now;
++          }
++        }
++      } catch {}
++    };
+     const stop = reason => { fault ??= reason; child.kill(); };
+     const timer = setTimeout(() => stop('TIMEOUT'), timeoutMs);
+     const cancel = () => stop('CANCELLED');
+@@ -140,7 +176,19 @@
+       stream.on('data', chunk => {
+         total += chunk.length;
+         if (total > 4 * 1024 * 1024) stop('OUTPUT_LIMIT');
+-        else stash.push(chunk);
++        else {
++          stash.push(chunk);
++          if (stream === child.stdout && onProgress) {
++            outBytes += chunk.length;
++            lineBuf += chunk.toString('utf8');
++            let nl;
++            while ((nl = lineBuf.indexOf('\n')) !== -1) {
++              inspectStreamLine(lineBuf.slice(0, nl));
++              lineBuf = lineBuf.slice(nl + 1);
++            }
++            if (lineBuf.length > 65536) lineBuf = '';
++          }
++        }
+       });
+     }
+     child.on('error', e => { fault ??= e.code === 'ENOENT' ? 'CLI_MISSING' : 'SPAWN_FAILED'; });
+@@ -149,6 +197,7 @@
+     child.once('close', code => {
+       clearTimeout(timer);
+       signal?.removeEventListener('abort', cancel);
++      if (lineBuf.trim()) inspectStreamLine(lineBuf);
+       if (code === 91 || code === 92) fault ??= 'ENVIRONMENT';
+       resolve({ code, fault, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') });
+     });
+@@ -164,12 +213,12 @@
+     try { st = await stat(workspace); } catch { st = null; }
+     if (!st || !st.isDirectory()) return { fault: 'BAD_WORKSPACE' };
+     const spec = launch(account, args, seconds, env, workspace);
+-    return await capture(spec, stdin, { cwd: workspace, env }, (seconds + (account === 'lido' ? 0 : 8)) * 1000, signal);
++    return await capture(spec, stdin, { cwd: workspace, env }, (seconds + (account === 'lido' ? 0 : 8)) * 1000, signal, opts?.onProgress);
+   }
+   const spec = launch(account, args, seconds, env);
+   const cwd = await mkdtemp(path.join(tmpdir(), 'agy-dispatch-'));
+   try {
+-    return await capture(spec, stdin, { cwd, env }, (seconds + (account === 'lido' ? 0 : 8)) * 1000, signal);
++    return await capture(spec, stdin, { cwd, env }, (seconds + (account === 'lido' ? 0 : 8)) * 1000, signal, opts?.onProgress);
+   } finally {
+     // Only remove the empty private directory we just created. Never recurse into CLI-created content.
+     if (path.dirname(cwd) === path.resolve(tmpdir()) && path.basename(cwd).startsWith('agy-dispatch-')) {
+@@ -216,7 +265,7 @@
+   }
+   const ctrl = new AbortController();
+   for (const sig of ['SIGINT', 'SIGTERM']) process.once(sig, () => ctrl.abort());
+-  const options = { signal: ctrl.signal, record };
++  const options = { signal: ctrl.signal, record, ...(PROGRESS_ENABLED ? { onProgress: emitProgress } : {}) };
+   if (action === 'stats') return stats(account);
+   if (action === 'budget') return budget(account, model, invoke, options);
+   if (action === 'report' && !account) return report(invoke, bootCheck, ctrl.signal);
+diff --git a/protocol.mjs b/protocol.mjs
+--- a/protocol.mjs
++++ b/protocol.mjs
+@@ -146,7 +146,7 @@
+   return pool.find(m => /-low$/i.test(m)) || pool.find(m => /-medium$/i.test(m)) || pool[0];
+ }
+ 
+-export async function execute(input, invoke, { signal, retryDelay = () => new Promise(r => setTimeout(r, 700)) } = {}) {
++export async function execute(input, invoke, { signal, onProgress, retryDelay = () => new Promise(r => setTimeout(r, 700)) } = {}) {
+   const { account, action, model = defaultModel, text } = input;
+   const invalid = validate(input);
+   if (invalid) return { ok: false, error: invalid, submitted: false };
+@@ -173,6 +173,7 @@
+ 
+   const stages = isPromptRun ? ['models', 'usage'] : action === 'check' ? ['status', 'models', 'usage'] : [action];
+   for (const stage of stages) {
++    if (isPromptRun) onProgress?.({ stage });
+     const r = await read(stage);
+     if (r.error) return stop(r.error, stage);
+     if (action === 'models' || stage !== 'models') Object.assign(result, r);
+@@ -203,6 +204,7 @@
+     result.submitted = true; // Conservative: request may have reached the service even on a timeout.
+     result.attempts[action] = 1;
+     result.quotaSample = 'before_task';
++    onProgress?.({ stage: 'running', model: resolvedModel });
+     const timeoutSeconds = action === 'write' ? 260 : 78;
+     const answer = await call(action, request(action, resolvedModel, text), timeoutSeconds);
+     if (answer.error) return stop(answer.error, action);
+diff --git a/batch.mjs b/batch.mjs
+--- a/batch.mjs
++++ b/batch.mjs
+@@ -50,12 +50,13 @@
+   const timed = async (who, spec, seconds, signal) => {
+     if (!spec.stdin) return invoke(who, spec, seconds, signal);
+     const start = performance.now();
+-    try { return await invoke(who, spec, seconds, signal, input.workspace ? { workspace: input.workspace } : undefined); }
++    try { return await invoke(who, spec, seconds, signal, { ...(input.workspace ? { workspace: input.workspace } : {}), ...(options.onProgress ? { onProgress: options.onProgress } : {}) }); }
+     finally { callMs = Math.round(performance.now() - start); }
+   };
+   const result = await execute(input, timed, options);
+   if (!result.submitted) return result;
+   result.callMs = callMs;
++  options.onProgress?.({ stage: 'quota_after' });
+   result.quotaAfter = await observeQuota(input.account, result.remaining, invoke, options);
+   if (options.record) {
+     try { result.metricsSaved = Boolean(await options.record(result)); }

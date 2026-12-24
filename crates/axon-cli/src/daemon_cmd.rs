@@ -138,7 +138,9 @@ pub(crate) fn run(action: DaemonAction) -> Result<bool, String> {
                 if json {
                     super::print_json(&payload);
                 } else {
-                    println!("daemon already running on 127.0.0.1:{port}");
+                    println!(
+                        "daemon already running on 127.0.0.1:{port} dashboard=http://127.0.0.1:{port}/"
+                    );
                 }
                 return Ok(true);
             }
@@ -205,7 +207,9 @@ pub(crate) fn run(action: DaemonAction) -> Result<bool, String> {
             if json {
                 super::print_json(&payload);
             } else {
-                println!("daemon started on 127.0.0.1:{port} pid={child_pid} mode=rust_daemon");
+                println!(
+                    "daemon started on 127.0.0.1:{port} pid={child_pid} mode=rust_daemon dashboard=http://127.0.0.1:{port}/"
+                );
             }
             Ok(true)
         }
@@ -219,7 +223,7 @@ pub(crate) fn run(action: DaemonAction) -> Result<bool, String> {
                     super::print_json(&out);
                 } else {
                     println!(
-                        "daemon running=true port={port} mode={} active_jobs={}",
+                        "daemon running=true port={port} mode={} active_jobs={} dashboard=http://127.0.0.1:{port}/",
                         out.get("mode")
                             .and_then(|v| v.as_str())
                             .unwrap_or("unknown"),

@@ -9,6 +9,7 @@
 pub mod cli_driver;
 pub mod config;
 pub mod daemon;
+pub mod dashboard;
 pub mod host_guard;
 pub mod http;
 pub mod http_writer;
@@ -19,9 +20,10 @@ mod scheduler_writer;
 pub mod worktree;
 
 pub use cli_driver::{
-    CLI_CONSERVE_THRESHOLD, CLI_RESERVE_THRESHOLD, CliAccountProbe, CliBudgetState, CliDriver,
-    CliDriverRunResult, is_blocked_human_error, resolve_dispatch_script, resolve_node_exe,
-    validate_cli_model, validate_cli_prompt,
+    AXON_PROGRESS_ENV, AXON_PROGRESS_PREFIX, CLI_CONSERVE_THRESHOLD, CLI_RESERVE_THRESHOLD,
+    CliAccountProbe, CliBudgetState, CliDriver, CliDriverRunResult, CliProgressCallback,
+    CliProgressEvent, is_blocked_human_error, parse_progress_line, resolve_dispatch_script,
+    resolve_node_exe, validate_cli_model, validate_cli_prompt,
 };
 pub use config::{
     CliAccountConfig, CostTier, EndpointConfig, HARD_MAX_BEST_OF_N, PoolConfig, PoolPolicy,
@@ -54,9 +56,9 @@ pub use ledger::{
 pub use legacy_import::{ImportSummary, import_legacy_preferences};
 pub use scheduler::{
     AdmissionCheck, BestOfNAttemptSummary, BestOfNCandidateOutcome, BestOfNPlan, BestOfNResult,
-    CliSlotStatus, DispatchBudgetSpec, DispatchReceipt, DispatchRequest, EndpointSlotStatus,
-    PoolScheduler, PoolSchedulingMode, PoolStatusReport, ReadonlyPermit, WriterDispatchRequest,
-    WriterPermits, wall_now_ms,
+    CliSlotStatus, DispatchBudgetSpec, DispatchLiveCallback, DispatchLiveEvent, DispatchReceipt,
+    DispatchRequest, EndpointSlotStatus, PoolScheduler, PoolSchedulingMode, PoolStatusReport,
+    ReadonlyPermit, WriterDispatchRequest, WriterPermits, wall_now_ms,
 };
 pub use worktree::{
     IsolatedWorktree, ReaperOutcome, WORKTREE_OWNER_STAMP_FILE, WorktreeApplyReport,

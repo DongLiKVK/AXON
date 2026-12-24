@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axon_core::{BudgetUnitSpec, Command, ExecutionStatus, sha256_hex};
@@ -22,7 +22,8 @@ use uuid::Uuid;
 
 use crate::PoolError;
 use crate::cli_driver::{
-    CliAccountProbe, CliBudgetState, CliDriver, is_blocked_human_error, pick_effective_cli_model,
+    CliAccountProbe, CliBudgetState, CliDriver, CliProgressCallback, CliProgressEvent,
+    is_blocked_human_error, pick_effective_cli_model,
 };
 use crate::config::{
     CliAccountConfig, CostTier, EndpointConfig, HARD_MAX_BEST_OF_N, PoolConfig, is_loopback_host,
@@ -231,6 +232,27 @@ impl DispatchRequest {
             .join("\n\n")
     }
 }
+
+/// Live execution transition emitted while a dispatch is running.
+#[derive(Debug, Clone)]
+pub enum DispatchLiveEvent {
+    Stage {
+        stage: &'static str,
+        detail: Option<String>,
+    },
+    SlotSelected {
+        slot_id: String,
+        display_name: String,
+        family: String,
+        model: String,
+        cost_tier: CostTier,
+        backend_kind: &'static str,
+    },
+    Progress(CliProgressEvent),
+}
+
+/// Thread-safe callback invoked live while a dispatch executes (never called under ledger mutex).
+pub type DispatchLiveCallback = Arc<dyn Fn(DispatchLiveEvent) + Send + Sync>;
 
 /// Verified receipt returned after one successful dispatch.
 #[derive(Debug, Clone, Serialize)]
@@ -1547,6 +1569,7 @@ impl PoolScheduler {
                         0,
                         group_cancel_ref,
                         route_meta,
+                        None,
                     );
                     match call {
                         Ok(Some(receipt)) => {
@@ -1870,8 +1893,32 @@ impl PoolScheduler {
         queue_wait_ms: u64,
         cancel: &AtomicBool,
     ) -> Result<DispatchReceipt, PoolError> {
+        self.dispatch_readonly_with_permit_and_observer(req, permit, queue_wait_ms, cancel, None)
+    }
+
+    /// Dispatch a read-only request using a pre-reserved [`ReadonlyPermit`] and an optional live observer.
+    pub fn dispatch_readonly_with_permit_and_observer(
+        &self,
+        req: &DispatchRequest,
+        permit: ReadonlyPermit<'_>,
+        queue_wait_ms: u64,
+        cancel: &AtomicBool,
+        observer: Option<DispatchLiveCallback>,
+    ) -> Result<DispatchReceipt, PoolError> {
         if req.family.is_some() || !req.required_capabilities.is_empty() {
-            return self.dispatch_openai_with_permit(req, permit, queue_wait_ms, cancel);
+            return self.dispatch_openai_with_permit_and_observer(
+                req,
+                permit,
+                queue_wait_ms,
+                cancel,
+                observer,
+            );
+        }
+        if let Some(ref cb) = observer {
+            cb(DispatchLiveEvent::Stage {
+                stage: "probing_slots",
+                detail: None,
+            });
         }
         // Opportunistically refresh CLI probe cache once per TTL; never block OpenAI fallback on probe error.
         let _ = self.probe_cli_if_needed(false, cancel);
@@ -2088,6 +2135,7 @@ impl PoolScheduler {
                         queue_wait_ms,
                         cancel,
                         route_meta,
+                        observer.as_ref(),
                     );
                     attempt_idx += 1;
                     match res {
@@ -2117,6 +2165,7 @@ impl PoolScheduler {
                         queue_wait_ms,
                         cancel,
                         route_meta,
+                        observer.as_ref(),
                     );
                     attempt_idx += 1;
                     match res {
@@ -2796,6 +2845,18 @@ impl PoolScheduler {
         queue_wait_ms: u64,
         cancel: &AtomicBool,
     ) -> Result<DispatchReceipt, PoolError> {
+        self.dispatch_openai_with_permit_and_observer(req, permit, queue_wait_ms, cancel, None)
+    }
+
+    /// Dispatch a single OpenAI-compatible request using a pre-reserved [`ReadonlyPermit`] and an optional live observer.
+    pub fn dispatch_openai_with_permit_and_observer(
+        &self,
+        req: &DispatchRequest,
+        permit: ReadonlyPermit<'_>,
+        queue_wait_ms: u64,
+        cancel: &AtomicBool,
+        observer: Option<DispatchLiveCallback>,
+    ) -> Result<DispatchReceipt, PoolError> {
         let now_ms = wall_now_ms();
         let decision_opt = (self.scheduling_mode == PoolSchedulingMode::OnlineFeedback)
             .then(|| self.evaluate_online_openai_routing(req, now_ms));
@@ -2835,6 +2896,7 @@ impl PoolScheduler {
                 queue_wait_ms,
                 cancel,
                 route_meta,
+                observer.as_ref(),
             ) {
                 Ok(Some(receipt)) => {
                     drop(permit);
@@ -2857,6 +2919,15 @@ impl PoolScheduler {
         Err(last_err.unwrap_or_else(|| {
             PoolError::NoEligibleEndpoint("all eligible endpoints are currently busy".into())
         }))
+    }
+
+    /// Return the most recent persisted dispatch log entries from the ledger.
+    pub fn recent_dispatches(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::ledger::DispatchLogEntry>, PoolError> {
+        let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.recent_dispatches(limit)
     }
 
     /// Build a sanitized status report with zero secret values (uses cached CLI probes).
@@ -3079,6 +3150,7 @@ impl PoolScheduler {
         base_queue_wait_ms: u64,
         cancel: &AtomicBool,
         route_meta: Option<(&str, &str, &str)>,
+        observer: Option<&DispatchLiveCallback>,
     ) -> Result<Option<DispatchReceipt>, PoolError> {
         let route_reason_opt = route_meta.map(|m| m.0);
         let route_snap_opt = route_meta.map(|m| m.1);
@@ -3247,6 +3319,21 @@ impl PoolScheduler {
                 routing_snapshot_sha256: route_snap_opt,
                 task_profile_key: Some(profile_key.as_str()),
             })?;
+        }
+
+        if let Some(cb) = observer {
+            cb(DispatchLiveEvent::SlotSelected {
+                slot_id: ep.id.clone(),
+                display_name: ep.display_name.clone(),
+                family: ep.family.clone(),
+                model: model.to_string(),
+                cost_tier: ep.cost_tier,
+                backend_kind: "openai_http",
+            });
+            cb(DispatchLiveEvent::Stage {
+                stage: "running_model",
+                detail: None,
+            });
         }
 
         let llm_t0 = Instant::now();
@@ -3565,6 +3652,7 @@ impl PoolScheduler {
         base_queue_wait_ms: u64,
         cancel: &AtomicBool,
         route_meta: Option<(&str, &str, &str)>,
+        observer: Option<&DispatchLiveCallback>,
     ) -> Result<Option<DispatchReceipt>, PoolError> {
         let route_reason_opt = route_meta.map(|m| m.0);
         let route_snap_opt = route_meta.map(|m| m.1);
@@ -3691,13 +3779,32 @@ impl PoolScheduler {
             start.task_profile_key = Some(profile_key.as_str());
             ledger.record_start(&start)?;
         }
+        if let Some(cb) = observer {
+            cb(DispatchLiveEvent::SlotSelected {
+                slot_id: slot_id.clone(),
+                display_name: acc.display_name.clone(),
+                family: "gemini".into(),
+                model: model.clone(),
+                cost_tier: CostTier::FreePool,
+                backend_kind: "cli_account",
+            });
+            cb(DispatchLiveEvent::Stage {
+                stage: "running_model",
+                detail: None,
+            });
+        }
+        let progress_cb: Option<CliProgressCallback> = observer.cloned().map(|obs| {
+            Arc::new(move |ev: CliProgressEvent| obs(DispatchLiveEvent::Progress(ev)))
+                as CliProgressCallback
+        });
         let llm_t0 = Instant::now();
-        let call = self.cli_driver.run_readonly(
+        let call = self.cli_driver.run_readonly_with_progress(
             &acc.account,
             &model,
             effective_prompt,
             req.timeout_ms.unwrap_or(90_000),
             cancel,
+            progress_cb,
         );
         let llm_wait_ms = llm_t0.elapsed().as_millis() as u64;
         let finish_ms = wall_now_ms();

@@ -2548,3 +2548,512 @@ process.exit(1);
 
     handle.stop();
 }
+
+fn http_req_raw(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, String, String) {
+    use std::net::TcpStream;
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let payload = body.unwrap_or("").as_bytes();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    let has_content_type = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    if !payload.is_empty() && !has_content_type {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    if !payload.is_empty() {
+        stream.write_all(payload).unwrap();
+    }
+    stream.flush().unwrap();
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).unwrap();
+    let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let header_block = std::str::from_utf8(&resp[..split]).unwrap();
+    let status_line = header_block.lines().next().unwrap();
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let body_str = String::from_utf8_lossy(&resp[split + 4..]).into_owned();
+    (code, header_block.to_ascii_lowercase(), body_str)
+}
+
+fn extract_ui_token(html: &str) -> String {
+    let marker = "token:\"";
+    let start = html
+        .find(marker)
+        .expect("dashboard html missing ui token marker")
+        + marker.len();
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in html[start..].chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return out;
+        } else {
+            out.push(ch);
+        }
+    }
+    panic!("unterminated ui token in dashboard html");
+}
+
+fn write_streaming_mock_dispatch_script(dir: &Path) -> PathBuf {
+    let script = dir.join("mock_streaming_dispatch.mjs");
+    let body = r#"
+import fs from 'node:fs';
+import path from 'node:path';
+
+const [action, account, model, workspace] = process.argv.slice(2);
+const readStdinJson = () => {
+  const raw = fs.readFileSync(0, 'utf8');
+  return raw.trim() ? JSON.parse(raw) : '';
+};
+
+if (action === 'report') {
+  const accounts = [
+    {
+      account: 'worker-a',
+      ok: true,
+      signedIn: true,
+      remaining: { 'gemini-5h': 0.85, 'gemini-weekly': 0.85 },
+      models: ['gemini-4-neon-low', 'gemini-4-neon-medium'],
+      budget: { state: 'normal' }
+    }
+  ];
+  process.stdout.write(JSON.stringify({ action: 'report', ok: true, accounts }) + '\n');
+  process.exit(0);
+}
+
+if (action === 'task') {
+  if (process.env.AXON_PROGRESS_STDERR !== '1') {
+    process.stdout.write(JSON.stringify({ ok: false, error: 'MISSING_PROGRESS_ENV', submitted: false }) + '\n');
+    process.exit(1);
+  }
+  const prompt = readStdinJson();
+  if (prompt.includes('SLOW_CANCEL')) {
+    process.stderr.write('@@AXON_PROGRESS ' + JSON.stringify({ stage: 'running', model: 'gemini-4-neon-low' }) + '\n');
+    await new Promise((r) => setTimeout(r, 15000));
+    process.stdout.write(JSON.stringify({ ok: true, submitted: true, model, response: 'SLOW_CANCEL_FINISHED', truncated: false, elapsedMs: 15000 }) + '\n');
+    process.exit(0);
+  }
+  if (prompt.includes('STREAM_LIVE')) {
+    process.stderr.write('@@AXON_PROGRESS ' + JSON.stringify({ stage: 'models' }) + '\n');
+    process.stderr.write('@@AXON_PROGRESS ' + JSON.stringify({ stage: 'running', model: 'gemini-4-neon-low' }) + '\n');
+    process.stderr.write('@@AXON_PROGRESS ' + JSON.stringify({ stage: 'tool', toolCalls: 1, toolName: 'read_file', stepState: 'DONE', bytes: 512 }) + '\n');
+    await new Promise((r) => setTimeout(r, 800));
+    process.stdout.write(JSON.stringify({ ok: true, submitted: true, model, response: 'STREAM_DONE:' + 'x'.repeat(200), truncated: false, elapsedMs: 800 }) + '\n');
+    process.exit(0);
+  }
+  process.stdout.write(JSON.stringify({ ok: true, submitted: true, model, response: `CLI_OK:${account}:${model}`, truncated: false, elapsedMs: 5 }) + '\n');
+  process.exit(0);
+}
+
+if (action === 'write') {
+  const target = path.join(workspace, 'src', 'lib.rs');
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, 'pub fn hello() -> i32 { 99 }\n');
+  process.stdout.write(JSON.stringify({ ok: true, submitted: true, model, response: 'WROTE_DIFF_OK', toolCalls: 1, elapsedMs: 10 }) + '\n');
+  process.exit(0);
+}
+
+process.stdout.write(JSON.stringify({ ok: false, error: 'BAD_REQUEST', submitted: false }) + '\n');
+process.exit(1);
+"#;
+    fs::write(&script, body).unwrap();
+    script
+}
+
+#[test]
+fn daemon_dashboard_html_headers_and_token_isolation() {
+    let tmp = TempDir::new().unwrap();
+    let ledger = PoolLedger::open(&tmp.path().join("pool.db")).unwrap();
+    let scheduler = Arc::new(PoolScheduler::new(PoolConfig::default(), ledger).unwrap());
+    let mcp_marker = "TEST_MCP_MARKER_9911";
+    let handle = spawn_daemon(
+        make_daemon_opts(
+            tmp.path(),
+            false,
+            DEFAULT_INLINE_UTF16_LIMIT,
+            Some(mcp_marker.into()),
+        ),
+        scheduler,
+    )
+    .unwrap();
+    let port = handle.port();
+
+    for path in ["/", "/dashboard"] {
+        let (code, headers, html) = http_req_raw(port, "GET", path, &[], None);
+        assert_eq!(code, 200, "GET {path} returned {code}");
+        assert!(
+            headers.contains("content-type: text/html"),
+            "missing content-type on {path}: {headers}"
+        );
+        assert!(
+            headers.contains("cache-control: no-store"),
+            "missing cache-control on {path}: {headers}"
+        );
+        assert!(
+            headers.contains("x-frame-options: deny"),
+            "missing x-frame-options on {path}: {headers}"
+        );
+        assert!(
+            headers.contains("x-content-type-options: nosniff"),
+            "missing x-content-type-options on {path}: {headers}"
+        );
+        let csp_line = headers
+            .lines()
+            .find(|line| line.starts_with("content-security-policy:"))
+            .unwrap_or_else(|| panic!("missing content-security-policy on {path}: {headers}"));
+        assert!(
+            csp_line.contains("frame-ancestors 'none'"),
+            "CSP missing frame-ancestors 'none' on {path}: {csp_line}"
+        );
+        assert!(
+            !html.contains(handle.control_token()),
+            "HTML on {path} leaked control token"
+        );
+        assert!(
+            !html.contains(mcp_marker),
+            "HTML on {path} leaked MCP token"
+        );
+        let ui_token = extract_ui_token(&html);
+        assert!(!ui_token.is_empty(), "empty ui token on {path}");
+        assert_ne!(ui_token, handle.control_token());
+        assert_ne!(ui_token, mcp_marker);
+    }
+
+    let (st_code, status) = http_req(port, "GET", "/api/status", None, None);
+    assert_eq!(st_code, 200);
+    assert_eq!(
+        status["dashboardUrl"].as_str(),
+        Some(format!("http://127.0.0.1:{port}/").as_str())
+    );
+
+    handle.stop();
+}
+
+#[test]
+fn daemon_live_streaming_progress_and_jobs_api() {
+    let tmp = TempDir::new().unwrap();
+    let script = write_streaming_mock_dispatch_script(tmp.path());
+    let cfg = PoolConfig {
+        policy: PoolPolicy {
+            max_cost_tier: CostTier::FreePool,
+            max_global_concurrency: 2,
+            max_cli_concurrency: 2,
+            ..PoolPolicy::default()
+        },
+        cli_accounts: vec![CliAccountConfig {
+            account: "worker-a".into(),
+            display_name: "Worker A".into(),
+            enabled: true,
+            model: "gemini-4-neon-low".into(),
+            rank: 0,
+            isolation: "worktree".into(),
+            max_concurrency: 2,
+            max_output_tokens: None,
+        }],
+        ..PoolConfig::default()
+    };
+    let ledger = PoolLedger::open(&tmp.path().join("pool.db")).unwrap();
+    let driver = CliDriver::with_paths(resolve_node_exe(), Some(script));
+    let scheduler = Arc::new(PoolScheduler::with_cli_driver(cfg, ledger, driver).unwrap());
+    scheduler
+        .probe_cli_if_needed(true, &AtomicBool::new(false))
+        .unwrap();
+    let handle = spawn_daemon(
+        make_daemon_opts(tmp.path(), false, DEFAULT_INLINE_UTF16_LIMIT, None),
+        scheduler,
+    )
+    .unwrap();
+    let port = handle.port();
+
+    let (disp_err, disp) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({
+            "prompt": "STREAM_LIVE   inspect\n  crates/axon-pool",
+            "role": "readonly",
+            "maxCostTier": "free_pool",
+            "async": true
+        }),
+    );
+    assert!(!disp_err, "dispatch failed: {disp}");
+    let job_id = disp["jobId"].as_str().unwrap().to_string();
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let live_job = loop {
+        let (code, body) = http_req(port, "GET", "/api/jobs", None, None);
+        assert_eq!(code, 200);
+        if let Some(found) = body["active"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|j| j["jobId"].as_str() == Some(job_id.as_str()))
+        }) {
+            let tool_calls = found["toolCalls"].as_u64().unwrap_or(0);
+            let heartbeats = found["heartbeatCount"].as_u64().unwrap_or(0);
+            if tool_calls >= 1 && heartbeats >= 2 {
+                break found.clone();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for live streaming progress on {job_id}: {body}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(live_job["slotId"].as_str(), Some("cli:worker-a"));
+    assert_eq!(live_job["lastToolName"].as_str(), Some("read_file"));
+    assert_eq!(live_job["activityState"].as_str(), Some("active"));
+    let title = live_job["title"].as_str().unwrap();
+    assert!(
+        !title.contains('\n'),
+        "title must collapse newlines into single line: {title:?}"
+    );
+    assert!(
+        !title.contains("  "),
+        "title must collapse repeated whitespace: {title:?}"
+    );
+
+    let done = poll_job_done(port, &job_id);
+    assert_eq!(done["status"].as_str(), Some("completed"), "job: {done}");
+
+    let (jobs_code, jobs_body) = http_req(port, "GET", "/api/jobs?limit=20", None, None);
+    assert_eq!(jobs_code, 200);
+    let recent_job = jobs_body["recent"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|j| j["jobId"].as_str() == Some(job_id.as_str()))
+        })
+        .unwrap_or_else(|| panic!("expected {job_id} in recent: {jobs_body}"));
+    assert_eq!(recent_job["source"].as_str(), Some("memory"));
+    assert!(
+        recent_job["summaryPreview"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("STREAM_DONE:"),
+        "unexpected summaryPreview: {recent_job}"
+    );
+
+    let (out_code, out_body) = http_req(
+        port,
+        "GET",
+        &format!("/api/jobs/{job_id}/output?offset=0&limit=100"),
+        None,
+        None,
+    );
+    assert_eq!(out_code, 200, "output error: {out_body}");
+    assert!(
+        out_body["chunk"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("STREAM_DONE:"),
+        "unexpected output chunk: {out_body}"
+    );
+
+    handle.stop();
+}
+
+#[test]
+fn daemon_writer_diff_endpoint_and_cancel_csrf_guard() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_temp_git_repo(&repo);
+
+    let script = write_streaming_mock_dispatch_script(tmp.path());
+    let cfg = PoolConfig {
+        policy: PoolPolicy {
+            max_cost_tier: CostTier::FreePool,
+            allow_external_writer: true,
+            max_global_concurrency: 2,
+            max_cli_concurrency: 2,
+            ..PoolPolicy::default()
+        },
+        cli_accounts: vec![CliAccountConfig {
+            account: "worker-a".into(),
+            display_name: "Worker A".into(),
+            enabled: true,
+            model: "gemini-4-neon-low".into(),
+            rank: 0,
+            isolation: "worktree".into(),
+            max_concurrency: 2,
+            max_output_tokens: None,
+        }],
+        ..PoolConfig::default()
+    };
+    let ledger = PoolLedger::open(&tmp.path().join("pool.db")).unwrap();
+    let driver = CliDriver::with_paths(resolve_node_exe(), Some(script));
+    let scheduler = Arc::new(PoolScheduler::with_cli_driver(cfg, ledger, driver).unwrap());
+    scheduler
+        .probe_cli_if_needed(true, &AtomicBool::new(false))
+        .unwrap();
+    let handle = spawn_daemon(
+        make_daemon_opts(tmp.path(), true, DEFAULT_INLINE_UTF16_LIMIT, None),
+        scheduler,
+    )
+    .unwrap();
+    let port = handle.port();
+
+    let (w_err, w_disp) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({
+            "workspaceKey": repo.display().to_string(),
+            "prompt": "update hello to return 99",
+            "role": "writer",
+            "ownedFiles": ["src/lib.rs"],
+            "isolation": "worktree",
+            "keepWorktree": true,
+            "async": true
+        }),
+    );
+    assert!(!w_err, "writer dispatch failed: {w_disp}");
+    let writer_job_id = w_disp["jobId"].as_str().unwrap().to_string();
+    let writer_done = poll_job_done(port, &writer_job_id);
+    assert_eq!(
+        writer_done["status"].as_str(),
+        Some("completed"),
+        "writer job: {writer_done}"
+    );
+
+    let (diff_code, diff_body) = http_req(
+        port,
+        "GET",
+        &format!("/api/jobs/{writer_job_id}/diff"),
+        None,
+        None,
+    );
+    assert_eq!(diff_code, 200, "diff failed: {diff_body}");
+    assert!(
+        diff_body["changedFiles"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("src/lib.rs"))),
+        "changedFiles missing src/lib.rs: {diff_body}"
+    );
+    assert!(
+        diff_body["diff"]
+            .as_str()
+            .unwrap_or("")
+            .contains("+pub fn hello() -> i32 { 99 }"),
+        "diff missing expected change: {diff_body}"
+    );
+
+    let (s_err, s_disp) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({
+            "prompt": "SLOW_CANCEL wait",
+            "role": "readonly",
+            "maxCostTier": "free_pool",
+            "async": true
+        }),
+    );
+    assert!(!s_err, "slow dispatch failed: {s_disp}");
+    let slow_id = s_disp["jobId"].as_str().unwrap().to_string();
+
+    let running_deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let (code, body) = http_req(port, "GET", "/api/jobs", None, None);
+        assert_eq!(code, 200);
+        let is_running = body["active"].as_array().is_some_and(|arr| {
+            arr.iter().any(|j| {
+                j["jobId"].as_str() == Some(slow_id.as_str())
+                    && j["status"].as_str() == Some("running")
+            })
+        });
+        if is_running {
+            break;
+        }
+        assert!(
+            Instant::now() < running_deadline,
+            "timed out waiting for {slow_id} to enter running: {body}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let cancel_path = format!("/api/jobs/{slow_id}/cancel");
+    let (code_no_tok, _, _) = http_req_raw(port, "POST", &cancel_path, &[], Some("{}"));
+    assert_eq!(code_no_tok, 401);
+
+    let (dash_code, _, dash_html) = http_req_raw(port, "GET", "/", &[], None);
+    assert_eq!(dash_code, 200);
+    let ui_token = extract_ui_token(&dash_html);
+
+    let (code_evil, _, _) = http_req_raw(
+        port,
+        "POST",
+        &cancel_path,
+        &[
+            ("X-Axon-Ui-Token", ui_token.as_str()),
+            ("Origin", "https://evil.example"),
+        ],
+        Some("{}"),
+    );
+    assert_eq!(code_evil, 403);
+
+    let good_origin = format!("http://127.0.0.1:{port}");
+    let (code_ok, _, ok_body_str) = http_req_raw(
+        port,
+        "POST",
+        &cancel_path,
+        &[
+            ("X-Axon-Ui-Token", ui_token.as_str()),
+            ("Origin", good_origin.as_str()),
+        ],
+        Some("{}"),
+    );
+    assert_eq!(code_ok, 200, "cancel failed: {ok_body_str}");
+    let ok_json: Value = serde_json::from_str(&ok_body_str).unwrap();
+    assert_eq!(ok_json["cancelled"], true, "cancel resp: {ok_json}");
+
+    let cancel_deadline = Instant::now() + Duration::from_secs(4);
+    let cancelled_job = loop {
+        let (is_err, val) = mcp_call(port, None, "axon_job_status", json!({"jobId": slow_id}));
+        assert!(!is_err, "job status error: {val}");
+        let status = val["job"]["status"].as_str().unwrap();
+        if !matches!(status, "running" | "queued") {
+            break val["job"].clone();
+        }
+        assert!(
+            Instant::now() < cancel_deadline,
+            "timed out waiting for cancelled job {slow_id} to terminate: {val}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(
+        cancelled_job["status"].as_str(),
+        Some("cancelled"),
+        "expected cancelled job: {cancelled_job}"
+    );
+
+    let (st_code, status) = http_req(port, "GET", "/api/status", None, None);
+    assert_eq!(st_code, 200);
+    assert_eq!(status["activeJobs"].as_u64(), Some(0), "status: {status}");
+
+    handle.stop();
+}

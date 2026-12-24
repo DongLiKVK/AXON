@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
@@ -15,18 +16,21 @@ use axon_router::{
 use axon_security::l0_redact::{OutboundSecretPolicy, scan_outbound_text};
 
 use crate::PoolError;
-use crate::cli_driver::{CliBudgetState, is_blocked_human_error, pick_effective_cli_model};
+use crate::cli_driver::{
+    CliBudgetState, CliProgressCallback, CliProgressEvent, is_blocked_human_error,
+    pick_effective_cli_model,
+};
 use crate::config::{CliAccountConfig, CostTier, EndpointConfig};
 use crate::http_writer::{HttpWriterConfig, execute_verify_command, run_http_tool_writer};
 use crate::ledger::{
     DispatchFailureClass, DispatchFinish, DispatchStart, NewNegativeResult, StageTimings,
 };
 use crate::scheduler::{
-    AUTH_COOLDOWN_MS, BASE_COOLDOWN_MS, DispatchReceipt, MAX_COOLDOWN_MS, PoolScheduler,
-    PoolSchedulingMode, RATE_LIMIT_BASE_COOLDOWN_MS, SlotNotifyGuard, WriterDispatchRequest,
-    WriterPermits, classify_cli_failure_reason, classify_error, finalize_kernel_attempt,
-    map_observations, release_kernel_attempt, reserve_kernel_attempt, to_health_snapshot,
-    to_online_tier, wall_now_ms,
+    AUTH_COOLDOWN_MS, BASE_COOLDOWN_MS, DispatchLiveCallback, DispatchLiveEvent, DispatchReceipt,
+    MAX_COOLDOWN_MS, PoolScheduler, PoolSchedulingMode, RATE_LIMIT_BASE_COOLDOWN_MS,
+    SlotNotifyGuard, WriterDispatchRequest, WriterPermits, classify_cli_failure_reason,
+    classify_error, finalize_kernel_attempt, map_observations, release_kernel_attempt,
+    reserve_kernel_attempt, to_health_snapshot, to_online_tier, wall_now_ms,
 };
 
 const DEFAULT_VERIFY_TIMEOUT_MS: u64 = 60_000;
@@ -53,12 +57,46 @@ impl PoolScheduler {
         queue_wait_ms: u64,
         cancel: &AtomicBool,
     ) -> Result<DispatchReceipt, PoolError> {
+        self.dispatch_writer_with_permits_and_observer(
+            req,
+            worktree_path,
+            base_head,
+            worktree_ms,
+            permits,
+            queue_wait_ms,
+            cancel,
+            None,
+        )
+    }
+
+    /// Execute an isolated workspace writer turn across eligible HTTP tool-calling endpoints
+    /// and writer-capable CLI accounts using pre-reserved [`WriterPermits`], emitting live
+    /// execution transitions to an optional observer callback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_writer_with_permits_and_observer(
+        &self,
+        req: &WriterDispatchRequest,
+        worktree_path: &Path,
+        base_head: &str,
+        worktree_ms: u64,
+        permits: WriterPermits<'_>,
+        queue_wait_ms: u64,
+        cancel: &AtomicBool,
+        observer: Option<DispatchLiveCallback>,
+    ) -> Result<DispatchReceipt, PoolError> {
         let queue_t0 = Instant::now();
         let filter_req = req.to_filter_request();
         let ceiling = req.max_cost_tier.min(self.config.policy.max_cost_tier);
         let profile_key = req.effective_task_profile_key();
         let effective_ltask = req.effective_logical_task_id();
         let now_ms = wall_now_ms();
+
+        if let Some(ref cb) = observer {
+            cb(DispatchLiveEvent::Stage {
+                stage: "probing_slots",
+                detail: None,
+            });
+        }
 
         let cli_family_allowed = req
             .family
@@ -325,6 +363,21 @@ impl PoolScheduler {
                         start.routing_snapshot_sha256 = route_snap_opt;
                         start.task_profile_key = Some(profile_key.as_str());
                         ledger.record_start(&start)?;
+                    }
+
+                    if let Some(ref cb) = observer {
+                        cb(DispatchLiveEvent::SlotSelected {
+                            slot_id: ep.id.clone(),
+                            display_name: ep.display_name.clone(),
+                            family: ep.family.clone(),
+                            model: model.to_string(),
+                            cost_tier: ep.cost_tier,
+                            backend_kind: "openai_http_writer",
+                        });
+                        cb(DispatchLiveEvent::Stage {
+                            stage: "running_model",
+                            detail: None,
+                        });
                     }
 
                     let hw_cfg = HttpWriterConfig {
@@ -767,14 +820,37 @@ impl PoolScheduler {
                         ledger.record_start(&start)?;
                     }
 
+                    if let Some(ref cb) = observer {
+                        cb(DispatchLiveEvent::SlotSelected {
+                            slot_id: slot_id.clone(),
+                            display_name: acc.display_name.clone(),
+                            family: "gemini".into(),
+                            model: model.clone(),
+                            cost_tier: CostTier::FreePool,
+                            backend_kind: "cli_account",
+                        });
+                        cb(DispatchLiveEvent::Stage {
+                            stage: "running_model",
+                            detail: None,
+                        });
+                    }
+
+                    let progress_cb: Option<CliProgressCallback> =
+                        observer.as_ref().cloned().map(|obs| {
+                            Arc::new(move |ev: CliProgressEvent| {
+                                obs(DispatchLiveEvent::Progress(ev))
+                            }) as CliProgressCallback
+                        });
+
                     let llm_t0 = Instant::now();
-                    let call = self.cli_driver.run_writer(
+                    let call = self.cli_driver.run_writer_with_progress(
                         &acc.account,
                         &model,
                         worktree_path,
                         effective_prompt,
                         req.timeout_ms.unwrap_or(DEFAULT_CLI_WRITER_TIMEOUT_MS),
                         cancel,
+                        progress_cb,
                     );
                     let llm_wait_ms = llm_t0.elapsed().as_millis() as u64;
                     let finish_ms = wall_now_ms();
@@ -789,6 +865,12 @@ impl PoolScheduler {
                         Ok(res) if res.ok && !res.text.trim().is_empty() => {
                             self.update_cli_probe_after_run(&acc.account, &res);
                             if let Some(ref vcmd) = req.verify_command {
+                                if let Some(ref cb) = observer {
+                                    cb(DispatchLiveEvent::Stage {
+                                        stage: "verifying",
+                                        detail: None,
+                                    });
+                                }
                                 match execute_verify_command(
                                     worktree_path,
                                     vcmd,
