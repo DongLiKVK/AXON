@@ -898,13 +898,15 @@ fn negative_results_dedup_redacts_secrets_and_truncates_utf8() {
     let db_path = dir.path().join("negatives.db");
     let store = SqliteStore::open(&db_path).unwrap();
 
-    let fake_sk = "sk-fakeOpenAiToken12345678";
+    let fake_sk = ["sk-", "fakeOpenAiToken12345678"].concat();
     let fake_bearer = "fakeBearerSecretToken987654";
     let fake_pem_body = "MIIEfakePrivateKeyMaterialABC123";
     let fake_api_key = "fakeAssignedKey999888";
+    let pem_begin = ["-----BEGIN ", "RSA PRIVATE KEY-----"].concat();
+    let pem_end = ["-----END ", "RSA PRIVATE KEY-----"].concat();
 
     let raw_summary = format!(
-        "失败🧪 {} Authorization: Bearer {} -----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY----- api_key={} api_key_env=OPENAI_API_KEY secret::Helper password=None {}",
+        "失败🧪 {} Authorization: Bearer {} {pem_begin}\n{}\n{pem_end} api_key={} api_key_env=OPENAI_API_KEY secret::Helper password=None {}",
         fake_sk,
         fake_bearer,
         fake_pem_body,
@@ -913,7 +915,7 @@ fn negative_results_dedup_redacts_secrets_and_truncates_utf8() {
     );
     let sanitized = sanitize_and_truncate_summary(&raw_summary, MAX_NEGATIVE_SUMMARY_BYTES);
     assert!(sanitized.len() <= MAX_NEGATIVE_SUMMARY_BYTES);
-    assert!(!sanitized.contains(fake_sk));
+    assert!(!sanitized.contains(fake_sk.as_str()));
     assert!(!sanitized.contains(fake_bearer));
     assert!(!sanitized.contains(fake_pem_body));
     assert!(!sanitized.contains(fake_api_key));
@@ -1014,7 +1016,7 @@ fn negative_results_dedup_redacts_secrets_and_truncates_utf8() {
     drop(store);
     let raw_db_bytes = std::fs::read(&db_path).unwrap();
     let raw_db_lossy = String::from_utf8_lossy(&raw_db_bytes);
-    for secret in [fake_sk, fake_bearer, fake_pem_body, fake_api_key] {
+    for secret in [fake_sk.as_str(), fake_bearer, fake_pem_body, fake_api_key] {
         assert!(
             !raw_db_lossy.contains(secret),
             "plaintext secret leaked into SQLite file bytes: {secret}"

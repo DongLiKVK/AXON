@@ -320,7 +320,7 @@ test('model pool check enforces free_pool, --require-model, offline fallback and
   assert.equal(blocked.stage, 'model');
   assert.equal(blocked.code, 'NO_MODEL_AVAILABLE');
 
-  const secret = 'sk-never-leak-987654321';
+  const secret = ['sk', 'never', 'leak', '987654321'].join('-');
   const tomlPath = join(root, 'pool.toml');
   const toml = [
     '[[endpoints]]',

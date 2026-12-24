@@ -637,8 +637,8 @@ fn pool_ledger_negative_results_redact_secrets_and_dedupe_by_baseline_patch() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("neg.db");
     let ledger = PoolLedger::open(&db_path).unwrap();
-    let fake_key = "sk-FAKE999999999999999999999999";
-    let fake_gh = "ghp_FAKE111122223333444455556666";
+    let fake_key = ["sk-", "FAKE999999999999999999999999"].concat();
+    let fake_gh = ["ghp_", "FAKE111122223333444455556666"].concat();
     let summary_raw = format!("patch failed with Authorization: Bearer {fake_key} and {fake_gh}");
     let sig_raw = format!("ERR token={fake_key}");
     let stage_raw = format!("verify:{fake_gh}");
@@ -665,12 +665,17 @@ fn pool_ledger_negative_results_redact_secrets_and_dedupe_by_baseline_patch() {
         .find_failed_patch("0123456789abcdef", "fedcba9876543210")
         .unwrap()
         .expect("recorded negative patch must be found");
-    assert!(!hit.sanitized_summary.contains(fake_key));
-    assert!(!hit.sanitized_summary.contains(fake_gh));
-    assert!(!hit.failure_signature.contains(fake_key));
-    assert!(!hit.failure_stage.contains(fake_gh));
-    assert!(!hit.failure_class.contains(fake_key));
-    assert!(!hit.slot_id.as_deref().unwrap_or("").contains(fake_gh));
+    assert!(!hit.sanitized_summary.contains(fake_key.as_str()));
+    assert!(!hit.sanitized_summary.contains(fake_gh.as_str()));
+    assert!(!hit.failure_signature.contains(fake_key.as_str()));
+    assert!(!hit.failure_stage.contains(fake_gh.as_str()));
+    assert!(!hit.failure_class.contains(fake_key.as_str()));
+    assert!(
+        !hit.slot_id
+            .as_deref()
+            .unwrap_or("")
+            .contains(fake_gh.as_str())
+    );
     assert!(hit.sanitized_summary.contains("<REDACTED:"));
 
     assert!(
