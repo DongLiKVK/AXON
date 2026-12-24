@@ -276,11 +276,30 @@ impl Session {
                 if let (Some(board), Some(event)) = (&mut self.board, event) {
                     board.observe(event, &result);
                 }
-                let (failed, text) = match result {
-                    Ok(value) => (false, value),
-                    Err(message) => (true, message),
-                };
-                json!({"isError":failed,"content":[{"type":"text","text":text}]})
+                match result {
+                    Ok(text) => {
+                        let mut call_result = json!({
+                            "isError": false,
+                            "content": [{"type": "text", "text": text}]
+                        });
+                        if name == "axon_scan" {
+                            call_result["structuredContent"] = json!({
+                                "text": &text,
+                                "truncated": text.ends_with("[truncated]\n"),
+                                "lineCount": text.lines().count()
+                            });
+                        } else if let Ok(val) = serde_json::from_str::<Value>(&text)
+                            && val.is_object()
+                        {
+                            call_result["structuredContent"] = val;
+                        }
+                        call_result
+                    }
+                    Err(message) => json!({
+                        "isError": true,
+                        "content": [{"type": "text", "text": message}]
+                    }),
+                }
             }
             _ => return Some(error(id, -32601, "Method not found")),
         };

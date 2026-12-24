@@ -595,6 +595,27 @@ pub fn evaluate_event(payload: Option<&Value>, cfg: &EvalConfig) -> Value {
                     cfg.now_ms,
                     cfg.max_state_files,
                 );
+            } else if is_axon_wait_call(cfg.host, tool_name, tool_args) && !response_is_error(obj) {
+                let mut state = load_state(state_dir, &session_id, cfg.now_ms);
+                state.last_axon_activity_at = cfg.now_ms;
+                state.stop_nudged = false;
+                let finished_ids = extract_axon_wait_finished_ids(obj);
+                let before = state.pending_job_ids.len();
+                for id in &finished_ids {
+                    state.pending_job_ids.retain(|x| x != id);
+                }
+                let removed = before.saturating_sub(state.pending_job_ids.len());
+                let excess = finished_ids.len().saturating_sub(removed) as u64;
+                state.unpolled_async_dispatches =
+                    state.unpolled_async_dispatches.saturating_sub(excess);
+                state.updated_at = cfg.now_ms;
+                save_state(
+                    state_dir,
+                    &session_id,
+                    &state,
+                    cfg.now_ms,
+                    cfg.max_state_files,
+                );
             } else if is_gated_subagent(cfg.host, tool_name, tool_args) {
                 let mut state = load_state(state_dir, &session_id, cfg.now_ms);
                 state.subagent_allowed = state.subagent_allowed.saturating_add(1);
@@ -1066,6 +1087,27 @@ fn is_axon_job_status_call(host: HookHost, tool_name: &str, tool_args: Option<&V
     is_axon_job_status_tool_name(tool_name)
 }
 
+fn is_axon_wait_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "axon_wait" || lower.ends_with("__axon_wait") || lower.ends_with(":axon_wait")
+}
+
+fn is_axon_wait_call(host: HookHost, tool_name: &str, tool_args: Option<&Value>) -> bool {
+    if tool_name.is_empty() {
+        return false;
+    }
+    if matches!(host, HookHost::Antigravity | HookHost::Dsh)
+        && tool_name.eq_ignore_ascii_case("call_mcp_tool")
+    {
+        let inner = lookup_str_arg(tool_args, &["ToolName", "toolName"]);
+        let server = lookup_str_arg(tool_args, &["ServerName", "serverName"]).to_ascii_lowercase();
+        if is_axon_wait_tool_name(inner) && (server.is_empty() || server.contains("axon")) {
+            return true;
+        }
+    }
+    is_axon_wait_tool_name(tool_name)
+}
+
 fn nested_mcp_args(tool_args: Option<&Value>) -> Option<&Value> {
     if let Some(map) = tool_args.and_then(Value::as_object)
         && let Some(nested) = map.get("Arguments").or_else(|| map.get("arguments"))
@@ -1177,6 +1219,71 @@ fn extract_axon_job_response(
         }
     }
     None
+}
+
+fn push_unique_id(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+        out.push(trimmed.to_string());
+    }
+}
+
+fn collect_axon_wait_finished_ids(val: &Value, depth: u8, out: &mut Vec<String>) {
+    if depth > 4 {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            {
+                collect_axon_wait_finished_ids(&parsed, depth + 1, out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_axon_wait_finished_ids(item, depth + 1, out);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(ready) = map.get("ready").and_then(Value::as_array) {
+                for entry in ready {
+                    let Some(entry_map) = entry.as_object() else {
+                        continue;
+                    };
+                    let (job_id, status) = extract_job_fields_from_map(entry_map);
+                    let terminal = status.as_deref().is_none_or(is_terminal_job_status);
+                    if terminal && let Some(id) = job_id {
+                        push_unique_id(out, &id);
+                    }
+                }
+            }
+            if let Some(unknown) = map.get("unknown").and_then(Value::as_array) {
+                for entry in unknown {
+                    if let Some(id) = entry.as_str() {
+                        push_unique_id(out, id);
+                    }
+                }
+            }
+            for key in ["structuredContent", "output", "content", "text"] {
+                if let Some(child) = map.get(key) {
+                    collect_axon_wait_finished_ids(child, depth + 1, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_axon_wait_finished_ids(obj: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["toolResponse", "tool_response", "toolResult"] {
+        if let Some(raw) = obj.get(key) {
+            collect_axon_wait_finished_ids(raw, 0, &mut out);
+        }
+    }
+    out
 }
 
 fn value_indicates_error(val: &Value, depth: u8) -> bool {

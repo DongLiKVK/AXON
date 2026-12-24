@@ -6,7 +6,7 @@
 //! - `GET /api/jobs/wait`
 //! - `POST /shutdown` (requires `Authorization: Bearer <controlToken>`)
 //! - `POST /mcp` (optional `AXON_MCP_TOKEN` bearer auth):
-//!   `axon_status`, `axon_dispatch`, `axon_job_status`, `axon_read_output`, `axon_apply_worktree`
+//!   `axon_status`, `axon_dispatch`, `axon_job_status`, `axon_wait`, `axon_read_output`, `axon_apply_worktree`
 //!
 //! Uses only `std::net::TcpListener` and OS threads (zero new dependencies, zero `unsafe`).
 
@@ -54,7 +54,7 @@ investigation, independent review, or parallel analysis and save lead quota. \
 Use `role: \"writer\"` (`isolation: \"worktree\"`, disjoint `ownedFiles`, `keepWorktree: true`) \
 only when `writerEnabled` is true; writers never auto-merge, so the lead must inspect diffs \
 and run tests before accepting, then may apply verified candidate edits with `axon_apply_worktree`. \
-Poll `axon_job_status` for terminal receipts, read truncated \
+Wait for terminal receipts with `axon_wait` (or poll `axon_job_status`), read truncated \
 outputs with `axon_read_output`, and never accept empty receipts. Never transmit secrets or \
 credentials, forbid worker recursion, never escalate past `free_pool` without explicit user \
 approval, and fall back locally if unavailable or L0-blocked.";
@@ -732,128 +732,7 @@ fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
         "tools/list" => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": {
-                "tools": [
-                    {
-                        "name": "axon_status",
-                        "description": "Inspect pure-Rust compute pool readiness, available free_pool slots, and writerEnabled status. Call first (read-only, no extra prompts) before dispatching work.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "workspaceKey": {
-                                    "type": "string",
-                                    "description": "Optional workspace root path."
-                                }
-                            }
-                        },
-                        "annotations": {
-                            "readOnlyHint": true,
-                            "destructiveHint": false,
-                            "idempotentHint": true,
-                            "openWorldHint": false
-                        }
-                    },
-                    {
-                        "name": "axon_dispatch",
-                        "description": "Offload multi-file investigation, independent review, or parallel analysis to free_pool (role='readonly', default async=true) to save lead quota; use role='writer' with isolation='worktree', keepWorktree=true, and disjoint ownedFiles only when writerEnabled is true (never auto-merges). Never send secrets, forbid worker recursion, and never exceed free_pool without explicit user approval.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "workspaceKey": { "type": "string" },
-                                "prompt": { "type": "string", "minLength": 1 },
-                                "role": { "type": "string", "enum": ["readonly", "writer"], "default": "readonly" },
-                                "maxCostTier": { "type": "string", "enum": ["free_pool", "paid_low", "paid_mid", "paid_high"], "default": "free_pool" },
-                                "async": { "type": "boolean", "default": true },
-                                "ownedFiles": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 },
-                                "isolation": { "type": "string", "enum": ["worktree"], "default": "worktree" },
-                                "keepWorktree": { "type": "boolean", "default": true },
-                                "model": { "type": "string" },
-                                "family": { "type": "string" },
-                                "maxTokens": { "type": "integer", "minimum": 1 },
-                                "minOutputTokens": { "type": "integer", "minimum": 1 },
-                                "allowTruncated": { "type": "boolean", "default": false },
-                                "excludeSlots": { "type": "array", "items": { "type": "string" } },
-                                "excludeModels": { "type": "array", "items": { "type": "string" } },
-                                "excludeFamilies": { "type": "array", "items": { "type": "string" } },
-                                "verifyCommand": {
-                                    "type": "string",
-                                    "description": "Optional trusted shell command run by run_verify inside the isolated writer worktree (validated by L0 command guard)."
-                                },
-                                "maxTurns": {
-                                    "type": "integer",
-                                    "minimum": 1,
-                                    "maximum": 32,
-                                    "description": "Optional maximum tool-calling turns for HTTP writers."
-                                }
-                            },
-                            "required": ["prompt"]
-                        },
-                        "annotations": {
-                            "readOnlyHint": false,
-                            "destructiveHint": false,
-                            "idempotentHint": false,
-                            "openWorldHint": true
-                        }
-                    },
-                    {
-                        "name": "axon_job_status",
-                        "description": "Poll an async pool job receipt by jobId until a terminal state. Reject empty receipts and independently verify results before accepting.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "jobId": { "type": "string", "minLength": 1 }
-                            },
-                            "required": ["jobId"]
-                        },
-                        "annotations": {
-                            "readOnlyHint": true,
-                            "destructiveHint": false,
-                            "idempotentHint": true,
-                            "openWorldHint": false
-                        }
-                    },
-                    {
-                        "name": "axon_read_output",
-                        "description": "Read a UTF-16 paginated full output handle when an axon_job_status result is truncated.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "handle": { "type": "string", "minLength": 1 },
-                                "offset": { "type": "integer", "minimum": 0, "default": 0 },
-                                "limit": { "type": "integer", "minimum": 1, "maximum": 65536, "default": 16000 }
-                            },
-                            "required": ["handle"]
-                        },
-                        "annotations": {
-                            "readOnlyHint": true,
-                            "destructiveHint": false,
-                            "idempotentHint": true,
-                            "openWorldHint": false
-                        }
-                    },
-                    {
-                        "name": "axon_apply_worktree",
-                        "description": "Apply verified candidate edits from a retained isolated writer worktree back into workspaceKey (confined to daemon worktree dir, ownedFiles-scoped, dirty-tree guarded, optional expectedRepoHead check). Always returns verified:false.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "workspaceKey": { "type": "string", "minLength": 1 },
-                                "worktreePath": { "type": "string", "minLength": 1 },
-                                "ownedFiles": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 },
-                                "expectedRepoHead": { "type": "string", "minLength": 7 },
-                                "cleanupWorktree": { "type": "boolean", "default": true }
-                            },
-                            "required": ["workspaceKey", "worktreePath", "ownedFiles"]
-                        },
-                        "annotations": {
-                            "readOnlyHint": false,
-                            "destructiveHint": false,
-                            "idempotentHint": false,
-                            "openWorldHint": false
-                        }
-                    }
-                ]
-            }
+            "result": { "tools": daemon_tools_list() }
         }),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
@@ -864,6 +743,7 @@ fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
                 "axon_status" => tool_status(state),
                 "axon_dispatch" => tool_dispatch_arc(args, state),
                 "axon_job_status" => tool_job_status(args, state),
+                "axon_wait" => tool_wait(args, state),
                 "axon_read_output" => tool_read_output(args, state),
                 "axon_apply_worktree" => tool_apply_worktree(args, state),
                 _ => Err(format!("unknown tool `{name}`")),
@@ -872,21 +752,292 @@ fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
                 Ok(v) => (false, v),
                 Err(msg) => (true, json!({"ok": false, "error": msg})),
             };
+            let mut result = json!({
+                "isError": is_error,
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string(&json_val).unwrap_or_else(|_| r#"{"ok":false}"#.into())
+                }]
+            });
+            if !is_error && json_val.is_object() {
+                result["structuredContent"] = json_val;
+            }
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": {
-                    "isError": is_error,
-                    "content": [{
-                        "type": "text",
-                        "text": serde_json::to_string(&json_val).unwrap_or_else(|_| r#"{"ok":false}"#.into())
-                    }]
-                }
+                "result": result
             })
         }
         _ => rpc_error(&id, -32601, "Method not found"),
     };
     Some(resp)
+}
+
+fn daemon_job_snapshot_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["jobId", "status"],
+        "properties": {
+            "jobId": { "type": "string" },
+            "status": {
+                "type": "string",
+                "enum": ["queued", "running", "completed", "failed"]
+            },
+            "queuePosition": { "type": ["integer", "null"] },
+            "queuedMs": { "type": "integer" },
+            "queueWaitMs": { "type": "integer" },
+            "result": { "type": ["object", "null"] },
+            "error": { "type": "string" }
+        }
+    })
+}
+
+fn daemon_status_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["ok", "pool"],
+        "properties": {
+            "ok": { "type": "boolean" },
+            "pool": {
+                "type": "object",
+                "required": ["mode", "summary", "endpoints", "cliAccounts", "ledger"],
+                "properties": {
+                    "mode": { "type": "string" },
+                    "summary": {
+                        "type": "object",
+                        "properties": {
+                            "readyForDispatch": { "type": "boolean" },
+                            "freeReadonlyIdle": { "type": "integer" },
+                            "freeWriterIdle": { "type": "integer" },
+                            "eligibleHttpWriterSlots": { "type": "integer" },
+                            "runningJobs": { "type": "integer" },
+                            "queuedJobs": { "type": "integer" },
+                            "maxQueueDepth": { "type": "integer" },
+                            "maxGlobalConcurrency": { "type": "integer" },
+                            "maxCliConcurrency": { "type": "integer" },
+                            "effectiveGlobalConcurrency": { "type": "integer" },
+                            "effectiveWriterConcurrency": { "type": "integer" },
+                            "hostPressureState": { "type": ["string", "null"] },
+                            "hostPressureReason": { "type": ["string", "null"] }
+                        }
+                    },
+                    "hostGuard": { "type": ["object", "null"] },
+                    "endpoints": { "type": "array" },
+                    "cliAccounts": { "type": "array" },
+                    "ledger": { "type": "object" }
+                }
+            }
+        }
+    })
+}
+
+fn daemon_tools_list() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "axon_status",
+            "description": "Inspect pure-Rust compute pool readiness, available free_pool slots, and writerEnabled status. Call first (read-only, no extra prompts) before dispatching work.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspaceKey": {
+                        "type": "string",
+                        "description": "Optional workspace root path."
+                    }
+                }
+            },
+            "outputSchema": daemon_status_output_schema(),
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "axon_dispatch",
+            "description": "Offload multi-file investigation, independent review, or parallel analysis to free_pool (role='readonly', default async=true) to save lead quota; use role='writer' with isolation='worktree', keepWorktree=true, and disjoint ownedFiles only when writerEnabled is true (never auto-merges). Never send secrets, forbid worker recursion, and never exceed free_pool without explicit user approval.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspaceKey": { "type": "string" },
+                    "prompt": { "type": "string", "minLength": 1 },
+                    "role": { "type": "string", "enum": ["readonly", "writer"], "default": "readonly" },
+                    "maxCostTier": { "type": "string", "enum": ["free_pool", "paid_low", "paid_mid", "paid_high"], "default": "free_pool" },
+                    "async": { "type": "boolean", "default": true },
+                    "ownedFiles": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 },
+                    "isolation": { "type": "string", "enum": ["worktree"], "default": "worktree" },
+                    "keepWorktree": { "type": "boolean", "default": true },
+                    "model": { "type": "string" },
+                    "family": { "type": "string" },
+                    "maxTokens": { "type": "integer", "minimum": 1 },
+                    "minOutputTokens": { "type": "integer", "minimum": 1 },
+                    "allowTruncated": { "type": "boolean", "default": false },
+                    "excludeSlots": { "type": "array", "items": { "type": "string" } },
+                    "excludeModels": { "type": "array", "items": { "type": "string" } },
+                    "excludeFamilies": { "type": "array", "items": { "type": "string" } },
+                    "verifyCommand": {
+                        "type": "string",
+                        "description": "Optional trusted shell command run by run_verify inside the isolated writer worktree (validated by L0 command guard)."
+                    },
+                    "maxTurns": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 32,
+                        "description": "Optional maximum tool-calling turns for HTTP writers."
+                    }
+                },
+                "required": ["prompt"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "required": ["ok"],
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "jobId": { "type": "string" },
+                    "status": { "type": "string" },
+                    "queuePosition": { "type": ["integer", "null"] },
+                    "job": daemon_job_snapshot_output_schema()
+                }
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            }
+        }),
+        json!({
+            "name": "axon_job_status",
+            "description": "Poll an async pool job receipt by jobId until a terminal state. Reject empty receipts and independently verify results before accepting.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "jobId": { "type": "string", "minLength": 1 }
+                },
+                "required": ["jobId"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "required": ["ok", "job"],
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "job": daemon_job_snapshot_output_schema()
+                }
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "axon_wait",
+            "description": "Wait via Condvar wakeup (zero busy-polling) until any or all tracked async jobIds reach a terminal state (completed or failed) or timeoutMs elapses. Returns ready, pending, and unknown job snapshots in the same schema as axon_job_status.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["jobIds"],
+                "properties": {
+                    "jobIds": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "minItems": 1,
+                        "maxItems": 32
+                    },
+                    "mode": { "type": "string", "enum": ["any", "all"], "default": "any" },
+                    "timeoutMs": { "type": "integer", "minimum": 0, "maximum": 600000, "default": 30000 }
+                }
+            },
+            "outputSchema": {
+                "type": "object",
+                "required": ["ok", "mode", "timedOut", "shuttingDown", "waitedMs", "ready", "pending", "unknown"],
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "mode": { "type": "string", "enum": ["any", "all"] },
+                    "timedOut": { "type": "boolean" },
+                    "shuttingDown": { "type": "boolean" },
+                    "waitedMs": { "type": "integer" },
+                    "ready": { "type": "array", "items": daemon_job_snapshot_output_schema() },
+                    "pending": { "type": "array", "items": daemon_job_snapshot_output_schema() },
+                    "unknown": { "type": "array", "items": { "type": "string" } }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "axon_read_output",
+            "description": "Read a UTF-16 paginated full output handle when an axon_job_status result is truncated.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "handle": { "type": "string", "minLength": 1 },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 65536, "default": 16000 }
+                },
+                "required": ["handle"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "required": ["ok", "handle", "offset", "totalChars", "hasMore", "nextOffset", "chunk"],
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "handle": { "type": "string" },
+                    "offset": { "type": "integer" },
+                    "totalChars": { "type": "integer" },
+                    "hasMore": { "type": "boolean" },
+                    "nextOffset": { "type": ["integer", "null"] },
+                    "chunk": { "type": "string" }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "axon_apply_worktree",
+            "description": "Apply verified candidate edits from a retained isolated writer worktree back into workspaceKey (confined to daemon worktree dir, ownedFiles-scoped, dirty-tree guarded, optional expectedRepoHead check). Always returns verified:false.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspaceKey": { "type": "string", "minLength": 1 },
+                    "worktreePath": { "type": "string", "minLength": 1 },
+                    "ownedFiles": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 },
+                    "expectedRepoHead": { "type": "string", "minLength": 7 },
+                    "cleanupWorktree": { "type": "boolean", "default": true }
+                },
+                "required": ["workspaceKey", "worktreePath", "ownedFiles"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "required": ["ok", "workspaceKey", "worktreePath", "repoHead", "appliedFiles", "deletedFiles", "cleanedUp", "verified"],
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "workspaceKey": { "type": "string" },
+                    "worktreePath": { "type": "string" },
+                    "repoHead": { "type": "string" },
+                    "appliedFiles": { "type": "array", "items": { "type": "string" } },
+                    "deletedFiles": { "type": "array", "items": { "type": "string" } },
+                    "cleanedUp": { "type": "boolean" },
+                    "verified": { "type": "boolean" }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            }
+        }),
+    ]
 }
 
 fn tool_status(state: &DaemonState) -> Result<Value, String> {
@@ -1718,16 +1869,7 @@ fn handle_wait_jobs(req_path: &str, state: &DaemonState) -> Result<Value, String
         .split(',')
         .map(|part| part.trim().to_string())
         .collect();
-    let ids = validate_wait_job_ids(&raw_ids).map_err(|e| e.to_string())?;
-
-    let mode = match mode_param {
-        None | Some("any") => "any",
-        Some("all") => "all",
-        Some(other) => {
-            return Err(format!("invalid mode `{other}` (expected `any` or `all`)"));
-        }
-    };
-
+    let mode = mode_param.unwrap_or("any");
     let timeout_ms = match timeout_param {
         None => 300_000u64,
         Some(raw) => raw
@@ -1735,6 +1877,25 @@ fn handle_wait_jobs(req_path: &str, state: &DaemonState) -> Result<Value, String
             .map_err(|_| format!("invalid timeoutMs `{raw}`"))?
             .min(600_000),
     };
+
+    wait_for_jobs(state, &raw_ids, mode, timeout_ms)
+}
+
+fn wait_for_jobs(
+    state: &DaemonState,
+    raw_ids: &[String],
+    mode: &str,
+    timeout_ms: u64,
+) -> Result<Value, String> {
+    let ids = validate_wait_job_ids(raw_ids).map_err(|e| e.to_string())?;
+    let mode = match mode {
+        "any" => "any",
+        "all" => "all",
+        other => {
+            return Err(format!("invalid mode `{other}` (expected `any` or `all`)"));
+        }
+    };
+    let timeout_ms = timeout_ms.min(600_000);
 
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_millis(timeout_ms);
@@ -1841,6 +2002,44 @@ fn handle_wait_jobs(req_path: &str, state: &DaemonState) -> Result<Value, String
         "pending": pending_json,
         "unknown": unknown,
     }))
+}
+
+fn tool_wait(args: &Value, state: &DaemonState) -> Result<Value, String> {
+    let raw_items = args
+        .get("jobIds")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing or invalid `jobIds` (expected array of strings)".to_string())?;
+    let mut raw_ids = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        let Some(id) = item.as_str() else {
+            return Err("invalid `jobIds` item (expected string)".to_string());
+        };
+        raw_ids.push(id.to_string());
+    }
+
+    let mode = match args.get("mode") {
+        None => "any",
+        Some(v) => match v.as_str() {
+            Some("any") => "any",
+            Some("all") => "all",
+            Some(other) => {
+                return Err(format!("invalid mode `{other}` (expected `any` or `all`)"));
+            }
+            None => {
+                return Err("invalid `mode` (expected `any` or `all`)".to_string());
+            }
+        },
+    };
+
+    let timeout_ms = match args.get("timeoutMs") {
+        None => 30_000u64,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| "invalid `timeoutMs` (expected non-negative integer)".to_string())?
+            .min(600_000),
+    };
+
+    wait_for_jobs(state, &raw_ids, mode, timeout_ms)
 }
 
 fn tool_job_status(args: &Value, state: &DaemonState) -> Result<Value, String> {

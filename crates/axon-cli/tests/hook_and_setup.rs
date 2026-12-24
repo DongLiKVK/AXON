@@ -1518,3 +1518,217 @@ fn axon_wait_cli_returns_ready_json_and_clears_antigravity_stop_state() {
     );
     assert_eq!(stop, json!({}));
 }
+
+#[test]
+fn post_tool_use_axon_wait_reconciles_ready_and_unknown_without_clearing_pending() {
+    let server = MockStatusServer::start(json!({
+        "ok": true,
+        "activeJobs": 0,
+        "pool": {
+            "readyForDispatch": true,
+            "globalInFlight": 0,
+            "maxGlobalConcurrency": 3,
+        }
+    }));
+    let port = server.port.to_string();
+    let args = ["--host", "antigravity", "--port", port.as_str()];
+    let state = tempdir().unwrap();
+    let cid = "conv-axon-wait-reconcile";
+
+    let stop_event = json!({
+        "hookEventName": "Stop",
+        "conversationId": cid,
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true
+    });
+
+    // 1) Dispatch 3 async jobs (j1, j2, j3) via Antigravity call_mcp_tool axon_dispatch.
+    for job_id in ["j1", "j2", "j3"] {
+        assert_eq!(
+            run_hook_json(
+                &args,
+                state.path(),
+                &[],
+                &json!({
+                    "hookEventName": "PostToolUse",
+                    "conversationId": cid,
+                    "toolCall": {
+                        "name": "call_mcp_tool",
+                        "args": {
+                            "ServerName": "axon-rs_pool",
+                            "ToolName": "axon_dispatch",
+                            "Arguments": { "async": true, "prompt": format!("job {job_id}") }
+                        }
+                    },
+                    "toolResponse": {
+                        "structuredContent": {
+                            "ok": true,
+                            "jobId": job_id,
+                            "status": "running"
+                        }
+                    }
+                }),
+            ),
+            json!({})
+        );
+    }
+
+    // 2) isError: true axon_wait PostToolUse claiming j1 completed must not clear j1.
+    assert_eq!(
+        run_hook_json(
+            &args,
+            state.path(),
+            &[],
+            &json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": cid,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "axon-rs_pool",
+                        "ToolName": "axon_wait",
+                        "Arguments": { "jobIds": ["j1", "j2", "j3"] }
+                    }
+                },
+                "toolResponse": {
+                    "isError": true,
+                    "structuredContent": {
+                        "ok": false,
+                        "ready": [{ "jobId": "j1", "status": "completed" }],
+                        "pending": [],
+                        "unknown": []
+                    }
+                }
+            }),
+        ),
+        json!({})
+    );
+    let stop_after_err = run_hook_json(&args, state.path(), &[], &stop_event);
+    assert_eq!(
+        stop_after_err["decision"], "continue",
+        "expected continue after error wait: {stop_after_err}"
+    );
+    let reason_err = stop_after_err["reason"].as_str().unwrap_or("");
+    assert!(reason_err.contains("j1"), "{reason_err}");
+    assert!(reason_err.contains("j2"), "{reason_err}");
+    assert!(reason_err.contains("j3"), "{reason_err}");
+
+    // 3) Non-terminal ready entry must not clear j1.
+    assert_eq!(
+        run_hook_json(
+            &args,
+            state.path(),
+            &[],
+            &json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": cid,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "axon-rs_pool",
+                        "ToolName": "axon_wait",
+                        "Arguments": { "jobIds": ["j1", "j2", "j3"] }
+                    }
+                },
+                "toolResponse": {
+                    "structuredContent": {
+                        "ok": true,
+                        "ready": [{ "jobId": "j1", "status": "running" }],
+                        "pending": [
+                            { "jobId": "j2", "status": "running" },
+                            { "jobId": "j3", "status": "running" }
+                        ],
+                        "unknown": []
+                    }
+                }
+            }),
+        ),
+        json!({})
+    );
+    let stop_after_nonterminal = run_hook_json(&args, state.path(), &[], &stop_event);
+    assert_eq!(
+        stop_after_nonterminal["decision"], "continue",
+        "expected continue after non-terminal wait: {stop_after_nonterminal}"
+    );
+    let reason_nonterminal = stop_after_nonterminal["reason"].as_str().unwrap_or("");
+    assert!(reason_nonterminal.contains("j1"), "{reason_nonterminal}");
+    assert!(reason_nonterminal.contains("j2"), "{reason_nonterminal}");
+    assert!(reason_nonterminal.contains("j3"), "{reason_nonterminal}");
+
+    // 4) Antigravity call_mcp_tool axon_wait with BOTH structuredContent and content[0].text JSON
+    // clears completed j1 and unknown j2 while keeping pending j3.
+    let partial_payload = json!({
+        "ok": true,
+        "ready": [{ "jobId": "j1", "status": "completed" }],
+        "unknown": ["j2"],
+        "pending": [{ "jobId": "j3", "status": "running" }]
+    });
+    assert_eq!(
+        run_hook_json(
+            &args,
+            state.path(),
+            &[],
+            &json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": cid,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "axon-rs_pool",
+                        "ToolName": "axon_wait",
+                        "Arguments": { "jobIds": ["j1", "j2", "j3"] }
+                    }
+                },
+                "toolResponse": {
+                    "structuredContent": partial_payload,
+                    "content": [{
+                        "type": "text",
+                        "text": partial_payload.to_string()
+                    }]
+                }
+            }),
+        ),
+        json!({})
+    );
+    let stop_after_partial = run_hook_json(&args, state.path(), &[], &stop_event);
+    assert_eq!(
+        stop_after_partial["decision"], "continue",
+        "expected continue with j3 remaining: {stop_after_partial}"
+    );
+    let reason_partial = stop_after_partial["reason"].as_str().unwrap_or("");
+    assert!(reason_partial.contains("j3"), "{reason_partial}");
+    assert!(!reason_partial.contains("j1"), "{reason_partial}");
+    assert!(!reason_partial.contains("j2"), "{reason_partial}");
+
+    // 5) Direct mcp__axon__axon_wait with text-only content[0].text JSON clears failed j3.
+    let final_payload = json!({
+        "ok": true,
+        "ready": [{ "jobId": "j3", "status": "failed" }],
+        "pending": [],
+        "unknown": []
+    });
+    assert_eq!(
+        run_hook_json(
+            &args,
+            state.path(),
+            &[],
+            &json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": cid,
+                "toolCall": {
+                    "name": "mcp__axon__axon_wait",
+                    "args": { "jobIds": ["j3"] }
+                },
+                "toolResponse": {
+                    "content": [{
+                        "type": "text",
+                        "text": final_payload.to_string()
+                    }]
+                }
+            }),
+        ),
+        json!({})
+    );
+    let stop_after_final = run_hook_json(&args, state.path(), &[], &stop_event);
+    assert_eq!(stop_after_final, json!({}));
+}

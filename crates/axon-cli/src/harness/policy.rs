@@ -107,6 +107,21 @@ pub(super) fn tools(writer: bool) -> Value {
                     "properties": {},
                     "additionalProperties": false
                 },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string" },
+                        "readyForDispatch": { "type": "boolean" },
+                        "freeReadonlyIdle": { "type": "integer" },
+                        "freeWriterIdle": { "type": "integer" },
+                        "configuredSlots": { "type": "integer" },
+                        "reachability": { "type": "string" },
+                        "writerEnabled": { "type": "boolean" },
+                        "localScan": { "type": "boolean" },
+                        "next": { "type": "string" }
+                    },
+                    "required": ["mode", "readyForDispatch"]
+                },
                 "annotations": {
                     "readOnlyHint": true,
                     "destructiveHint": false,
@@ -125,6 +140,15 @@ pub(super) fn tools(writer: bool) -> Value {
                     },
                     "additionalProperties": false
                 },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string" },
+                        "truncated": { "type": "boolean" },
+                        "lineCount": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["text", "truncated", "lineCount"]
+                },
                 "annotations": {
                     "readOnlyHint": true,
                     "destructiveHint": false,
@@ -140,6 +164,15 @@ pub(super) fn tools(writer: bool) -> Value {
                     "properties": dispatch_properties,
                     "required": ["prompt"],
                     "additionalProperties": false
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "jobId": { "type": "string" },
+                        "status": { "type": "string" },
+                        "next": { "type": "string" }
+                    },
+                    "required": ["jobId", "status", "next"]
                 },
                 "annotations": {
                     "readOnlyHint": false,
@@ -161,6 +194,33 @@ pub(super) fn tools(writer: bool) -> Value {
                     },
                     "required": ["jobId"],
                     "additionalProperties": false
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "jobId": { "type": "string" },
+                        "status": { "type": "string" },
+                        "verified": { "type": "boolean" },
+                        "receiptState": { "type": "string" },
+                        "alreadyClaimed": { "type": "boolean" },
+                        "reviewCount": { "type": "integer" },
+                        "role": { "type": "string" },
+                        "output": { "type": "string" },
+                        "outputOmitted": { "type": "boolean" },
+                        "truncated": { "type": "boolean" },
+                        "reason": { "type": "string" },
+                        "model": { "type": "string" },
+                        "usage": { "type": ["object", "null"] },
+                        "worktreePath": { "type": "string" },
+                        "ownedFiles": { "type": "array", "items": { "type": "string" } },
+                        "changedFiles": { "type": "array", "items": { "type": "string" } },
+                        "baseHead": { "type": "string" },
+                        "expiredReason": { "type": "string" },
+                        "retentionSeconds": { "type": "integer" },
+                        "retentionCapacity": { "type": "integer" },
+                        "next": { "type": "string" }
+                    },
+                    "required": ["jobId", "status"]
                 },
                 "annotations": {
                     "readOnlyHint": true,
@@ -226,6 +286,28 @@ pub(super) fn tools(writer: bool) -> Value {
                         }
                     ]
                 },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "status": { "type": "string" },
+                        "verified": { "type": "boolean" },
+                        "costTier": { "type": "string" },
+                        "planningMode": { "type": "string" },
+                        "plan": { "type": "array" },
+                        "tasks": { "type": "array" },
+                        "stopConditions": { "type": "array", "items": { "type": "string" } },
+                        "maxTotalTokens": { "type": ["integer", "null"] },
+                        "totalTokensUsed": { "type": "integer" },
+                        "terminationReason": { "type": ["string", "null"] },
+                        "independentReviewDegraded": { "type": "boolean" },
+                        "mode": { "type": "string" },
+                        "stopReason": { "type": "string" },
+                        "lapsCompleted": { "type": "integer" },
+                        "maxLaps": { "type": "integer" },
+                        "laps": { "type": "array" }
+                    },
+                    "required": ["status", "verified", "costTier"]
+                },
                 "annotations": {
                     "readOnlyHint": false,
                     "destructiveHint": false,
@@ -266,6 +348,16 @@ mod tests {
                 if tool["name"] != "axon_phase" {
                     assert_eq!(tool["inputSchema"]["additionalProperties"], false);
                 }
+                let out_schema = &tool["outputSchema"];
+                assert_eq!(out_schema["type"], "object");
+                assert!(out_schema["properties"].is_object());
+                assert!(
+                    !out_schema["required"]
+                        .as_array()
+                        .expect("outputSchema required array")
+                        .is_empty()
+                );
+                assert!(out_schema.get("additionalProperties").is_none());
                 let ann = &tool["annotations"];
                 let expected = match tool["name"].as_str().expect("tool name") {
                     "axon_status" | "axon_scan" | "axon_job_status" => serde_json::json!({

@@ -3,7 +3,7 @@
 //! Uses a temporary mock `dispatch.mjs` script, temporary loopback servers, and temporary Git repos.
 //! Zero external network traffic, zero real credentials, standalone pure-Rust daemon.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -156,6 +156,18 @@ fn http_req(
         .unwrap();
     let json_body: Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
     (code, json_body)
+}
+
+fn mcp_call_raw(port: u16, token: Option<&str>, name: &str, args: Value) -> Value {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": "t1",
+        "method": "tools/call",
+        "params": { "name": name, "arguments": args }
+    });
+    let (code, resp) = http_req(port, "POST", "/mcp", token, Some(&body));
+    assert_eq!(code, 200);
+    resp
 }
 
 fn mcp_call(port: u16, auth: Option<&str>, tool: &str, args: Value) -> (bool, Value) {
@@ -726,7 +738,7 @@ fn daemon_mcp_streamable_http_handshake_and_schemas() {
     assert_eq!(notif_code, 202);
     assert!(notif_body.is_empty());
 
-    // 3. tools/list returns 5 tools with complete object inputSchema
+    // 3. tools/list returns 6 tools with complete object inputSchema and outputSchema
     let (list_code, _, list_body) = http_raw_req(
         port,
         "POST",
@@ -740,7 +752,7 @@ fn daemon_mcp_streamable_http_handshake_and_schemas() {
     assert_eq!(list_code, 200);
     let list_json: Value = serde_json::from_slice(&list_body).unwrap();
     let tools = list_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
@@ -748,6 +760,7 @@ fn daemon_mcp_streamable_http_handshake_and_schemas() {
             "axon_status",
             "axon_dispatch",
             "axon_job_status",
+            "axon_wait",
             "axon_read_output",
             "axon_apply_worktree"
         ]
@@ -756,9 +769,26 @@ fn daemon_mcp_streamable_http_handshake_and_schemas() {
         assert!(!tool["description"].as_str().unwrap_or("").is_empty());
         assert_eq!(tool["inputSchema"]["type"], "object");
         let name = tool["name"].as_str().unwrap();
+        let output_schema = &tool["outputSchema"];
+        assert_eq!(output_schema["type"], "object", "{name} outputSchema.type");
+        assert!(
+            output_schema["properties"].is_object(),
+            "{name} outputSchema.properties"
+        );
+        let required = output_schema["required"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name} outputSchema.required should be array"));
+        assert!(
+            !required.is_empty(),
+            "{name} outputSchema.required should be non-empty"
+        );
+        assert!(
+            output_schema.get("additionalProperties").is_none(),
+            "{name} outputSchema should not have top-level additionalProperties"
+        );
         let ann = &tool["annotations"];
         match name {
-            "axon_status" | "axon_job_status" | "axon_read_output" => {
+            "axon_status" | "axon_job_status" | "axon_wait" | "axon_read_output" => {
                 assert_eq!(ann["readOnlyHint"], true, "{name}");
                 assert_eq!(ann["destructiveHint"], false, "{name}");
                 assert_eq!(ann["idempotentHint"], true, "{name}");
@@ -2049,6 +2079,472 @@ process.exit(1);
     assert_eq!(resp_timeout["timedOut"], true);
     assert!(resp_timeout["ready"].as_array().unwrap().is_empty());
     assert_eq!(resp_timeout["pending"].as_array().unwrap().len(), 1);
+
+    handle.stop();
+}
+
+#[test]
+fn daemon_mcp_structured_content_matches_output_schema() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let wt_base = tmp.path().join("state").join("worktrees");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&wt_base).unwrap();
+    init_temp_git_repo(&repo);
+    let head_out = Command::new("git")
+        .current_dir(&repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(head_out.status.success());
+    let head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+
+    let script = write_mock_dispatch_script(tmp.path());
+    let cfg = PoolConfig {
+        policy: PoolPolicy {
+            max_cost_tier: CostTier::FreePool,
+            allow_external_writer: true,
+            ..PoolPolicy::default()
+        },
+        cli_accounts: vec![CliAccountConfig {
+            account: "worker-a".into(),
+            display_name: "Worker A".into(),
+            enabled: true,
+            model: "gemini-4-neon-low".into(),
+            rank: 0,
+            isolation: "worktree".into(),
+            max_concurrency: 2,
+            max_output_tokens: None,
+        }],
+        ..PoolConfig::default()
+    };
+    let ledger = PoolLedger::open(&tmp.path().join("pool.db")).unwrap();
+    let driver = CliDriver::with_paths(resolve_node_exe(), Some(script));
+    let scheduler = Arc::new(PoolScheduler::with_cli_driver(cfg, ledger, driver).unwrap());
+    scheduler
+        .probe_cli_if_needed(true, &AtomicBool::new(false))
+        .unwrap();
+    let handle = spawn_daemon(
+        make_daemon_opts(tmp.path(), true, DEFAULT_INLINE_UTF16_LIMIT, None),
+        scheduler,
+    )
+    .unwrap();
+    let port = handle.port();
+
+    let (list_code, list_json) = http_req(
+        port,
+        "POST",
+        "/mcp",
+        None,
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list"
+        })),
+    );
+    assert_eq!(list_code, 200);
+    let mut required_by_tool: HashMap<String, Vec<String>> = HashMap::new();
+    for tool in list_json["result"]["tools"].as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap().to_string();
+        let req: Vec<String> = tool["outputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert!(!req.is_empty(), "{name} outputSchema.required empty");
+        required_by_tool.insert(name, req);
+    }
+    assert_eq!(required_by_tool.len(), 6);
+
+    let assert_structured_ok = |tool: &str, env: &Value| -> Value {
+        let result = &env["result"];
+        assert_eq!(
+            result["isError"], false,
+            "{tool} expected isError=false: {env}"
+        );
+        let text = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{tool} missing content[0].text: {env}"));
+        let parsed: Value = serde_json::from_str(text)
+            .unwrap_or_else(|e| panic!("{tool} text not valid JSON ({e}): {text}"));
+        let structured = result
+            .get("structuredContent")
+            .unwrap_or_else(|| panic!("{tool} missing structuredContent: {env}"));
+        assert_eq!(
+            structured, &parsed,
+            "{tool} structuredContent != parsed content[0].text"
+        );
+        let obj = structured
+            .as_object()
+            .unwrap_or_else(|| panic!("{tool} structuredContent not object: {structured}"));
+        let req_keys = required_by_tool
+            .get(tool)
+            .unwrap_or_else(|| panic!("missing outputSchema.required for {tool}"));
+        for key in req_keys {
+            assert!(
+                obj.contains_key(key),
+                "{tool} structuredContent missing required key `{key}`: {structured}"
+            );
+        }
+        parsed
+    };
+
+    // 1. axon_status
+    let status_env = mcp_call_raw(port, None, "axon_status", json!({}));
+    assert_structured_ok("axon_status", &status_env);
+
+    // 2. axon_dispatch
+    let disp_env = mcp_call_raw(
+        port,
+        None,
+        "axon_dispatch",
+        json!({
+            "prompt": "hello",
+            "role": "readonly",
+            "maxCostTier": "free_pool",
+            "async": true
+        }),
+    );
+    let disp = assert_structured_ok("axon_dispatch", &disp_env);
+    let job_id = disp["jobId"].as_str().unwrap().to_string();
+
+    // 3. axon_wait
+    let wait_env = mcp_call_raw(
+        port,
+        None,
+        "axon_wait",
+        json!({
+            "jobIds": [&job_id],
+            "mode": "all",
+            "timeoutMs": 5_000
+        }),
+    );
+    let wait_val = assert_structured_ok("axon_wait", &wait_env);
+    assert_eq!(wait_val["timedOut"], false);
+
+    // 4. axon_job_status
+    let job_env = mcp_call_raw(port, None, "axon_job_status", json!({ "jobId": &job_id }));
+    let job_val = assert_structured_ok("axon_job_status", &job_env);
+    assert_eq!(job_val["job"]["status"], "completed");
+    let out_handle = job_val["job"]["result"]["output"]["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 5. axon_read_output
+    let read_env = mcp_call_raw(
+        port,
+        None,
+        "axon_read_output",
+        json!({
+            "handle": out_handle,
+            "offset": 0,
+            "limit": 100
+        }),
+    );
+    assert_structured_ok("axon_read_output", &read_env);
+
+    // 6. axon_apply_worktree
+    let wt = axon_pool::IsolatedWorktree::create_for_owned(&repo, &wt_base, &["src/lib.rs".into()])
+        .unwrap();
+    fs::write(
+        wt.worktree_path().join("src/lib.rs"),
+        "pub fn hello() -> i32 { 99 }\n",
+    )
+    .unwrap();
+    let apply_env = mcp_call_raw(
+        port,
+        None,
+        "axon_apply_worktree",
+        json!({
+            "workspaceKey": repo,
+            "worktreePath": wt.worktree_path(),
+            "ownedFiles": ["src/lib.rs"],
+            "expectedRepoHead": head,
+            "cleanupWorktree": true
+        }),
+    );
+    let apply_val = assert_structured_ok("axon_apply_worktree", &apply_env);
+    assert_eq!(apply_val["ok"], true);
+
+    // Error response must set isError=true and omit structuredContent.
+    let err_env = mcp_call_raw(
+        port,
+        None,
+        "axon_job_status",
+        json!({ "jobId": "job_missing_structured" }),
+    );
+    assert_eq!(
+        err_env["result"]["isError"], true,
+        "expected isError=true for unknown job: {err_env}"
+    );
+    assert!(
+        err_env["result"].get("structuredContent").is_none(),
+        "isError=true response must omit structuredContent: {err_env}"
+    );
+
+    handle.stop();
+}
+
+#[test]
+fn daemon_mcp_axon_wait_wakes_and_validates_args() {
+    let tmp = TempDir::new().unwrap();
+    let script = tmp.path().join("mock_mcp_wait_dispatch.mjs");
+    let body = r#"
+import fs from 'node:fs';
+
+const [action, _account, model] = process.argv.slice(2);
+const readStdinJson = () => {
+  const raw = fs.readFileSync(0, 'utf8');
+  return raw.trim() ? JSON.parse(raw) : '';
+};
+
+if (action === 'report') {
+  const accounts = [
+    { account: 'worker-a', ok: true, signedIn: true, remaining: { 'gemini-5h': 0.9, 'gemini-weekly': 0.8 }, models: ['gemini-4-neon-low', 'gemini-4-neon-medium'], budget: { state: 'normal' } },
+    { account: 'worker-b', ok: true, signedIn: true, remaining: { 'gemini-5h': 0.9, 'gemini-weekly': 0.8 }, models: ['gemini-4-neon-low', 'gemini-4-neon-medium'], budget: { state: 'normal' } }
+  ];
+  process.stdout.write(JSON.stringify({ action: 'report', ok: true, accounts }) + '\n');
+  process.exit(0);
+}
+
+if (action === 'task') {
+  const prompt = String(readStdinJson());
+  const match = /DELAY_MS=(\d+)/.exec(prompt);
+  const delayMs = match ? Number(match[1]) : 0;
+  await new Promise((r) => setTimeout(r, delayMs));
+  process.stdout.write(JSON.stringify({ ok: true, submitted: true, model, response: 'DONE:' + delayMs, truncated: false, elapsedMs: delayMs }) + '\n');
+  process.exit(0);
+}
+
+process.stdout.write(JSON.stringify({ ok: false, error: 'BAD_REQUEST', submitted: false }) + '\n');
+process.exit(1);
+"#;
+    fs::write(&script, body).unwrap();
+
+    let cfg = PoolConfig {
+        policy: PoolPolicy {
+            max_cost_tier: CostTier::FreePool,
+            max_global_concurrency: 4,
+            max_cli_concurrency: 4,
+            ..PoolPolicy::default()
+        },
+        cli_accounts: vec![
+            CliAccountConfig {
+                account: "worker-a".into(),
+                display_name: "Worker A".into(),
+                enabled: true,
+                model: "gemini-4-neon-low".into(),
+                rank: 0,
+                isolation: "worktree".into(),
+                max_concurrency: 2,
+                max_output_tokens: None,
+            },
+            CliAccountConfig {
+                account: "worker-b".into(),
+                display_name: "Worker B".into(),
+                enabled: true,
+                model: "gemini-4-neon-low".into(),
+                rank: 1,
+                isolation: "worktree".into(),
+                max_concurrency: 2,
+                max_output_tokens: None,
+            },
+        ],
+        ..PoolConfig::default()
+    };
+
+    let ledger = PoolLedger::open(&tmp.path().join("pool.db")).unwrap();
+    let driver = CliDriver::with_paths(resolve_node_exe(), Some(script));
+    let scheduler = Arc::new(PoolScheduler::with_cli_driver(cfg, ledger, driver).unwrap());
+    scheduler
+        .probe_cli_if_needed(true, &AtomicBool::new(false))
+        .unwrap();
+    let handle = spawn_daemon(
+        make_daemon_opts(tmp.path(), false, DEFAULT_INLINE_UTF16_LIMIT, None),
+        scheduler,
+    )
+    .unwrap();
+    let port = handle.port();
+
+    let assert_wait_ok = |env: &Value| -> Value {
+        let result = &env["result"];
+        assert_eq!(result["isError"], false, "axon_wait error: {env}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            result.get("structuredContent"),
+            Some(&parsed),
+            "axon_wait structuredContent mismatch: {env}"
+        );
+        parsed
+    };
+
+    let (e_fast, d_fast) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({
+            "prompt": "DELAY_MS=60 fast",
+            "role": "readonly",
+            "maxCostTier": "free_pool",
+            "async": true
+        }),
+    );
+    assert!(!e_fast, "fast dispatch failed: {d_fast}");
+    let job_fast = d_fast["jobId"].as_str().unwrap().to_string();
+
+    let (e_slow, d_slow) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({
+            "prompt": "DELAY_MS=800 slow",
+            "role": "readonly",
+            "maxCostTier": "free_pool",
+            "async": true
+        }),
+    );
+    assert!(!e_slow, "slow dispatch failed: {d_slow}");
+    let job_slow = d_slow["jobId"].as_str().unwrap().to_string();
+
+    // 1. mode="any" wakes before slow job finishes.
+    let started_any = Instant::now();
+    let env_any = mcp_call_raw(
+        port,
+        None,
+        "axon_wait",
+        json!({
+            "jobIds": [&job_fast, &job_slow],
+            "mode": "any",
+            "timeoutMs": 5_000
+        }),
+    );
+    let elapsed_any = started_any.elapsed();
+    let resp_any = assert_wait_ok(&env_any);
+    assert!(
+        elapsed_any < Duration::from_millis(700),
+        "expected mode=any to wake before slow job finished, took {elapsed_any:?}: {resp_any}"
+    );
+    assert_eq!(resp_any["ok"], true);
+    assert_eq!(resp_any["mode"], "any");
+    assert_eq!(resp_any["timedOut"], false);
+    assert_eq!(resp_any["shuttingDown"], false);
+    let ready_any = resp_any["ready"].as_array().unwrap();
+    assert!(
+        ready_any.iter().any(|item| {
+            item["jobId"].as_str() == Some(job_fast.as_str())
+                && item["status"].as_str() == Some("completed")
+        }),
+        "expected {job_fast} completed in ready: {resp_any}"
+    );
+    let pending_any = resp_any["pending"].as_array().unwrap();
+    assert!(
+        pending_any.iter().any(|item| {
+            item.as_str() == Some(job_slow.as_str())
+                || item["jobId"].as_str() == Some(job_slow.as_str())
+        }),
+        "expected {job_slow} in pending: {resp_any}"
+    );
+
+    // 2. mode="all" waits for both jobs.
+    let env_all = mcp_call_raw(
+        port,
+        None,
+        "axon_wait",
+        json!({
+            "jobIds": [&job_fast, &job_slow],
+            "mode": "all",
+            "timeoutMs": 5_000
+        }),
+    );
+    let resp_all = assert_wait_ok(&env_all);
+    assert_eq!(resp_all["mode"], "all");
+    assert_eq!(resp_all["timedOut"], false);
+    assert_eq!(resp_all["ready"].as_array().unwrap().len(), 2);
+    assert!(resp_all["pending"].as_array().unwrap().is_empty());
+
+    // 3. timeoutMs=0 with a new slow job returns immediately with timedOut=true.
+    let (e_zero, d_zero) = mcp_call(
+        port,
+        None,
+        "axon_dispatch",
+        json!({
+            "prompt": "DELAY_MS=900 slow2",
+            "role": "readonly",
+            "maxCostTier": "free_pool",
+            "async": true
+        }),
+    );
+    assert!(!e_zero, "slow2 dispatch failed: {d_zero}");
+    let job_zero = d_zero["jobId"].as_str().unwrap().to_string();
+
+    let started_zero = Instant::now();
+    let env_zero = mcp_call_raw(
+        port,
+        None,
+        "axon_wait",
+        json!({
+            "jobIds": [&job_zero],
+            "mode": "any",
+            "timeoutMs": 0
+        }),
+    );
+    let elapsed_zero = started_zero.elapsed();
+    let resp_zero = assert_wait_ok(&env_zero);
+    assert!(
+        elapsed_zero < Duration::from_millis(500),
+        "expected timeoutMs=0 to return immediately, took {elapsed_zero:?}: {resp_zero}"
+    );
+    assert_eq!(resp_zero["timedOut"], true);
+    assert!(resp_zero["ready"].as_array().unwrap().is_empty());
+    assert_eq!(resp_zero["pending"].as_array().unwrap().len(), 1);
+
+    // 4. Unknown ID returns immediately with timedOut=false and unknown=["job_missing"].
+    let started_unknown = Instant::now();
+    let env_unknown = mcp_call_raw(
+        port,
+        None,
+        "axon_wait",
+        json!({
+            "jobIds": ["job_missing"],
+            "mode": "any",
+            "timeoutMs": 5_000
+        }),
+    );
+    let elapsed_unknown = started_unknown.elapsed();
+    let resp_unknown = assert_wait_ok(&env_unknown);
+    assert!(
+        elapsed_unknown < Duration::from_millis(500),
+        "expected unknown wait to return immediately, took {elapsed_unknown:?}: {resp_unknown}"
+    );
+    assert_eq!(resp_unknown["timedOut"], false);
+    assert_eq!(resp_unknown["unknown"], json!(["job_missing"]));
+
+    // 5. Invalid inputs return isError=true and omit structuredContent.
+    let invalid_cases = [
+        json!({}),
+        json!({"jobIds": []}),
+        json!({"jobIds": "j1"}),
+        json!({"jobIds": [123]}),
+        json!({"jobIds": ["j1"], "mode": "some"}),
+        json!({"jobIds": ["j1"], "timeoutMs": -1}),
+        json!({"jobIds": ["j1"], "timeoutMs": 1.5}),
+        json!({"jobIds": ["j1"], "timeoutMs": "10"}),
+        json!({"jobIds": ["j1"], "timeoutMs": true}),
+    ];
+    for args in invalid_cases {
+        let env = mcp_call_raw(port, None, "axon_wait", args.clone());
+        assert_eq!(
+            env["result"]["isError"], true,
+            "expected isError=true for invalid axon_wait args {args}: {env}"
+        );
+        assert!(
+            env["result"].get("structuredContent").is_none(),
+            "expected no structuredContent for invalid axon_wait args {args}: {env}"
+        );
+    }
 
     handle.stop();
 }

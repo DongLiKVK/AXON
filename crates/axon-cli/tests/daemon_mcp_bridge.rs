@@ -167,6 +167,17 @@ impl McpClient {
         let is_err = result["isError"].as_bool().unwrap_or(true);
         let text = result["content"][0]["text"].as_str().unwrap();
         let parsed = serde_json::from_str(text).unwrap_or_else(|_| json!({"raw": text}));
+        if is_err {
+            assert!(
+                result.get("structuredContent").is_none(),
+                "{name} error response must omit structuredContent: {result}"
+            );
+        } else {
+            assert_eq!(
+                result["structuredContent"], parsed,
+                "{name} structuredContent must equal parsed content[0].text"
+            );
+        }
         (is_err, parsed)
     }
 

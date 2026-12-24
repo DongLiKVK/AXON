@@ -79,6 +79,19 @@ fn assert_handshake(resps: &[Value]) {
     }
     for tool in tool_items {
         let name = tool["name"].as_str().unwrap();
+        let out_schema = &tool["outputSchema"];
+        assert_eq!(out_schema["type"], "object", "{name} outputSchema.type");
+        assert!(
+            out_schema["properties"].is_object(),
+            "{name} outputSchema.properties"
+        );
+        assert!(
+            !out_schema["required"]
+                .as_array()
+                .expect("outputSchema required")
+                .is_empty(),
+            "{name} outputSchema.required"
+        );
         let ann = &tool["annotations"];
         match name {
             "axon_status" | "axon_scan" | "axon_job_status" => {
@@ -152,16 +165,25 @@ fn mcp_offline_scan_reject_and_dispatch_without_pool() {
         !norm.contains(".env") && !norm.contains("target/") && !norm.contains("SECRET"),
         "{scan_text}"
     );
+    let scan_sc = &resps[3]["result"]["structuredContent"];
+    assert_eq!(scan_sc["text"], scan_text);
+    assert_eq!(scan_sc["truncated"], false);
+    assert_eq!(scan_sc["lineCount"], scan_text.lines().count());
+
     assert!(
         resps[4].get("error").is_some() || parse_call(&resps[4], 5).1,
         "must reject ../bad: {}",
         resps[4]
     );
+    if resps[4].get("error").is_none() {
+        assert!(resps[4]["result"].get("structuredContent").is_none());
+    }
     assert!(
         parse_call(&resps[5], 6).1,
         "dispatch without pool must set isError=true: {}",
         resps[5]
     );
+    assert!(resps[5]["result"].get("structuredContent").is_none());
 }
 
 #[test]
@@ -177,11 +199,13 @@ fn mcp_second_client_protocol_version_2025_06_18() {
     );
     assert_handshake(&resps);
     assert_eq!(resps[0]["result"]["protocolVersion"], "2025-06-18");
-    assert!(
-        !parse_call(&resps[3], 4).1,
-        "axon_status failed: {}",
-        resps[3]
-    );
+    let (status_text, status_err) = parse_call(&resps[3], 4);
+    assert!(!status_err, "axon_status failed: {}", resps[3]);
+    let status_parsed: Value = serde_json::from_str(status_text).unwrap();
+    let status_sc = &resps[3]["result"]["structuredContent"];
+    assert_eq!(status_sc, &status_parsed);
+    assert!(status_sc["mode"].is_string());
+    assert!(status_sc["readyForDispatch"].is_boolean());
 }
 
 #[test]
@@ -314,13 +338,17 @@ fn bounded_scan_rejects_sensitive_explicit_files_and_truncates_utf8() {
     assert_eq!(res.len(), msgs.len() - 1);
     for reply in &res[3..res.len() - 1] {
         assert_eq!(reply["result"]["isError"], true);
+        assert!(reply["result"].get("structuredContent").is_none());
         assert!(!reply.to_string().contains("do-not-share"));
     }
-    let output = res.last().unwrap()["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap();
+    let last_result = &res.last().unwrap()["result"];
+    let output = last_result["content"][0]["text"].as_str().unwrap();
     assert!(output.contains("[truncated]") && output.len() <= 8192);
     assert!(output.contains("large.rs:1: 汉"));
+    let sc = &last_result["structuredContent"];
+    assert_eq!(sc["text"], output);
+    assert_eq!(sc["truncated"], true);
+    assert_eq!(sc["lineCount"], output.lines().count());
 }
 
 #[test]
