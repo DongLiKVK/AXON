@@ -991,3 +991,158 @@ test('Round 3 CLI options --manifest, --out-json, --out-md, --markdown, and --ve
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+// Round 4 tests: counterexample guardrails, partial-billing blocks, blank observed templates,
+// and synthetic vs observed benefit conclusions.
+
+const TEMPLATES_DIR = join(AUDIT_DIR, 'templates');
+
+function loadJson(filePath) {
+  return JSON.parse(readFileSync(filePath, 'utf8'));
+}
+
+test('Round 4 counterexample 1: failed and retry costs reverse naive success-only advantage', () => {
+  const left = loadJson(join(FIXTURES_DIR, 'counterexample-retry-cost.single-model.json'));
+  const right = loadJson(join(FIXTURES_DIR, 'counterexample-retry-cost.axon.json'));
+  const manifest = loadJson(join(FIXTURES_DIR, 'counterexample-retry-cost.manifest.json'));
+
+  const report = audit(left, right, { manifest });
+  assert.equal(report.comparable, true);
+  assert.equal(report.protocol.manifestVerified, true);
+
+  const naive = report.guardrails.naiveSuccessOnlyFallacy;
+  assert.equal(naive.detected, true);
+  assert.equal(naive.leftSuccessOnlyRatio, '600/6');
+  assert.equal(naive.rightSuccessOnlyRatio, '420/6');
+  assert.equal(naive.leftFullRatio, '600/6');
+  assert.equal(naive.rightFullRatio, '800/6');
+
+  assert.ok(report.conclusion.blockedReasons.includes('failed_and_retry_cost_reverses_advantage'));
+  assert.equal(report.conclusion.treatmentCostAdvantage, false);
+  assert.equal(report.conclusion.savingsClaimAllowed, false);
+  assert.equal(report.conclusion.realBenefitStatus, 'unverified_synthetic_only');
+
+  const text = summarize(report);
+  assert.match(text, /拦截失败重试误导/);
+  assert.doesNotMatch(text, /节省|29|%/);
+
+  const md = formatMarkdownReport(report);
+  for (const token of ['判定与反例防线', '反例 1', '触发阻断', '允许宣称真实节省']) {
+    assert.match(md, new RegExp(token));
+  }
+
+  const recomputed = recomputeTaskPair(left, right, 'r03', { manifest });
+  assert.equal(recomputed.matchesReport, true);
+  assert.deepEqual(recomputed.discrepancies, []);
+});
+
+test('Round 4 counterexample 2: lower total spend from fewer qualified deliveries is blocked', () => {
+  const left = loadJson(join(FIXTURES_DIR, 'counterexample-low-delivery.single-model.json'));
+  const right = loadJson(join(FIXTURES_DIR, 'counterexample-low-delivery.axon.json'));
+  const manifest = loadJson(join(FIXTURES_DIR, 'counterexample-low-delivery.manifest.json'));
+
+  const report = audit(left, right, { manifest });
+  assert.equal(report.comparable, true);
+  assert.equal(report.protocol.manifestVerified, true);
+
+  const trap = report.guardrails.lowerDeliveryTotalPriceTrap;
+  assert.equal(trap.detected, true);
+  assert.equal(trap.totalSpendDeltaMinor, -180);
+  assert.equal(trap.deliveryDelta, -3);
+  assert.equal(trap.leftTotalMinor, 600);
+  assert.equal(trap.rightTotalMinor, 420);
+
+  assert.ok(report.conclusion.blockedReasons.includes('lower_total_spend_from_fewer_deliveries'));
+  assert.ok(report.conclusion.blockedReasons.includes('lower_qualified_delivery_count'));
+  assert.equal(report.conclusion.treatmentCostAdvantage, false);
+  assert.equal(report.conclusion.savingsClaimAllowed, false);
+
+  const text = summarize(report);
+  assert.match(text, /拦截少交付低总价误导/);
+  assert.doesNotMatch(text, /节省|29|%/);
+
+  const recomputed = recomputeTaskPair(left, right, 'd04', { manifest });
+  assert.equal(recomputed.matchesReport, true);
+  assert.deepEqual(recomputed.discrepancies, []);
+});
+
+test('Round 4 counterexample 2 sub-case: fewer deliveries with lower unit cost still blocks advantage and savings claims', () => {
+  const left = loadJson(join(FIXTURES_DIR, 'counterexample-low-delivery.single-model.json'));
+  const right = structuredClone(loadJson(join(FIXTURES_DIR, 'counterexample-low-delivery.axon.json')));
+  const manifest = loadJson(join(FIXTURES_DIR, 'counterexample-low-delivery.manifest.json'));
+
+  const failedTasks = new Set(['d04', 'd05', 'd06']);
+  const failedRequestIds = new Set();
+  for (const r of right.receipts) {
+    if (failedTasks.has(r.taskId)) {
+      failedRequestIds.add(r.requestId);
+      if (r.expected) r.expected.minor = 0;
+    }
+  }
+  for (const b of right.bills) {
+    if (failedRequestIds.has(b.requestId)) {
+      b.minor = 0;
+    }
+  }
+
+  const report = audit(left, right, { manifest });
+  assert.equal(report.comparable, true);
+  const trap = report.guardrails.lowerDeliveryTotalPriceTrap;
+  assert.equal(trap.detected, true);
+  assert.equal(trap.unitCostLowerDespiteFewerDeliveries, true);
+  assert.equal(report.conclusion.treatmentCostAdvantage, false);
+  assert.equal(report.conclusion.savingsClaimAllowed, false);
+});
+
+test('Round 4 partial billing blocks savings claims and marks realBenefitStatus unverified', () => {
+  const report = check(a => {
+    a.bills.splice(1, 1);
+  });
+  assert.equal(report.comparable, false);
+  assert.equal(report.guardrails.partialBillingBlocked, true);
+  assert.equal(report.conclusion.realBenefitStatus, 'unverified_partial_or_invalid_data');
+  assert.equal(report.conclusion.savingsClaimAllowed, false);
+});
+
+test('Round 4 blank observed templates parse and audit cleanly without claiming real benefit', () => {
+  const left = loadJson(join(TEMPLATES_DIR, 'observed-template.single-model.json'));
+  const right = loadJson(join(TEMPLATES_DIR, 'observed-template.axon.json'));
+
+  const report = audit(left, right);
+  assert.equal(report.comparable, false);
+  assert.equal(report.sampleCounts.observedPairs, 0);
+  assert.equal(report.conclusion.toolStatus, 'verified');
+  assert.equal(report.conclusion.realDataAvailable, false);
+  assert.equal(report.conclusion.realBenefitStatus, 'unverified_partial_or_invalid_data');
+  assert.equal(report.conclusion.savingsClaimAllowed, false);
+});
+
+test('Round 4 distinguishes synthetic 12-pair benchmark from observed advantage and observed regression', () => {
+  const left12 = loadJson(FIXTURE_LEFT_PATH);
+  const right12 = loadJson(FIXTURE_RIGHT_PATH);
+  const manifest12 = loadJson(FIXTURE_MANIFEST_PATH);
+  const syntheticReport = audit(left12, right12, { manifest: manifest12 });
+  assert.equal(syntheticReport.comparable, true);
+  assert.equal(syntheticReport.conclusion.toolStatus, 'verified');
+  assert.equal(syntheticReport.conclusion.realDataAvailable, false);
+  assert.equal(syntheticReport.conclusion.treatmentCostAdvantage, true);
+  assert.equal(syntheticReport.conclusion.realBenefitStatus, 'unverified_synthetic_only');
+  assert.equal(syntheticReport.conclusion.savingsClaimAllowed, false);
+
+  const [obsLeft, obsRight] = structuredClone(fixture());
+  obsLeft.origin = 'observed';
+  obsRight.origin = 'observed';
+  const advantageReport = audit(obsLeft, obsRight);
+  assert.equal(advantageReport.comparable, true);
+  assert.equal(advantageReport.conclusion.realDataAvailable, true);
+  assert.equal(advantageReport.conclusion.treatmentCostAdvantage, true);
+  assert.equal(advantageReport.conclusion.realBenefitStatus, 'verified_treatment_advantage');
+  assert.equal(advantageReport.conclusion.savingsClaimAllowed, true);
+
+  const regressionReport = audit(obsRight, obsLeft);
+  assert.equal(regressionReport.comparable, true);
+  assert.equal(regressionReport.conclusion.realDataAvailable, true);
+  assert.equal(regressionReport.conclusion.treatmentCostAdvantage, false);
+  assert.equal(regressionReport.conclusion.realBenefitStatus, 'verified_no_advantage_or_regression');
+  assert.equal(regressionReport.conclusion.savingsClaimAllowed, false);
+});
