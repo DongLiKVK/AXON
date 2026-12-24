@@ -660,12 +660,13 @@ function runEnhanced(mode, opts, io) {
     };
   }
 
-  if ((!explicitBin || mode === '--demo') && (!git || !head)) {
+  const missingGit = !git || (!explicitBin && !head);
+  if ((!explicitBin || mode === '--demo') && missingGit) {
     return {
       ...info,
       ...fail(
         'check',
-        '未检测到可用的 Git 或当前目录不是有效的 Git 工作树',
+        '未检测到可用的 Git（运行 --demo 需要安装 Git）或当前目录不是有效的 Git 工作树',
         '请检查 Git 安装并运行 git status；若仅检查解包产物，可使用 --bin <路径> --check',
         1,
         'MISSING_GIT',

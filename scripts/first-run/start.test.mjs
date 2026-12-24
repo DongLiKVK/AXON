@@ -383,3 +383,28 @@ test('enhanced --demo maps doctorSummary, writes summary.json and renders detail
     assert.match(render({ ok: false, stage, exitCode: 1, code, error: 'err', next: 'next' }), new RegExp(code));
   }
 });
+
+test('enhanced --demo with --bin succeeds in a non-Git unpacked directory when git CLI is installed', () => {
+  const workDir = join(root, 'unpacked-runs');
+  const f = enhancedFixture({
+    io: {
+      run(file, args) {
+        if (file === customBin) {
+          if (args[0] === 'version') return result(versionObj);
+          if (args[0] === 'doctor') return result(doctorObj);
+          if (args[0] === 'demo') return result(demo);
+          if (args[0] === 'replay') return result(replay);
+        }
+        if (file === 'git') {
+          if (args[0] === 'rev-parse') return { status: 128, stdout: '', stderr: 'not a git repository' };
+          return { status: 0, stdout: 'git version 2.46' };
+        }
+        return { status: 1, stdout: '', stderr: 'unexpected: ' + file };
+      },
+    },
+  });
+  const res = f.execute('--demo', '--bin', customBin, '--manifest', manifestPath, '--work-dir', workDir);
+  assert.equal(res.ok, true);
+  assert.equal(res.runId, run_id);
+  assert.equal(res.head, '');
+});
