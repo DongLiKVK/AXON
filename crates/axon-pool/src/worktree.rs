@@ -897,36 +897,9 @@ pub fn apply_candidate_worktree(
         ));
     }
 
-    // Ensure no symlink/reparse point exists along affected target paths and snapshot originals.
-    let mut snapshots: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(affected.len());
-    for rel in &affected {
-        ensure_no_symlink_components(&canon_workspace, rel, "target")?;
-        let target_path = canon_workspace.join(rel);
-        match fs::symlink_metadata(&target_path) {
-            Ok(meta) => {
-                if is_symlink_or_reparse(&meta) {
-                    return Err(PoolError::Worktree(format!(
-                        "target path `{rel}` is a symlink or reparse point"
-                    )));
-                }
-                if !meta.is_file() {
-                    return Err(PoolError::Worktree(format!(
-                        "target path `{rel}` is not a regular file"
-                    )));
-                }
-                let old_bytes = fs::read(&target_path)?;
-                snapshots.push((target_path, Some(old_bytes)));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                snapshots.push((target_path, None));
-            }
-            Err(err) => {
-                return Err(PoolError::Worktree(format!(
-                    "cannot inspect target file `{rel}`: {err}"
-                )));
-            }
-        }
-    }
+    crate::file_budget::validate_candidate_writes(&canon_workspace, &writes)?;
+
+    let snapshots = snapshot_target_files(&canon_workspace, &affected)?;
 
     let apply_res: Result<(), std::io::Error> = (|| {
         for (rel, bytes) in &writes {
@@ -992,6 +965,45 @@ pub fn apply_candidate_worktree(
         cleaned_up,
         verified: false,
     })
+}
+
+type TargetSnapshots = Vec<(PathBuf, Option<Vec<u8>>)>;
+
+fn snapshot_target_files(
+    canon_workspace: &Path,
+    affected: &[String],
+) -> Result<TargetSnapshots, PoolError> {
+    // Ensure no symlink/reparse point exists along affected target paths and snapshot originals.
+    let mut snapshots: TargetSnapshots = Vec::with_capacity(affected.len());
+    for rel in affected {
+        ensure_no_symlink_components(canon_workspace, rel, "target")?;
+        let target_path = canon_workspace.join(rel);
+        match fs::symlink_metadata(&target_path) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(PoolError::Worktree(format!(
+                        "target path `{rel}` is a symlink or reparse point"
+                    )));
+                }
+                if !meta.is_file() {
+                    return Err(PoolError::Worktree(format!(
+                        "target path `{rel}` is not a regular file"
+                    )));
+                }
+                let old_bytes = fs::read(&target_path)?;
+                snapshots.push((target_path, Some(old_bytes)));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                snapshots.push((target_path, None));
+            }
+            Err(err) => {
+                return Err(PoolError::Worktree(format!(
+                    "cannot inspect target file `{rel}`: {err}"
+                )));
+            }
+        }
+    }
+    Ok(snapshots)
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {

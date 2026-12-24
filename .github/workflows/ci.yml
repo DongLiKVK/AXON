@@ -60,6 +60,14 @@ jobs:
           cargo fmt --manifest-path axon-client-foundation/Cargo.toml --all -- --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Check code maintainability gates
+        shell: pwsh
+        run: |
+          python -I -B -X utf8 scripts/check_code_health.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B -X utf8 scripts/test_check_code_health.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Check Rust clippy
         shell: pwsh
         run: |
@@ -118,6 +126,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: Check code maintainability gates
+        run: |
+          python3 -I -B -X utf8 scripts/check_code_health.py
+          python3 -I -B -X utf8 scripts/test_check_code_health.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy

@@ -11,6 +11,7 @@ pub mod config;
 pub mod daemon;
 pub mod dashboard;
 pub mod endpoint_admin;
+pub mod file_budget;
 pub mod host_guard;
 pub mod http;
 pub mod http_writer;
