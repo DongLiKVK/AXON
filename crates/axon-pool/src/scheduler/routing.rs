@@ -1071,6 +1071,31 @@ impl PoolScheduler {
         ledger.record_verification(request_id, update)
     }
 
+    /// Enforce exact `slot_id` pin and `exclude_slots` filters for endpoints and CLI accounts.
+    pub(super) fn slot_filter_skip_reason(
+        &self,
+        req: &DispatchRequest,
+        slot_id: &str,
+        account: Option<&str>,
+    ) -> Option<String> {
+        if let Some(target) = req
+            .slot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let matches_id = slot_id.eq_ignore_ascii_case(target);
+            let matches_acc = account.is_some_and(|a| a.eq_ignore_ascii_case(target));
+            if !matches_id && !matches_acc {
+                return Some("slot_mismatch".into());
+            }
+        }
+        let excluded = req.exclude_slots.iter().any(|s| {
+            s.eq_ignore_ascii_case(slot_id) || account.is_some_and(|a| s.eq_ignore_ascii_case(a))
+        });
+        excluded.then(|| "excluded_slot".into())
+    }
+
     /// Summarize cumulative delivery cost across all attempts of `logical_task_id`.
     pub fn summarize_logical_task_cost(
         &self,
@@ -1078,5 +1103,91 @@ impl PoolScheduler {
     ) -> Result<LogicalTaskDeliveryCost, PoolError> {
         let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         ledger.summarize_logical_task_cost(logical_task_id)
+    }
+}
+
+#[cfg(test)]
+mod slot_pin_tests {
+    use super::*;
+
+    fn make_scheduler_with_paid_ep() -> (PoolScheduler, EndpointConfig) {
+        let paid_ep = EndpointConfig {
+            id: "relay-axon-audit-ctrl".into(),
+            family: "openai".into(),
+            base_url: "https://example.com/v1".into(),
+            model: "gpt-test".into(),
+            cost_tier: CostTier::PaidLow,
+            ..EndpointConfig::default()
+        };
+        let mut cfg = PoolConfig::default();
+        cfg.endpoints.push(paid_ep.clone());
+        let ledger = PoolLedger::open_in_memory().expect("in-memory ledger");
+        let sched = PoolScheduler::with_cli_driver(cfg, ledger, CliDriver::discover(None))
+            .expect("scheduler");
+        (sched, paid_ep)
+    }
+
+    #[test]
+    fn slot_pin_matches_endpoint_and_rejects_others() {
+        let (sched, _) = make_scheduler_with_paid_ep();
+        let mut req = DispatchRequest::simple("hi", CostTier::FreePool);
+        req.slot_id = Some("relay-axon-audit-ctrl".into());
+
+        assert_eq!(
+            sched.slot_filter_skip_reason(&req, "relay-axon-audit-ctrl", None),
+            None
+        );
+        assert_eq!(
+            sched.slot_filter_skip_reason(&req, "other-endpoint", None),
+            Some("slot_mismatch".into())
+        );
+        assert_eq!(
+            sched.slot_filter_skip_reason(&req, "cli:jie", Some("jie")),
+            Some("slot_mismatch".into())
+        );
+    }
+
+    #[test]
+    fn slot_pin_matches_cli_slot_id_and_account() {
+        let (sched, _) = make_scheduler_with_paid_ep();
+
+        let mut req_prefixed = DispatchRequest::simple("hi", CostTier::FreePool);
+        req_prefixed.slot_id = Some("cli:jie".into());
+        assert_eq!(
+            sched.slot_filter_skip_reason(&req_prefixed, "cli:jie", Some("jie")),
+            None
+        );
+
+        let mut req_account = DispatchRequest::simple("hi", CostTier::FreePool);
+        req_account.slot_id = Some("jie".into());
+        assert_eq!(
+            sched.slot_filter_skip_reason(&req_account, "cli:jie", Some("jie")),
+            None
+        );
+    }
+
+    #[test]
+    fn exclude_slots_overrides_matching_slot_pin() {
+        let (sched, _) = make_scheduler_with_paid_ep();
+        let mut req = DispatchRequest::simple("hi", CostTier::FreePool);
+        req.slot_id = Some("relay-axon-audit-ctrl".into());
+        req.exclude_slots = vec!["relay-axon-audit-ctrl".into()];
+
+        assert_eq!(
+            sched.slot_filter_skip_reason(&req, "relay-axon-audit-ctrl", None),
+            Some("excluded_slot".into())
+        );
+    }
+
+    #[test]
+    fn cost_tier_ceiling_still_blocks_pinned_paid_endpoint() {
+        let (sched, paid_ep) = make_scheduler_with_paid_ep();
+        let mut req = DispatchRequest::simple("hi", CostTier::FreePool);
+        req.slot_id = Some("relay-axon-audit-ctrl".into());
+
+        assert_eq!(
+            sched.skip_reason_for(&paid_ep, CostTier::FreePool, &req, &BTreeMap::new(), 1_000),
+            Some("cost_tier paid_low exceeds ceiling free_pool".into())
+        );
     }
 }

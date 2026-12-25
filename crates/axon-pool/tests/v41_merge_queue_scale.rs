@@ -199,6 +199,7 @@ fn create_staging_change(
         verify_timeout_ms: 30_000,
         cargo_target_dir: None,
         now_ms: 1_000,
+        skip_sync_map: false,
     }
 }
 

@@ -106,6 +106,7 @@ pub struct MergeLandingRequest {
     pub verify_timeout_ms: u64,
     pub cargo_target_dir: Option<PathBuf>,
     pub now_ms: u64,
+    pub skip_sync_map: bool,
 }
 
 /// Outcome of [`land_staging_mission`].
@@ -251,7 +252,9 @@ pub(super) fn land_staging_mission_locked(
         }
     };
 
-    sync_repo_map_if_applicable(merge_wt.path(), &mut prepared_sha, &mut prepared_changed);
+    if !req.skip_sync_map {
+        sync_repo_map_if_applicable(merge_wt.path(), &mut prepared_sha, &mut prepared_changed);
+    }
 
     if let Some((reason, detail)) = check_main_landing_guards(
         &req.repo_root,
@@ -973,5 +976,67 @@ mod tests {
 
         assert_eq!(sha_b, orig_sha_b);
         assert_eq!(changed_b, vec!["src/lib.rs".to_string()]);
+    }
+
+    #[test]
+    fn land_staging_mission_skips_sync_map_when_requested() {
+        let repo_dir = init_temp_repo();
+        let repo = repo_dir.path();
+        let wt_base_dir = tempfile::tempdir().expect("wt base tempdir");
+        fs::create_dir_all(repo.join("scripts")).unwrap();
+        fs::create_dir_all(repo.join("docs")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(
+            repo.join(HEALTH_SCRIPT_REL),
+            "import sys\nfrom pathlib import Path\nif '--sync-map' in sys.argv:\n    Path('scripts/module_manifest.json').write_text('{\"synced\":true}\\n', encoding='utf-8')\n    Path('docs/REPO_MAP.md').write_text('# synced\\n', encoding='utf-8')\n",
+        )
+        .unwrap();
+        fs::write(repo.join(MODULE_MANIFEST_REL), "{}\n").unwrap();
+        fs::write(repo.join(REPO_MAP_REL), "# init\n").unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        let base_head = commit_all(repo, "init");
+
+        let staging_wt = create_temp_detached_worktree(repo, wt_base_dir.path(), "stg", &base_head)
+            .expect("create staging worktree");
+        fs::write(staging_wt.path().join("src/lib.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
+        let staging_sha = commit_all(staging_wt.path(), "update lib");
+        let stg_ref = staging_ref_name("m_skip").expect("staging ref name");
+        update_ref(repo, &stg_ref, &staging_sha).expect("update staging ref");
+        drop(staging_wt);
+
+        let registry = RepoMergeQueueRegistry::new();
+        let req = MergeLandingRequest {
+            mission_id: "m_skip".to_string(),
+            repo_root: repo.to_path_buf(),
+            worktree_base_dir: wt_base_dir.path().to_path_buf(),
+            base_head,
+            commit_message: "land m_skip".to_string(),
+            protected_branches: default_protected_branches(),
+            verify_command: None,
+            verify_timeout_ms: 15_000,
+            cargo_target_dir: None,
+            now_ms: 1_000,
+            skip_sync_map: true,
+        };
+
+        let outcome = land_staging_mission(&registry, &req, None).expect("land m_skip");
+        match outcome {
+            MergeLandingOutcome::Merged { changed_files, .. } => {
+                assert_eq!(changed_files, vec!["src/lib.rs"]);
+            }
+            other => panic!("expected Merged, got {other:?}"),
+        }
+        assert_eq!(
+            git_text(repo, &["show", "HEAD:scripts/module_manifest.json"])
+                .unwrap()
+                .trim(),
+            "{}"
+        );
+        assert_eq!(
+            git_text(repo, &["show", "HEAD:docs/REPO_MAP.md"])
+                .unwrap()
+                .trim(),
+            "# init"
+        );
     }
 }

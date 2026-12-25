@@ -1108,10 +1108,9 @@ impl PoolScheduler {
             return false;
         }
         let slot_id = format!("cli:{}", acc.account);
-        if req
-            .exclude_slots
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(&slot_id) || s.eq_ignore_ascii_case(&acc.account))
+        if self
+            .slot_filter_skip_reason(req, &slot_id, Some(&acc.account))
+            .is_some()
         {
             return false;
         }
@@ -1156,12 +1155,8 @@ impl PoolScheduler {
             return Some("ineligible".into());
         }
         let slot_id = format!("cli:{}", acc.account);
-        if req
-            .exclude_slots
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(&slot_id) || s.eq_ignore_ascii_case(&acc.account))
-        {
-            return Some("excluded_slot".into());
+        if let Some(reason) = self.slot_filter_skip_reason(req, &slot_id, Some(&acc.account)) {
+            return Some(reason);
         }
         let probe = probes.get(&acc.account);
         let budget_state = probe
@@ -1211,12 +1206,8 @@ impl PoolScheduler {
                 ceiling.as_str()
             ));
         }
-        if req
-            .exclude_slots
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(&ep.id))
-        {
-            return Some("excluded_slot".into());
+        if let Some(reason) = self.slot_filter_skip_reason(req, &ep.id, None) {
+            return Some(reason);
         }
         let effective_model = req.model.as_deref().unwrap_or(&ep.model);
         if req

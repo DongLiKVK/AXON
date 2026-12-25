@@ -7,6 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::CostTier;
+
 pub const MAX_TRANSIENT_RETRIES: u32 = 2;
 pub const MAX_SAME_SLOT_AUDIT_FIX: u32 = 1;
 pub const MAX_ESCALATION_STEPS: u32 = 3;
@@ -204,6 +206,10 @@ pub struct MissionRecord {
     pub same_slot_fix_used: bool,
     pub replan_rounds: u32,
     pub escalation_steps: u32,
+    #[serde(default)]
+    pub skip_sync_map: bool,
+    #[serde(default)]
+    pub max_cost_tier: Option<CostTier>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub finished_at_ms: Option<u64>,

@@ -111,6 +111,7 @@ fn landing_request(
         verify_timeout_ms: 15_000,
         cargo_target_dir: None,
         now_ms,
+        skip_sync_map: false,
     }
 }
 

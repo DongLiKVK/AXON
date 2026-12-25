@@ -64,6 +64,8 @@ fn mission_tool_spec() -> Value {
                 },
                 "verifyCommand": { "type": "string" },
                 "isHighRisk": { "type": "boolean", "default": false },
+                "skipSyncMap": { "type": "boolean", "default": false },
+                "maxCostTier": { "type": "string", "enum": ["free_pool", "paid_low", "paid_mid", "paid_high"] },
                 "missionId": { "type": "string", "minLength": 1 },
                 "steerMode": {
                     "type": "string",
@@ -189,6 +191,19 @@ fn parse_approval(args: &Value) -> Result<Option<ApprovalChoice>, String> {
     }
 }
 
+fn parse_max_cost_tier(args: &Value) -> Result<Option<crate::config::CostTier>, String> {
+    match args.get("maxCostTier") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .and_then(crate::config::CostTier::parse)
+            .map(Some)
+            .ok_or_else(|| {
+                "invalid `maxCostTier` (expected free_pool|paid_low|paid_mid|paid_high)".into()
+            }),
+    }
+}
+
 pub(super) fn tool_mission(args: &Value, state: &Arc<DaemonState>) -> Result<Value, String> {
     let action = parse_action(args)?;
     let session_id = required_str(args, "sessionId")?;
@@ -215,6 +230,11 @@ pub(super) fn tool_mission(args: &Value, state: &Arc<DaemonState>) -> Result<Val
                     .get("isHighRisk")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                skip_sync_map: args
+                    .get("skipSyncMap")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                max_cost_tier: parse_max_cost_tier(args)?,
             };
             mission_exec::start_mission(&rt, input)
         }

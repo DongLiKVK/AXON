@@ -298,8 +298,14 @@ impl PoolScheduler {
         pool.paid_candidates
             .sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
 
-        let decision_opt =
-            (self.scheduling_mode == PoolSchedulingMode::OnlineFeedback).then(|| {
+        let has_slot_pin = req
+            .slot_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let decision_opt = (self.scheduling_mode == PoolSchedulingMode::OnlineFeedback
+            && !has_slot_pin)
+            .then(|| {
                 rank_online_slots(
                     &pool.cands,
                     to_online_tier(req.max_cost_tier),
@@ -543,5 +549,89 @@ impl PoolScheduler {
         Err(last_err.unwrap_or_else(|| {
             PoolError::NoEligibleEndpoint("all eligible endpoints are currently busy".into())
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_paid_slot_returns_authorized_candidate_without_auto_escalation() {
+        let mut cfg = PoolConfig::default();
+        cfg.policy.max_cost_tier = CostTier::PaidLow;
+        cfg.endpoints.push(EndpointConfig {
+            id: "relay-axon-audit-ctrl".into(),
+            enabled: true,
+            family: "openai".into(),
+            base_url: "https://example.invalid/v1".into(),
+            api_key_env: None,
+            model: "gpt-4o-mini".into(),
+            cost_tier: CostTier::PaidLow,
+            ..EndpointConfig::default()
+        });
+
+        let sched = PoolScheduler::with_cli_driver(
+            cfg,
+            PoolLedger::open_in_memory().unwrap(),
+            CliDriver::discover(None),
+        )
+        .unwrap();
+        let now_ms = wall_now_ms();
+        let profile_key = TASK_PROFILE_READONLY;
+        let snapshot = sched
+            .load_routing_ledger_snapshot(profile_key, None)
+            .unwrap();
+
+        let unpinned_req = DispatchRequest::simple("hi", CostTier::PaidLow);
+        let unpinned_ceiling = unpinned_req
+            .max_cost_tier
+            .min(sched.config.policy.max_cost_tier);
+        let unpinned = sched.rank_readonly_candidates(
+            &unpinned_req,
+            profile_key,
+            unpinned_ceiling,
+            now_ms,
+            &snapshot,
+        );
+        assert!(
+            unpinned.is_empty(),
+            "unpinned request must not auto-escalate to paid_low"
+        );
+
+        let mut pinned_req = DispatchRequest::simple("hi", CostTier::PaidLow);
+        pinned_req.slot_id = Some("relay-axon-audit-ctrl".into());
+        let pinned_ceiling = pinned_req
+            .max_cost_tier
+            .min(sched.config.policy.max_cost_tier);
+        let pinned = sched.rank_readonly_candidates(
+            &pinned_req,
+            profile_key,
+            pinned_ceiling,
+            now_ms,
+            &snapshot,
+        );
+        assert_eq!(pinned.len(), 1);
+        match &pinned[0].0 {
+            ReadonlyCandidate::OpenAi(ep) => assert_eq!(ep.id, "relay-axon-audit-ctrl"),
+            ReadonlyCandidate::Cli(_) => panic!("expected OpenAi candidate"),
+        }
+
+        let mut blocked_req = DispatchRequest::simple("hi", CostTier::FreePool);
+        blocked_req.slot_id = Some("relay-axon-audit-ctrl".into());
+        let blocked_ceiling = blocked_req
+            .max_cost_tier
+            .min(sched.config.policy.max_cost_tier);
+        let blocked = sched.rank_readonly_candidates(
+            &blocked_req,
+            profile_key,
+            blocked_ceiling,
+            now_ms,
+            &snapshot,
+        );
+        assert!(
+            blocked.is_empty(),
+            "pinned paid_low slot must still be blocked when max_cost_tier=free_pool"
+        );
     }
 }

@@ -154,11 +154,12 @@ pub fn build_tls_config() -> Result<Arc<ClientConfig>, PoolError> {
         roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let cfg = ClientConfig::builder_with_provider(provider)
+        let mut cfg = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| e.to_string())?
             .with_root_certificates(roots)
             .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Arc::new(cfg))
     });
     cached.clone().map_err(PoolError::Tls)
@@ -281,24 +282,7 @@ fn send_openai_get_json_request(
     }
 
     let tcp = connect_any_addr(&safe_addrs, &parsed.host_header(), deadline, cancel)?;
-    let _ = tcp.set_nodelay(true);
-    let _ = tcp.set_read_timeout(Some(Duration::from_millis(50)));
-    let _ = tcp.set_write_timeout(Some(
-        deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(1)),
-    ));
-
-    let mut transport = if parsed.tls {
-        let tls_cfg = build_tls_config()?;
-        let server_name = ServerName::try_from(host_unbracketed)
-            .map_err(|_| PoolError::Tls("invalid TLS server name".into()))?;
-        let conn = ClientConnection::new(tls_cfg, server_name)
-            .map_err(|e| PoolError::Tls(format!("TLS init failed: {e}")))?;
-        Transport::Tls(Box::new(StreamOwned::new(conn, tcp)))
-    } else {
-        Transport::Plain(tcp)
-    };
+    let mut transport = Transport::open(tcp, parsed.tls, host_unbracketed, deadline)?;
 
     let mut req = format!(
         "GET {request_path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
@@ -319,13 +303,7 @@ fn send_openai_get_json_request(
     }
     req.push_str("\r\n");
 
-    transport
-        .write_all(req.as_bytes())
-        .and_then(|()| transport.flush())
-        .map_err(|e| PoolError::Http {
-            status: None,
-            message: format!("request write failed: {e}"),
-        })?;
+    write_http_request(&mut transport, &req, &[])?;
 
     let mut reader = BufReader::new(transport);
     let status_line = read_line_bounded(&mut reader, deadline, cancel)?;
@@ -530,6 +508,41 @@ enum Transport {
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
 }
 
+impl Transport {
+    fn open(tcp: TcpStream, tls: bool, host: String, deadline: Instant) -> Result<Self, PoolError> {
+        let _ = tcp.set_nodelay(true);
+        let rem = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+        let _ = tcp.set_read_timeout(Some(rem));
+        let _ = tcp.set_write_timeout(Some(rem));
+        if tls {
+            let server_name = ServerName::try_from(host)
+                .map_err(|_| PoolError::Tls("invalid TLS server name".into()))?;
+            let conn = ClientConnection::new(build_tls_config()?, server_name)
+                .map_err(|e| PoolError::Tls(format!("TLS init failed: {e}")))?;
+            Ok(Self::Tls(Box::new(StreamOwned::new(conn, tcp))))
+        } else {
+            Ok(Self::Plain(tcp))
+        }
+    }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) {
+        match self {
+            Self::Plain(s) => { let _ = s.set_read_timeout(dur); }
+            Self::Tls(s) => { let _ = s.sock.set_read_timeout(dur); }
+        }
+    }
+}
+
+fn write_http_request(transport: &mut Transport, req: &str, body: &[u8]) -> Result<(), PoolError> {
+    transport
+        .write_all(req.as_bytes())
+        .and_then(|()| if body.is_empty() { Ok(()) } else { transport.write_all(body) })
+        .and_then(|()| transport.flush())
+        .map_err(|e| PoolError::Http { status: None, message: format!("request write failed: {e}") })?;
+    transport.set_read_timeout(Some(Duration::from_millis(50)));
+    Ok(())
+}
+
 impl Read for Transport {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
@@ -679,24 +692,7 @@ fn send_openai_json_request(
         })?
         .collect();
     let tcp = connect_any_addr(&addrs, &parsed.host_header(), deadline, cancel)?;
-    let _ = tcp.set_nodelay(true);
-    let _ = tcp.set_read_timeout(Some(Duration::from_millis(50)));
-    let _ = tcp.set_write_timeout(Some(
-        deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(1)),
-    ));
-
-    let mut transport = if parsed.tls {
-        let tls_cfg = build_tls_config()?;
-        let server_name = ServerName::try_from(host_unbracketed)
-            .map_err(|_| PoolError::Tls("invalid TLS server name".into()))?;
-        let conn = ClientConnection::new(tls_cfg, server_name)
-            .map_err(|e| PoolError::Tls(format!("TLS init failed: {e}")))?;
-        Transport::Tls(Box::new(StreamOwned::new(conn, tcp)))
-    } else {
-        Transport::Plain(tcp)
-    };
+    let mut transport = Transport::open(tcp, parsed.tls, host_unbracketed, deadline)?;
 
     let mut req = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -720,14 +716,7 @@ fn send_openai_json_request(
     }
     req.push_str("\r\n");
 
-    transport
-        .write_all(req.as_bytes())
-        .and_then(|()| transport.write_all(&body_bytes))
-        .and_then(|()| transport.flush())
-        .map_err(|e| PoolError::Http {
-            status: None,
-            message: format!("request write failed: {e}"),
-        })?;
+    write_http_request(&mut transport, &req, &body_bytes)?;
 
     let mut reader = BufReader::new(transport);
     let status_line = read_line_bounded(&mut reader, deadline, cancel)?;
@@ -1660,3 +1649,5 @@ mod tests {
         assert!(extract_model_ids(&json!({"ok": true}), false).is_err());
     }
 }
+
+#[cfg(test)] #[path = "http_timeout_tests.rs"] mod http_timeout_tests;

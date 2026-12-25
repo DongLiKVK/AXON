@@ -102,6 +102,8 @@ pub struct MissionRunInput {
     pub focus_files: Vec<String>,
     pub verify_command: Option<String>,
     pub is_high_risk: bool,
+    pub skip_sync_map: bool,
+    pub max_cost_tier: Option<crate::config::CostTier>,
 }
 
 /// Start a new mission: validate inputs, run `<30ms` fast-path gate, check v4.1 cost gate,
@@ -135,6 +137,8 @@ pub fn start_mission(rt: &MissionRuntime<'_>, input: MissionRunInput) -> Result<
         phase: MissionPhase::Queued,
         stage_summary: "queued".to_string(),
         fast_path_used,
+        skip_sync_map: input.skip_sync_map,
+        max_cost_tier: input.max_cost_tier,
         created_at_ms: now,
         updated_at_ms: now,
         ..MissionRecord::default()
@@ -557,8 +561,14 @@ fn replan_after_api_change(
         "{prompt}\n\n## Seed Patch (public API changed)\n{}",
         seed.seed_patch
     );
-    *owned_files =
-        plan_files_readonly(ctx.rt, ctx.repo_root, &next_prompt, owned_files, ctx.cancel)?;
+    *owned_files = plan_files_readonly(
+        ctx.rt,
+        ctx.repo_root,
+        &next_prompt,
+        owned_files,
+        effective_cost_tier(ctx.rt, ctx.rec),
+        ctx.cancel,
+    )?;
     if !acquire_leases_with_retry(
         ctx.rt,
         ctx.repo_root,
@@ -668,7 +678,7 @@ fn run_isolated_writer(
     prompt: &str,
     owned_files: &[String],
 ) -> Result<WriterAttemptResult, String> {
-    let tier = effective_cost_tier(ctx.rt, &ctx.rec.mission_id, &ctx.rec.session_id);
+    let tier = effective_cost_tier(ctx.rt, ctx.rec);
     let guarded_prompt = build_guarded_writer_prompt(prompt, ctx.repo_root, owned_files);
     let mut last_err = String::from("writer failed");
     let mut excluded_slots: Vec<String> = Vec::new();
@@ -817,10 +827,7 @@ fn run_audit_loop(
             audit_rep.touched_existing_tests,
             habits,
         );
-        let mut req = DispatchRequest::simple(
-            audit_prompt,
-            effective_cost_tier(ctx.rt, &ctx.rec.mission_id, &ctx.rec.session_id),
-        );
+        let mut req = DispatchRequest::simple(audit_prompt, effective_cost_tier(ctx.rt, ctx.rec));
         req.budget = Some(DispatchBudgetSpec::logical_default(&req.request_id));
         req.exclude_families = audit_exclude_families(writer_family);
         let Ok(receipt) = ctx.rt.scheduler.dispatch_readonly(&req, ctx.cancel) else {
@@ -921,6 +928,7 @@ fn land_and_finalize(
         protected_branches: default_protected_branches(),
         verify_command: ctx.rec.verify_command.clone(),
         verify_timeout_ms: VERIFY_TIMEOUT_MS,
+        skip_sync_map: ctx.rec.skip_sync_map,
         cargo_target_dir: cache_guard
             .as_ref()
             .map(|g| g.cargo_target_dir().to_path_buf()),

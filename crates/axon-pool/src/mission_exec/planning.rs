@@ -167,8 +167,15 @@ pub(super) fn resolve_target_files(
         }));
     }
     let repo = Path::new(&rec.workspace_root);
-    let planned =
-        plan_files_readonly(rt, repo, prompt, &rec.focus_files, cancel).unwrap_or_default();
+    let planned = plan_files_readonly(
+        rt,
+        repo,
+        prompt,
+        &rec.focus_files,
+        effective_cost_tier(rt, rec),
+        cancel,
+    )
+    .unwrap_or_default();
     if !planned.is_empty() {
         return Ok(Some(TargetPlan {
             files: planned,
@@ -200,12 +207,13 @@ pub(super) fn plan_files_readonly(
     repo_root: &Path,
     prompt: &str,
     fallback: &[String],
+    max_cost_tier: CostTier,
     cancel: &AtomicBool,
 ) -> Result<Vec<String>, String> {
     let plan_prompt = format!(
         "Return ONLY JSON {{\"files\": [\"rel/path\"]}} listing repository-relative files to edit.\nTask:\n{prompt}"
     );
-    let req = DispatchRequest::simple(plan_prompt, rt.scheduler.config().policy.max_cost_tier);
+    let req = DispatchRequest::simple(plan_prompt, max_cost_tier);
     if let Ok(receipt) = rt.scheduler.dispatch_readonly(&req, cancel)
         && let Some(files) = parse_planned_files(&receipt.text, repo_root)
         && !files.is_empty()
@@ -404,21 +412,34 @@ pub(super) fn strip_recursion_mentions(text: &str) -> String {
         .to_string()
 }
 
-pub(super) fn effective_cost_tier(
-    rt: &OwnedMissionRuntime,
-    mission_id: &str,
-    session_id: &str,
+pub(super) fn clamp_mission_cost_tier(
+    policy_max: CostTier,
+    run_mode: RunMode,
+    approved: bool,
+    requested: Option<CostTier>,
 ) -> CostTier {
-    let policy_max = rt.scheduler.config().policy.max_cost_tier;
-    if rt.scheduler.config().mission.run_mode == RunMode::Economy
-        && !rt
-            .missions
-            .is_approved(mission_id, session_id, COST_GATE_KIND, &today_day_key())
-    {
+    let base = if run_mode == RunMode::Economy && !approved {
         CostTier::FreePool.min(policy_max)
     } else {
         policy_max
-    }
+    };
+    requested.map_or(base, |cap| base.min(cap))
+}
+
+pub(super) fn effective_cost_tier(rt: &OwnedMissionRuntime, rec: &MissionRecord) -> CostTier {
+    let cfg = rt.scheduler.config();
+    let approved = rt.missions.is_approved(
+        &rec.mission_id,
+        &rec.session_id,
+        COST_GATE_KIND,
+        &today_day_key(),
+    );
+    clamp_mission_cost_tier(
+        cfg.policy.max_cost_tier,
+        cfg.mission.run_mode,
+        approved,
+        rec.max_cost_tier,
+    )
 }
 
 pub(super) fn cost_gate_payload(
@@ -571,4 +592,39 @@ pub(super) fn require_non_empty(val: &str, name: &str) -> Result<String, String>
 
 pub(super) fn today_day_key() -> String {
     format!("day_{}", wall_now_ms() / 86_400_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_mission_cost_tier_enforces_requested_free_pool_cap() {
+        assert_eq!(
+            clamp_mission_cost_tier(
+                CostTier::PaidLow,
+                RunMode::Auto,
+                false,
+                Some(CostTier::FreePool),
+            ),
+            CostTier::FreePool
+        );
+        assert_eq!(
+            clamp_mission_cost_tier(
+                CostTier::FreePool,
+                RunMode::Max,
+                true,
+                Some(CostTier::PaidLow),
+            ),
+            CostTier::FreePool
+        );
+        assert_eq!(
+            clamp_mission_cost_tier(CostTier::PaidLow, RunMode::Auto, false, None),
+            CostTier::PaidLow
+        );
+        assert_eq!(
+            clamp_mission_cost_tier(CostTier::PaidLow, RunMode::Economy, false, None),
+            CostTier::FreePool
+        );
+    }
 }

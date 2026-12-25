@@ -35,6 +35,7 @@ struct CommonDispatchArgs {
     requested_tier: CostTier,
     model: Option<String>,
     family: Option<String>,
+    slot_id: Option<String>,
     max_tokens: Option<u32>,
     min_output_tokens: Option<u32>,
     allow_truncated: bool,
@@ -126,6 +127,12 @@ fn parse_common_dispatch_args(
         .get("family")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let slot_id = args
+        .get("slotId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let max_tokens = args
         .get("maxTokens")
         .and_then(Value::as_u64)
@@ -149,6 +156,7 @@ fn parse_common_dispatch_args(
         requested_tier,
         model,
         family,
+        slot_id,
         max_tokens,
         min_output_tokens,
         allow_truncated,
@@ -302,6 +310,7 @@ fn dispatch_readonly(
     req.request_id = job_id.clone();
     req.model = common.model;
     req.family = common.family;
+    req.slot_id = common.slot_id;
     req.max_tokens = common.max_tokens;
     req.min_output_tokens = common.min_output_tokens;
     req.allow_truncated = common.allow_truncated;

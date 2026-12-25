@@ -142,6 +142,63 @@ fn daemon_status_output_schema() -> Value {
     })
 }
 
+fn dispatch_tool_spec() -> Value {
+    json!({
+        "name": "axon_dispatch",
+        "description": "Offload multi-file investigation, independent review, or parallel analysis to free_pool (role='readonly', default async=true) to save lead quota; use role='writer' with isolation='worktree', keepWorktree=true, and disjoint ownedFiles only when writerEnabled is true (never auto-merges). Never send secrets, forbid worker recursion, and never exceed free_pool without explicit user approval.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspaceKey": { "type": "string" },
+                "prompt": { "type": "string", "minLength": 1 },
+                "role": { "type": "string", "enum": ["readonly", "writer"], "default": "readonly" },
+                "maxCostTier": { "type": "string", "enum": ["free_pool", "paid_low", "paid_mid", "paid_high"], "default": "free_pool" },
+                "async": { "type": "boolean", "default": true },
+                "ownedFiles": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 },
+                "isolation": { "type": "string", "enum": ["worktree"], "default": "worktree" },
+                "keepWorktree": { "type": "boolean", "default": true },
+                "model": { "type": "string" },
+                "family": { "type": "string" },
+                "slotId": { "type": "string", "minLength": 1, "description": "Optional exact endpoint or CLI slot ID pin; never overrides maxCostTier." },
+                "maxTokens": { "type": "integer", "minimum": 1 },
+                "minOutputTokens": { "type": "integer", "minimum": 1 },
+                "allowTruncated": { "type": "boolean", "default": false },
+                "excludeSlots": { "type": "array", "items": { "type": "string" } },
+                "excludeModels": { "type": "array", "items": { "type": "string" } },
+                "excludeFamilies": { "type": "array", "items": { "type": "string" } },
+                "verifyCommand": {
+                    "type": "string",
+                    "description": "Optional trusted shell command run by run_verify inside the isolated writer worktree (validated by L0 command guard)."
+                },
+                "maxTurns": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32,
+                    "description": "Optional maximum tool-calling turns for HTTP writers."
+                }
+            },
+            "required": ["prompt"]
+        },
+        "outputSchema": {
+            "type": "object",
+            "required": ["ok"],
+            "properties": {
+                "ok": { "type": "boolean" },
+                "jobId": { "type": "string" },
+                "status": { "type": "string" },
+                "queuePosition": { "type": ["integer", "null"] },
+                "job": daemon_job_snapshot_output_schema()
+            }
+        },
+        "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": true
+        }
+    })
+}
+
 fn daemon_tools_list() -> Vec<Value> {
     let mut tools = vec![
         json!({
@@ -156,59 +213,7 @@ fn daemon_tools_list() -> Vec<Value> {
             "outputSchema": daemon_status_output_schema(),
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         }),
-        json!({
-            "name": "axon_dispatch",
-            "description": "Offload multi-file investigation, independent review, or parallel analysis to free_pool (role='readonly', default async=true) to save lead quota; use role='writer' with isolation='worktree', keepWorktree=true, and disjoint ownedFiles only when writerEnabled is true (never auto-merges). Never send secrets, forbid worker recursion, and never exceed free_pool without explicit user approval.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "workspaceKey": { "type": "string" },
-                    "prompt": { "type": "string", "minLength": 1 },
-                    "role": { "type": "string", "enum": ["readonly", "writer"], "default": "readonly" },
-                    "maxCostTier": { "type": "string", "enum": ["free_pool", "paid_low", "paid_mid", "paid_high"], "default": "free_pool" },
-                    "async": { "type": "boolean", "default": true },
-                    "ownedFiles": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 },
-                    "isolation": { "type": "string", "enum": ["worktree"], "default": "worktree" },
-                    "keepWorktree": { "type": "boolean", "default": true },
-                    "model": { "type": "string" },
-                    "family": { "type": "string" },
-                    "maxTokens": { "type": "integer", "minimum": 1 },
-                    "minOutputTokens": { "type": "integer", "minimum": 1 },
-                    "allowTruncated": { "type": "boolean", "default": false },
-                    "excludeSlots": { "type": "array", "items": { "type": "string" } },
-                    "excludeModels": { "type": "array", "items": { "type": "string" } },
-                    "excludeFamilies": { "type": "array", "items": { "type": "string" } },
-                    "verifyCommand": {
-                        "type": "string",
-                        "description": "Optional trusted shell command run by run_verify inside the isolated writer worktree (validated by L0 command guard)."
-                    },
-                    "maxTurns": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 32,
-                        "description": "Optional maximum tool-calling turns for HTTP writers."
-                    }
-                },
-                "required": ["prompt"]
-            },
-            "outputSchema": {
-                "type": "object",
-                "required": ["ok"],
-                "properties": {
-                    "ok": { "type": "boolean" },
-                    "jobId": { "type": "string" },
-                    "status": { "type": "string" },
-                    "queuePosition": { "type": ["integer", "null"] },
-                    "job": daemon_job_snapshot_output_schema()
-                }
-            },
-            "annotations": {
-                "readOnlyHint": false,
-                "destructiveHint": false,
-                "idempotentHint": false,
-                "openWorldHint": true
-            }
-        }),
+        dispatch_tool_spec(),
         json!({
             "name": "axon_job_status",
             "description": "Poll an async pool job receipt by jobId until a terminal state. Reject empty receipts and independently verify results before accepting.",
