@@ -1104,6 +1104,79 @@ impl PoolScheduler {
         let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         ledger.summarize_logical_task_cost(logical_task_id)
     }
+
+    /// Estimate writer admission capacity across HTTP endpoints and CLI accounts.
+    pub(super) fn evaluate_writer_admission_capacity(
+        &self, req: &WriterDispatchRequest, now_ms: u64,
+        health: &BTreeMap<String, SlotHealth>, probes: &BTreeMap<String, CliAccountProbe>,
+        eff_cli: usize,
+    ) -> WriterAdmissionCapacity {
+        let profile_key = req.effective_task_profile_key();
+        let (scoped, global) = self.ledger.lock().unwrap_or_else(|e| e.into_inner())
+            .load_scoped_slot_observations(&profile_key, self.online_policy.window_size, None)
+            .unwrap_or_default();
+        let online = self.scheduling_mode == PoolSchedulingMode::OnlineFeedback;
+        let is_degraded = |sid: &str, tier: OnlineCostTier, rank: i32| -> bool {
+            if !online { return false; }
+            let (sc, gl, hs) = (scoped.get(sid), global.get(sid), health.get(sid));
+            let prof = build_slot_profile_from_split(
+                sid, Some(&profile_key), tier, rank, &map_observations(sc),
+                &map_observations(gl), &to_health_snapshot(hs), now_ms, &self.online_policy);
+            crate::scheduler_writer_policy::evaluate_writer_slot_efficiency(
+                &prof, sc.map_or(&[][..], Vec::as_slice), gl.map_or(&[][..], Vec::as_slice),
+                hs.map_or(0, |h| h.consecutive_failures)).soft_degraded
+        };
+        let filter_req = req.to_filter_request();
+        let ceiling = req.max_cost_tier.min(self.config.policy.max_cost_tier);
+        let (mut pos_h, mut pos_t, mut free_hh, mut free_ht, mut sum_in_flight) = (0, 0, 0, 0, 0);
+        for ep in self.config.endpoints.iter().filter(|e| e.writer_capable()) {
+            let skip = self.skip_reason_for(ep, ceiling, &filter_req, health, now_ms);
+            let in_fl = self.guards[&ep.id].limiter.in_flight();
+            sum_in_flight += in_fl;
+            let deg = is_degraded(&ep.id, to_online_tier(ep.cost_tier), ep.rank);
+            if skip.is_none() {
+                let avail = ep.max_concurrency.saturating_sub(in_fl);
+                pos_t += 1; free_ht += avail;
+                if !deg { pos_h += 1; free_hh += avail; }
+            } else if matches!(skip.as_deref(), Some("cooldown") | Some("circuit_open")) {
+                pos_t += 1; if !deg { pos_h += 1; }
+            }
+        }
+        let (mut free_ch, mut free_ct) = (0, 0);
+        let gemini = req.family.as_deref().is_none_or(|f| f.eq_ignore_ascii_case("gemini"));
+        if gemini && self.cli_driver.is_available() {
+            for acc in self.config.cli_accounts.iter()
+                .filter(|a| !a.isolation.eq_ignore_ascii_case("readonly")) {
+                let sid = format!("cli:{}", acc.account);
+                let in_fl = self.cli_guards[&acc.account].limiter.in_flight();
+                sum_in_flight += in_fl;
+                let deg = is_degraded(&sid, OnlineCostTier::FreePool, acc.rank);
+                if self.cli_account_statically_possible(acc, &filter_req, probes) {
+                    pos_t += 1; if !deg { pos_h += 1; }
+                }
+                let cli_skip = self.cli_skip_reason_for(acc, &filter_req, health, probes, now_ms);
+                if cli_skip.is_none() {
+                    let avail = self.effective_cli_concurrency(&acc.account, health)
+                        .saturating_sub(in_fl);
+                    free_ct += avail; if !deg { free_ch += avail; }
+                }
+            }
+        }
+        let cli_rem = eff_cli.saturating_sub(self.cli_global_limiter.in_flight());
+        let pending = self.writer_limiter.in_flight().saturating_sub(sum_in_flight);
+        WriterAdmissionCapacity { possible_healthy: pos_h, possible_total: pos_t,
+            effective_free_healthy: free_hh.saturating_add(free_ch.min(cli_rem))
+                .saturating_sub(pending),
+            effective_free_total: free_ht.saturating_add(free_ct.min(cli_rem))
+                .saturating_sub(pending) }
+    }
+}
+
+pub(super) struct WriterAdmissionCapacity {
+    pub(super) possible_healthy: usize,
+    pub(super) possible_total: usize,
+    pub(super) effective_free_healthy: usize,
+    pub(super) effective_free_total: usize,
 }
 
 #[cfg(test)]

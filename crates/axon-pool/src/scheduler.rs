@@ -1089,79 +1089,32 @@ impl PoolScheduler {
             .probes
             .clone();
 
-        let filter_req = req.to_filter_request();
         let ceiling = req.max_cost_tier.min(self.config.policy.max_cost_tier);
-        let mut possible_http = 0usize;
-        let mut free_http = 0usize;
-        for ep in &self.config.endpoints {
-            if !ep.writer_capable() {
-                continue;
-            }
-            let skip = self.skip_reason_for(ep, ceiling, &filter_req, &health, now_ms);
-            match skip.as_deref() {
-                None => {
-                    possible_http += 1;
-                    let g = &self.guards[&ep.id];
-                    free_http = free_http
-                        .saturating_add(ep.max_concurrency.saturating_sub(g.limiter.in_flight()));
-                }
-                Some("cooldown") | Some("circuit_open") => {
-                    possible_http += 1;
-                }
-                Some(_) => {}
-            }
-        }
-
-        let mut possible_cli = 0usize;
-        let mut free_cli = 0usize;
-        let family_allows_cli = req
-            .family
-            .as_deref()
-            .is_none_or(|f| f.eq_ignore_ascii_case("gemini"));
-        if family_allows_cli && self.cli_driver.is_available() {
-            for acc in &self.config.cli_accounts {
-                if acc.isolation.eq_ignore_ascii_case("readonly") {
-                    continue;
-                }
-                if self.cli_account_statically_possible(acc, &filter_req, &probes) {
-                    possible_cli += 1;
-                }
-                if self
-                    .cli_skip_reason_for(acc, &filter_req, &health, &probes, now_ms)
-                    .is_none()
-                {
-                    let g = &self.cli_guards[&acc.account];
-                    let cap = self.effective_cli_concurrency(&acc.account, &health);
-                    free_cli = free_cli.saturating_add(cap.saturating_sub(g.limiter.in_flight()));
-                }
-            }
-        }
-
-        if possible_http == 0 && possible_cli == 0 {
+        let cap = self.evaluate_writer_admission_capacity(
+            req,
+            now_ms,
+            &health,
+            &probes,
+            hg.effective_cli_concurrency,
+        );
+        if cap.possible_total == 0 {
             return Err(AdmissionCheck::PermanentUnavailable(format!(
                 "no healthy writer-capable endpoint or CLI account within max_cost_tier={}",
                 ceiling.as_str()
             )));
         }
-
         let global_in_flight = self.global_limiter.in_flight();
         let writer_in_flight = self.writer_limiter.in_flight();
-        let cli_global_in_flight = self.cli_global_limiter.in_flight();
         let eff_global = hg.effective_global_concurrency;
         let eff_writer = hg.effective_writer_concurrency;
-        let eff_cli = hg.effective_cli_concurrency;
-
         if hg.state == HostPressureState::Paused
             || eff_global == 0
             || eff_writer == 0
             || global_in_flight >= eff_global
             || writer_in_flight >= eff_writer
+            || (cap.possible_healthy > 0 && cap.effective_free_healthy == 0)
+            || (cap.possible_healthy == 0 && cap.effective_free_total == 0)
         {
-            return Err(AdmissionCheck::BusyWaitable);
-        }
-
-        let effective_free_cli = free_cli.min(eff_cli.saturating_sub(cli_global_in_flight));
-        if free_http == 0 && effective_free_cli == 0 {
             return Err(AdmissionCheck::BusyWaitable);
         }
 

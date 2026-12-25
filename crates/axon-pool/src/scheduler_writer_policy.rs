@@ -91,6 +91,83 @@ pub struct WriterCandidateSortKey {
     pub load_key: (bool, usize),
 }
 
+/// Efficiency and soft-degradation summary for a writer candidate slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriterSlotEfficiency {
+    pub soft_degraded: bool,
+    pub efficiency_score: i64,
+    pub timeout_rate_bps: u32,
+    pub total_samples: usize,
+}
+
+/// Deterministic ascending sort key prioritizing healthy, efficient writer slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WriterHealthSortKey {
+    pub demoted: bool,
+    pub soft_degraded: bool,
+    pub cost_tier: CostTier,
+    pub saturated: bool,
+    pub neg_efficiency_score: i64,
+    pub load_permille: usize,
+}
+
+/// Evaluate writer slot efficiency using task-profile-scoped observations when available.
+pub fn evaluate_writer_slot_efficiency(
+    profile: &axon_router::SlotProfile,
+    scoped_samples: &[crate::ledger::SlotObservation],
+    global_samples: &[crate::ledger::SlotObservation],
+    consecutive_failures: u32,
+) -> WriterSlotEfficiency {
+    let samples = if scoped_samples.len() >= 3 {
+        scoped_samples
+    } else {
+        global_samples
+    };
+    let total = samples.len();
+    let timeouts = samples
+        .iter()
+        .filter(|obs| {
+            !obs.status.eq_ignore_ascii_case("completed")
+                && (obs
+                    .failure_reason
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case("timeout"))
+                    || obs
+                        .error_code
+                        .as_deref()
+                        .is_some_and(|e| e.to_ascii_lowercase().contains("timeout")))
+        })
+        .count();
+    let timeout_rate_bps = if total == 0 {
+        0
+    } else {
+        ((timeouts as u64 * 10_000) / total as u64) as u32
+    };
+    let eff_rate_bps = profile
+        .verified_pass_rate_bps
+        .unwrap_or(profile.effective_completion_rate_bps);
+    let soft_degraded = profile.capability_demoted
+        || consecutive_failures >= 2
+        || (total >= 3 && timeout_rate_bps >= 3_500)
+        || (profile.capability_sample_count >= 3 && eff_rate_bps < 6_500);
+    let base = if total < 3 {
+        7_500i64
+    } else {
+        eff_rate_bps as i64
+    };
+    let timeout_penalty = (timeout_rate_bps as i64 * 8) / 10;
+    let consec_penalty = (consecutive_failures.min(5) as i64) * 1_500;
+    let p95_penalty = ((profile.latency_p95_ms.unwrap_or(0) / 5_000) as i64 * 120).min(3_600);
+    let rank_bonus = -(profile.base_rank as i64);
+    let efficiency_score = base - timeout_penalty - consec_penalty - p95_penalty + rank_bonus;
+    WriterSlotEfficiency {
+        soft_degraded,
+        efficiency_score,
+        timeout_rate_bps,
+        total_samples: total,
+    }
+}
+
 /// Complete pure failure decision for an HTTP tool-calling writer attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpWriterFailureDecision {

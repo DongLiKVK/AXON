@@ -28,7 +28,8 @@ use crate::scheduler::{
 };
 use crate::scheduler_writer_policy::{
     BreakerAction, KernelSettlementAction, NegativeResultAction, WriterCandidateSortKey,
-    is_cli_family_allowed, rank_writer_candidate_indices,
+    WriterHealthSortKey, evaluate_writer_slot_efficiency, is_cli_family_allowed,
+    rank_writer_candidate_indices,
 };
 
 pub(super) const DEFAULT_VERIFY_TIMEOUT_MS: u64 = 120_000;
@@ -433,29 +434,78 @@ impl PoolScheduler {
                 static_candidates.into_iter().map(|x| (x.3, None)).collect()
             };
 
-        let keys: Vec<WriterCandidateSortKey> = ordered
-            .iter()
-            .map(|(candidate, _)| match candidate {
-                WriterCandidate::Http(ep) => WriterCandidateSortKey {
-                    demoted: demoted_by_id.get(&ep.id).copied().unwrap_or(false),
-                    cost_tier: ep.cost_tier,
-                    load_key: self.openai_load_key(ep),
-                },
-                WriterCandidate::Cli(acc) => WriterCandidateSortKey {
-                    demoted: demoted_by_id
-                        .get(&format!("cli:{}", acc.account))
-                        .copied()
-                        .unwrap_or(false),
-                    cost_tier: CostTier::FreePool,
-                    load_key: self.cli_load_key(acc),
-                },
-            })
-            .collect();
+        self.sort_writer_candidates(ordered, &cands, &demoted_by_id, routing)
+    }
+
+    fn sort_writer_candidates<'a>(
+        &self,
+        ordered: Vec<(WriterCandidate<'a>, Option<RouteMeta>)>,
+        cands: &[OnlineSlotCandidate],
+        demoted_by_id: &BTreeMap<String, bool>,
+        routing: &WriterRoutingState,
+    ) -> Vec<(WriterCandidate<'a>, Option<RouteMeta>)> {
         let mut slots: Vec<Option<_>> = ordered.into_iter().map(Some).collect();
-        rank_writer_candidate_indices(&keys)
-            .into_iter()
-            .filter_map(|idx| slots[idx].take())
-            .collect()
+        let order = if self.scheduling_mode == PoolSchedulingMode::OnlineFeedback {
+            let prof_map: BTreeMap<&str, &axon_router::SlotProfile> = cands
+                .iter()
+                .map(|c| (c.profile.slot_id.as_str(), &c.profile))
+                .collect();
+            let keys: Vec<WriterHealthSortKey> = slots
+                .iter()
+                .map(|item| {
+                    let (sid, tier, (saturated, load_permille)) = match &item.as_ref().unwrap().0 {
+                        WriterCandidate::Http(ep) => {
+                            (ep.id.clone(), ep.cost_tier, self.openai_load_key(ep))
+                        }
+                        WriterCandidate::Cli(acc) => (
+                            format!("cli:{}", acc.account),
+                            CostTier::FreePool,
+                            self.cli_load_key(acc),
+                        ),
+                    };
+                    let sc = routing.scoped_obs.get(&sid).map_or(&[][..], Vec::as_slice);
+                    let gl = routing.global_obs.get(&sid).map_or(&[][..], Vec::as_slice);
+                    let consec = routing.health.get(&sid).map_or(0, |h| h.consecutive_failures);
+                    let (demoted, soft_degraded, neg_eff) = prof_map
+                        .get(sid.as_str())
+                        .map(|p| {
+                            let e = evaluate_writer_slot_efficiency(p, sc, gl, consec);
+                            (p.capability_demoted, e.soft_degraded, -e.efficiency_score)
+                        })
+                        .unwrap_or((false, consec >= 2, 0));
+                    WriterHealthSortKey {
+                        demoted,
+                        soft_degraded,
+                        cost_tier: tier,
+                        saturated,
+                        neg_efficiency_score: neg_eff,
+                        load_permille,
+                    }
+                })
+                .collect();
+            rank_writer_candidate_indices(&keys)
+        } else {
+            let keys: Vec<WriterCandidateSortKey> = slots
+                .iter()
+                .map(|item| match &item.as_ref().unwrap().0 {
+                    WriterCandidate::Http(ep) => WriterCandidateSortKey {
+                        demoted: demoted_by_id.get(&ep.id).copied().unwrap_or(false),
+                        cost_tier: ep.cost_tier,
+                        load_key: self.openai_load_key(ep),
+                    },
+                    WriterCandidate::Cli(acc) => WriterCandidateSortKey {
+                        demoted: demoted_by_id
+                            .get(&format!("cli:{}", acc.account))
+                            .copied()
+                            .unwrap_or(false),
+                        cost_tier: CostTier::FreePool,
+                        load_key: self.cli_load_key(acc),
+                    },
+                })
+                .collect();
+            rank_writer_candidate_indices(&keys)
+        };
+        order.into_iter().filter_map(|i| slots[i].take()).collect()
     }
 
     pub(super) fn reserve_optional_kernel_attempt(
