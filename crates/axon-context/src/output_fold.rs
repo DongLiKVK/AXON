@@ -158,6 +158,13 @@ fn detect_from_raw(raw: &str) -> OutputFoldProfile {
     OutputFoldProfile::Generic
 }
 
+fn is_cargo_passing_test(line: &str, trimmed: &str) -> bool {
+    trimmed.starts_with("test ")
+        && trimmed.ends_with(" ... ok")
+        && !line.contains("FAILED")
+        && !line.contains("panicked")
+}
+
 fn is_cargo_protected(line: &str, trimmed: &str) -> bool {
     trimmed.starts_with('|')
         || line.starts_with(" |")
@@ -210,7 +217,7 @@ fn fold_cargo(lines: &[&str]) -> Vec<String> {
         } else if !protected && CARGO_NOISE.iter().any(|p| trimmed.starts_with(p)) {
             flush_passing(&mut out, &mut passing, 12, "cargo folded", "passing tests");
             noise += 1;
-        } else if !protected && trimmed.starts_with("test ") && trimmed.ends_with(" ... ok") {
+        } else if is_cargo_passing_test(line, trimmed) {
             flush_noise(&mut out, &mut noise);
             passing.push(line);
         } else {
@@ -368,6 +375,39 @@ mod tests {
             "failures:",
             "panicked at",
             "test result: FAILED.",
+        ] {
+            assert!(r.text.contains(keep));
+        }
+    }
+
+    #[test]
+    fn cargo_folds_passing_tests_with_diagnostic_substrings_in_names() {
+        let mut raw = String::from(
+            "warning: unused variable\nerror[E0308]: mismatched types\n  --> src/lib.rs:10:5\n   |\n",
+        );
+        let passing_names = [
+            "parse_error_returns_err",
+            "handles_warning:case",
+            "handles_note:case",
+            "handles_help:case",
+            "test_error_recovery",
+        ];
+        for name in passing_names {
+            raw.push_str(&format!("test {name} ... ok\n"));
+        }
+        for i in 1..=10 {
+            raw.push_str(&format!("test normal_{i} ... ok\n"));
+        }
+        raw.push_str("test real_failure ... FAILED\ntest result: FAILED. 15 passed; 1 failed;\n");
+        let r = fold_cli_output(&raw, OutputFoldProfile::Cargo, Some("cargo test"), false);
+        assert!(r.text.contains("[axon-fold:cargo folded 15 passing tests]"));
+        assert!(!r.text.contains("test parse_error_returns_err ... ok"));
+        for keep in [
+            "warning: unused variable",
+            "error[E0308]: mismatched types",
+            "  --> src/lib.rs:10:5",
+            "test real_failure ... FAILED",
+            "test result: FAILED. 15 passed; 1 failed;",
         ] {
             assert!(r.text.contains(keep));
         }
