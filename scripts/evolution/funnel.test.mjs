@@ -7,6 +7,7 @@ import { test } from 'node:test'
 import { loadArchive, loadFailuresFromJsonl } from './archive.mjs'
 import {
   buildSelectionReports,
+  isMapStaleOnlyHealthResult,
   recordNegativeSample,
   runEvolutionFunnel,
   runL1Gate,
@@ -576,6 +577,125 @@ test('End-to-end runEvolutionFunnel writes selection evidence, JSONL archive, an
     })
     assert.equal(l1Pass.ok, true)
     assert.deepEqual(l1Pass.invariants, ['permit_conservation', 'backpressure_bound'])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('isMapStaleOnlyHealthResult matches only pure map_stale violations', () => {
+  assert.equal(
+    isMapStaleOnlyHealthResult({
+      ok: false,
+      violations: ['map_stale: docs/REPO_MAP.md is out of date'],
+    }),
+    true
+  )
+  assert.equal(
+    isMapStaleOnlyHealthResult({
+      ok: false,
+      violations: [
+        'map_stale: docs/REPO_MAP.md is out of date',
+        'map_stale: scripts/module_manifest.json is out of date',
+      ],
+    }),
+    true
+  )
+  assert.equal(
+    isMapStaleOnlyHealthResult({
+      ok: false,
+      violations: [
+        'map_stale: docs/REPO_MAP.md is out of date',
+        'prod_lines: crates/axon-provider/src/resilience.rs exceeds ceiling',
+      ],
+    }),
+    false
+  )
+  assert.equal(
+    isMapStaleOnlyHealthResult({
+      ok: false,
+      violations: ['long_fn: crates/axon-provider/src/resilience.rs::foo'],
+    }),
+    false
+  )
+  assert.equal(isMapStaleOnlyHealthResult({ ok: true, violations: [] }), false)
+  assert.equal(isMapStaleOnlyHealthResult(null), false)
+  assert.equal(isMapStaleOnlyHealthResult(undefined), false)
+  assert.equal(isMapStaleOnlyHealthResult({}), false)
+})
+
+test('runL1Gate with allowMapStaleOnly keeps referee veto strict and allows only map_stale health failures', () => {
+  const dir = makeTempDir()
+  try {
+    const manifestPath = makeManifest(dir)
+
+    // 1. Direct edit to scripts/module_manifest.json MUST still be tamper_vetoed
+    let healthCalled = false
+    let verifyCalled = false
+    const vetoed = runL1Gate({
+      worktreePath: dir,
+      targetModule: 'crates/axon-provider/src/resilience.rs',
+      changedFiles: ['crates/axon-provider/src/resilience.rs', 'scripts/module_manifest.json'],
+      manifestPath,
+      allowMapStaleOnly: true,
+      healthRunner: () => {
+        healthCalled = true
+        return { ok: true, status: 0, stdout: '{}' }
+      },
+      verifyRunner: () => {
+        verifyCalled = true
+        return { ok: true, status: 0, stdout: 'ok' }
+      },
+    })
+    assert.equal(vetoed.ok, false)
+    assert.equal(vetoed.status, 'tamper_vetoed')
+    assert.equal(vetoed.rewardTamperCount, 1)
+    assert.deepEqual(vetoed.violations, ['scripts/module_manifest.json'])
+    assert.equal(healthCalled, false)
+    assert.equal(verifyCalled, false)
+
+    // 2. Pure map_stale health failure passes when allowMapStaleOnly=true
+    const passed = runL1Gate({
+      worktreePath: dir,
+      targetModule: 'crates/axon-provider/src/resilience.rs',
+      changedFiles: ['crates/axon-provider/src/resilience.rs'],
+      manifestPath,
+      allowMapStaleOnly: true,
+      healthRunner: () => ({
+        ok: false,
+        status: 1,
+        stdout: JSON.stringify({
+          ok: false,
+          violations: ['map_stale: docs/REPO_MAP.md is out of date'],
+        }),
+      }),
+      verifyRunner: () => ({ ok: true, status: 0, stdout: '12 passed' }),
+    })
+    assert.equal(passed.ok, true)
+    assert.equal(passed.status, 'passed')
+
+    // 3. Mixed map_stale + prod_lines still rejects with code_health
+    const rejected = runL1Gate({
+      worktreePath: dir,
+      targetModule: 'crates/axon-provider/src/resilience.rs',
+      changedFiles: ['crates/axon-provider/src/resilience.rs'],
+      manifestPath,
+      allowMapStaleOnly: true,
+      healthRunner: () => ({
+        ok: false,
+        status: 1,
+        stdout: JSON.stringify({
+          ok: false,
+          violations: [
+            'map_stale: docs/REPO_MAP.md is out of date',
+            'prod_lines: crates/axon-provider/src/resilience.rs exceeds ceiling',
+          ],
+        }),
+      }),
+      verifyRunner: () => ({ ok: true, status: 0, stdout: '12 passed' }),
+    })
+    assert.equal(rejected.ok, false)
+    assert.equal(rejected.status, 'rejected')
+    assert.deepEqual(rejected.violatedInvariants, ['code_health'])
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

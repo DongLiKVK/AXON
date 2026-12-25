@@ -278,6 +278,7 @@ export async function evaluateEvolutionCycle({
   healthRunner = null,
   verifyRunner = null,
   l2Runner = null,
+  allowMapStaleOnly = false,
   dryRun = false,
 } = {}) {
   const resolvedDataKind = validateDataKind(dataKind)
@@ -320,6 +321,7 @@ export async function evaluateEvolutionCycle({
     healthRunner,
     verifyRunner,
     l2Runner,
+    allowMapStaleOnly: Boolean(allowMapStaleOnly),
   })
 
   return {

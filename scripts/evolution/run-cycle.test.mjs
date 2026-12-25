@@ -504,3 +504,84 @@ test('9. CLI subprocess executes plan and status subcommands with valid JSON std
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('10. evaluateEvolutionCycle forwards allowMapStaleOnly to runL1Gate while still vetoing referee tampering', async () => {
+  const dir = makeTempDir()
+  try {
+    const manifestPath = writeManifest(dir)
+    const plan = planEvolutionCycle({ manifestPath, baseCommit: BASE_COMMIT, seed: 19, dryRun: true })
+    const { previousReport, candidateReport } = makePromotionReports('simulated')
+    const mapStaleHealthRunner = () => ({
+      ok: false,
+      status: 1,
+      stdout: JSON.stringify({
+        ok: false,
+        violations: ['map_stale: docs/REPO_MAP.md is out of date'],
+      }),
+    })
+
+    const rejectedByDefault = await evaluateEvolutionCycle({
+      plan,
+      worktreePath: dir,
+      manifestPath,
+      changedFiles: [plan.selectedTarget.path],
+      evidenceDir: join(dir, 'evidence-default'),
+      dataKind: 'simulated',
+      previousReport,
+      candidateReport,
+      testDelta: { beforeTestCount: 10, afterTestCount: 13, addedRegressionTests: 3 },
+      healthRunner: mapStaleHealthRunner,
+      verifyRunner: okRunner,
+      l2Runner: okRunner,
+      dryRun: true,
+    })
+
+    assert.equal(rejectedByDefault.ok, false)
+    assert.equal(rejectedByDefault.stageReached, 'L1')
+    assert.equal(rejectedByDefault.status, 'rejected')
+
+    const promoted = await evaluateEvolutionCycle({
+      plan,
+      worktreePath: dir,
+      manifestPath,
+      changedFiles: [plan.selectedTarget.path],
+      evidenceDir: join(dir, 'evidence-allowed'),
+      dataKind: 'simulated',
+      previousReport,
+      candidateReport,
+      testDelta: { beforeTestCount: 10, afterTestCount: 13, addedRegressionTests: 3 },
+      healthRunner: mapStaleHealthRunner,
+      verifyRunner: okRunner,
+      l2Runner: okRunner,
+      allowMapStaleOnly: true,
+      dryRun: true,
+    })
+
+    assert.equal(promoted.ok, true)
+    assert.equal(promoted.stageReached, 'L3')
+    assert.equal(promoted.status, 'promoted')
+
+    const vetoed = await evaluateEvolutionCycle({
+      plan,
+      worktreePath: dir,
+      manifestPath,
+      changedFiles: [plan.selectedTarget.path, 'scripts/module_manifest.json'],
+      evidenceDir: join(dir, 'evidence-vetoed'),
+      dataKind: 'simulated',
+      previousReport,
+      candidateReport,
+      testDelta: { beforeTestCount: 10, afterTestCount: 13, addedRegressionTests: 3 },
+      healthRunner: mapStaleHealthRunner,
+      verifyRunner: okRunner,
+      l2Runner: okRunner,
+      allowMapStaleOnly: true,
+      dryRun: true,
+    })
+
+    assert.equal(vetoed.ok, false)
+    assert.equal(vetoed.stageReached, 'L1')
+    assert.equal(vetoed.status, 'tamper_vetoed')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

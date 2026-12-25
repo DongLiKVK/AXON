@@ -476,6 +476,11 @@ export function buildMutationTargetPack({
 
   candidates.sort((a, b) => {
     if (b.failureCount !== a.failureCount) return b.failureCount - a.failureCount
+    if (a.failureCount === 0 && b.failureCount === 0) {
+      const zeroA = Number(a.budget_headroom ?? 0) <= 0 ? 1 : 0
+      const zeroB = Number(b.budget_headroom ?? 0) <= 0 ? 1 : 0
+      if (zeroA !== zeroB) return zeroA - zeroB
+    }
     const headA = a.budget_headroom ?? Number.POSITIVE_INFINITY
     const headB = b.budget_headroom ?? Number.POSITIVE_INFINITY
     return headA !== headB ? headA - headB : cmpStr(a.path, b.path)

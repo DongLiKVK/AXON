@@ -97,12 +97,20 @@ export function recordNegativeSample(evidenceDir, sample) {
 
 // 2. L1 Gate (Referee Blacklist + Code Health + Fast Verify)
 
-function defaultHealthRunner({ worktreePath }) {
-  return spawnSync(
-    'python',
-    ['-I', '-B', '-X', 'utf8', 'scripts/check_code_health.py', '--repo', worktreePath],
-    { cwd: worktreePath, encoding: 'utf8', timeout: 120000 }
+export function isMapStaleOnlyHealthResult(parsed) {
+  return Boolean(
+    parsed &&
+    typeof parsed === 'object' &&
+    Array.isArray(parsed.violations) &&
+    parsed.violations.length > 0 &&
+    parsed.violations.every(v => typeof v === 'string' && v.startsWith('map_stale:'))
   )
+}
+
+function defaultHealthRunner({ worktreePath, json = false }) {
+  const args = ['-I', '-B', '-X', 'utf8', 'scripts/check_code_health.py', '--repo', worktreePath]
+  if (json) args.push('--json')
+  return spawnSync('python', args, { cwd: worktreePath, encoding: 'utf8', timeout: 120000 })
 }
 
 function defaultVerifyRunner({ cmd, worktreePath, env }) {
@@ -122,6 +130,7 @@ export function runL1Gate({
   manifestPath = null,
   healthRunner = null,
   verifyRunner = null,
+  allowMapStaleOnly = false,
 } = {}) {
   const startMs = Date.now()
   const elapsed = () => Math.max(0, Date.now() - startMs)
@@ -160,12 +169,26 @@ export function runL1Gate({
   }
 
   // Step 2: Code health gate
-  const healthCmd = `python -I -B -X utf8 scripts/check_code_health.py --repo ${worktreePath}`
+  const healthCmd = `python -I -B -X utf8 scripts/check_code_health.py --repo ${worktreePath}${allowMapStaleOnly ? ' --json' : ''}`
   const rawHealth = typeof healthRunner === 'function'
-    ? healthRunner({ worktreePath, targetModule: normalizedTarget, changedFiles })
-    : defaultHealthRunner({ worktreePath })
+    ? healthRunner({ worktreePath, targetModule: normalizedTarget, changedFiles, allowMapStaleOnly: Boolean(allowMapStaleOnly) })
+    : defaultHealthRunner({ worktreePath, json: Boolean(allowMapStaleOnly) })
   const health = normalizeRunnerResult(rawHealth)
-  if (!health.ok) {
+  let healthPassed = health.ok
+  if (!healthPassed && allowMapStaleOnly === true) {
+    const candidateJson = typeof rawHealth?.stdout === 'string' && rawHealth.stdout.trim()
+      ? rawHealth.stdout
+      : health.output
+    try {
+      const parsed = JSON.parse(candidateJson)
+      if (isMapStaleOnlyHealthResult(parsed)) {
+        healthPassed = true
+      }
+    } catch {
+      // fail closed as rejected / code_health
+    }
+  }
+  if (!healthPassed) {
     const symptom = health.output
       ? `Code health gate failed: ${health.output.slice(0, 400)}`
       : `Code health gate failed (exit=${health.exitCode})`
@@ -684,6 +707,7 @@ export async function runEvolutionFunnel(options = {}) {
     manifestPath: options.manifestPath,
     healthRunner: options.healthRunner,
     verifyRunner: options.verifyRunner,
+    allowMapStaleOnly: Boolean(options.allowMapStaleOnly),
   })
   if (!l1.ok) {
     const minimalRepro = triggerInput !== null

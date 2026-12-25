@@ -438,3 +438,63 @@ conn.close()
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('buildMutationTargetPack fallback ranks positive-headroom modules ahead of zero-headroom monoliths', () => {
+  const manifest = {
+    modules: [
+      {
+        path: 'crates/axon-pool/src/monolith.rs',
+        crate: 'axon-pool',
+        role: 'monolith',
+        prod_lines: 1400,
+        budget_ceiling: 1400,
+        budget_headroom: 0,
+      },
+      {
+        path: 'crates/axon-pool/src/over_budget.rs',
+        crate: 'axon-pool',
+        role: 'over-budget',
+        prod_lines: 1500,
+        budget_ceiling: 1400,
+        budget_headroom: -100,
+      },
+      {
+        path: 'crates/axon-pool/src/actionable_wide.rs',
+        crate: 'axon-pool',
+        role: 'wide-headroom',
+        prod_lines: 300,
+        budget_ceiling: 1000,
+        budget_headroom: 700,
+      },
+      {
+        path: 'crates/axon-pool/src/actionable_tight.rs',
+        crate: 'axon-pool',
+        role: 'tight-headroom',
+        prod_lines: 850,
+        budget_ceiling: 1000,
+        budget_headroom: 150,
+      },
+    ],
+  }
+
+  const fallbackPack = buildMutationTargetPack({ failures: [], manifest, maxTargets: 10 })
+  assert.deepEqual(
+    fallbackPack.targets.map(t => t.path),
+    [
+      'crates/axon-pool/src/actionable_tight.rs',
+      'crates/axon-pool/src/actionable_wide.rs',
+      'crates/axon-pool/src/over_budget.rs',
+      'crates/axon-pool/src/monolith.rs',
+    ]
+  )
+
+  const failurePack = buildMutationTargetPack({
+    failures: [
+      { targetModule: 'crates/axon-pool/src/monolith.rs', failure_signature: 'monolith_panic' },
+    ],
+    manifest,
+    maxTargets: 10,
+  })
+  assert.equal(failurePack.targets[0].path, 'crates/axon-pool/src/monolith.rs')
+  assert.equal(failurePack.targets[1].path, 'crates/axon-pool/src/actionable_tight.rs')
+})
