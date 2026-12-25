@@ -11,7 +11,9 @@ use axon_security::l0_redact::{OutboundSecretPolicy, scan_outbound_text};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
-use super::verify::{execute_verify_command, first_error_signature, floor_char_boundary};
+use super::verify::{
+    execute_verify_command_with_target_dir, first_error_signature, floor_char_boundary,
+};
 use super::{HttpWriterConfig, WriterState, record_redaction};
 use crate::PoolError;
 use crate::http::ToolCall;
@@ -253,7 +255,13 @@ pub(super) fn dispatch_tool_call(
             }
             let rem_ms = deadline.saturating_duration_since(now).as_millis() as u64;
             let timeout = cfg.verify_timeout_ms.min(rem_ms.max(100));
-            let out = execute_verify_command(canon_wt, vcmd, timeout, cancel)?;
+            let out = execute_verify_command_with_target_dir(
+                canon_wt,
+                vcmd,
+                timeout,
+                cfg.cargo_target_dir.as_deref(),
+                cancel,
+            )?;
             state.verify_runs += 1;
             state.verify_ms = state.verify_ms.saturating_add(out.elapsed_ms);
             state.verify_passed = out.ok;

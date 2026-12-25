@@ -534,6 +534,32 @@ pub(super) fn push_trace(
     });
 }
 
+pub(super) fn push_failed_trace(
+    mgr: &MissionManager,
+    mission_id: &str,
+    task_id: &str,
+    phase: &str,
+    file: Option<String>,
+    latency_ms: u64,
+    summary: &str,
+) {
+    let (redacted, _, _) = redact_text_lossless(summary);
+    let compact: String = redacted.chars().take(240).collect();
+    mgr.update(mission_id, |r| {
+        r.task_traces.push(TaskTraceEntry {
+            task_id: task_id.to_string(),
+            file_path: file,
+            slot_id: None,
+            model: None,
+            family: None,
+            phase: phase.to_string(),
+            attempt: r.task_traces.len() as u32 + 1,
+            latency_ms,
+            summary: compact,
+        });
+    });
+}
+
 pub(super) fn require_non_empty(val: &str, name: &str) -> Result<String, String> {
     let trimmed = val.trim();
     if trimmed.is_empty() {

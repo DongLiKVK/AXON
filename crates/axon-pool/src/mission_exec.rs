@@ -378,6 +378,7 @@ struct MissionCtx<'a> {
     rec: &'a MissionRecord,
     repo_root: &'a Path,
     base_head: &'a str,
+    cargo_target_dir: &'a Path,
     cancel: &'a AtomicBool,
 }
 
@@ -428,6 +429,7 @@ fn execute_mission_pipeline(
         rec: &rec,
         repo_root: &repo_root,
         base_head: &base_head,
+        cargo_target_dir: cache_guard.cargo_target_dir(),
         cancel,
     };
     let (wave, audit_rep, writer_fam, writer_verified) =
@@ -451,12 +453,7 @@ fn execute_mission_pipeline(
     if diverged {
         return Ok(());
     }
-    land_and_finalize(
-        &ctx,
-        &audit_rep,
-        writer_verified,
-        cache_guard.cargo_target_dir(),
-    )
+    land_and_finalize(&ctx, &audit_rep, writer_verified, ctx.cargo_target_dir)
 }
 
 fn run_writer_with_replan(
@@ -480,8 +477,27 @@ fn run_writer_with_replan(
         let report = match inspect {
             Ok(rep) => rep,
             Err(err) => {
+                let err_str = err.to_string();
+                let stat =
+                    axon_store::worktree_git::git_text(wt.worktree_path(), &["diff", "--stat"])
+                        .unwrap_or_default();
+                let stat_trimmed = stat.trim();
+                let summary = if stat_trimmed.is_empty() {
+                    err_str.clone()
+                } else {
+                    format!("{err_str} | diff --stat: {stat_trimmed}")
+                };
+                push_failed_trace(
+                    &ctx.rt.missions,
+                    &ctx.rec.mission_id,
+                    &receipt.request_id,
+                    "writer_inspect_failed",
+                    owned_files.first().cloned(),
+                    receipt.latency_ms,
+                    &summary,
+                );
                 wt.cleanup();
-                return Err(err.to_string());
+                return Err(err_str);
             }
         };
         if let Some(guard) = api_guard.as_ref()
@@ -634,7 +650,17 @@ fn run_isolated_writer(
         if ctx.cancel.load(Ordering::SeqCst) {
             return Err("cancelled".to_string());
         }
-        let wreq = build_writer_request(
+        ctx.rt.missions.update(&ctx.rec.mission_id, |r| {
+            r.phase = MissionPhase::Executing;
+            r.progress_pct = 35;
+            r.stage_summary = format!(
+                "executing writer (attempt {}/{}, {} file(s))",
+                attempt + 1,
+                MAX_TRANSIENT_RETRIES + 1,
+                owned_files.len()
+            );
+        });
+        let mut wreq = build_writer_request(
             ctx.rec,
             attempt,
             &guarded_prompt,
@@ -642,6 +668,8 @@ fn run_isolated_writer(
             tier,
             &excluded_slots,
         );
+        wreq.verify_timeout_ms = Some(VERIFY_TIMEOUT_MS);
+        wreq.cargo_target_dir = Some(ctx.cargo_target_dir.to_path_buf());
         let (permits, wait_ms) = wait_for_writer_permit(&ctx.rt.scheduler, &wreq, ctx.cancel)?;
         let t0 = Instant::now();
         let wt =
@@ -649,6 +677,7 @@ fn run_isolated_writer(
                 .map_err(|e| e.to_string())?;
         let wt_ms = t0.elapsed().as_millis() as u64;
         let _ = attach_readonly_node_modules(ctx.repo_root, wt.worktree_path());
+        let attempt_t0 = Instant::now();
         let res = ctx.rt.scheduler.dispatch_writer_with_permits(
             &wreq,
             wt.worktree_path(),
@@ -672,6 +701,15 @@ fn run_isolated_writer(
                 if let Err(PoolError::Worktree(ref msg)) = inspect_res
                     && msg.contains("writer produced no changes")
                 {
+                    push_failed_trace(
+                        &ctx.rt.missions,
+                        &ctx.rec.mission_id,
+                        &wreq.request_id,
+                        "writer_empty_diff",
+                        owned_files.first().cloned(),
+                        attempt_t0.elapsed().as_millis() as u64,
+                        msg,
+                    );
                     wt.cleanup();
                     last_err = msg.clone();
                     if attempt < MAX_TRANSIENT_RETRIES {
@@ -689,6 +727,15 @@ fn run_isolated_writer(
             Err(err) => {
                 wt.cleanup();
                 last_err = err.to_string();
+                push_failed_trace(
+                    &ctx.rt.missions,
+                    &ctx.rec.mission_id,
+                    &wreq.request_id,
+                    "writer_failed",
+                    owned_files.first().cloned(),
+                    attempt_t0.elapsed().as_millis() as u64,
+                    &last_err,
+                );
                 if is_fatal_writer_err(&err) || attempt == MAX_TRANSIENT_RETRIES {
                     return Err(last_err);
                 }

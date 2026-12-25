@@ -11,7 +11,7 @@ use crate::cli_driver::{
     CliBudgetState, CliDriverRunResult, CliProgressCallback, CliProgressEvent,
     is_blocked_human_error, pick_effective_cli_model,
 };
-use crate::http_writer::execute_verify_command;
+use crate::http_writer::execute_verify_command_with_target_dir;
 use crate::ledger::{DispatchFailureClass, DispatchFinish, StageTimings};
 use crate::scheduler::{SlotNotifyGuard, classify_cli_failure_reason};
 use crate::scheduler_writer_policy::{
@@ -350,10 +350,11 @@ impl PoolScheduler {
             return Ok(());
         };
         ctx.emit_stage("verifying");
-        let (sig, err_msg, kernel_prefix, ret_err) = match execute_verify_command(
+        let (sig, err_msg, kernel_prefix, ret_err) = match execute_verify_command_with_target_dir(
             ctx.worktree_path,
             vcmd,
-            DEFAULT_VERIFY_TIMEOUT_MS,
+            ctx.req.verify_timeout_ms.unwrap_or(DEFAULT_VERIFY_TIMEOUT_MS),
+            ctx.req.cargo_target_dir.as_deref(),
             ctx.cancel,
         ) {
             Ok(vout) => {

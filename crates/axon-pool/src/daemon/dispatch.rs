@@ -469,6 +469,8 @@ fn dispatch_writer(
         exclude_families: common.exclude_families,
         timeout_ms: None,
         verify_command: cfg.verify_command,
+        verify_timeout_ms: None,
+        cargo_target_dir: None,
         max_turns: cfg.max_turns,
         logical_task_id: Some(logical_task_id),
         budget: Some(budget_spec),

@@ -319,6 +319,8 @@ pub struct WriterDispatchRequest {
     pub exclude_families: Vec<String>,
     pub timeout_ms: Option<u64>,
     pub verify_command: Option<String>,
+    pub verify_timeout_ms: Option<u64>,
+    pub cargo_target_dir: Option<std::path::PathBuf>,
     pub max_turns: Option<usize>,
     pub logical_task_id: Option<String>,
     pub budget: Option<DispatchBudgetSpec>,
@@ -346,6 +348,8 @@ impl WriterDispatchRequest {
             exclude_families: Vec::new(),
             timeout_ms: None,
             verify_command: None,
+            verify_timeout_ms: None,
+            cargo_target_dir: None,
             max_turns: None,
             logical_task_id: None,
             budget: None,
@@ -1321,24 +1325,5 @@ impl PoolScheduler {
         cache.probes = probes;
         cache.probed_at_ms = wall_now_ms();
         Ok(())
-    }
-
-    /// Record post-execution verification outcome without mutating dispatch status, cost, or latency.
-    pub fn record_verification(
-        &self,
-        request_id: &str,
-        update: &StoredDispatchVerification<'_>,
-    ) -> Result<bool, PoolError> {
-        let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-        ledger.record_verification(request_id, update)
-    }
-
-    /// Summarize cumulative delivery cost across all attempts of `logical_task_id`.
-    pub fn summarize_logical_task_cost(
-        &self,
-        logical_task_id: &str,
-    ) -> Result<LogicalTaskDeliveryCost, PoolError> {
-        let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-        ledger.summarize_logical_task_cost(logical_task_id)
     }
 }

@@ -372,6 +372,17 @@ impl MissionManager {
             .collect()
     }
 
+    pub fn active_and_total_counts(&self) -> (usize, usize) {
+        let guard = self.lock_inner();
+        let total = guard.records.len();
+        let active = guard
+            .records
+            .values()
+            .filter(|r| !r.phase.is_terminal())
+            .count();
+        (active, total)
+    }
+
     pub fn update(
         &self,
         mission_id: &str,
@@ -563,5 +574,23 @@ mod tests {
         assert_eq!(resp.state, WatchState::NeedsAction);
         assert_eq!(resp.phase, MissionPhase::CheckpointSaved);
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn active_and_total_counts_tracks_non_terminal_missions() {
+        let mgr = MissionManager::new();
+        mgr.insert_mission(MissionRecord {
+            mission_id: "m-active".to_string(),
+            session_id: "s-1".to_string(),
+            phase: MissionPhase::Executing,
+            ..MissionRecord::default()
+        });
+        mgr.insert_mission(MissionRecord {
+            mission_id: "m-merged".to_string(),
+            session_id: "s-1".to_string(),
+            phase: MissionPhase::Merged,
+            ..MissionRecord::default()
+        });
+        assert_eq!(mgr.active_and_total_counts(), (1, 2));
     }
 }

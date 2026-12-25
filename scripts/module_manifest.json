@@ -150,7 +150,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
       "file_count": 43,
-      "prod_lines": 27467,
+      "prod_lines": 27616,
       "protected_tests": [
         "crates/axon-pool/tests/c_line_pool_concurrency.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
@@ -2494,7 +2494,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 498,
+      "budget_headroom": 496,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2508,7 +2508,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/daemon/dispatch.rs",
-      "prod_lines": 702,
+      "prod_lines": 704,
       "protected_tests": [
         "crates/axon-pool/tests/closed_loop_spine.rs",
         "crates/axon-pool/tests/daemon_suite.rs",
@@ -2542,7 +2542,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 394,
+      "budget_headroom": 391,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2554,7 +2554,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib http_api",
       "invariants": [],
       "path": "crates/axon-pool/src/daemon/http_api.rs",
-      "prod_lines": 806,
+      "prod_lines": 809,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Rust module http_api"
@@ -2689,7 +2689,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 722,
+      "budget_headroom": 720,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2703,7 +2703,7 @@
         "public_api_guard"
       ],
       "path": "crates/axon-pool/src/fast_path.rs",
-      "prod_lines": 478,
+      "prod_lines": 480,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Deterministic `<30ms` single-file `DirectFastPathGate` and `PublicApiHashGuard`."
@@ -2792,7 +2792,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 438,
+      "budget_headroom": 430,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2804,14 +2804,14 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib http_writer",
       "invariants": [],
       "path": "crates/axon-pool/src/http_writer.rs",
-      "prod_lines": 762,
+      "prod_lines": 770,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Constrained OpenAI Function-Calling writer loop inside an isolated detached Git worktree."
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 548,
+      "budget_headroom": 540,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2823,14 +2823,14 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib http_writer_tools",
       "invariants": [],
       "path": "crates/axon-pool/src/http_writer_tools.rs",
-      "prod_lines": 652,
+      "prod_lines": 660,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Tool schema definitions, path confinement, and `read_file`/`edit_file`/`run_verify`"
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 976,
+      "budget_headroom": 956,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2842,7 +2842,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib http_writer_verify",
       "invariants": [],
       "path": "crates/axon-pool/src/http_writer_verify.rs",
-      "prod_lines": 224,
+      "prod_lines": 244,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Bounded verification command execution and output truncation/signature helpers"
@@ -2947,7 +2947,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 669,
+      "budget_headroom": 658,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2961,7 +2961,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/mission.rs",
-      "prod_lines": 531,
+      "prod_lines": 542,
       "protected_tests": [
         "crates/axon-pool/tests/v41_phase1_pool.rs",
         "crates/axon-pool/tests/v41_phase2_staging.rs",
@@ -2991,7 +2991,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 292,
+      "budget_headroom": 245,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3006,7 +3006,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/mission_exec.rs",
-      "prod_lines": 908,
+      "prod_lines": 955,
       "protected_tests": [
         "crates/axon-pool/tests/staging_budget_guard.rs"
       ],
@@ -3015,7 +3015,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 652,
+      "budget_headroom": 626,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3029,14 +3029,14 @@
         "public_api_guard"
       ],
       "path": "crates/axon-pool/src/mission_exec/planning.rs",
-      "prod_lines": 548,
+      "prod_lines": 574,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Mission planning, cost/lease gating, checkpoint persistence, and trace helpers."
     },
     {
       "budget_ceiling": 1344,
-      "budget_headroom": 0,
+      "budget_headroom": 15,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3050,7 +3050,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/scheduler.rs",
-      "prod_lines": 1344,
+      "prod_lines": 1329,
       "protected_tests": [
         "crates/axon-pool/tests/c_line_pool_concurrency.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
@@ -3130,7 +3130,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 137,
+      "budget_headroom": 118,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3144,7 +3144,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/scheduler/routing.rs",
-      "prod_lines": 1063,
+      "prod_lines": 1082,
       "protected_tests": [
         "crates/axon-pool/tests/ingraham_hardening.rs",
         "crates/axon-pool/tests/online_routing_eval.rs"
@@ -3192,7 +3192,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 625,
+      "budget_headroom": 624,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3204,14 +3204,14 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib scheduler_writer_cli",
       "invariants": [],
       "path": "crates/axon-pool/src/scheduler_writer_cli.rs",
-      "prod_lines": 575,
+      "prod_lines": 576,
       "protected_tests": [],
       "role": "pure_core",
       "summary": "CLI account writer execution shell for PoolScheduler."
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 855,
+      "budget_headroom": 854,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3223,14 +3223,14 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib scheduler_writer_http",
       "invariants": [],
       "path": "crates/axon-pool/src/scheduler_writer_http.rs",
-      "prod_lines": 345,
+      "prod_lines": 346,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "HTTP tool-calling writer execution shell for PoolScheduler."
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 703,
+      "budget_headroom": 687,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3244,7 +3244,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/scheduler_writer_policy.rs",
-      "prod_lines": 497,
+      "prod_lines": 513,
       "protected_tests": [
         "crates/axon-pool/tests/scheduler_writer_policy.rs"
       ],

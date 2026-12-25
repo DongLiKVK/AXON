@@ -492,6 +492,7 @@ fn handle_api_status(stream: &mut TcpStream, state: &DaemonState) {
                     j.map.len(),
                 )
             };
+            let (active_missions, total_missions) = state.missions.active_and_total_counts();
             send_json_response(
                 stream,
                 200,
@@ -508,6 +509,8 @@ fn handle_api_status(stream: &mut TcpStream, state: &DaemonState) {
                     "queuedJobs": queued_jobs,
                     "maxQueueDepth": sched.config().policy.max_queue_depth,
                     "totalJobs": total_jobs,
+                    "activeMissions": active_missions,
+                    "totalMissions": total_missions,
                     "startupReapedWorktrees": state.startup_reaped_worktrees,
                     "freeReadonlyIdle": free_ro,
                     "freeWriterIdle": free_wr,

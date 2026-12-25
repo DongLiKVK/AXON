@@ -9,7 +9,7 @@ mod tools;
 mod verify;
 
 pub use tools::build_writer_tools;
-pub use verify::{VerifyRunOutput, execute_verify_command};
+pub use verify::{VerifyRunOutput, execute_verify_command, execute_verify_command_with_target_dir};
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -56,6 +56,7 @@ pub struct HttpWriterConfig {
     pub total_timeout_ms: u64,
     pub verify_command: Option<String>,
     pub verify_timeout_ms: u64,
+    pub cargo_target_dir: Option<PathBuf>,
     pub outbound_secret_policy: OutboundSecretPolicy,
 }
 
@@ -67,6 +68,7 @@ impl Default for HttpWriterConfig {
             total_timeout_ms: 180_000,
             verify_command: None,
             verify_timeout_ms: 60_000,
+            cargo_target_dir: None,
             outbound_secret_policy: OutboundSecretPolicy::Block,
         }
     }
@@ -575,7 +577,13 @@ fn run_final_verify(
         .saturating_duration_since(now_v)
         .as_millis() as u64;
     let v_timeout = cfg.verify_timeout_ms.min(rem_ms.max(100));
-    let out = match execute_verify_command(&session.canon_wt, vcmd, v_timeout, cancel) {
+    let out = match execute_verify_command_with_target_dir(
+        &session.canon_wt,
+        vcmd,
+        v_timeout,
+        cfg.cargo_target_dir.as_deref(),
+        cancel,
+    ) {
         Ok(o) => o,
         Err(PoolError::Cancelled) => {
             return Err(build_writer_error(

@@ -31,7 +31,7 @@ use crate::scheduler_writer_policy::{
     is_cli_family_allowed, rank_writer_candidate_indices,
 };
 
-pub(super) const DEFAULT_VERIFY_TIMEOUT_MS: u64 = 60_000;
+pub(super) const DEFAULT_VERIFY_TIMEOUT_MS: u64 = 120_000;
 pub(super) const MIN_HTTP_WRITER_TIMEOUT_MS: u64 = 120_000;
 pub(super) const DEFAULT_CLI_WRITER_TIMEOUT_MS: u64 = 270_000;
 

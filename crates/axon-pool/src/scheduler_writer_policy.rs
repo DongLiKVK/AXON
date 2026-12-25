@@ -162,6 +162,7 @@ pub fn build_http_writer_config(
         verify_command,
         verify_timeout_ms,
         outbound_secret_policy,
+        cargo_target_dir: None,
     }
 }
 
@@ -199,6 +200,9 @@ pub fn is_verify_progress_noise(line: &str) -> bool {
         "...[truncated]...",
     ];
     NOISE_PREFIXES.iter().any(|prefix| line.starts_with(prefix))
+        || (line.starts_with("test ")
+            && (line.ends_with(" ... ok") || line.ends_with(" ... ignored")))
+        || line.starts_with("test result: ok.")
 }
 
 /// Return `true` when a trimmed verification output line is a non-noise error diagnostic.
@@ -228,20 +232,22 @@ pub fn is_verify_error_diagnostic(line: &str) -> bool {
 ///
 /// Selection priority over trimmed non-empty lines:
 /// 1. First line matching [`is_verify_error_diagnostic`].
-/// 2. First line not matching [`is_verify_progress_noise`].
-/// 3. First trimmed non-empty line.
-/// 4. `"verify_timeout"` if `timed_out` is `true`, otherwise `"verify_failed"`.
+/// 2. If `timed_out` is `true`, `"verify_timeout (last: <last_non_empty>)"` (or `"verify_timeout"` when empty).
+/// 3. First line not matching [`is_verify_progress_noise`].
+/// 4. First trimmed non-empty line, or `"verify_failed"` when empty.
 ///
 /// The resulting signature is truncated cleanly to at most 200 Unicode characters.
 pub fn extract_verify_failure_signature(redacted_output: &str, timed_out: bool) -> String {
     let mut first_non_empty: Option<&str> = None;
     let mut first_non_noise: Option<&str> = None;
+    let mut last_non_empty: Option<&str> = None;
 
     for line in redacted_output
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
     {
+        last_non_empty = Some(line);
         if is_verify_error_diagnostic(line) {
             return line.chars().take(MAX_VERIFY_SIGNATURE_CHARS).collect();
         }
@@ -253,11 +259,14 @@ pub fn extract_verify_failure_signature(redacted_output: &str, timed_out: bool) 
         }
     }
 
-    let selected = first_non_noise.or(first_non_empty).unwrap_or(if timed_out {
-        "verify_timeout"
-    } else {
-        "verify_failed"
-    });
+    if timed_out {
+        let msg = match last_non_empty {
+            Some(last) => format!("verify_timeout (last: {last})"),
+            None => "verify_timeout".to_string(),
+        };
+        return msg.chars().take(MAX_VERIFY_SIGNATURE_CHARS).collect();
+    }
+    let selected = first_non_noise.or(first_non_empty).unwrap_or("verify_failed");
     selected.chars().take(MAX_VERIFY_SIGNATURE_CHARS).collect()
 }
 
@@ -342,10 +351,17 @@ pub fn decide_http_writer_failure(
         NegativeResultAction::Skip
     };
 
-    let kernel = if matches!(
-        failure_reason,
-        "rate_limited_429" | "l0_rejected" | "invalid_request"
-    ) || matches!(werr_error, PoolError::InvalidRequest(_))
+    let unbilled_transient = !mutated_worktree
+        && matches!(
+            failure_reason,
+            "http_error" | "network_error" | "auth_error"
+        );
+    let kernel = if unbilled_transient
+        || matches!(
+            failure_reason,
+            "rate_limited_429" | "l0_rejected" | "invalid_request"
+        )
+        || matches!(werr_error, PoolError::InvalidRequest(_))
     {
         let base = format!("http writer unbilled rejection: {failure_reason}");
         KernelSettlementAction::ReleaseUnbilled {
@@ -701,5 +717,58 @@ mod tests {
             }
         );
         assert_eq!(timeout.failover, FailoverDirective::StopAndReturnError);
+    }
+
+    #[test]
+    fn verify_signature_timeout_and_noise_filtering() {
+        assert!(is_verify_progress_noise("test a ... ok"));
+        assert!(is_verify_progress_noise("test b ... ignored"));
+        assert!(is_verify_progress_noise("test result: ok. 1 passed"));
+
+        assert_eq!(
+            extract_verify_failure_signature(
+                "   Compiling foo v0.1.0\ntest output_fold::tests::detect_profiles ... ok\n",
+                true,
+            ),
+            "verify_timeout (last: test output_fold::tests::detect_profiles ... ok)"
+        );
+        assert_eq!(
+            extract_verify_failure_signature(
+                "   Compiling foo v0.1.0\nerror[E0308]: bad\ntest a ... ok\n",
+                true,
+            ),
+            "error[E0308]: bad"
+        );
+        assert_eq!(
+            extract_verify_failure_signature("test a ... ok\ntest result: ok. 1 passed\n", false),
+            "test a ... ok"
+        );
+    }
+
+    #[test]
+    fn http_transient_503_settlement_respects_worktree_mutation() {
+        let err = PoolError::Http {
+            status: Some(503),
+            message: "unavailable".into(),
+        };
+
+        let unmutated = decide_http_writer_failure("http_error", &err, false, false, None, 0, "");
+        assert_eq!(
+            unmutated.kernel,
+            KernelSettlementAction::ReleaseUnbilled {
+                summary: "http writer unbilled rejection: http_error".into(),
+            }
+        );
+        assert_eq!(unmutated.failover, FailoverDirective::ContinueNextCandidate);
+
+        let mutated = decide_http_writer_failure("http_error", &err, true, false, None, 0, "");
+        assert_eq!(
+            mutated.kernel,
+            KernelSettlementAction::Finalize {
+                status: ExecutionStatus::Failed,
+                summary: "http writer error: http_503".into(),
+            }
+        );
+        assert_eq!(mutated.failover, FailoverDirective::StopAndReturnError);
     }
 }

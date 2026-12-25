@@ -35,6 +35,18 @@ pub fn execute_verify_command(
     timeout_ms: u64,
     cancel: &AtomicBool,
 ) -> Result<VerifyRunOutput, PoolError> {
+    execute_verify_command_with_target_dir(worktree_path, command, timeout_ms, None, cancel)
+}
+
+/// Execute the caller-supplied verification command inside `worktree_path`, optionally forwarding
+/// `CARGO_TARGET_DIR` to the child process.
+pub fn execute_verify_command_with_target_dir(
+    worktree_path: &Path,
+    command: &str,
+    timeout_ms: u64,
+    cargo_target_dir: Option<&Path>,
+    cancel: &AtomicBool,
+) -> Result<VerifyRunOutput, PoolError> {
     if cancel.load(Ordering::Acquire) {
         return Err(PoolError::Cancelled);
     }
@@ -53,7 +65,7 @@ pub fn execute_verify_command(
         )));
     }
 
-    let mut cmd = build_verify_command(worktree_path, trimmed);
+    let mut cmd = build_verify_command(worktree_path, trimmed, cargo_target_dir);
     let t0 = Instant::now();
     let mut child = cmd.spawn()?;
     let stdout_pipe = child.stdout.take();
@@ -93,7 +105,11 @@ pub fn execute_verify_command(
     })
 }
 
-fn build_verify_command(worktree_path: &Path, trimmed: &str) -> Command {
+fn build_verify_command(
+    worktree_path: &Path,
+    trimmed: &str,
+    cargo_target_dir: Option<&Path>,
+) -> Command {
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
@@ -118,6 +134,9 @@ fn build_verify_command(worktree_path: &Path, trimmed: &str) -> Command {
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_COMMON_DIR");
+    if let Some(dir) = cargo_target_dir {
+        cmd.env("CARGO_TARGET_DIR", dir);
+    }
     cmd
 }
 
@@ -220,5 +239,38 @@ pub(super) fn first_error_signature(text: &str, exit_code: Option<i32>, timed_ou
         "timeout".to_string()
     } else {
         format!("exit={exit_code:?}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execute_verify_command_with_target_dir_forwards_cargo_target_dir() {
+        let worktree = std::env::temp_dir();
+        let target_dir = worktree.join("axon_shared_cargo_target_test");
+        let cancel = AtomicBool::new(false);
+        #[cfg(windows)]
+        let cmd = "echo %CARGO_TARGET_DIR%";
+        #[cfg(not(windows))]
+        let cmd = "echo \"$CARGO_TARGET_DIR\"";
+
+        let out = execute_verify_command_with_target_dir(
+            &worktree,
+            cmd,
+            5_000,
+            Some(target_dir.as_path()),
+            &cancel,
+        )
+        .expect("verify command should succeed");
+
+        assert!(out.ok, "unexpected failure: {:?}", out);
+        assert!(
+            out.redacted_output
+                .contains(&target_dir.to_string_lossy().into_owned()),
+            "expected CARGO_TARGET_DIR in output, got: {}",
+            out.redacted_output
+        );
     }
 }

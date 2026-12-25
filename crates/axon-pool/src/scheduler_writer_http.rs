@@ -117,7 +117,7 @@ impl PoolScheduler {
                 detail: None,
             });
         }
-        let hw_cfg = build_http_writer_config(
+        let mut hw_cfg = build_http_writer_config(
             ctx.req.max_turns.map(|v| v as u32),
             self.config.policy.max_http_writer_turns as u32,
             ctx.req.max_tokens,
@@ -125,9 +125,10 @@ impl PoolScheduler {
             ep.timeout_ms,
             MIN_HTTP_WRITER_TIMEOUT_MS,
             ctx.req.verify_command.clone(),
-            DEFAULT_VERIFY_TIMEOUT_MS,
+            ctx.req.verify_timeout_ms.unwrap_or(DEFAULT_VERIFY_TIMEOUT_MS),
             self.config.policy.outbound_secret_policy,
         );
+        hw_cfg.cargo_target_dir = ctx.req.cargo_target_dir.clone();
         let call = run_http_tool_writer(
             &ep.base_url,
             key_opt.as_deref(),

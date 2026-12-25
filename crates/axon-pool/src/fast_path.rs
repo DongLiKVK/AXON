@@ -325,7 +325,9 @@ fn extract_public_api(file_path: &str, content: &str) -> (Vec<String>, Vec<Strin
             _ => None,
         };
         if let Some(name) = sym {
-            symbols.insert(name);
+            if ext != "rs" || !raw_line.starts_with([' ', '\t']) {
+                symbols.insert(name);
+            }
             sig_lines.push(raw_line.split_whitespace().collect::<Vec<_>>().join(" "));
         }
     }
@@ -613,5 +615,32 @@ mod tests {
         );
         let handoff = extract_seed_patch(tmp.path(), "src/a.rs", "guard_broken", 20).expect("seed");
         assert!(handoff.seed_patch.len() <= 20 && handoff.file_path == "src/a.rs");
+    }
+
+    #[test]
+    fn indented_rust_method_keeps_signature_guard_without_fan_out_false_positive() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let helper_src = concat!(
+            "pub struct Helper;\n",
+            "impl Helper {\n",
+            "    pub fn detect(raw: &str) -> bool { !raw.is_empty() }\n",
+            "}\n",
+        );
+        write(tmp.path(), "src/helper.rs", helper_src);
+        for i in 0..4 {
+            write(
+                tmp.path(),
+                &format!("src/u{i}.rs"),
+                "fn call() { detect(\"x\"); }\n",
+            );
+        }
+        let decision = evaluate_direct_fast_path(tmp.path(), "fix src/helper.rs", &[]);
+        assert!(matches!(
+            decision,
+            FastPathDecision::Direct { ref file_path, .. } if file_path == "src/helper.rs"
+        ));
+        let (symbols, sig_lines, _) = extract_public_api("src/helper.rs", helper_src);
+        assert_eq!(symbols, vec!["Helper"]);
+        assert!(sig_lines.contains(&"pub fn detect(raw: &str) -> bool { !raw.is_empty() }".to_string()));
     }
 }
