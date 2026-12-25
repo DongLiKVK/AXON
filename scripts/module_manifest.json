@@ -274,8 +274,8 @@
         "axon-store"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-swarm --lib",
-      "file_count": 12,
-      "prod_lines": 5733,
+      "file_count": 14,
+      "prod_lines": 6024,
       "protected_tests": [
         "crates/axon-swarm/tests/c_line_concurrency_bench.rs",
         "crates/axon-swarm/tests/c_line_fault_recovery.rs",
@@ -3692,7 +3692,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 164,
+      "budget_headroom": 905,
       "crate": "axon-swarm",
       "deps": [
         "axon-bench",
@@ -3705,7 +3705,7 @@
         "test_guard"
       ],
       "path": "crates/axon-swarm/src/orchestrator/wave.rs",
-      "prod_lines": 1036,
+      "prod_lines": 295,
       "protected_tests": [
         "crates/axon-swarm/tests/c_line_fault_recovery.rs",
         "crates/axon-swarm/tests/dag_delivery_v018.rs",
@@ -3716,6 +3716,42 @@
       ],
       "role": "io_shell",
       "summary": "Execute a single concurrent wave of isolated worktree workers against `repo_dir`,"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 864,
+      "crate": "axon-swarm",
+      "deps": [
+        "axon-bench",
+        "axon-core",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-swarm --lib wave_exec",
+      "invariants": [],
+      "path": "crates/axon-swarm/src/orchestrator/wave_exec.rs",
+      "prod_lines": 336,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Rust module wave_exec"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 504,
+      "crate": "axon-swarm",
+      "deps": [
+        "axon-bench",
+        "axon-core",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-swarm --lib wave_merge",
+      "invariants": [],
+      "path": "crates/axon-swarm/src/orchestrator/wave_merge.rs",
+      "prod_lines": 696,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Rust module wave_merge"
     },
     {
       "budget_ceiling": 1200,

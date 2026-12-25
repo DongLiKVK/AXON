@@ -288,10 +288,6 @@
       "count": 2,
       "max_lines": 155
     },
-    "crates/axon-swarm/src/orchestrator/wave.rs": {
-      "count": 1,
-      "max_lines": 882
-    },
     "crates/axon-swarm/src/worktree.rs": {
       "count": 2,
       "max_lines": 210
