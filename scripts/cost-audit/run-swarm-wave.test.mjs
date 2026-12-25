@@ -239,7 +239,7 @@ test('runSwarmWave waits through axon_wait timedOut envelopes and reads nested r
       },
       verifyWaveTask: async workdir => {
         assert.equal(workdir, 'C:\\mock\\wt_chunk_1');
-        return { ok: true, publicPassed: true, hiddenPassed: true };
+        return { ok: true, publicPassed: true, hiddenPassed: true, summary: 'all_public_and_hidden_ok' };
       },
     });
 
@@ -247,7 +247,9 @@ test('runSwarmWave waits through axon_wait timedOut envelopes and reads nested r
     assert.equal(summary.metrics.qualifiedCount, 1);
     assert.equal(summary.metrics.firstPassQualifiedCount, 1);
     assert.equal(summary.metrics.lowTokens.total, 150);
+    assert.equal(summary.metrics.lowTokens.cached, 20);
     assert.equal(summary.metrics.batchVerifyInvocations, 1);
+    assert.equal(summary.tasks[0].attempts[0].diagnostic, 'all_public_and_hidden_ok');
     assert.equal(waitCalls, 2);
   });
 });

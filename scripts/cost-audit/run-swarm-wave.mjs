@@ -293,7 +293,7 @@ export function normalizeVerifyResult(res) {
   const publicPassed = pickBool('publicPassed', 'publicOk', 'publicTestsPassed', 'publicTestsOk', 'public');
   const hiddenPassed = pickBool('hiddenPassed', 'hiddenOk', 'hiddenTestsPassed', 'hiddenTestsOk', 'hidden');
   const finalPassed = passed ?? (publicPassed === true && hiddenPassed === true);
-  const detail = [raw.message, raw.stderr, raw.detail, raw.reason].filter(v => typeof v === 'string' && v.trim()).join('\n');
+  const detail = [raw.summary, raw.message, raw.stderr, raw.detail, raw.reason].filter(v => typeof v === 'string' && v.trim()).join('\n');
   return {
     passed: finalPassed === true,
     publicPassed: (publicPassed ?? finalPassed) === true,
