@@ -13,7 +13,8 @@ use uuid::Uuid;
 
 use crate::PoolError;
 use crate::build_cache::{
-    BuildCachePool, attach_readonly_node_modules, detach_readonly_node_modules,
+    BuildCachePool, BuildCacheSlotGuard, attach_readonly_node_modules,
+    detach_readonly_node_modules,
 };
 use crate::fast_path::{
     FastPathDecision, PublicApiGuard, evaluate_direct_fast_path, extract_seed_patch,
@@ -378,8 +379,21 @@ struct MissionCtx<'a> {
     rec: &'a MissionRecord,
     repo_root: &'a Path,
     base_head: &'a str,
-    cargo_target_dir: &'a Path,
     cancel: &'a AtomicBool,
+}
+
+fn acquire_verify_build_cache<'a>(
+    ctx: &MissionCtx<'a>,
+) -> Result<Option<BuildCacheSlotGuard<'a>>, String> {
+    if ctx.rec.verify_command.is_some() {
+        ctx.rt
+            .build_cache
+            .acquire(ctx.repo_root)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(None)
+    }
 }
 
 fn execute_mission_pipeline(
@@ -420,16 +434,11 @@ fn execute_mission_pipeline(
     if !acquire_leases_with_retry(rt, &repo_root, mission_id, &owned_files, cancel)? {
         return Ok(());
     }
-    let cache_guard = rt
-        .build_cache
-        .acquire(&repo_root)
-        .map_err(|e| e.to_string())?;
     let ctx = MissionCtx {
         rt,
         rec: &rec,
         repo_root: &repo_root,
         base_head: &base_head,
-        cargo_target_dir: cache_guard.cargo_target_dir(),
         cancel,
     };
     let (wave, audit_rep, writer_fam, writer_verified) =
@@ -453,7 +462,7 @@ fn execute_mission_pipeline(
     if diverged {
         return Ok(());
     }
-    land_and_finalize(&ctx, &audit_rep, writer_verified, ctx.cargo_target_dir)
+    land_and_finalize(&ctx, &audit_rep, writer_verified)
 }
 
 fn run_writer_with_replan(
@@ -669,7 +678,6 @@ fn run_isolated_writer(
             &excluded_slots,
         );
         wreq.verify_timeout_ms = Some(VERIFY_TIMEOUT_MS);
-        wreq.cargo_target_dir = Some(ctx.cargo_target_dir.to_path_buf());
         let (permits, wait_ms) = wait_for_writer_permit(&ctx.rt.scheduler, &wreq, ctx.cancel)?;
         let t0 = Instant::now();
         let wt =
@@ -677,6 +685,10 @@ fn run_isolated_writer(
                 .map_err(|e| e.to_string())?;
         let wt_ms = t0.elapsed().as_millis() as u64;
         let _ = attach_readonly_node_modules(ctx.repo_root, wt.worktree_path());
+        let cache_guard = acquire_verify_build_cache(ctx)?;
+        wreq.cargo_target_dir = cache_guard
+            .as_ref()
+            .map(|g| g.cargo_target_dir().to_path_buf());
         let attempt_t0 = Instant::now();
         let res = ctx.rt.scheduler.dispatch_writer_with_permits(
             &wreq,
@@ -687,6 +699,7 @@ fn run_isolated_writer(
             wait_ms,
             ctx.cancel,
         );
+        drop(cache_guard);
         let _ = detach_readonly_node_modules(wt.worktree_path());
         match res {
             Ok(receipt) => {
@@ -875,13 +888,13 @@ fn land_and_finalize(
     ctx: &MissionCtx<'_>,
     audit_rep: &TestAuditReport,
     writer_verified: bool,
-    cargo_target_dir: &Path,
 ) -> Result<(), String> {
     ctx.rt.missions.update(&ctx.rec.mission_id, |r| {
         r.phase = MissionPhase::Merging;
         r.progress_pct = 90;
         r.stage_summary = "merging staging ref".to_string();
     });
+    let cache_guard = acquire_verify_build_cache(ctx)?;
     let req = MergeLandingRequest {
         mission_id: ctx.rec.mission_id.clone(),
         repo_root: ctx.repo_root.to_path_buf(),
@@ -891,11 +904,14 @@ fn land_and_finalize(
         protected_branches: default_protected_branches(),
         verify_command: ctx.rec.verify_command.clone(),
         verify_timeout_ms: VERIFY_TIMEOUT_MS,
-        cargo_target_dir: Some(cargo_target_dir.to_path_buf()),
+        cargo_target_dir: cache_guard
+            .as_ref()
+            .map(|g| g.cargo_target_dir().to_path_buf()),
         now_ms: wall_now_ms(),
     };
     let outcome =
         land_staging_mission(&ctx.rt.merge_queues, &req, None).map_err(|e| e.to_string())?;
+    drop(cache_guard);
     let (phase, outcome_str, verified, sha, branch, undo, summary, changed) = match outcome {
         MergeLandingOutcome::Merged {
             commit_sha,

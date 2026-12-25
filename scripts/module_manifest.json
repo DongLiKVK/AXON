@@ -88,7 +88,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-context --lib",
       "file_count": 10,
-      "prod_lines": 3144,
+      "prod_lines": 3151,
       "protected_tests": [
         "crates/axon-context/tests/cache_invalidation_v017.rs",
         "crates/axon-context/tests/context_tests.rs",
@@ -149,8 +149,8 @@
         "axon-store"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
-      "file_count": 43,
-      "prod_lines": 27616,
+      "file_count": 44,
+      "prod_lines": 28276,
       "protected_tests": [
         "crates/axon-pool/tests/c_line_pool_concurrency.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
@@ -167,6 +167,7 @@
         "crates/axon-pool/tests/prefix_stability.rs",
         "crates/axon-pool/tests/scheduler_writer_policy.rs",
         "crates/axon-pool/tests/staging_budget_guard.rs",
+        "crates/axon-pool/tests/v41_merge_queue_scale.rs",
         "crates/axon-pool/tests/v41_phase1_pool.rs",
         "crates/axon-pool/tests/v41_phase2_staging.rs",
         "crates/axon-pool/tests/v41_phase3_mission.rs",
@@ -275,7 +276,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-swarm --lib",
       "file_count": 14,
-      "prod_lines": 6049,
+      "prod_lines": 6104,
       "protected_tests": [
         "crates/axon-swarm/tests/c_line_concurrency_bench.rs",
         "crates/axon-swarm/tests/c_line_fault_recovery.rs",
@@ -2030,7 +2031,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 889,
+      "budget_headroom": 882,
       "crate": "axon-context",
       "deps": [
         "axon-bench"
@@ -2038,7 +2039,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-context --lib output_fold",
       "invariants": [],
       "path": "crates/axon-context/src/output_fold.rs",
-      "prod_lines": 311,
+      "prod_lines": 318,
       "protected_tests": [],
       "role": "pure_core",
       "summary": "Deterministic lossless CLI output folding for tool/command logs."
@@ -2432,6 +2433,7 @@
         "crates/axon-pool/tests/online_routing_eval.rs",
         "crates/axon-pool/tests/scheduler_writer_policy.rs",
         "crates/axon-pool/tests/staging_budget_guard.rs",
+        "crates/axon-pool/tests/v41_merge_queue_scale.rs",
         "crates/axon-pool/tests/v41_phase1_pool.rs",
         "crates/axon-pool/tests/v41_phase2_staging.rs",
         "crates/axon-pool/tests/v41_phase3_mission.rs",
@@ -2905,7 +2907,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 995,
+      "budget_headroom": 993,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2919,14 +2921,14 @@
         "public_api_guard"
       ],
       "path": "crates/axon-pool/src/lib.rs",
-      "prod_lines": 205,
+      "prod_lines": 207,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Pure-Rust compute pool foundation for AXON."
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 460,
+      "budget_headroom": 406,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2940,10 +2942,29 @@
         "lean4"
       ],
       "path": "crates/axon-pool/src/merge_queue.rs",
-      "prod_lines": 740,
+      "prod_lines": 794,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Repository-level serial Merge Queue, private Merge Worktree squash + verification,"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 612,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib merge_queue_batch",
+      "invariants": [],
+      "path": "crates/axon-pool/src/merge_queue_batch.rs",
+      "prod_lines": 588,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Batched disjoint merge-train landing, bisection on verification failure, and"
     },
     {
       "budget_ceiling": 1200,
@@ -2963,6 +2984,7 @@
       "path": "crates/axon-pool/src/mission.rs",
       "prod_lines": 542,
       "protected_tests": [
+        "crates/axon-pool/tests/v41_merge_queue_scale.rs",
         "crates/axon-pool/tests/v41_phase1_pool.rs",
         "crates/axon-pool/tests/v41_phase2_staging.rs",
         "crates/axon-pool/tests/v41_phase3_mission.rs"
@@ -2991,7 +3013,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 245,
+      "budget_headroom": 229,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3006,7 +3028,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/mission_exec.rs",
-      "prod_lines": 955,
+      "prod_lines": 971,
       "protected_tests": [
         "crates/axon-pool/tests/staging_budget_guard.rs"
       ],
@@ -3295,6 +3317,7 @@
       "prod_lines": 504,
       "protected_tests": [
         "crates/axon-pool/tests/staging_budget_guard.rs",
+        "crates/axon-pool/tests/v41_merge_queue_scale.rs",
         "crates/axon-pool/tests/v41_phase2_staging.rs"
       ],
       "role": "io_shell",
@@ -3349,6 +3372,7 @@
         "crates/axon-pool/tests/online_routing_eval.rs",
         "crates/axon-pool/tests/pool_suite.rs",
         "crates/axon-pool/tests/scheduler_writer_policy.rs",
+        "crates/axon-pool/tests/v41_merge_queue_scale.rs",
         "crates/axon-pool/tests/v41_phase2_staging.rs",
         "crates/axon-pool/tests/worktree_budget_guard.rs"
       ],
@@ -3872,6 +3896,7 @@
       "path": "crates/axon-swarm/src/dispatch_policy.rs",
       "prod_lines": 290,
       "protected_tests": [
+        "crates/axon-swarm/tests/c_line_concurrency_bench.rs",
         "crates/axon-swarm/tests/e_line_dispatch_policy.rs"
       ],
       "role": "pure_core",
@@ -3912,6 +3937,7 @@
       "path": "crates/axon-swarm/src/guard.rs",
       "prod_lines": 103,
       "protected_tests": [
+        "crates/axon-swarm/tests/c_line_concurrency_bench.rs",
         "crates/axon-swarm/tests/c_line_fault_recovery.rs"
       ],
       "role": "pure_core",
@@ -3937,7 +3963,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 435,
+      "budget_headroom": 380,
       "crate": "axon-swarm",
       "deps": [
         "axon-bench",
@@ -3950,7 +3976,7 @@
         "test_guard"
       ],
       "path": "crates/axon-swarm/src/orchestrator.rs",
-      "prod_lines": 765,
+      "prod_lines": 820,
       "protected_tests": [
         "crates/axon-swarm/tests/c_line_fault_recovery.rs",
         "crates/axon-swarm/tests/e_line_dispatch_policy.rs"
