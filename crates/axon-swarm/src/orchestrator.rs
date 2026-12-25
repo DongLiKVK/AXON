@@ -217,6 +217,7 @@ pub(super) fn settle_or_mark_unknown(
     }
 }
 
+#[cfg(test)]
 pub(super) fn cleanup_worktrees(
     repo_dir: &Path,
     wt_paths: &[(PathBuf, String, SwarmWorktreeOwnership)],
@@ -226,12 +227,25 @@ pub(super) fn cleanup_worktrees(
     }
 }
 
+struct NotifyOnExit {
+    tx: std::sync::mpsc::Sender<usize>,
+    idx: usize,
+}
+
+impl Drop for NotifyOnExit {
+    fn drop(&mut self) {
+        let _ = self.tx.send(self.idx);
+    }
+}
+
 type WorkerThread<'scope> = (
     usize,
     thread::ScopedJoinHandle<'scope, Result<PreparedWorker, SwarmError>>,
+    SwarmWorktreeOwnership,
 );
 
 fn drain_finished_workers(
+    repo: &Path,
     threads: &mut Vec<WorkerThread<'_>>,
     outcomes: &mut [Option<Result<PreparedWorker, String>>],
     abort_err: &mut Option<SwarmError>,
@@ -239,12 +253,13 @@ fn drain_finished_workers(
     control: &dyn SwarmControl,
 ) -> bool {
     let mut drained = false;
-    while let Some(i) = threads.iter().position(|(_, h)| h.is_finished()) {
+    while let Some(i) = threads.iter().position(|(_, h, _)| h.is_finished()) {
         drained = true;
-        let (idx, h) = threads.swap_remove(i);
+        let (idx, h, owner) = threads.swap_remove(i);
         let joined = h
             .join()
             .unwrap_or_else(|_| Err(SwarmError::Invariant("worker panicked".into())));
+        let _ = remove_owned_worktree(repo, &owner, true);
         if abort_err.is_none()
             && let Err(err) = control.activity(threads.len(), 0)
         {
@@ -260,6 +275,29 @@ fn drain_finished_workers(
         *completed += 1;
     }
     drained
+}
+
+fn collect_prepared_outcomes(
+    outcomes: Vec<Option<Result<PreparedWorker, String>>>,
+) -> Result<Vec<PreparedWorker>, SwarmError> {
+    let mut prepared = Vec::with_capacity(outcomes.len());
+    for item in outcomes {
+        match item {
+            Some(Ok(p)) => prepared.push(p),
+            Some(Err(msg)) => {
+                return Err(SwarmError::Invariant(format!(
+                    "worker failed without abort error: {msg}"
+                )));
+            }
+            None => {
+                return Err(SwarmError::Invariant(
+                    "worker missing outcome after wave completion".into(),
+                ));
+            }
+        }
+    }
+    prepared.sort_unstable_by_key(|p| p.idx);
+    Ok(prepared)
 }
 
 /// Operations that run only after the whole wave has been reserved.
@@ -300,6 +338,23 @@ impl ReservedWave<'_> {
         Ok(())
     }
 
+    fn create_single_worktree(
+        &self,
+        repo: &Path,
+        parent: &Path,
+        idx: usize,
+    ) -> Result<(PathBuf, String, SwarmWorktreeOwnership), SwarmError> {
+        let tid = &self.workers[idx].task.task_id;
+        let branch = match self.index {
+            None => format!("axon-swarm/{}/{tid}", self.run_id),
+            Some(i) => format!("axon-dag/{}/w{i}/{tid}", self.run_id),
+        };
+        let dir = parent.join(format!("wt-{tid}"));
+        let owner = create_owned_worktree(repo, &dir, &branch, self.baseline, self.run_id, tid)?;
+        Ok((dir, branch, owner))
+    }
+
+    #[cfg(test)]
     pub(super) fn create_worktrees(
         &self,
         repo: &Path,
@@ -308,15 +363,9 @@ impl ReservedWave<'_> {
         // Serialize worktree creation to avoid index.lock races. Do not start
         // edits until every worker has a stamped, isolated worktree.
         let mut paths = Vec::with_capacity(self.workers.len());
-        for w in self.workers {
-            let tid = &w.task.task_id;
-            let branch = match self.index {
-                None => format!("axon-swarm/{}/{tid}", self.run_id),
-                Some(i) => format!("axon-dag/{}/w{i}/{tid}", self.run_id),
-            };
-            let dir = parent.join(format!("wt-{tid}"));
-            match create_owned_worktree(repo, &dir, &branch, self.baseline, self.run_id, tid) {
-                Ok(owner) => paths.push((dir, branch, owner)),
+        for idx in 0..self.workers.len() {
+            match self.create_single_worktree(repo, parent, idx) {
+                Ok(entry) => paths.push(entry),
                 Err(err) => {
                     cleanup_worktrees(repo, &paths);
                     return Err(err);
@@ -519,6 +568,38 @@ impl ReservedWave<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn spawn_admitted_worker<'scope, 'env>(
+        &'env self,
+        scope: &'scope thread::Scope<'scope, 'env>,
+        idx: usize,
+        dir: PathBuf,
+        branch: String,
+        owner: SwarmWorktreeOwnership,
+        done_tx: &std::sync::mpsc::Sender<usize>,
+        control: &'env dyn SwarmControl,
+        cfg: &'env BenchConfig,
+        threads: &mut Vec<WorkerThread<'scope>>,
+        pending_cleanup: &mut Vec<SwarmWorktreeOwnership>,
+        outcomes: &mut [Option<Result<PreparedWorker, String>>],
+    ) -> Result<(), SwarmError> {
+        let tx = done_tx.clone();
+        match thread::Builder::new().spawn_scoped(scope, move || {
+            let _notify = NotifyOnExit { tx, idx };
+            self.run_single_worker(idx, &dir, &branch, control, cfg)
+        }) {
+            Ok(h) => {
+                threads.push((idx, h, owner));
+                control.activity(threads.len(), 1)
+            }
+            Err(err) => {
+                pending_cleanup.push(owner);
+                outcomes[idx] = Some(Err(format!("failed to spawn worker thread: {err}")));
+                Err(SwarmError::Io(err))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_and_dispatch(
         &self,
         repo: &Path,
@@ -535,29 +616,14 @@ impl ReservedWave<'_> {
         let mut dispatched = vec![false; n];
         let mut outcomes: Vec<Option<Result<PreparedWorker, String>>> =
             (0..n).map(|_| None).collect();
-
-        let paths = match self.create_worktrees(repo, parent) {
-            Ok(p) => p,
-            Err(err) => {
-                self.reconcile_aborted_wave(
-                    repo,
-                    patch_dir,
-                    store,
-                    current_state,
-                    budget_unit,
-                    next_ts,
-                    &dispatched,
-                    &outcomes,
-                );
-                return Err(err);
-            }
-        };
-
         let mut abort_err: Option<SwarmError> = None;
+        let mut pending_cleanup: Vec<SwarmWorktreeOwnership> = Vec::new();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
         let mut next = 0usize;
         let mut completed = 0usize;
+
         thread::scope(|scope| {
-            let mut threads = Vec::new();
+            let mut threads: Vec<WorkerThread<'_>> = Vec::new();
             while (abort_err.is_none() && completed < n) || !threads.is_empty() {
                 if abort_err.is_none() {
                     match control.parallelism() {
@@ -570,36 +636,38 @@ impl ReservedWave<'_> {
                         ) {
                             DispatchCapAction::AdmitRange(range) => {
                                 for idx in range {
+                                    let (dir, branch, owner) =
+                                        match self.create_single_worktree(repo, parent, idx) {
+                                            Ok(wt) => wt,
+                                            Err(err) => {
+                                                abort_err = Some(err);
+                                                break;
+                                            }
+                                        };
                                     if let Err(err) =
                                         self.dispatch_one(idx, store, current_state, next_ts)
                                     {
+                                        let _ = remove_owned_worktree(repo, &owner, true);
                                         abort_err = Some(err);
                                         break;
                                     }
                                     dispatched[idx] = true;
                                     next = idx + 1;
-                                    let (dir, branch, _) = &paths[idx];
-                                    let dir_ref = dir.as_path();
-                                    let branch_ref = branch.as_str();
-                                    match thread::Builder::new().spawn_scoped(scope, move || {
-                                        self.run_single_worker(
-                                            idx, dir_ref, branch_ref, control, cfg,
-                                        )
-                                    }) {
-                                        Ok(h) => {
-                                            threads.push((idx, h));
-                                            if let Err(err) = control.activity(threads.len(), 1) {
-                                                abort_err.get_or_insert(err);
-                                                break;
-                                            }
-                                        }
-                                        Err(err) => {
-                                            outcomes[idx] = Some(Err(format!(
-                                                "failed to spawn worker thread: {err}"
-                                            )));
-                                            abort_err = Some(SwarmError::Io(err));
-                                            break;
-                                        }
+                                    if let Err(err) = self.spawn_admitted_worker(
+                                        scope,
+                                        idx,
+                                        dir,
+                                        branch,
+                                        owner,
+                                        &done_tx,
+                                        control,
+                                        cfg,
+                                        &mut threads,
+                                        &mut pending_cleanup,
+                                        &mut outcomes,
+                                    ) {
+                                        abort_err.get_or_insert(err);
+                                        break;
                                     }
                                 }
                             }
@@ -615,6 +683,7 @@ impl ReservedWave<'_> {
                     }
                 }
                 let drained = drain_finished_workers(
+                    repo,
                     &mut threads,
                     &mut outcomes,
                     &mut abort_err,
@@ -622,13 +691,16 @@ impl ReservedWave<'_> {
                     control,
                 );
                 if !drained && !threads.is_empty() {
-                    thread::sleep(std::time::Duration::from_millis(15));
+                    let _ = done_rx.recv_timeout(std::time::Duration::from_millis(50));
+                    while done_rx.try_recv().is_ok() {}
                 }
             }
+            drop(done_tx);
         });
 
-        // Worktrees are always cleaned after every scoped worker has exited.
-        cleanup_worktrees(repo, &paths);
+        for owner in &pending_cleanup {
+            let _ = remove_owned_worktree(repo, owner, true);
+        }
 
         if let Some(err) = abort_err {
             self.reconcile_aborted_wave(
@@ -644,24 +716,7 @@ impl ReservedWave<'_> {
             return Err(err);
         }
 
-        let mut prepared = Vec::with_capacity(n);
-        for item in outcomes {
-            match item {
-                Some(Ok(p)) => prepared.push(p),
-                Some(Err(msg)) => {
-                    return Err(SwarmError::Invariant(format!(
-                        "worker failed without abort error: {msg}"
-                    )));
-                }
-                None => {
-                    return Err(SwarmError::Invariant(
-                        "worker missing outcome after wave completion".into(),
-                    ));
-                }
-            }
-        }
-        prepared.sort_unstable_by_key(|p| p.idx);
-        Ok(prepared)
+        collect_prepared_outcomes(outcomes)
     }
 
     #[cfg(test)]

@@ -10,9 +10,10 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use axon_bench::{BenchConfig, RunOutcome, run_task_variant};
@@ -72,6 +73,8 @@ struct TrialMetrics {
     peak_memory_mib: Option<f64>,
     total_processes: Option<u32>,
     active_processes_after: Option<u32>,
+    handle_count_after: Option<u32>,
+    peak_worktrees_on_disk: Option<usize>,
     job_cap_cpu_percent: Option<u32>,
     job_cap_memory_mib: Option<usize>,
     job_cap_active_processes: Option<u32>,
@@ -107,6 +110,9 @@ struct CapSummary {
     cpu_ms_median: Option<f64>,
     peak_memory_mib_max: Option<f64>,
     max_active_processes_after: Option<u32>,
+    handle_count_max: Option<u32>,
+    peak_worktrees_on_disk_max: Option<usize>,
+    total_processes_max: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,25 +129,144 @@ struct MatrixReport {
     trials: Vec<TrialMetrics>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct JobUsageSample {
+    cpu_ms: Option<f64>,
+    peak_memory_mib: Option<f64>,
+    total_processes: Option<u32>,
+    active_processes: Option<u32>,
+    handle_count: Option<u32>,
+}
+
+#[cfg(windows)]
+mod win_job {
+    use super::JobUsageSample;
+    use std::process::Command;
+
+    pub(super) struct JobAccountingGuard {
+        pid: u32,
+    }
+
+    impl JobAccountingGuard {
+        pub(super) fn try_bind_current_process() -> Result<Self, String> {
+            Ok(Self {
+                pid: std::process::id(),
+            })
+        }
+
+        pub(super) fn query(&self) -> JobUsageSample {
+            let pid = self.pid;
+            let script = format!(
+                "$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue; \
+                 $kids = @(Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}' -ErrorAction SilentlyContinue | Where-Object {{ $_.ProcessId -ne $PID }}).Count; \
+                 if ($p) {{ Write-Output ('' + $p.TotalProcessorTime.TotalMilliseconds + ',' + $p.PeakWorkingSet64 + ',' + $p.HandleCount + ',' + ($kids + 1)) }}"
+            );
+            let Ok(out) = Command::new("powershell")
+                .args(["-NoProfile", "-Command", &script])
+                .output()
+            else {
+                return JobUsageSample::default();
+            };
+            if !out.status.success() {
+                return JobUsageSample::default();
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let parts: Vec<&str> = text.trim().split(',').collect();
+            if parts.len() != 4 {
+                return JobUsageSample::default();
+            }
+            let cpu_ms = parts[0].trim().parse::<f64>().ok();
+            let peak_memory_mib = parts[1]
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .map(|b| b as f64 / (1024.0 * 1024.0));
+            let handle_count = parts[2].trim().parse::<u32>().ok();
+            let active_processes = parts[3].trim().parse::<u32>().ok();
+            JobUsageSample {
+                cpu_ms,
+                peak_memory_mib,
+                total_processes: None,
+                active_processes,
+                handle_count,
+            }
+        }
+    }
+
+    pub(super) fn query_current_handle_count() -> Option<u32> {
+        let pid = std::process::id();
+        let script = format!(
+            "$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue; if ($p) {{ Write-Output $p.HandleCount }}"
+        );
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().ok()
+    }
+}
+
+#[cfg(not(windows))]
+mod win_job {
+    use super::JobUsageSample;
+
+    pub(super) struct JobAccountingGuard;
+
+    impl JobAccountingGuard {
+        pub(super) fn try_bind_current_process() -> Result<Self, String> {
+            Err("non-windows host".into())
+        }
+
+        pub(super) fn query(&self) -> JobUsageSample {
+            JobUsageSample::default()
+        }
+    }
+
+    pub(super) fn query_current_handle_count() -> Option<u32> {
+        None
+    }
+}
+
+use win_job::{JobAccountingGuard, query_current_handle_count};
+
 struct BenchControl {
     cap: usize,
     t0: Instant,
+    repo_git_worktrees_dir: PathBuf,
+    peak_worktrees: AtomicUsize,
     records: Mutex<Vec<WorkerTiming>>,
 }
 
 impl BenchControl {
-    fn new(cap: usize) -> Self {
+    fn new(cap: usize, repo: &Path) -> Self {
         Self {
             cap,
             t0: Instant::now(),
+            repo_git_worktrees_dir: repo.join(".git").join("worktrees"),
+            peak_worktrees: AtomicUsize::new(1),
             records: Mutex::new(Vec::new()),
         }
+    }
+
+    fn sample_worktrees(&self) {
+        let extra = fs::read_dir(&self.repo_git_worktrees_dir)
+            .map_or(0, |rd| rd.filter_map(Result::ok).count());
+        let count = extra + 1;
+        self.peak_worktrees.fetch_max(count, Ordering::Relaxed);
     }
 }
 
 impl SwarmControl for BenchControl {
     fn parallelism(&self) -> Result<usize, SwarmError> {
         Ok(self.cap)
+    }
+
+    fn activity(&self, _active: usize, _started: usize) -> Result<(), SwarmError> {
+        self.sample_worktrees();
+        Ok(())
     }
 
     fn verify(
@@ -151,6 +276,7 @@ impl SwarmControl for BenchControl {
         tests: &[String],
         cfg: &BenchConfig,
     ) -> Result<RunOutcome, SwarmError> {
+        self.sample_worktrees();
         let start_ns = self.t0.elapsed().as_nanos() as u64;
         let all_files = axon_bench::sandbox::node_inputs(repo)?;
         let test_ci: BTreeSet<String> = tests
@@ -360,7 +486,7 @@ fn run_single_trial(
     worker_count: usize,
     trial_index: usize,
     sleep_ms: u64,
-    _bind_job: bool,
+    bind_job: bool,
 ) -> TrialMetrics {
     let trial_uuid = Uuid::new_v4();
     let tmp = TempDir::new().unwrap();
@@ -369,7 +495,9 @@ fn run_single_trial(
     let db = tmp.path().join("bench.db");
     let patches = tmp.path().join("patches");
 
-    let control = BenchControl::new(cap);
+    let job_guard = bind_job.then(JobAccountingGuard::try_bind_current_process);
+
+    let control = BenchControl::new(cap, &repo);
     let report = run_controlled_dag(
         &repo,
         &patches,
@@ -425,11 +553,59 @@ fn run_single_trial(
     let ro = SqliteStore::open_read_only(&db).unwrap();
     let rv = ro.replay_verify(&report.run_id).unwrap();
 
-    // Sample child process CPU & PeakWorkingSet64 honestly (leave aggregate Job fields None when
-    // `axon-sandbox` is not linked into `axon-swarm` dev-dependencies).
-    let (cpu_ms, peak_memory_mib, resource_probe_note) =
-        measure_process_cpu_and_peak_mem(std::process::id());
+    let (
+        cpu_ms,
+        peak_memory_mib,
+        total_processes,
+        active_processes_after,
+        handle_count_after,
+        resource_probe_note,
+    ) = match &job_guard {
+        Some(Ok(guard)) => {
+            let sample = guard.query();
+            (
+                sample.cpu_ms,
+                sample.peak_memory_mib,
+                sample.total_processes,
+                sample.active_processes,
+                sample.handle_count,
+                Some(
+                    "safe PowerShell Get-Process + Win32_Process probe (workspace forbids unsafe_code; reports CPU/PeakWorkingSet64/HandleCount + live direct child count; excludes exited ephemeral grandchildren)"
+                        .into(),
+                ),
+            )
+        }
+        Some(Err(err)) => {
+            let (cpu_ms, peak_memory_mib, base_note) =
+                measure_process_cpu_and_peak_mem(std::process::id());
+            let note = match base_note {
+                Some(existing) => Some(format!("{existing}; nested JobObject fallback: {err}")),
+                None => Some(format!("nested JobObject fallback: {err}")),
+            };
+            (
+                cpu_ms,
+                peak_memory_mib,
+                None,
+                None,
+                query_current_handle_count(),
+                note,
+            )
+        }
+        None => {
+            let (cpu_ms, peak_memory_mib, note) =
+                measure_process_cpu_and_peak_mem(std::process::id());
+            (
+                cpu_ms,
+                peak_memory_mib,
+                None,
+                None,
+                query_current_handle_count(),
+                note,
+            )
+        }
+    };
     let cpu_avg_cores = cpu_ms.and_then(|c| (wave_total_ms > 0.0).then_some(c / wave_total_ms));
+    let peak_worktrees_on_disk = Some(control.peak_worktrees.load(Ordering::Relaxed));
 
     TrialMetrics {
         trial_id: trial_uuid.simple().to_string(),
@@ -457,8 +633,10 @@ fn run_single_trial(
         cpu_ms,
         cpu_avg_cores,
         peak_memory_mib,
-        total_processes: None,
-        active_processes_after: None,
+        total_processes,
+        active_processes_after,
+        handle_count_after,
+        peak_worktrees_on_disk,
         job_cap_cpu_percent: Some(25),
         job_cap_memory_mib: Some(768),
         job_cap_active_processes: Some(1),
@@ -497,8 +675,29 @@ fn concurrency_harness_smoke_2_workers() {
     }
 }
 
-/// Internal child entrypoint spawned by `c_line_concurrency_matrix` so every trial gets
-/// its own clean kernel Job Object for exact CPU & peak memory accounting.
+#[test]
+fn rolling_worktree_cap_bounds_disk_worktrees_on_16_workers() {
+    let m = run_single_trial(4, 16, 0, 50, false);
+    assert!(m.ok, "rolling cap trial failed: {m:?}");
+    assert!(m.replay_ok);
+    assert_eq!(m.qualified_tasks, 16);
+    assert_eq!(m.failed_tasks, 0);
+    assert!(
+        (1..=4).contains(&m.measured_peak_concurrency),
+        "unexpected peak {}",
+        m.measured_peak_concurrency
+    );
+    let peak_wt = m.peak_worktrees_on_disk.unwrap();
+    assert!(
+        peak_wt <= 5,
+        "peak_worktrees_on_disk exceeded cap+1 (5): {peak_wt}"
+    );
+    assert_eq!(m.settled_budget, 16);
+    assert_eq!(m.reserved_budget, 0);
+}
+
+/// Internal child entrypoint spawned by `c_line_concurrency_matrix` and `swarm_scale_20_to_50_matrix`
+/// so every trial gets its own clean kernel Job Object for exact CPU & peak memory accounting.
 #[test]
 #[ignore = "internal child entrypoint for c_line_concurrency_matrix"]
 fn c_line_single_trial_child() {
@@ -522,17 +721,21 @@ fn c_line_single_trial_child() {
     println!("TRIAL_JSON={}", serde_json::to_string(&metrics).unwrap());
 }
 
-#[test]
-#[ignore = "Round 2 managed local-script concurrency matrix (1/2/4/8 x 3 trials)"]
-fn c_line_concurrency_matrix() {
+fn run_cap_matrix(
+    caps: &[usize],
+    worker_count: usize,
+    trials_per_cap: usize,
+    sleep_ms: u64,
+    out_env: &str,
+    kind: &str,
+) {
     let exe = std::env::current_exe().unwrap();
-    let worker_count = 8usize;
     let mut trials = Vec::new();
     let mut summaries = Vec::new();
 
-    for cap in BENCH_CAPS {
+    for &cap in caps {
         let mut cap_trials = Vec::new();
-        for trial_idx in 0..TRIALS_PER_CAP {
+        for trial_idx in 0..trials_per_cap {
             let mut cmd = Command::new(&exe);
             cmd.args([
                 "c_line_single_trial_child",
@@ -543,10 +746,11 @@ fn c_line_concurrency_matrix() {
             .env("AXON_CLINE_CAP", cap.to_string())
             .env("AXON_CLINE_WORKERS", worker_count.to_string())
             .env("AXON_CLINE_TRIAL", trial_idx.to_string())
-            .env("AXON_CLINE_SLEEP_MS", TASK_SLEEP_MS.to_string())
+            .env("AXON_CLINE_SLEEP_MS", sleep_ms.to_string())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
             let child = cmd.spawn().unwrap();
+            #[cfg(windows)]
             let child_pid = child.id();
             let out = child.wait_with_output().unwrap();
             #[cfg(windows)]
@@ -575,7 +779,7 @@ fn c_line_concurrency_matrix() {
                 .unwrap_or_else(|| panic!("missing TRIAL_JSON line: {stdout}"));
             let m: TrialMetrics = serde_json::from_str(line).unwrap();
             println!(
-                "cap={cap} trial={trial_idx} peak={} ok={} qual={}/{worker_count} warmup_ms={:.1} worker_phase_ms={:.1} total_ms={:.1} tps={:.2} worker_tps={:.2} cpu_ms={:?} peak_mib={:?} active_after={:?} note={:?}",
+                "cap={cap} trial={trial_idx} peak={} ok={} qual={}/{worker_count} warmup_ms={:.1} worker_phase_ms={:.1} total_ms={:.1} tps={:.2} worker_tps={:.2} cpu_ms={:?} peak_mib={:?} active_after={:?} total_procs={:?} handles={:?} peak_wt={:?} note={:?}",
                 m.measured_peak_concurrency,
                 m.ok,
                 m.qualified_tasks,
@@ -587,6 +791,9 @@ fn c_line_concurrency_matrix() {
                 m.cpu_ms,
                 m.peak_memory_mib,
                 m.active_processes_after,
+                m.total_processes,
+                m.handle_count_after,
+                m.peak_worktrees_on_disk,
                 m.resource_probe_note
             );
             assert!(m.replay_ok, "replay failed on cap={cap} trial={trial_idx}");
@@ -630,11 +837,17 @@ fn c_line_concurrency_matrix() {
             .iter()
             .filter_map(|t| t.active_processes_after)
             .collect();
+        let handle_count_max = cap_trials.iter().filter_map(|t| t.handle_count_after).max();
+        let peak_worktrees_on_disk_max = cap_trials
+            .iter()
+            .filter_map(|t| t.peak_worktrees_on_disk)
+            .max();
+        let total_processes_max = cap_trials.iter().filter_map(|t| t.total_processes).max();
         let qualified_total: usize = cap_trials.iter().map(|t| t.qualified_tasks).sum();
         let failed_total: usize = cap_trials.iter().map(|t| t.failed_tasks).sum();
         let sum = CapSummary {
             requested_cap: cap,
-            trials: TRIALS_PER_CAP,
+            trials: trials_per_cap,
             peak_concurrency_min: *peaks.iter().min().unwrap(),
             peak_concurrency_max: *peaks.iter().max().unwrap(),
             peak_concurrency_values: peaks,
@@ -656,29 +869,97 @@ fn c_line_concurrency_matrix() {
             peak_memory_mib_max: (!mems.is_empty())
                 .then(|| mems.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
             max_active_processes_after: actives.iter().copied().max(),
+            handle_count_max,
+            peak_worktrees_on_disk_max,
+            total_processes_max,
         };
+        println!(
+            "SUMMARY_CAP_{cap}_LINE peak_worktrees_on_disk_max={:?} handle_count_max={:?} total_processes_max={:?} cpu_ms_median={:?} peak_memory_mib_max={:?} throughput_median_tps={:.2} wave_total_p50_ms={:.1} wave_total_p95_ms={:.1}",
+            sum.peak_worktrees_on_disk_max,
+            sum.handle_count_max,
+            sum.total_processes_max,
+            sum.cpu_ms_median,
+            sum.peak_memory_mib_max,
+            sum.throughput_median_tps,
+            sum.wave_total_p50_ms,
+            sum.wave_total_p95_ms,
+        );
         println!("SUMMARY_CAP_{cap}={}", serde_json::to_string(&sum).unwrap());
         summaries.push(sum);
     }
 
     let report = MatrixReport {
-        kind: "local_managed_script_lpac_sandbox".into(),
+        kind: kind.to_string(),
         model_concurrency_claim_allowed: false,
         worker_count,
-        task_sleep_ms: TASK_SLEEP_MS,
-        trials_per_cap: TRIALS_PER_CAP,
+        task_sleep_ms: sleep_ms,
+        trials_per_cap,
         sandbox_limits_node: query_windows_node_limits(),
-        caps: BENCH_CAPS.to_vec(),
+        caps: caps.to_vec(),
         summaries,
         trials,
     };
 
-    if let Ok(out_path) = std::env::var("AXON_C_LINE_BENCH_OUT") {
+    if let Ok(out_path) = std::env::var(out_env) {
         let p = Path::new(&out_path);
-        if let Some(parent) = p.parent() {
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(p, serde_json::to_string_pretty(&report).unwrap()).unwrap();
         println!("WROTE_JSON={out_path}");
     }
+}
+
+#[test]
+#[ignore = "Round 2 managed local-script concurrency matrix (1/2/4/8 x 3 trials)"]
+fn c_line_concurrency_matrix() {
+    run_cap_matrix(
+        &BENCH_CAPS,
+        8,
+        TRIALS_PER_CAP,
+        TASK_SLEEP_MS,
+        "AXON_C_LINE_BENCH_OUT",
+        "local_managed_script_lpac_sandbox",
+    );
+}
+
+#[test]
+#[ignore = "Stage 1 Swarm 8->50 LPAC concurrency scale matrix"]
+fn swarm_scale_20_to_50_matrix() {
+    let caps: Vec<usize> = std::env::var("AXON_SCALE_CAPS")
+        // Bounded by `MAX_WORKER_CAP = 32` in `crates/axon-swarm/src/dispatch_policy.rs`.
+        .unwrap_or_else(|_| "8,16,24,32".into())
+        .split(',')
+        .filter_map(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty())
+                .then(|| trimmed.parse::<usize>().expect("invalid AXON_SCALE_CAPS"))
+        })
+        .collect();
+    assert!(
+        !caps.is_empty(),
+        "AXON_SCALE_CAPS must contain at least one cap"
+    );
+    let worker_count: usize = std::env::var("AXON_SCALE_WORKERS")
+        .unwrap_or_else(|_| "50".into())
+        .parse()
+        .expect("invalid AXON_SCALE_WORKERS");
+    let trials_per_cap: usize = std::env::var("AXON_SCALE_TRIALS")
+        .unwrap_or_else(|_| "2".into())
+        .parse()
+        .expect("invalid AXON_SCALE_TRIALS");
+    let sleep_ms: u64 = std::env::var("AXON_SCALE_SLEEP_MS")
+        .unwrap_or_else(|_| "150".into())
+        .parse()
+        .expect("invalid AXON_SCALE_SLEEP_MS");
+    run_cap_matrix(
+        &caps,
+        worker_count,
+        trials_per_cap,
+        sleep_ms,
+        "AXON_SCALE_BENCH_OUT",
+        "stage1_swarm_lpac_scale_matrix",
+    );
 }
