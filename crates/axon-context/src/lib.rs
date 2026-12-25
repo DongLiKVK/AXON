@@ -9,6 +9,7 @@ pub mod packer;
 pub mod prefix;
 pub mod read_delta;
 pub mod rust_index;
+pub mod symbol_pack;
 pub mod tools;
 
 pub use cache::{
@@ -30,5 +31,8 @@ pub use prefix::{
 };
 pub use read_delta::{
     MAX_READ_DELTA_ENTRIES, ReadDeltaKind, ReadDeltaResult, ReadDeltaStore, read_file_with_delta,
+};
+pub use symbol_pack::{
+    DEFAULT_CONTEXT_BUDGET_BYTES, SymbolPackResult, pack_rust_symbols, scrub_secret_patterns,
 };
 pub use tools::{SymbolMatch, list_files, read_slice, search_symbol};
