@@ -232,7 +232,11 @@ export async function callMcpTool(mcpUrl, name, args = {}, timeoutMs = 60000) {
       payload = { raw };
     }
     if (payload?.error) throw new Error(`MCP ${name} error: ${sanitizeDiag(payload.error.message ?? payload.error, 400)}`);
-    return parseToolResult(payload?.result ?? payload);
+    const parsed = parseToolResult(payload?.result ?? payload);
+    if (payload?.result?.isError === true) {
+      throw new Error(`MCP ${name} error: ${sanitizeDiag(parsed?.error ?? parsed?.text ?? JSON.stringify(parsed), 400)}`);
+    }
+    return parsed;
   } finally {
     clearTimeout(timer);
   }
@@ -249,21 +253,15 @@ function jobStatusOf(job) {
 }
 
 function isTerminal(job) {
-  if (!job || typeof job !== 'object') return true;
-  const status = jobStatusOf(job);
-  return !status || TERMINAL_STATUSES.has(status);
+  return Boolean(job && typeof job === 'object' && TERMINAL_STATUSES.has(jobStatusOf(job)));
 }
 
 function jobSucceeded(job) {
-  if (!job || typeof job !== 'object') return false;
-  if (job.ok === false || job.success === false) return false;
-  const status = jobStatusOf(job);
-  if (!status) return !job.error;
-  return OK_STATUSES.has(status);
+  return Boolean(job && typeof job === 'object' && job.ok !== false && job.success !== false && OK_STATUSES.has(jobStatusOf(job)));
 }
 
 function worktreeOf(job) {
-  return job?.worktreePath ?? job?.result?.worktreePath ?? job?.worktree?.path ?? null;
+  return job?.result?.worktree?.worktreePath ?? job?.result?.worktree?.path ?? job?.result?.worktreePath ?? job?.worktree?.worktreePath ?? job?.worktree?.path ?? job?.worktreePath ?? null;
 }
 
 function jobErrorText(job) {
@@ -491,12 +489,24 @@ export async function runSwarmWave(options = {}, deps = {}) {
   const waitForJob = async jobId => {
     const started = Date.now();
     let last = null;
-    while (Date.now() - started < opts.timeoutMs) {
-      const chunk = Math.min(30000, Math.max(1000, opts.timeoutMs - (Date.now() - started)));
+    while (Date.now() - started < opts.timeoutMs + 90_000) {
+      const chunk = Math.min(30000, Math.max(1000, opts.timeoutMs + 90_000 - (Date.now() - started)));
       const res = await call('axon_wait', { jobIds: [jobId], mode: 'any', timeoutMs: chunk }, chunk + 15000);
-      const readyEntry = Array.isArray(res?.ready) ? res.ready.find(item => (item?.jobId ?? item?.job_id) === jobId) : null;
-      last = readyEntry ?? res?.job ?? res ?? last;
-      if (isTerminal(last)) return last;
+      if (Array.isArray(res?.ready)) {
+        const readyEntry = res.ready.find(item => (item?.jobId ?? item?.job_id) === jobId);
+        if (readyEntry) {
+          last = readyEntry;
+          if (isTerminal(readyEntry)) return readyEntry;
+        } else {
+          continue;
+        }
+      } else {
+        const candidate = res?.job ?? res;
+        if (candidate && typeof candidate === 'object') {
+          last = candidate;
+          if (isTerminal(candidate)) return candidate;
+        }
+      }
     }
     return { ...(last ?? {}), status: jobStatusOf(last) || 'timeout', timedOut: true };
   };

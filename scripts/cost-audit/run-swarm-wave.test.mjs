@@ -198,3 +198,56 @@ test('runSwarmWave enforces maxPaidCalls hard cap', async () => {
     assert.equal(summary.tasks[2].skippedReason, 'max_paid_calls');
   });
 });
+
+test('runSwarmWave waits through axon_wait timedOut envelopes and reads nested result.worktree.worktreePath', async () => {
+  await withTempOut(async outDir => {
+    const tasks = [
+      { id: 'chunk_1', stage: 1, ownedFiles: ['src/chunk.rs'], publicVerifyCmd: 'cargo test chunk', prompt: 'Fix chunk' },
+    ];
+    let waitCalls = 0;
+    const deps = makeBaseDeps(tasks, {
+      mcpCall: async name => {
+        if (name === 'axon_dispatch') {
+          return { ok: true, jobId: 'j_chunk_1', status: 'running' };
+        }
+        if (name === 'axon_wait') {
+          waitCalls += 1;
+          if (waitCalls === 1) {
+            return { ok: true, timedOut: true, ready: [], pending: [{ jobId: 'j_chunk_1', status: 'running' }] };
+          }
+          return {
+            ok: true,
+            timedOut: false,
+            ready: [
+              {
+                jobId: 'j_chunk_1',
+                status: 'completed',
+                result: {
+                  slotId: 'relay-axon-audit-treat',
+                  model: 'deepseek-v4.1-flash-1214',
+                  usage: { promptTokens: 120, cachedPromptTokens: 20, completionTokens: 30, totalTokens: 150 },
+                  worktree: { worktreePath: 'C:\\mock\\wt_chunk_1' },
+                },
+              },
+            ],
+          };
+        }
+        if (name === 'axon_apply_batch') {
+          return { ok: true, verifyInvocations: 1, bisected: false, rejectedItems: [] };
+        }
+        throw new Error(`Unexpected tool: ${name}`);
+      },
+      verifyWaveTask: async workdir => {
+        assert.equal(workdir, 'C:\\mock\\wt_chunk_1');
+        return { ok: true, publicPassed: true, hiddenPassed: true };
+      },
+    });
+
+    const summary = await runSwarmWave({ wave: 'test-wave', confirmPaidRun: true, outDir }, deps);
+    assert.equal(summary.metrics.qualifiedCount, 1);
+    assert.equal(summary.metrics.firstPassQualifiedCount, 1);
+    assert.equal(summary.metrics.lowTokens.total, 150);
+    assert.equal(summary.metrics.batchVerifyInvocations, 1);
+    assert.equal(waitCalls, 2);
+  });
+});
