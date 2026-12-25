@@ -179,7 +179,7 @@ export function selectAttemptPlan({
         if (attempt === 1) {
           return {
             strategy: TREATMENT_STRATEGY,
-            model: 'deepseek.v4.1-flash-1214',
+            model: TREATMENT_PRIMARY_MODEL,
             slotId: 'relay-axon-audit-treat',
             maxCostTier: 'paid_low',
             billingSource: 'gfg_relay',

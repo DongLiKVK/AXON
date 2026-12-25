@@ -142,7 +142,7 @@ test('selectAttemptPlan routes pool-mcp (credits-first, relay-tier, control) and
     }),
     {
       strategy: TREATMENT_STRATEGY,
-      model: 'deepseek.v4.1-flash-1214',
+      model: 'deepseek-v4.1-flash-1214',
       slotId: 'relay-axon-audit-treat',
       maxCostTier: 'paid_low',
       billingSource: 'gfg_relay',
