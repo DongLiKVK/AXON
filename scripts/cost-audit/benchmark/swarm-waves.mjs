@@ -19,6 +19,7 @@ const PRIVATE_TASK_FIELDS = ['hiddenTests', 'hiddenVerifyCmd', 'applyReferenceFi
 const SUMMARY_MAX = 800;
 
 const sha256 = (text) => createHash('sha256').update(typeof text === 'string' ? text : String(text ?? ''), 'utf8').digest('hex');
+const sha256Normalized = text => sha256(String(text).replace(/\r\n/g, '\n'));
 
 /** Normalizes `buildFiles()`/`hiddenTests` output into a `{ relPath: content }` map. */
 function toFileMap(input) {
@@ -105,7 +106,7 @@ export function computeWaveManifest(waveId) {
     }
     const publicTestFiles = [...(task?.publicTestFiles ?? [])];
     const publicTestHashes = {};
-    for (const rel of publicTestFiles) publicTestHashes[rel] = sha256(files[rel] ?? '');
+    for (const rel of publicTestFiles) publicTestHashes[rel] = sha256Normalized(files[rel] ?? '');
     return { ...view, publicTestFiles, publicTestHashes };
   });
   const body = { schemaVersion: 1, waveId: spec.waveId, title: spec.title, taskCount: tasks.length, tasks };
@@ -130,6 +131,7 @@ export function materializeWaveRepo(waveId, baseDir = tmpdir()) {
       git('init');
       git('symbolic-ref', 'HEAD', 'refs/heads/main');
     }
+    git('config', 'core.autocrlf', 'false');
     git('config', 'user.name', 'axon-swarm');
     git('config', 'user.email', 'axon-swarm@local.invalid');
     git('add', '.');
@@ -139,7 +141,7 @@ export function materializeWaveRepo(waveId, baseDir = tmpdir()) {
     for (const task of spec.tasks ?? []) {
       for (const rel of task?.publicTestFiles ?? []) {
         const abs = path.join(repoDir, rel);
-        publicTestHashes[rel] = sha256(existsSync(abs) ? readFileSync(abs, 'utf8') : files[rel] ?? '');
+        publicTestHashes[rel] = sha256Normalized(existsSync(abs) ? readFileSync(abs, 'utf8') : files[rel] ?? '');
       }
     }
     return { waveId: spec.waveId, repoDir, baseHead, publicTestHashes };
@@ -164,7 +166,7 @@ export function verifyWaveTask(workdir, task, publicTestHashes, { timeoutMs = 30
   for (const rel of task?.publicTestFiles ?? []) {
     const abs = path.join(workdir, rel);
     const expected = publicTestHashes?.[rel];
-    const actual = existsSync(abs) ? sha256(readFileSync(abs, 'utf8')) : null;
+    const actual = existsSync(abs) ? sha256Normalized(readFileSync(abs, 'utf8')) : null;
     if (actual === null || typeof expected !== 'string' || actual !== expected) {
       return { ok: false, publicPassed: false, hiddenPassed: false, tampered: true, summary: `public test tampered: ${rel}` };
     }

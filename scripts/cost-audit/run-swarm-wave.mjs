@@ -72,7 +72,10 @@ function numField(obj, keys) {
 export function tokensFromUsage(usage) {
   if (!usage || typeof usage !== 'object') return emptyTokens();
   const prompt = numField(usage, ['prompt', 'promptTokens', 'prompt_tokens', 'input', 'input_tokens']);
-  const cached = numField(usage, ['cached', 'cachedTokens', 'cached_tokens', 'cache_read_input_tokens']);
+  const cached = numField(
+    { ...usage, _detailsCached: usage.prompt_tokens_details?.cached_tokens },
+    ['cached', 'cachedPromptTokens', 'cachedTokens', 'cached_tokens', 'cache_read_input_tokens', '_detailsCached'],
+  );
   const completion = numField(usage, ['completion', 'completionTokens', 'completion_tokens', 'output', 'output_tokens']);
   return { prompt, cached, completion, total: prompt + completion };
 }
@@ -373,7 +376,11 @@ function attemptRecord({ slotId, tool, jobId, job, worktree, verification }) {
     verified: verification.passed === true,
     publicPassed: verification.publicPassed === true,
     hiddenPassed: verification.hiddenPassed === true,
-    diagnostic: sanitizeDiag(verification.detail || jobErrorText(job), 600),
+    latencyMs: job?.result?.latencyMs ?? job?.latencyMs ?? null,
+    queueWaitMs: job?.result?.queueWaitMs ?? job?.queueWaitMs ?? null,
+    writerTurns: job?.result?.writerTurns ?? null,
+    error: job?.error ?? null,
+    diagnostic: sanitizeDiag(verification.detail || jobErrorText(job), 400),
   };
 }
 
