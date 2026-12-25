@@ -3,12 +3,14 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::scheduler::wall_now_ms;
 use crate::worktree::{apply_candidate_worktree, validate_owned_files};
 
 use super::dispatch::tool_dispatch_arc;
 use super::jobs_api::{JobSnapshot, slice_utf16, snapshot_job_for_json, wait_for_jobs};
 use super::{DAEMON_MCP_INSTRUCTIONS, DaemonState};
+
+#[path = "mcp_status_verify.rs"]
+mod status_verify;
 
 pub(super) fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
     let req: Value = match serde_json::from_slice(body) {
@@ -49,7 +51,7 @@ pub(super) fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Optio
             };
             let args = params.get("arguments").unwrap_or(&Value::Null);
             let payload = match name {
-                "axon_status" => tool_status(state),
+                "axon_status" => status_verify::tool_status(args, state),
                 "axon_dispatch" => tool_dispatch_arc(args, state),
                 "axon_job_status" => tool_job_status(args, state),
                 "axon_wait" => tool_wait(args, state),
@@ -103,45 +105,6 @@ fn daemon_job_snapshot_output_schema() -> Value {
     })
 }
 
-fn daemon_status_output_schema() -> Value {
-    json!({
-        "type": "object",
-        "required": ["ok", "pool"],
-        "properties": {
-            "ok": { "type": "boolean" },
-            "pool": {
-                "type": "object",
-                "required": ["mode", "summary", "endpoints", "cliAccounts", "ledger"],
-                "properties": {
-                    "mode": { "type": "string" },
-                    "summary": {
-                        "type": "object",
-                        "properties": {
-                            "readyForDispatch": { "type": "boolean" },
-                            "freeReadonlyIdle": { "type": "integer" },
-                            "freeWriterIdle": { "type": "integer" },
-                            "eligibleHttpWriterSlots": { "type": "integer" },
-                            "runningJobs": { "type": "integer" },
-                            "queuedJobs": { "type": "integer" },
-                            "maxQueueDepth": { "type": "integer" },
-                            "maxGlobalConcurrency": { "type": "integer" },
-                            "maxCliConcurrency": { "type": "integer" },
-                            "effectiveGlobalConcurrency": { "type": "integer" },
-                            "effectiveWriterConcurrency": { "type": "integer" },
-                            "hostPressureState": { "type": ["string", "null"] },
-                            "hostPressureReason": { "type": ["string", "null"] }
-                        }
-                    },
-                    "hostGuard": { "type": ["object", "null"] },
-                    "endpoints": { "type": "array" },
-                    "cliAccounts": { "type": "array" },
-                    "ledger": { "type": "object" }
-                }
-            }
-        }
-    })
-}
-
 fn dispatch_tool_spec() -> Value {
     json!({
         "name": "axon_dispatch",
@@ -175,6 +138,11 @@ fn dispatch_tool_spec() -> Value {
                     "minimum": 1,
                     "maximum": 32,
                     "description": "Optional maximum tool-calling turns for HTTP writers."
+                },
+                "overlayUncommitted": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Allow writer dispatch over uncommitted/untracked ownedFiles by snapshotting them into the isolated worktree base (blocks referee-protected paths)."
                 }
             },
             "required": ["prompt"]
@@ -201,18 +169,7 @@ fn dispatch_tool_spec() -> Value {
 
 fn daemon_tools_list() -> Vec<Value> {
     let mut tools = vec![
-        json!({
-            "name": "axon_status",
-            "description": "Inspect pure-Rust compute pool readiness, available free_pool slots, and writerEnabled status. Call first (read-only, no extra prompts) before dispatching work.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "workspaceKey": { "type": "string", "description": "Optional workspace root path." }
-                }
-            },
-            "outputSchema": daemon_status_output_schema(),
-            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
-        }),
+        status_verify::status_tool_spec(),
         dispatch_tool_spec(),
         json!({
             "name": "axon_job_status",
@@ -310,86 +267,12 @@ fn daemon_tools_list() -> Vec<Value> {
                 "openWorldHint": false
             }
         }),
-        json!({
-            "name": "axon_apply_worktree",
-            "description": "Apply verified candidate edits from a retained isolated writer worktree back into workspaceKey (confined to daemon worktree dir, ownedFiles-scoped, dirty-tree guarded, optional expectedRepoHead check). Always returns verified:false.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "workspaceKey": { "type": "string", "minLength": 1 },
-                    "worktreePath": { "type": "string", "minLength": 1 },
-                    "ownedFiles": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 },
-                    "expectedRepoHead": { "type": "string", "minLength": 7 },
-                    "cleanupWorktree": { "type": "boolean", "default": true }
-                },
-                "required": ["workspaceKey", "worktreePath", "ownedFiles"]
-            },
-            "outputSchema": {
-                "type": "object",
-                "required": ["ok", "workspaceKey", "worktreePath", "repoHead", "appliedFiles", "deletedFiles", "cleanedUp", "verified"],
-                "properties": {
-                    "ok": { "type": "boolean" },
-                    "workspaceKey": { "type": "string" },
-                    "worktreePath": { "type": "string" },
-                    "repoHead": { "type": "string" },
-                    "appliedFiles": { "type": "array", "items": { "type": "string" } },
-                    "deletedFiles": { "type": "array", "items": { "type": "string" } },
-                    "cleanedUp": { "type": "boolean" },
-                    "verified": { "type": "boolean" }
-                }
-            },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
-        }),
+        status_verify::apply_worktree_tool_spec(),
     ];
     tools.extend(super::mission_mcp::mission_tools_list());
     tools
 }
 
-fn tool_status(state: &DaemonState) -> Result<Value, String> {
-    let now_ms = wall_now_ms();
-    let sched = state.scheduler();
-    let pool = sched.status(now_ms).map_err(|e| e.to_string())?;
-    let (free_read, free_write) = sched
-        .free_lane_counts(now_ms, state.writer_enabled)
-        .map_err(|e| e.to_string())?;
-    let (running_jobs, queued_jobs) = {
-        let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        (jobs.running_count(), jobs.queued_count())
-    };
-    let max_queue_depth = sched.config().policy.max_queue_depth;
-    let ready = free_read > 0 || free_write > 0;
-    Ok(json!({
-        "ok": true,
-        "pool": {
-            "mode": "rust_daemon",
-            "summary": {
-                "readyForDispatch": ready,
-                "freeReadonlyIdle": free_read,
-                "freeWriterIdle": free_write,
-                "eligibleHttpWriterSlots": pool.eligible_http_writer_slots,
-                "runningJobs": running_jobs,
-                "queuedJobs": queued_jobs,
-                "maxQueueDepth": max_queue_depth,
-                "maxGlobalConcurrency": pool.max_global_concurrency,
-                "maxCliConcurrency": pool.max_cli_concurrency,
-                "effectiveGlobalConcurrency": pool
-                    .host_guard
-                    .as_ref()
-                    .map_or(pool.max_global_concurrency, |h| h.effective_global_concurrency),
-                "effectiveWriterConcurrency": pool
-                    .host_guard
-                    .as_ref()
-                    .map_or(pool.max_global_concurrency, |h| h.effective_writer_concurrency),
-                "hostPressureState": pool.host_guard.as_ref().map(|h| h.state.as_str()),
-                "hostPressureReason": pool.host_guard.as_ref().and_then(|h| h.reason.as_deref()),
-            },
-            "hostGuard": pool.host_guard,
-            "endpoints": pool.endpoints,
-            "cliAccounts": pool.cli_accounts,
-            "ledger": pool.ledger,
-        }
-    }))
-}
 fn tool_apply_worktree(args: &Value, state: &DaemonState) -> Result<Value, String> {
     if !state.writer_enabled {
         return Err("writer lane is disabled on this daemon".into());
@@ -435,7 +318,8 @@ fn tool_apply_worktree(args: &Value, state: &DaemonState) -> Result<Value, Strin
         }
     }
 
-    let report = apply_candidate_worktree(
+    let (verify_cmds, verify_timeout_ms) = status_verify::collect_apply_verify_commands(args)?;
+    let mut report = apply_candidate_worktree(
         &repo_root,
         Path::new(worktree_raw),
         &state.worktree_dir,
@@ -444,6 +328,15 @@ fn tool_apply_worktree(args: &Value, state: &DaemonState) -> Result<Value, Strin
         cleanup_worktree,
     )
     .map_err(|e| e.to_string())?;
+    let (verified, verify_status, verify_detail) = status_verify::run_post_apply_verification(
+        &repo_root,
+        &verify_cmds,
+        verify_timeout_ms,
+        &state.shutdown,
+    );
+    report.verified = verified;
+    report.verify_status = verify_status;
+    report.verify_detail = verify_detail;
     serde_json::to_value(report).map_err(|e| e.to_string())
 }
 fn tool_wait(args: &Value, state: &DaemonState) -> Result<Value, String> {

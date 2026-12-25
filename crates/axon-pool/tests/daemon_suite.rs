@@ -1500,7 +1500,7 @@ fn cli_single_account_multi_concurrency_runs_in_parallel() {
     .unwrap();
     let port = handle.port();
 
-    let (st_err, st) = mcp_call(port, None, "axon_status", json!({}));
+    let (st_err, st) = mcp_call(port, None, "axon_status", json!({"verbose": true}));
     assert!(!st_err, "axon_status failed: {st}");
     assert_eq!(st["pool"]["cliAccounts"][0]["maxConcurrency"], 2);
     assert_eq!(st["pool"]["summary"]["freeReadonlyIdle"], 2);
