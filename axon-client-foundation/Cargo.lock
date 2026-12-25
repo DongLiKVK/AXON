@@ -24,6 +24,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-live-cut"
+version = "0.1.0"
+dependencies = [
+ "axon-cache",
+ "axon-protocol",
+ "axon-session",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "axon-memory"
+version = "0.1.0"
+dependencies = [
+ "axon-protocol",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "axon-observability"
+version = "0.1.0"
+dependencies = [
+ "axon-protocol",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "axon-ops-adapter"
 version = "0.1.0"
 dependencies = [

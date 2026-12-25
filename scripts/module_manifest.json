@@ -112,6 +112,30 @@
       "scan_root": "crates"
     },
     {
+      "crate": "axon-live-cut",
+      "deps": [
+        "axon-cache",
+        "axon-protocol",
+        "axon-session"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-live-cut --lib",
+      "file_count": 3,
+      "prod_lines": 908,
+      "protected_tests": [],
+      "scan_root": "axon-client-foundation"
+    },
+    {
+      "crate": "axon-memory",
+      "deps": [
+        "axon-protocol"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-memory --lib",
+      "file_count": 3,
+      "prod_lines": 1077,
+      "protected_tests": [],
+      "scan_root": "axon-client-foundation"
+    },
+    {
       "crate": "axon-monty",
       "deps": [
         "axon-security"
@@ -125,6 +149,17 @@
         "crates/axon-monty/tests/pool_reclamation.rs"
       ],
       "scan_root": "crates"
+    },
+    {
+      "crate": "axon-observability",
+      "deps": [
+        "axon-protocol"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-observability --lib",
+      "file_count": 3,
+      "prod_lines": 1060,
+      "protected_tests": [],
+      "scan_root": "axon-client-foundation"
     },
     {
       "crate": "axon-ops-adapter",
@@ -347,6 +382,147 @@
       "invariants": [],
       "path": "axon-client-foundation/axon-cache/src/tests.rs",
       "prod_lines": 282,
+      "protected_tests": [],
+      "role": "test_helper",
+      "summary": "Rust module tests"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 764,
+      "crate": "axon-live-cut",
+      "deps": [
+        "axon-cache",
+        "axon-protocol",
+        "axon-session"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-live-cut --lib engine",
+      "invariants": [],
+      "path": "axon-client-foundation/axon-live-cut/src/engine.rs",
+      "prod_lines": 436,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "Rust module engine"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 1193,
+      "crate": "axon-live-cut",
+      "deps": [
+        "axon-cache",
+        "axon-protocol",
+        "axon-session"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-live-cut --lib",
+      "invariants": [],
+      "path": "axon-client-foundation/axon-live-cut/src/lib.rs",
+      "prod_lines": 7,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "Rust module lib"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 735,
+      "crate": "axon-live-cut",
+      "deps": [
+        "axon-cache",
+        "axon-protocol",
+        "axon-session"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-live-cut --lib tests",
+      "invariants": [],
+      "path": "axon-client-foundation/axon-live-cut/src/tests.rs",
+      "prod_lines": 465,
+      "protected_tests": [],
+      "role": "test_helper",
+      "summary": "Rust module tests"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 1003,
+      "crate": "axon-memory",
+      "deps": [
+        "axon-protocol"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-memory --lib",
+      "invariants": [],
+      "path": "axon-client-foundation/axon-memory/src/lib.rs",
+      "prod_lines": 197,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "Errors produced by `axon-memory` validation, persistence, replay, and recall."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 754,
+      "crate": "axon-memory",
+      "deps": [
+        "axon-protocol"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-memory --lib store",
+      "invariants": [],
+      "path": "axon-client-foundation/axon-memory/src/store.rs",
+      "prod_lines": 446,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Append-only event variants persisted in a [`JsonlMemoryStore`]."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 766,
+      "crate": "axon-memory",
+      "deps": [
+        "axon-protocol"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-memory --lib tests",
+      "invariants": [],
+      "path": "axon-client-foundation/axon-memory/src/tests.rs",
+      "prod_lines": 434,
+      "protected_tests": [],
+      "role": "test_helper",
+      "summary": "Rust module tests"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 787,
+      "crate": "axon-observability",
+      "deps": [
+        "axon-protocol"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-observability --lib",
+      "invariants": [],
+      "path": "axon-client-foundation/axon-observability/src/lib.rs",
+      "prod_lines": 413,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "Errors returned by trace recording, JSONL replay, and rollout audit export."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 980,
+      "crate": "axon-observability",
+      "deps": [
+        "axon-protocol"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-observability --lib sink",
+      "invariants": [],
+      "path": "axon-client-foundation/axon-observability/src/sink.rs",
+      "prod_lines": 220,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Vendor-neutral trace sink interface for session recording and rollout export."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 773,
+      "crate": "axon-observability",
+      "deps": [
+        "axon-protocol"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-observability --lib tests",
+      "invariants": [],
+      "path": "axon-client-foundation/axon-observability/src/tests.rs",
+      "prod_lines": 427,
       "protected_tests": [],
       "role": "test_helper",
       "summary": "Rust module tests"

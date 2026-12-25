@@ -7,6 +7,17 @@
       "axon-cache": [
         "axon-protocol"
       ],
+      "axon-live-cut": [
+        "axon-cache",
+        "axon-protocol",
+        "axon-session"
+      ],
+      "axon-memory": [
+        "axon-protocol"
+      ],
+      "axon-observability": [
+        "axon-protocol"
+      ],
       "axon-ops-adapter": [
         "axon-protocol"
       ],

@@ -6,6 +6,9 @@ members = [
     "axon-cache",
     "axon-session",
     "axon-budget",
+    "axon-memory",
+    "axon-observability",
+    "axon-live-cut",
 ]
 
 [workspace.package]
@@ -26,6 +29,9 @@ axon-ops-adapter = { path = "axon-ops-adapter" }
 axon-cache = { path = "axon-cache" }
 axon-session = { path = "axon-session" }
 axon-budget = { path = "axon-budget" }
+axon-memory = { path = "axon-memory" }
+axon-observability = { path = "axon-observability" }
+axon-live-cut = { path = "axon-live-cut" }
 
 clap = { version = "4.6", features = ["derive"] }
 http = "1.6"

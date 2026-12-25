@@ -14,7 +14,7 @@ This document defines the unified 11-module architecture for `axon-client-founda
 `axon-rs` currently co-locates two **logically separated, zero-coupling** Rust workspaces:
 
 - **Root workspace (`crates/`, 12 crates)**: Headless background compute scheduler and managed development engine daemon (`axon`). Exposes standard **MCP** and **HTTP/SSE** interfaces equally to future first-party standalone clients and all external harnesses (Antigravity, Codex, Claude Code, DSH, etc.).
-- **Client foundation workspace (`axon-client-foundation/`, 5 implemented crates targeting the 11-module architecture below)**: Foundation layers for a future standalone first-party client. Maintains its own `Cargo.toml`, `Cargo.lock`, `clippy.toml`, and `target/`.
+- **Client foundation workspace (`axon-client-foundation/`, 8 implemented crates targeting the 11-module architecture below)**: Foundation layers for a future standalone first-party client. Maintains its own `Cargo.toml`, `Cargo.lock`, `clippy.toml`, and `target/`.
 
 ### Strict Cross-Workspace Isolation Rules
 - **Zero code dependency**: No crate in `axon-client-foundation/` may depend on `../crates/*`, and no crate in `crates/` may depend on `axon-client-foundation/`. Enforced by `scripts/check_code_health.py` and `scripts/file_budget.json`.
