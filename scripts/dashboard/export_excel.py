@@ -309,6 +309,50 @@ def parse_evolution_runs(runs_dir: Path):
     return items
 
 
+def parse_swarm_evolution_runs(runs_dir: Path) -> list[dict[str, Any]]:
+    specs = [
+        ("v0", "swarm-baseline-v0"),
+        ("v1", "swarm-iter-v1"),
+        ("v2", "swarm-iter-v2"),
+    ]
+
+    def _wave_sort_key(child: Path) -> tuple[int, str]:
+        name = child.name
+        if name == "wave-fixed-a":
+            return (0, name)
+        if name.startswith("wave-unseen-"):
+            return (1, name)
+        return (2, name)
+
+    out: list[dict[str, Any]] = []
+    for round_label, dirname in specs:
+        round_dir = runs_dir / dirname
+        if not round_dir.is_dir():
+            continue
+        wave_dirs = sorted(
+            (child for child in round_dir.iterdir() if child.is_dir() and (child / "summary.json").is_file()),
+            key=_wave_sort_key,
+        )
+        for wave_dir in wave_dirs:
+            data = load_json(wave_dir / "summary.json")
+            if not isinstance(data, dict):
+                continue
+            out.append({
+                "round": str(data.get("round") or round_label),
+                "waveId": str(data.get("waveId") or wave_dir.name),
+                "manifestDigest": str(data.get("manifestDigest") or ""),
+                "startedAtUtc": str(data.get("startedAtUtc") or ""),
+                "endedAtUtc": str(data.get("endedAtUtc") or ""),
+                "gfgTokens": list(data.get("gfgTokens") or []),
+                "costBasis": str(data.get("costBasis") or ""),
+                "circuitBreakerTripped": bool(data.get("circuitBreakerTripped")),
+                "circuitBreakerReason": str(data.get("circuitBreakerReason") or ""),
+                "metrics": data.get("metrics") if isinstance(data.get("metrics"), dict) else {},
+                "tasks": data.get("tasks") if isinstance(data.get("tasks"), list) else [],
+            })
+    return out
+
+
 def build_backlog_rows() -> list[tuple[str, str, str, str, str, str]]:
     return [
         ("P0", "商业付费低价 DeepSeek API 12 题长程 A/B（relay-tier）",
@@ -356,6 +400,7 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
     v1_audit, v1_raw, v1_sum, v2_smoke, v2_raw, v2_audit = parse_cost_audit_data(runs_dir)
     blind_runs = parse_blind_runs(runs_dir)
     evo_runs = parse_evolution_runs(runs_dir)
+    swarm_evo_runs = parse_swarm_evolution_runs(runs_dir)
     stage1 = load_json(runs_dir / "swarm-scale-stage1" / "lpac-scale-8-32.summary.json") or {}
     stage2_lpac = load_json(runs_dir / "swarm-scale-stage2" / "lpac-scale-8-50.json") or {}
     stage2_gpu = load_json(runs_dir / "swarm-scale-stage2" / "lan-gpu-scale.json") or {}
@@ -1109,6 +1154,260 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
     ws6.freeze_panes = "B3"
     ws6.auto_filter.ref = f"A2:G{19}"
     auto_fit_widths(ws6, overrides={1: 18, 2: 26, 3: 32, 4: 28, 5: 26, 6: 46, 7: 42})
+
+    # =========================================================================
+    # Sheet 7: Swarm基线演进
+    # =========================================================================
+    ws7 = wb.create_sheet("Swarm基线演进")
+    ws7.views.sheetView[0].showGridLines = True
+
+    def _tok_total(val: Any) -> int:
+        if isinstance(val, dict):
+            if val.get("total") is not None:
+                return int(val.get("total") or 0)
+            return int(val.get("prompt") or 0) + int(val.get("completion") or 0)
+        if isinstance(val, (int, float)):
+            return int(val)
+        return 0
+
+    def _wall_sec(metrics_obj: dict[str, Any]) -> float:
+        if metrics_obj.get("wallClockSec") is not None:
+            return round(float(metrics_obj["wallClockSec"]), 1)
+        if metrics_obj.get("wallClockMs") is not None:
+            return round(float(metrics_obj["wallClockMs"]) / 1000.0, 1)
+        return 0.0
+
+    def _qual_rate_pct(metrics_obj: dict[str, Any], task_list: list[Any]) -> tuple[int, int, float]:
+        q_cnt = int(metrics_obj.get("qualifiedCount") or 0)
+        t_cnt = int(metrics_obj.get("taskCount") or len(task_list))
+        if metrics_obj.get("qualifiedRatePct") is not None:
+            rate = round(float(metrics_obj["qualifiedRatePct"]), 2)
+        else:
+            rate = round((q_cnt / t_cnt) * 100.0, 2) if t_cnt else 0.0
+        return q_cnt, t_cnt, rate
+
+    def _format_attempt(att: dict[str, Any]) -> str:
+        slot_id = sanitize(att.get("slotId") or att.get("slot") or "?")
+        status = sanitize(att.get("status") or ("ok" if att.get("succeeded") else "fail"))
+        turns_val = att.get("turns")
+        if turns_val is None:
+            turns_val = att.get("turnsUsed")
+        turns_str = str(turns_val) if turns_val is not None else "-"
+        if att.get("latencySec") is not None:
+            lat_str = f"{float(att['latencySec']):.1f}"
+        elif att.get("latencyMs") is not None:
+            lat_str = f"{float(att['latencyMs']) / 1000.0:.1f}"
+        else:
+            lat_str = "-"
+        pub_str = "Y" if att.get("publicPassed") else "N"
+        hid_str = "Y" if att.get("hiddenPassed") else "N"
+        return f"{slot_id}:{status}({turns_str}t,{lat_str}s,pub={pub_str},hid={hid_str})"
+
+    s1_headers = [
+        "轮次", "波次", "清单摘要(前12位)", "合格交付率(%)", "合格/总数",
+        "首命中", "墙钟耗时(s)", "强脑 Token", "低价 Token", "总 Token",
+        "估算成本(CNY)", "付费调用", "重试/返工", "冲突/二分", "vs v0 同波次",
+        "UTC 时间窗 / 令牌",
+    ]
+    style_section_banner(
+        ws7,
+        1,
+        "一、Swarm 波次演进汇总（v0 → v1 → v2；成本为估算值，待 Gfg CSV 账单按窗口 SUM 核对）",
+        len(s1_headers),
+    )
+    style_header_row(ws7, 2, s1_headers)
+
+    v0_by_wave: dict[str, dict[str, Any]] = {}
+    for entry in swarm_evo_runs:
+        if entry["round"] == "v0" and entry["waveId"] not in v0_by_wave:
+            v0_by_wave[entry["waveId"]] = entry
+
+    row7 = 3
+    if not swarm_evo_runs:
+        apply_row(
+            ws7,
+            row7,
+            ["尚无 Swarm 波次演进实测数据（待运行 run-swarm-wave.mjs 生成 .local/runs/swarm-{baseline-v0,iter-v1,iter-v2}/*/summary.json）"]
+            + [""] * (len(s1_headers) - 1),
+            zebra=False,
+            fills={1: FILL_AMBER},
+            height=24,
+        )
+        merge_tail_cols(ws7, row7, 1, len(s1_headers))
+        row7 += 1
+    else:
+        for idx, entry in enumerate(swarm_evo_runs):
+            m = entry["metrics"]
+            q_cnt, t_cnt, q_rate = _qual_rate_pct(m, entry["tasks"])
+            first_hit = int(m.get("firstPassQualifiedCount") or 0)
+            wall_s = _wall_sec(m)
+            strong_tok = _tok_total(m.get("strongTokens"))
+            low_tok = _tok_total(m.get("lowTokens"))
+            total_tok = _tok_total(m.get("totalTokens")) if m.get("totalTokens") is not None else (strong_tok + low_tok)
+            est_cost = float(m.get("estimatedCostCny") or 0.0)
+            paid_calls = int(m.get("paidCallsMade") or 0)
+            retry_rework = f"{int(m.get('retryCount') or 0)}/{int(m.get('reworkCount') or 0)}"
+            conflict_bisect = f"{int(m.get('conflictCount') or 0)}/{int(m.get('bisectionCount') or 0)}"
+
+            if entry["round"] == "v0":
+                vs_v0 = "基线"
+            elif entry["waveId"] in v0_by_wave:
+                base = v0_by_wave[entry["waveId"]]
+                bm = base["metrics"]
+                _, _, b_rate = _qual_rate_pct(bm, base["tasks"])
+                b_wall = _wall_sec(bm)
+                b_strong = _tok_total(bm.get("strongTokens"))
+                delta_parts = [f"合格 {q_rate - b_rate:+.1f}pp"]
+                if b_wall > 0:
+                    delta_parts.append(f"耗时 {(wall_s - b_wall) / b_wall * 100.0:+.1f}%")
+                if b_strong > 0:
+                    delta_parts.append(f"强脑 {(strong_tok - b_strong) / b_strong * 100.0:+.1f}%")
+                elif strong_tok == 0:
+                    delta_parts.append("强脑 0.0%")
+                else:
+                    delta_parts.append(f"强脑 +{strong_tok:,}tok")
+                vs_v0 = " / ".join(delta_parts)
+            else:
+                vs_v0 = "无 v0 对照"
+
+            start_u = entry["startedAtUtc"]
+            end_u = entry["endedAtUtc"]
+            win_str = f"{start_u} ~ {end_u}" if (start_u and end_u) else (start_u or end_u)
+            tok_names = ",".join(sanitize(t) for t in entry["gfgTokens"])
+            meta_parts = [p for p in (win_str, tok_names) if p]
+            if entry["circuitBreakerTripped"]:
+                meta_parts.append(f"熔断:{sanitize(entry['circuitBreakerReason'] or 'tripped')}")
+            utc_and_tokens = sanitize(" | ".join(meta_parts))
+
+            s1_fills: dict[int, PatternFill] = {}
+            if entry["circuitBreakerTripped"] or q_rate < 75.0:
+                s1_fills[4] = FILL_RED
+                s1_fills[5] = FILL_RED
+                if entry["circuitBreakerTripped"]:
+                    s1_fills[16] = FILL_RED
+            elif q_rate >= 100.0 and t_cnt > 0:
+                s1_fills[4] = FILL_GREEN
+                s1_fills[5] = FILL_GREEN
+            else:
+                s1_fills[4] = FILL_AMBER
+                s1_fills[5] = FILL_AMBER
+
+            apply_row(
+                ws7,
+                row7,
+                [
+                    entry["round"],
+                    entry["waveId"],
+                    entry["manifestDigest"][:12],
+                    q_rate,
+                    f"{q_cnt}/{t_cnt}",
+                    first_hit,
+                    wall_s,
+                    strong_tok,
+                    low_tok,
+                    total_tok,
+                    est_cost,
+                    paid_calls,
+                    retry_rework,
+                    conflict_bisect,
+                    vs_v0,
+                    utc_and_tokens,
+                ],
+                zebra=(idx % 2 == 1),
+                num_formats={
+                    4: "0.00",
+                    7: "0.0",
+                    8: "#,##0",
+                    9: "#,##0",
+                    10: "#,##0",
+                    11: "¥#,##0.000000",
+                    12: "#,##0",
+                },
+                fills=s1_fills,
+                height=24,
+            )
+            row7 += 1
+
+    row7 += 1
+    s2_headers = [
+        "轮次", "波次", "Task ID", "阶段", "Owned File", "快通道",
+        "结果", "首命中", "重试", "付费调用", "Token 合计",
+        "估算成本(CNY)", "尝试轨迹",
+    ]
+    style_section_banner(ws7, row7, "二、逐任务执行明细", len(s2_headers))
+    row7 += 1
+    style_header_row(ws7, row7, s2_headers)
+    row7 += 1
+
+    task_row_idx = 0
+    for entry in swarm_evo_runs:
+        for task in entry["tasks"]:
+            if not isinstance(task, dict):
+                continue
+            owned_files = task.get("ownedFiles")
+            if isinstance(owned_files, list):
+                owned_str = ", ".join(str(f) for f in owned_files)
+            else:
+                owned_str = str(task.get("ownedFile") or "")
+            fp = task.get("fastPath")
+            if isinstance(fp, dict):
+                fp_str = "是" if fp.get("eligible") else "否"
+            else:
+                fp_str = "是" if fp else "否"
+            if task.get("qualified"):
+                res_str = "合格"
+                res_fill = FILL_GREEN
+            elif task.get("skippedReason"):
+                res_str = f"跳过({sanitize(task.get('skippedReason'))})"
+                res_fill = FILL_AMBER
+            elif task.get("batchRejected"):
+                res_str = "批量回退"
+                res_fill = FILL_RED
+            else:
+                res_str = "失败"
+                res_fill = FILL_RED
+            attempts = task.get("attempts") or []
+            trace_str = " -> ".join(_format_attempt(a) for a in attempts if isinstance(a, dict))
+            apply_row(
+                ws7,
+                row7,
+                [
+                    entry["round"],
+                    entry["waveId"],
+                    str(task.get("taskId") or task.get("id") or ""),
+                    task.get("stage"),
+                    owned_str,
+                    fp_str,
+                    res_str,
+                    "是" if task.get("firstPassQualified") else "否",
+                    int(task.get("retryCount") or 0),
+                    int(task.get("paidCalls") or 0),
+                    _tok_total(task.get("tokens")),
+                    float(task.get("costCny") or 0.0),
+                    trace_str,
+                ],
+                zebra=(task_row_idx % 2 == 1),
+                num_formats={11: "#,##0", 12: "¥#,##0.000000"},
+                fills={7: res_fill},
+                height=22,
+            )
+            row7 += 1
+            task_row_idx += 1
+
+    if task_row_idx == 0:
+        apply_row(
+            ws7,
+            row7,
+            ["尚无逐任务执行明细（待 Swarm 波次运行落盘后自动汇总）"] + [""] * (len(s2_headers) - 1),
+            zebra=False,
+            fills={1: FILL_AMBER},
+            height=22,
+        )
+        merge_tail_cols(ws7, row7, 1, len(s2_headers))
+        row7 += 1
+
+    ws7.freeze_panes = "C3"
+    auto_fit_widths(ws7, overrides={1: 10, 2: 18, 3: 18, 5: 22, 13: 36, 15: 28, 16: 38})
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_path)
