@@ -27,6 +27,15 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
+struct InFlightHttpGuard(Arc<DaemonState>);
+
+impl Drop for InFlightHttpGuard {
+    fn drop(&mut self) {
+        self.0.in_flight_http.fetch_sub(1, Ordering::AcqRel);
+        self.0.drain_cv.notify_all();
+    }
+}
+
 pub(super) fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
@@ -45,7 +54,20 @@ pub(super) fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) 
         }
     };
     let route_path = req.path.split('?').next().unwrap_or(&req.path);
-    if super::mission_http::try_handle_mission_route(&req.method, route_path, &mut stream, &state) {
+    let _in_flight = (route_path != "/shutdown").then(|| {
+        state.in_flight_http.fetch_add(1, Ordering::AcqRel);
+        InFlightHttpGuard(Arc::clone(&state))
+    });
+    if super::mission_http::try_handle_mission_route(&req.method, route_path, &mut stream, &state)
+        || super::openai_gateway::try_handle_openai_route(
+            &req.method,
+            route_path,
+            &req.headers,
+            &req.body,
+            &mut stream,
+            &state,
+        )
+    {
         return;
     }
     match (req.method.as_str(), route_path) {
@@ -364,29 +386,7 @@ pub(super) fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) 
                 ),
             }
         }
-        ("POST", "/shutdown") => {
-            if !check_bearer_header(&req.headers, &state.control_token) {
-                send_json_response(
-                    &mut stream,
-                    401,
-                    "Unauthorized",
-                    &json!({"ok": false, "error": "invalid control token"}),
-                );
-                return;
-            }
-            state.shutdown.store(true, Ordering::Release);
-            drop(state.jobs.lock().unwrap_or_else(|e| e.into_inner()));
-            state.job_events.notify_all();
-            state.scheduler().notify_all_waiters();
-            send_json_response(
-                &mut stream,
-                200,
-                "OK",
-                &json!({"ok": true, "stopping": true}),
-            );
-            // Wake listener.incoming() immediately after sending the response.
-            let _ = TcpStream::connect_timeout(&state.bind_addr, Duration::from_secs(1));
-        }
+        ("POST", "/shutdown") => handle_shutdown(&req, &mut stream, &state),
         ("GET" | "DELETE", "/mcp") => {
             send_json_response_with_headers(
                 &mut stream,
@@ -455,6 +455,37 @@ pub(super) fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) 
             );
         }
     }
+}
+
+fn handle_shutdown(req: &HttpRequest, stream: &mut TcpStream, state: &DaemonState) {
+    if !check_bearer_header(&req.headers, &state.control_token) {
+        send_json_response(
+            stream,
+            401,
+            "Unauthorized",
+            &json!({"ok": false, "error": "invalid control token"}),
+        );
+        return;
+    }
+    let drain_ms = serde_json::from_slice::<Value>(&req.body)
+        .ok()
+        .and_then(|v| v.get("drainMs").and_then(Value::as_u64))
+        .unwrap_or(0)
+        .min(30_000);
+    state.shutdown_drain_ms.store(drain_ms, Ordering::Release);
+    state.shutdown.store(true, Ordering::Release);
+    drop(state.jobs.lock().unwrap_or_else(|e| e.into_inner()));
+    state.job_events.notify_all();
+    state.scheduler().notify_all_waiters();
+    state.drain_cv.notify_all();
+    send_json_response(
+        stream,
+        200,
+        "OK",
+        &json!({"ok": true, "stopping": true, "drainMs": drain_ms}),
+    );
+    // Wake listener.incoming() immediately after sending the response.
+    let _ = TcpStream::connect_timeout(&state.bind_addr, Duration::from_secs(1));
 }
 
 fn handle_health(stream: &mut TcpStream, state: &DaemonState) {
@@ -575,7 +606,7 @@ fn percent_decode_path_segment(raw: &str) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| "端点 ID 不是有效的 UTF-8".to_string())
 }
 
-fn check_bearer_header(headers: &HashMap<String, String>, expected_token: &str) -> bool {
+pub(super) fn check_bearer_header(headers: &HashMap<String, String>, expected_token: &str) -> bool {
     let Some(val) = headers.get("authorization") else {
         return false;
     };
@@ -777,7 +808,7 @@ pub(super) fn send_json_response_with_headers(
     );
 }
 
-fn send_raw_response(
+pub(super) fn send_raw_response(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,

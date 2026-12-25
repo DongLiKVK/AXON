@@ -180,6 +180,7 @@ pub fn run_http_tool_writer(
     let mut session = prepare_writer_session(prompt, worktree_path, owned_files, cfg, &mut state)?;
     let mut nudged_no_edits = false;
     let mut last_model = model.to_string();
+    let mut loop_guard = crate::http_writer_loop::WriterLoopGuard::new();
 
     for turn in 1..=session.max_turns {
         let step = run_single_writer_turn(
@@ -196,6 +197,20 @@ pub fn run_http_tool_writer(
 
         if !step.tool_calls.is_empty() {
             process_writer_tool_calls(&step.tool_calls, cfg, cancel, &mut session, &mut state)?;
+            match loop_guard.observe_turn(&step.tool_calls, state.edits_applied) {
+                crate::http_writer_loop::LoopGuardAction::Continue => {}
+                crate::http_writer_loop::LoopGuardAction::Nudge(msg) => {
+                    session.messages.push(ToolChatMessage::user(msg));
+                }
+                crate::http_writer_loop::LoopGuardAction::Abort(reason) => {
+                    return Err(build_writer_error(
+                        &state,
+                        PoolError::Worktree(reason),
+                        "tool_loop_detected",
+                        state.last_verify_signature.clone(),
+                    ));
+                }
+            }
             continue;
         }
 

@@ -8,6 +8,7 @@
 
 pub mod apply_batch;
 pub mod build_cache;
+pub mod burst_rotation;
 pub mod cli_driver;
 pub mod config;
 pub mod context_pack;
@@ -20,12 +21,14 @@ pub mod file_budget;
 pub mod host_guard;
 pub mod http;
 pub mod http_writer;
+pub mod http_writer_loop;
 pub mod ledger;
 pub mod legacy_import;
 pub mod merge_queue;
 pub mod mission;
 pub mod mission_audit;
 pub mod mission_exec;
+pub mod retry_after;
 pub mod retry_support;
 pub mod scheduler;
 mod scheduler_writer;
@@ -44,6 +47,9 @@ pub use axon_store::{MissionCheckpointRow, WaveLeaseAcquisition, WaveLeaseRecord
 pub use build_cache::{
     BUILD_CACHE_DIR_NAME, BuildCachePool, BuildCacheSlotGuard, attach_readonly_node_modules,
     default_build_cache_dir, detach_readonly_node_modules, repo_cache_hash,
+};
+pub use burst_rotation::{
+    BURST_STICKY_MAX, BurstRotationTracker, resolve_burst_rotation_seed, rotate_equivalent_prefix,
 };
 
 pub use cli_driver::{
@@ -94,6 +100,9 @@ pub use http_writer::{
     HttpWriterConfig, HttpWriterError, HttpWriterOutcome, VerifyRunOutput, build_writer_tools,
     execute_verify_command, run_http_tool_writer,
 };
+pub use http_writer_loop::{
+    LoopGuardAction, MAX_LOOP_NUDGES, WriterLoopGuard, ZERO_PROGRESS_SPIN_TURNS,
+};
 pub use ledger::{
     DispatchFailureClass, DispatchFinish, DispatchLogEntry, DispatchStart, LedgerSummary,
     LogicalTaskDeliveryCost, NewNegativeResult, PoolLedger, SlotHealth, SlotObservation,
@@ -121,6 +130,10 @@ pub use mission_audit::{
 pub use mission_exec::{
     MissionRunInput, MissionRuntime, cancel_mission, pause_mission, resume_mission, rework_mission,
     start_mission, steer_mission, undo_mission,
+};
+pub use retry_after::{
+    DEAD_MODEL_COOLDOWN_MS, MAX_RETRY_AFTER_MS, extract_retry_after_ms, is_dead_model_http_error,
+    parse_retry_after_ms,
 };
 pub use retry_support::{
     DEFAULT_FAILED_WORKTREE_TTL_MS, MAX_FOLDED_FAILURE_BYTES, WRITER_FAILURE_DIAG_FILE,

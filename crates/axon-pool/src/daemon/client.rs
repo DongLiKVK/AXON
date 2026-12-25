@@ -78,8 +78,13 @@ pub fn wait_daemon_jobs(
     )
 }
 
-/// Request graceful `POST /shutdown` using the `controlToken` stored in `daemon-<port>.json`.
-pub fn request_daemon_shutdown(port: u16, state_dir: &Path) -> Result<Value, PoolError> {
+/// Request graceful `POST /shutdown` with an optional drain timeout (`0..=30_000` ms)
+/// using the `controlToken` stored in `daemon-<port>.json`.
+pub fn request_daemon_shutdown_with_drain(
+    port: u16,
+    state_dir: &Path,
+    drain_ms: u64,
+) -> Result<Value, PoolError> {
     let meta_path = runtime_meta_path(state_dir, port);
     let raw = fs::read_to_string(&meta_path)
         .map_err(|e| PoolError::Daemon(format!("cannot read daemon metadata: {e}")))?;
@@ -89,8 +94,13 @@ pub fn request_daemon_shutdown(port: u16, state_dir: &Path) -> Result<Value, Poo
         "POST",
         "/shutdown",
         Some(&meta.control_token),
-        Some(&json!({})),
+        Some(&json!({"drainMs": drain_ms.min(30_000)})),
     )
+}
+
+/// Request graceful `POST /shutdown` using the `controlToken` stored in `daemon-<port>.json`.
+pub fn request_daemon_shutdown(port: u16, state_dir: &Path) -> Result<Value, PoolError> {
+    request_daemon_shutdown_with_drain(port, state_dir, 0)
 }
 
 fn loopback_http_json(

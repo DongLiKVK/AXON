@@ -469,6 +469,13 @@ impl PoolScheduler {
         let mut ordered = self.order_readonly_candidates(pool, decision_opt.as_ref());
         ordered
             .sort_by_key(|(candidate, _)| self.readonly_sort_key(candidate, &prof_map, snapshot));
+        if !has_slot_pin && ordered.len() >= 2 {
+            let seed =
+                crate::burst_rotation::resolve_burst_rotation_seed(req.effective_logical_task_id());
+            crate::burst_rotation::rotate_equivalent_prefix(&mut ordered, seed, |(c, _)| {
+                self.readonly_sort_key(c, &prof_map, snapshot)
+            });
+        }
         ordered
     }
 

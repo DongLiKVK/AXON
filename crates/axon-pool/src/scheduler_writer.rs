@@ -441,23 +441,19 @@ impl PoolScheduler {
                 static_candidates.into_iter().map(|x| (x.3, None)).collect()
             };
 
-        self.sort_writer_candidates(
-            ordered,
-            &cands,
-            &demoted_by_id,
-            routing,
-            prefers_http_writer_fast_lane(ctx.req.owned_files.len()),
-        )
+        self.sort_writer_candidates(ctx, ordered, &cands, &demoted_by_id, routing, has_slot_pin)
     }
 
     fn sort_writer_candidates<'a>(
         &self,
+        ctx: &WriterDispatchContext<'_>,
         ordered: Vec<(WriterCandidate<'a>, Option<RouteMeta>)>,
         cands: &[OnlineSlotCandidate],
         demoted_by_id: &BTreeMap<String, bool>,
         routing: &WriterRoutingState,
-        prefer_http_fast_lane: bool,
+        has_slot_pin: bool,
     ) -> Vec<(WriterCandidate<'a>, Option<RouteMeta>)> {
+        let prefer_http_fast_lane = prefers_http_writer_fast_lane(ctx.req.owned_files.len());
         let mut slots: Vec<Option<_>> = ordered.into_iter().map(Some).collect();
         let order = if self.scheduling_mode == PoolSchedulingMode::OnlineFeedback {
             let prof_map: BTreeMap<&str, &axon_router::SlotProfile> = cands
@@ -504,7 +500,14 @@ impl PoolScheduler {
                     }
                 })
                 .collect();
-            rank_writer_candidate_indices(&keys)
+            let mut ranked = rank_writer_candidate_indices(&keys);
+            if !has_slot_pin && ranked.len() >= 2 {
+                let seed = crate::burst_rotation::resolve_burst_rotation_seed(ctx.effective_ltask);
+                crate::burst_rotation::rotate_equivalent_prefix(&mut ranked, seed, |&idx| {
+                    keys[idx]
+                });
+            }
+            ranked
         } else {
             let keys: Vec<WriterCandidateSortKey> = slots
                 .iter()
@@ -524,7 +527,14 @@ impl PoolScheduler {
                     },
                 })
                 .collect();
-            rank_writer_candidate_indices(&keys)
+            let mut ranked = rank_writer_candidate_indices(&keys);
+            if !has_slot_pin && ranked.len() >= 2 {
+                let seed = crate::burst_rotation::resolve_burst_rotation_seed(ctx.effective_ltask);
+                crate::burst_rotation::rotate_equivalent_prefix(&mut ranked, seed, |&idx| {
+                    keys[idx]
+                });
+            }
+            ranked
         };
         order.into_iter().filter_map(|i| slots[i].take()).collect()
     }

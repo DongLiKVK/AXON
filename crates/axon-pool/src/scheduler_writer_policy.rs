@@ -426,6 +426,25 @@ pub fn extract_verify_failure_signature(redacted_output: &str, timed_out: bool) 
     selected.chars().take(MAX_VERIFY_SIGNATURE_CHARS).collect()
 }
 
+/// Compute slot cooldown honoring HTTP `Retry-After` hints and dead-model classification.
+pub fn compute_error_cooldown_ms(
+    err: &PoolError,
+    is_auth: bool,
+    failure_reason: &str,
+    prev_failures: u32,
+    is_cli: bool,
+) -> u64 {
+    if let Some(ms) = crate::retry_after::extract_retry_after_ms(err) {
+        return ms;
+    }
+    if let PoolError::Http { status, message } = err
+        && crate::retry_after::is_dead_model_http_error(*status, message)
+    {
+        return crate::retry_after::DEAD_MODEL_COOLDOWN_MS;
+    }
+    compute_fast_timeout_cooldown_ms(is_auth, failure_reason, prev_failures, is_cli)
+}
+
 /// Compute slot cooldown with fast 2-consecutive-timeout tripping and exponential backoff.
 ///
 /// For multi-concurrency CLI accounts, the first isolated timeout applies `0ms` cooldown so
@@ -562,7 +581,8 @@ pub fn decide_http_writer_failure(
 
     let cooldown = if !is_capability && status_label != "cancelled" {
         CooldownAction::ApplyCooldown {
-            cooldown_ms: compute_fast_timeout_cooldown_ms(
+            cooldown_ms: compute_error_cooldown_ms(
+                werr_error,
                 is_auth,
                 failure_reason,
                 prev_failures,

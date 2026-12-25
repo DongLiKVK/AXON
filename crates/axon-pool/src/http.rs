@@ -21,7 +21,8 @@ mod http_transport;
 #[cfg(test)]
 use http_transport::Transport;
 use http_transport::{
-    open_connected_transport, send_openai_chat_stream_request, write_http_request,
+    open_connected_transport, read_json_response_headers, send_openai_chat_stream_request,
+    write_http_request,
 };
 
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -320,24 +321,8 @@ fn send_openai_get_json_request(
     let status_line = read_line_bounded(&mut reader, deadline, cancel)?;
     let status = parse_status_code(&status_line)?;
 
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
-    loop {
-        let line = read_line_bounded(&mut reader, deadline, cancel)?;
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if key == "content-length" {
-                content_length = val.parse::<usize>().ok();
-            } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
-            }
-        }
-    }
+    let (content_length, is_chunked, retry_after_ms) =
+        read_json_response_headers(&mut reader, deadline, cancel)?;
 
     let raw_body = if is_chunked {
         read_chunked(&mut reader, deadline, cancel)?
@@ -356,7 +341,10 @@ fn send_openai_get_json_request(
         let excerpt = String::from_utf8_lossy(&raw_body[..raw_body.len().min(240)]).to_string();
         return Err(PoolError::Http {
             status: Some(status),
-            message: excerpt,
+            message: crate::retry_after::format_http_error_with_retry_after(
+                &excerpt,
+                retry_after_ms,
+            ),
         });
     }
 
@@ -627,24 +615,8 @@ fn send_openai_json_request(
     let status_line = read_line_bounded(&mut reader, deadline, cancel)?;
     let status = parse_status_code(&status_line)?;
 
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
-    loop {
-        let line = read_line_bounded(&mut reader, deadline, cancel)?;
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if key == "content-length" {
-                content_length = val.parse::<usize>().ok();
-            } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
-            }
-        }
-    }
+    let (content_length, is_chunked, retry_after_ms) =
+        read_json_response_headers(&mut reader, deadline, cancel)?;
 
     let raw_body = if is_chunked {
         read_chunked(&mut reader, deadline, cancel)?
@@ -663,7 +635,10 @@ fn send_openai_json_request(
         let excerpt = String::from_utf8_lossy(&raw_body[..raw_body.len().min(240)]).to_string();
         return Err(PoolError::Http {
             status: Some(status),
-            message: excerpt,
+            message: crate::retry_after::format_http_error_with_retry_after(
+                &excerpt,
+                retry_after_ms,
+            ),
         });
     }
 

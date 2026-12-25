@@ -37,11 +37,12 @@ mod jobs_api;
 mod mcp;
 mod mission_http;
 mod mission_mcp;
+mod openai_gateway;
 mod retry;
 
 pub use client::{
-    query_daemon_health, query_daemon_status, request_daemon_shutdown, validate_wait_job_ids,
-    wait_daemon_jobs,
+    query_daemon_health, query_daemon_status, request_daemon_shutdown,
+    request_daemon_shutdown_with_drain, validate_wait_job_ids, wait_daemon_jobs,
 };
 pub use jobs_api::slice_utf16;
 
@@ -212,6 +213,10 @@ struct DaemonState {
     missions: Arc<crate::mission::MissionManager>,
     startup_reaped_worktrees: usize,
     shutdown: Arc<AtomicBool>,
+    in_flight_http: Arc<std::sync::atomic::AtomicUsize>,
+    shutdown_drain_ms: Arc<std::sync::atomic::AtomicU64>,
+    drain_mu: Mutex<()>,
+    drain_cv: Arc<Condvar>,
     queue: Mutex<VecDeque<QueuedEntry>>,
     queue_turn_seq: std::sync::atomic::AtomicU64,
     jobs: Mutex<JobStore>,
@@ -374,7 +379,8 @@ pub fn spawn_daemon_with_hooks(
     let handle = thread::Builder::new()
         .name(format!("axon-daemon-{}", addr.port()))
         .spawn(move || {
-            run_accept_loop(listener, state);
+            run_accept_loop(listener, Arc::clone(&state));
+            wait_for_graceful_drain(&state);
             let _ = fs::remove_file(&meta_path_bg);
         })
         .map_err(|e| PoolError::Daemon(format!("failed to spawn daemon thread: {e}")))?;
@@ -407,7 +413,8 @@ pub fn serve_daemon_with_hooks(
         spawn_startup_probe(&state);
     }
     let host_monitor = spawn_daemon_host_monitor(&state);
-    run_accept_loop(listener, state);
+    run_accept_loop(listener, Arc::clone(&state));
+    wait_for_graceful_drain(&state);
     if let Some(h) = host_monitor {
         let _ = h.join();
     }
@@ -558,6 +565,10 @@ fn prepare_daemon(
         missions: Arc::new(crate::mission::MissionManager::new()),
         startup_reaped_worktrees,
         shutdown: Arc::new(AtomicBool::new(false)),
+        in_flight_http: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        shutdown_drain_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        drain_mu: Mutex::new(()),
+        drain_cv: Arc::new(Condvar::new()),
         queue: Mutex::new(VecDeque::new()),
         queue_turn_seq: std::sync::atomic::AtomicU64::new(0),
         jobs: Mutex::new(JobStore::default()),
@@ -581,6 +592,34 @@ fn run_accept_loop(listener: TcpListener, state: Arc<DaemonState>) {
         let _ = thread::spawn(move || {
             http_api::handle_connection(stream, state_bg);
         });
+    }
+}
+
+fn wait_for_graceful_drain(state: &DaemonState) {
+    let drain_ms = state.shutdown_drain_ms.load(Ordering::Acquire).min(30_000);
+    if drain_ms == 0 {
+        return;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_millis(drain_ms);
+    while state.in_flight_http.load(Ordering::Acquire) > 0
+        || state
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_count()
+            > 0
+    {
+        let now = std::time::Instant::now();
+        let Some(rem) = deadline.checked_duration_since(now) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        let g = state.drain_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = state
+            .drain_cv
+            .wait_timeout(g, rem.min(Duration::from_millis(50)));
     }
 }
 

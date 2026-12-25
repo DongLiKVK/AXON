@@ -471,13 +471,13 @@ impl PoolScheduler {
                             .ok()
                             .and_then(|m| m.get(&ep.id).map(|h| h.consecutive_failures))
                             .unwrap_or(0);
-                        let cooldown_ms =
-                            crate::scheduler_writer_policy::compute_fast_timeout_cooldown_ms(
-                                is_auth,
-                                failure_reason,
-                                prev_failures,
-                                false,
-                            );
+                        let cooldown_ms = crate::scheduler_writer_policy::compute_error_cooldown_ms(
+                            &err,
+                            is_auth,
+                            failure_reason,
+                            prev_failures,
+                            false,
+                        );
                         let _ = ledger.record_slot_failure(
                             &ep.id,
                             &err_code,

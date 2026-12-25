@@ -503,14 +503,45 @@ fn build_sse_http_request(
     req
 }
 
+pub(super) fn read_json_response_headers<R: BufRead>(
+    reader: &mut R,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<(Option<usize>, bool, Option<u64>), PoolError> {
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut retry_after_ms: Option<u64> = None;
+    loop {
+        let line = read_line_bounded(reader, deadline, cancel)?;
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "content-length" {
+                content_length = val.parse::<usize>().ok();
+            } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            } else if key == "retry-after" {
+                retry_after_ms =
+                    crate::retry_after::parse_retry_after_ms(val, crate::scheduler::wall_now_ms());
+            }
+        }
+    }
+    Ok((content_length, is_chunked, retry_after_ms))
+}
+
 fn read_sse_response_headers<R: BufRead>(
     reader: &mut R,
     deadline: Instant,
     cancel: &AtomicBool,
-) -> Result<(Option<usize>, bool, String), PoolError> {
+) -> Result<(Option<usize>, bool, String, Option<u64>), PoolError> {
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     let mut content_type = String::new();
+    let mut retry_after_ms: Option<u64> = None;
     loop {
         let line = read_line_bounded(reader, deadline, cancel)?;
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
@@ -526,10 +557,13 @@ fn read_sse_response_headers<R: BufRead>(
                 is_chunked = true;
             } else if key == "content-type" {
                 content_type = val.to_ascii_lowercase();
+            } else if key == "retry-after" {
+                retry_after_ms =
+                    crate::retry_after::parse_retry_after_ms(val, crate::scheduler::wall_now_ms());
             }
         }
     }
-    Ok((content_length, is_chunked, content_type))
+    Ok((content_length, is_chunked, content_type, retry_after_ms))
 }
 
 fn parse_non_stream_json_response(
@@ -537,12 +571,16 @@ fn parse_non_stream_json_response(
     raw_body: &[u8],
     model: &str,
     latency_ms: u64,
+    retry_after_ms: Option<u64>,
 ) -> Result<EndpointCallResult, PoolError> {
     if !(200..300).contains(&status) {
         let excerpt = String::from_utf8_lossy(&raw_body[..raw_body.len().min(240)]).to_string();
         return Err(PoolError::Http {
             status: Some(status),
-            message: excerpt,
+            message: crate::retry_after::format_http_error_with_retry_after(
+                &excerpt,
+                retry_after_ms,
+            ),
         });
     }
     let parsed_body: Value = serde_json::from_slice(raw_body)
@@ -637,7 +675,7 @@ pub(super) fn send_openai_chat_stream_request(
     let mut reader = BufReader::new(transport);
     let status_line = read_line_bounded(&mut reader, deadline, cancel)?;
     let status = parse_status_code(&status_line)?;
-    let (content_length, is_chunked, content_type) =
+    let (content_length, is_chunked, content_type, retry_after_ms) =
         read_sse_response_headers(&mut reader, deadline, cancel)?;
 
     if (200..300).contains(&status) && content_type.contains("text/event-stream") {
@@ -662,5 +700,11 @@ pub(super) fn send_openai_chat_stream_request(
     } else {
         read_to_eof_bounded(&mut reader, deadline, cancel)?
     };
-    parse_non_stream_json_response(status, &raw_body, model, t0.elapsed().as_millis() as u64)
+    parse_non_stream_json_response(
+        status,
+        &raw_body,
+        model,
+        t0.elapsed().as_millis() as u64,
+        retry_after_ms,
+    )
 }
