@@ -175,6 +175,7 @@ impl PoolScheduler {
             meta.kernel_attempt.as_ref(),
             meta.redaction_hits,
             meta.redaction_cats_csv.as_deref(),
+            None,
             meta.route,
         )?;
         if let Some(ref cb) = ctx.observer {

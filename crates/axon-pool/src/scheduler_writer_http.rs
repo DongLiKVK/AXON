@@ -50,6 +50,7 @@ impl PoolScheduler {
 
         let kernel_attempt = self.reserve_optional_kernel_attempt(ctx, &attempt_id)?;
         let start_ms = wall_now_ms();
+        let (prefix_hash, prefix_bytes) = crate::http_writer::frozen_writer_prefix_digest();
         self.record_writer_dispatch_start(
             ctx,
             &attempt_id,
@@ -62,6 +63,7 @@ impl PoolScheduler {
             kernel_attempt.as_ref(),
             0,
             None,
+            Some((prefix_hash.as_str(), prefix_bytes)),
             route,
         )?;
         let call = self.announce_and_run_http_writer(ctx, ep, model, key_opt);
@@ -296,6 +298,9 @@ impl PoolScheduler {
                 prev_failures,
                 route.event_tag,
             );
+            if let Some(sig) = werr.failure_signature.as_deref() {
+                let _ = ledger.record_failure_signature(attempt_id, sig, true);
+            }
             let _ = ledger.record_finish(&DispatchFinish {
                 request_id: attempt_id,
                 status: decision.status_label,

@@ -4,6 +4,7 @@ pub mod error;
 pub mod mission_leases;
 pub mod negative_results;
 pub mod pool_ledger;
+mod pool_ledger_telemetry;
 pub mod replay_projection;
 pub mod scheduler;
 pub mod schema;

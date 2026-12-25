@@ -338,16 +338,30 @@ fn tool_apply_worktree(args: &Value, state: &DaemonState) -> Result<Value, Strin
         cleanup_worktree,
     )
     .map_err(|e| e.to_string())?;
-    let (verified, verify_status, verify_detail) = status_verify::run_post_apply_verification(
-        &repo_root,
-        &verify_cmds,
-        verify_timeout_ms,
-        &state.shutdown,
+    let explicit_job_id = args.get("jobId").and_then(Value::as_str);
+    let (verified, verify_status, verify_detail, verify_ms) =
+        status_verify::run_post_apply_verification(
+            &repo_root,
+            &verify_cmds,
+            verify_timeout_ms,
+            &state.shutdown,
+        );
+    let verification_recorded = status_verify::record_apply_verification_feedback(
+        state,
+        worktree_raw,
+        explicit_job_id,
+        &verify_status,
+        &verify_detail,
+        (verify_ms > 0).then_some(verify_ms),
     );
     report.verified = verified;
     report.verify_status = verify_status;
     report.verify_detail = verify_detail;
-    serde_json::to_value(report).map_err(|e| e.to_string())
+    let mut val = serde_json::to_value(report).map_err(|e| e.to_string())?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("verificationRecorded".into(), json!(verification_recorded));
+    }
+    Ok(val)
 }
 fn tool_wait(args: &Value, state: &DaemonState) -> Result<Value, String> {
     let raw_items = args

@@ -570,6 +570,7 @@ impl PoolScheduler {
         kernel_attempt: Option<&ActiveKernelAttempt>,
         redaction_hits: u32,
         redaction_categories: Option<&str>,
+        prefix_digest: Option<(&str, u64)>,
         route: RouteMetaRef<'_>,
     ) -> Result<(), PoolError> {
         let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
@@ -590,6 +591,10 @@ impl PoolScheduler {
             start.reservation_id = Some(&ka.reservation_id);
         } else {
             start.logical_task_id = ctx.effective_ltask;
+        }
+        if let Some((hash, bytes)) = prefix_digest {
+            start.prefix_hash = Some(hash);
+            start.prefix_bytes = bytes;
         }
         start.redaction_hits = redaction_hits;
         start.redaction_categories = redaction_categories;

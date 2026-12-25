@@ -228,6 +228,19 @@ impl PoolLedger {
             .record_dispatch_verification(request_id, &sanitized)?)
     }
 
+    /// Persist a sanitized `failure_signature` on `dispatch_log` without changing `verification_outcome`.
+    pub fn record_failure_signature(
+        &self,
+        request_id: &str,
+        signature: &str,
+        overwrite: bool,
+    ) -> Result<bool, PoolError> {
+        let (redacted, _, _) = axon_security::l0_redact::redact_text_lossless(signature);
+        Ok(self
+            .store
+            .record_dispatch_failure_signature(request_id, &redacted, overwrite)?)
+    }
+
     pub fn record_negative_result(&self, entry: &NewNegativeResult<'_>) -> Result<i64, PoolError> {
         let (summary, _, _) = axon_security::l0_redact::redact_text_lossless(entry.summary);
         let (failure_signature, _, _) =
@@ -294,6 +307,12 @@ impl PoolLedger {
             routing_reason: entry.routing_reason,
             routing_snapshot_sha256: entry.routing_snapshot_sha256,
         })?;
+        if !matches!(entry.status, "completed" | "cancelled")
+            && let Some(raw_sig) = entry.failure_reason.or(entry.error_code)
+            && !raw_sig.trim().is_empty()
+        {
+            let _ = self.record_failure_signature(entry.request_id, raw_sig, false);
+        }
         Ok(())
     }
 

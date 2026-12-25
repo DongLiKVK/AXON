@@ -21,14 +21,14 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-monty` | `crates` | 3 | 839 | security | `-p axon-monty --lib` |
 | `axon-observability` | `acf` | 3 | 1060 | protocol | `acf -p axon-observability --lib` |
 | `axon-ops-adapter` | `acf` | 1 | 905 | protocol | `acf -p axon-ops-adapter --lib` |
-| `axon-pool` | `crates` | 59 | 35620 | core, provider, router, security, store | `-p axon-pool --lib` |
+| `axon-pool` | `crates` | 59 | 35790 | core, provider, router, security, store | `-p axon-pool --lib` |
 | `axon-protocol` | `acf` | 1 | 608 | - | `acf -p axon-protocol --lib` |
 | `axon-provider` | `crates` | 6 | 1475 | - | `-p axon-provider --lib` |
 | `axon-router` | `crates` | 6 | 2509 | - | `-p axon-router --lib` |
 | `axon-sandbox` | `crates` | 4 | 1698 | - | `-p axon-sandbox --lib` |
 | `axon-security` | `crates` | 4 | 2770 | core | `-p axon-security --lib` |
 | `axon-session` | `acf` | 3 | 1113 | protocol | `acf -p axon-session --lib` |
-| `axon-store` | `crates` | 10 | 6856 | core | `-p axon-store --lib` |
+| `axon-store` | `crates` | 11 | 6893 | core | `-p axon-store --lib` |
 | `axon-swarm` | `crates` | 14 | 6387 | bench, core, security, store | `-p axon-swarm --lib` |
 
 ## Hotspots & Protected Modules (46)
@@ -69,9 +69,9 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `crates/axon-pool/src/file_budget.rs` | 863 | `io_shell` | referee_protected, test_guard |
 | `crates/axon-cli/src/hook_cmd/tests.rs` | 840 | `test_helper` | test_guard |
 | `crates/axon-pool/src/daemon/http_api.rs` | 840 | `io_shell` | - |
+| `crates/axon-pool/src/http_writer.rs` | 829 | `io_shell` | test_guard |
 | `crates/axon-bench/src/runner.rs` | 828 | `io_shell` | - |
 | `crates/axon-swarm/src/worktree.rs` | 825 | `io_shell` | test_guard |
-| `crates/axon-pool/src/http_writer.rs` | 821 | `io_shell` | - |
 | `crates/axon-cli/src/pipeline/settlement_preflight.rs` | 812 | `io_shell` | - |
 | `crates/axon-cli/src/recovery.rs` | 800 | `io_shell` | test_guard |
 | `crates/axon-core/src/state.rs` | 652 | `pure_core` | kani, lean4, protocol_model_check, test_guard |

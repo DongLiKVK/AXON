@@ -84,6 +84,10 @@ pub(super) fn apply_worktree_tool_spec() -> Value {
             "properties": {
                 "workspaceKey": { "type": "string", "minLength": 1 },
                 "worktreePath": { "type": "string", "minLength": 1 },
+                "jobId": {
+                    "type": "string",
+                    "description": "Optional dispatch jobId/requestId so post-apply verification feedback is linked directly in dispatch_log."
+                },
                 "ownedFiles": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 },
                 "expectedRepoHead": { "type": "string", "minLength": 7 },
                 "cleanupWorktree": { "type": "boolean", "default": true },
@@ -351,12 +355,13 @@ pub(super) fn run_post_apply_verification(
     commands: &[String],
     timeout_ms: u64,
     shutdown: &AtomicBool,
-) -> (bool, String, String) {
+) -> (bool, String, String, u64) {
     if commands.is_empty() {
         return (
             false,
             "skipped_no_command".into(),
             "no verifyCommand supplied; edits applied without running verification".into(),
+            0,
         );
     }
     let mut total_ms = 0u64;
@@ -366,6 +371,7 @@ pub(super) fn run_post_apply_verification(
                 total_ms = total_ms.saturating_add(out.elapsed_ms);
             }
             Ok(out) => {
+                total_ms = total_ms.saturating_add(out.elapsed_ms);
                 let sig = crate::scheduler_writer_policy::extract_verify_failure_signature(
                     &out.redacted_output,
                     out.timed_out,
@@ -377,6 +383,7 @@ pub(super) fn run_post_apply_verification(
                         "verifyCommand failed (exit={:?}, timedOut={}, elapsed={}ms): {sig}",
                         out.exit_code, out.timed_out, out.elapsed_ms
                     ),
+                    total_ms,
                 );
             }
             Err(err) => {
@@ -384,6 +391,7 @@ pub(super) fn run_post_apply_verification(
                     false,
                     "failed".into(),
                     format!("verifyCommand execution error: {err}"),
+                    total_ms,
                 );
             }
         }
@@ -392,6 +400,82 @@ pub(super) fn run_post_apply_verification(
         true,
         "passed".into(),
         format!("verifyCommand passed in {total_ms}ms (exit=0)"),
+        total_ms,
+    )
+}
+
+fn resolve_apply_request_id(
+    state: &DaemonState,
+    worktree_path: &str,
+    explicit_job_id: Option<&str>,
+) -> Option<String> {
+    let explicit = explicit_job_id.map(str::trim).filter(|s| !s.is_empty());
+    let target_canon = Path::new(worktree_path).canonicalize().ok();
+    let target_norm =
+        axon_store::worktree_git::normalize_fs_path(Path::new(worktree_path)).to_ascii_lowercase();
+    let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    let job_req_id = |job: &super::super::DaemonJob| -> String {
+        job.result
+            .as_ref()
+            .and_then(|r| r.get("attemptId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| job.job_id.clone())
+    };
+    if let Some(jid) = explicit {
+        return Some(
+            jobs.map
+                .get(jid)
+                .map(job_req_id)
+                .unwrap_or_else(|| jid.to_string()),
+        );
+    }
+    jobs.map
+        .values()
+        .find(|job| {
+            let Some(wt) = job.worktree_path.as_deref() else {
+                return false;
+            };
+            if let (Some(tc), Ok(jc)) = (target_canon.as_ref(), wt.canonicalize()) {
+                return tc == &jc;
+            }
+            axon_store::worktree_git::normalize_fs_path(wt).to_ascii_lowercase() == target_norm
+        })
+        .map(job_req_id)
+}
+
+/// Write post-apply verification feedback into `dispatch_log` without marking skipped applies as verified.
+pub(super) fn record_apply_verification_feedback(
+    state: &DaemonState,
+    worktree_path: &str,
+    explicit_job_id: Option<&str>,
+    verify_status: &str,
+    verify_detail: &str,
+    verify_ms: Option<u64>,
+) -> bool {
+    let (outcome, sig) = match verify_status {
+        "passed" => (axon_store::VerificationOutcome::VerifiedOk, None),
+        "failed" => (
+            axon_store::VerificationOutcome::VerifyFailed,
+            Some(verify_detail),
+        ),
+        _ => return false,
+    };
+    let Some(request_id) = resolve_apply_request_id(state, worktree_path, explicit_job_id) else {
+        return false;
+    };
+    let update = axon_store::StoredDispatchVerification {
+        outcome,
+        failure_signature: sig,
+        tests_run: None,
+        baseline_tests_run: None,
+        verify_ms,
+    };
+    matches!(
+        state.scheduler().record_verification(&request_id, &update),
+        Ok(true)
     )
 }
 
@@ -518,5 +602,39 @@ pub(super) fn tool_apply_batch(args: &Value, state: &DaemonState) -> Result<Valu
         &state.shutdown,
     )
     .map_err(|e| e.to_string())?;
-    serde_json::to_value(report).map_err(|e| e.to_string())
+    let mut recorded_count = 0usize;
+    let applied_verify_status = if report.verify_status == "partial" {
+        "passed"
+    } else {
+        report.verify_status.as_str()
+    };
+    for applied in &report.applied_items {
+        if record_apply_verification_feedback(
+            state,
+            &applied.worktree_path,
+            applied.job_id.as_deref(),
+            applied_verify_status,
+            &report.verify_detail,
+            None,
+        ) {
+            recorded_count += 1;
+        }
+    }
+    for rejected in &report.rejected_items {
+        if record_apply_verification_feedback(
+            state,
+            &rejected.worktree_path,
+            rejected.job_id.as_deref(),
+            "failed",
+            &rejected.reason,
+            None,
+        ) {
+            recorded_count += 1;
+        }
+    }
+    let mut val = serde_json::to_value(report).map_err(|e| e.to_string())?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("verificationRecorded".into(), json!(recorded_count));
+    }
+    Ok(val)
 }

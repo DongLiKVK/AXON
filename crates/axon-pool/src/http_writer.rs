@@ -290,6 +290,14 @@ fn build_writer_error(
     }
 }
 
+/// Canonical `(sha256_hex, byte_len)` of the frozen system prompt sent by HTTP writers.
+pub fn frozen_writer_prefix_digest() -> (String, u64) {
+    (
+        sha256_hex(FROZEN_WRITER_SYSTEM_PROMPT.as_bytes()),
+        FROZEN_WRITER_SYSTEM_PROMPT.len() as u64,
+    )
+}
+
 #[allow(clippy::result_large_err)]
 fn prepare_writer_session<'a>(
     prompt: &str,
@@ -366,8 +374,8 @@ fn prepare_writer_session<'a>(
         &mut state.redaction_categories,
     );
 
-    let prefix_hash = Some(sha256_hex(FROZEN_WRITER_SYSTEM_PROMPT.as_bytes()));
-    let prefix_bytes = FROZEN_WRITER_SYSTEM_PROMPT.len() as u64;
+    let (prefix_hash, prefix_bytes) = frozen_writer_prefix_digest();
+    let prefix_hash = Some(prefix_hash);
     let tools = build_writer_tools(verify_cmd_opt.is_some());
     let messages = vec![
         ToolChatMessage::system(FROZEN_WRITER_SYSTEM_PROMPT),
