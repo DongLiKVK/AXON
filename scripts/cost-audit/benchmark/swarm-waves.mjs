@@ -8,10 +8,12 @@ import path from 'node:path';
 import { computeCanonicalSha256 } from '../audit.mjs';
 import { WAVE_FIXED_A_ID, WAVE_FIXED_A_TITLE, FIXED_WAVE_A_TASKS, buildFixedWaveAFiles } from './swarm-wave-fixed-a.mjs';
 import { WAVE_UNSEEN_1_ID, WAVE_UNSEEN_1_TITLE, UNSEEN_WAVE_1_TASKS, buildUnseenWave1Files } from './swarm-wave-unseen-1.mjs';
+import { WAVE_UNSEEN_2_ID, WAVE_UNSEEN_2_TITLE, UNSEEN_WAVE_2_TASKS, buildUnseenWave2Files } from './swarm-wave-unseen-2.mjs';
 
 const WAVES = {
   [WAVE_FIXED_A_ID]: { waveId: WAVE_FIXED_A_ID, title: WAVE_FIXED_A_TITLE, tasks: FIXED_WAVE_A_TASKS, buildFiles: buildFixedWaveAFiles },
   [WAVE_UNSEEN_1_ID]: { waveId: WAVE_UNSEEN_1_ID, title: WAVE_UNSEEN_1_TITLE, tasks: UNSEEN_WAVE_1_TASKS, buildFiles: buildUnseenWave1Files },
+  [WAVE_UNSEEN_2_ID]: { waveId: WAVE_UNSEEN_2_ID, title: WAVE_UNSEEN_2_TITLE, tasks: UNSEEN_WAVE_2_TASKS, buildFiles: buildUnseenWave2Files },
 };
 
 /** Task fields that must never leak into a public manifest view. */
