@@ -2,6 +2,14 @@
 //! optional `IntegrationFix` hook, atomic `git merge --ff-only` landing, and safe
 //! `git revert --no-edit` undo (never performs hard resets).
 
+#[path = "merge_queue_batch.rs"]
+mod batch;
+
+pub use batch::{
+    BatchLandingItemReport, BatchLandingReport, MergeQueueMetricsSnapshot, land_staging_batch,
+    land_staging_batch_with_report,
+};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
@@ -33,6 +41,7 @@ const DAEMON_EMAIL_CFG: &str = "user.email=axon-daemon@local.invalid";
 #[derive(Debug, Default)]
 pub struct RepoMergeQueueRegistry {
     locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    telemetry: Mutex<BTreeMap<String, Arc<Mutex<batch::RepoQueueTelemetry>>>>,
 }
 
 impl RepoMergeQueueRegistry {
@@ -46,6 +55,37 @@ impl RepoMergeQueueRegistry {
         let key = normalize_fs_path(repo_root);
         let mut guard = self.locks.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+    }
+
+    fn telemetry_handle(
+        &self,
+        repo_root: &Path,
+    ) -> Arc<Mutex<batch::RepoQueueTelemetry>> {
+        let key = normalize_fs_path(repo_root);
+        let mut guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(Default::default())));
+        Arc::clone(entry)
+    }
+
+    /// Return a point-in-time merge-queue metrics snapshot for `repo_root`.
+    pub fn metrics_snapshot(&self, repo_root: &Path) -> MergeQueueMetricsSnapshot {
+        let key = normalize_fs_path(repo_root);
+        let handle = self.telemetry.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        handle.map_or_else(MergeQueueMetricsSnapshot::default, |h| {
+            h.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
+        })
+    }
+
+    /// Return point-in-time merge-queue metrics snapshots for all tracked repositories.
+    pub fn all_metrics(&self) -> BTreeMap<String, MergeQueueMetricsSnapshot> {
+        let handles: Vec<_> = {
+            let guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            guard.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+        };
+        handles
+            .into_iter()
+            .map(|(k, h)| (k, h.lock().unwrap_or_else(|e| e.into_inner()).snapshot()))
+            .collect()
     }
 }
 
@@ -126,9 +166,26 @@ pub fn land_staging_mission(
     req: &MergeLandingRequest,
     integration_fix: Option<IntegrationFixHook<'_>>,
 ) -> Result<MergeLandingOutcome, PoolError> {
+    let telemetry = registry.telemetry_handle(&req.repo_root);
+    let _occupancy = batch::QueueOccupancyGuard::enter(&telemetry);
+    let wait_start = Instant::now();
     let repo_mutex = registry.repo_lock(&req.repo_root);
     let _guard = repo_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let queue_wait_ms = wait_start.elapsed().as_millis() as u64;
+    let exec_start = Instant::now();
+    let outcome = land_staging_mission_locked(req, integration_fix)?;
+    let exec_ms = exec_start.elapsed().as_millis() as u64;
+    telemetry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_landing(queue_wait_ms, exec_ms, &outcome);
+    Ok(outcome)
+}
 
+pub(super) fn land_staging_mission_locked(
+    req: &MergeLandingRequest,
+    integration_fix: Option<IntegrationFixHook<'_>>,
+) -> Result<MergeLandingOutcome, PoolError> {
     let staging_ref = staging_ref_name(&req.mission_id)?;
     let staging_sha = ref_exists(&req.repo_root, &staging_ref)?.ok_or_else(|| {
         PoolError::Worktree(format!("staging ref `{staging_ref}` does not exist"))
@@ -267,7 +324,7 @@ pub fn safe_undo_mission(
     }
 }
 
-fn prepare_squash_commit(
+pub(super) fn prepare_squash_commit(
     merge_wt_path: &Path,
     staging_sha: &str,
     commit_message: &str,
@@ -417,7 +474,7 @@ fn validate_integration_fix_changes(
     Ok(())
 }
 
-fn check_main_landing_guards(
+pub(super) fn check_main_landing_guards(
     repo_root: &Path,
     current_branch: Option<&str>,
     protected_branches: &[String],
@@ -458,7 +515,7 @@ fn check_main_landing_guards(
     Ok(None)
 }
 
-fn land_on_mission_branch(
+pub(super) fn land_on_mission_branch(
     req: &MergeLandingRequest,
     commit_sha: &str,
     reason: &str,
@@ -624,7 +681,7 @@ fn build_verify_command(dir: &Path, trimmed: &str, cargo_target_dir: Option<&Pat
     command
 }
 
-fn run_verify_in_dir(
+pub(super) fn run_verify_in_dir(
     dir: &Path,
     cmd: &str,
     timeout_ms: u64,
@@ -711,20 +768,17 @@ fn drain_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
     out
 }
 
-fn resolve_head_commit(repo_root: &Path) -> Result<String, PoolError> {
-    Ok(git_text(
-        repo_root,
-        &["rev-parse", "--verify", "HEAD^{commit}"],
-    )?)
+pub(super) fn resolve_head_commit(repo_root: &Path) -> Result<String, PoolError> {
+    Ok(git_text(repo_root, &["rev-parse", "--verify", "HEAD^{commit}"])?)
 }
 
-fn resolve_current_branch(repo_root: &Path) -> Option<String> {
+pub(super) fn resolve_current_branch(repo_root: &Path) -> Option<String> {
     git_text(repo_root, &["symbolic-ref", "--short", "-q", "HEAD"])
         .ok()
         .filter(|s| !s.is_empty())
 }
 
-fn parse_nul_paths(raw: &[u8]) -> Vec<String> {
+pub(super) fn parse_nul_paths(raw: &[u8]) -> Vec<String> {
     raw.split(|&b| b == 0)
         .filter(|tok| !tok.is_empty())
         .map(|tok| String::from_utf8_lossy(tok).replace('\\', "/"))

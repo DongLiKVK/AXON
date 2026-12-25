@@ -83,8 +83,10 @@ pub use ledger::{
 };
 pub use legacy_import::{ImportSummary, import_legacy_preferences};
 pub use merge_queue::{
-    MergeLandingOutcome, MergeLandingRequest, RepoMergeQueueRegistry, UndoOutcome, UndoTarget,
-    default_protected_branches, land_staging_mission, safe_undo_mission,
+    BatchLandingItemReport, BatchLandingReport, MergeLandingOutcome, MergeLandingRequest,
+    MergeQueueMetricsSnapshot, RepoMergeQueueRegistry, UndoOutcome, UndoTarget,
+    default_protected_branches, land_staging_batch, land_staging_batch_with_report,
+    land_staging_mission, safe_undo_mission,
 };
 pub use mission::{
     ApprovalChoice, MAX_ESCALATION_STEPS, MAX_MISSION_EVENTS, MAX_MISSION_RECORDS,
