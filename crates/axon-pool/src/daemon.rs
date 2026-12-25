@@ -39,6 +39,7 @@ mod mission_http;
 mod mission_mcp;
 mod openai_gateway;
 mod retry;
+mod slot_ledger_api;
 
 pub use client::{
     query_daemon_health, query_daemon_status, request_daemon_shutdown,

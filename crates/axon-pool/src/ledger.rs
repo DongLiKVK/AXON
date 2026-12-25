@@ -14,7 +14,11 @@ use axon_store::{
 
 pub use axon_store::{
     DispatchFailureClass, LogicalTaskDeliveryCost, NewNegativeResult, StageTimings,
-    StoredDispatchVerification, StoredNegativeResult, TokenUsageBreakdown, VerificationOutcome,
+    StoredDispatchVerification, StoredNegativeResult,
+    StoredSlotLedgerPage, StoredSlotLedgerPage as SlotLedgerPage,
+    StoredSlotUsageSummary, StoredSlotUsageSummary as SlotUsageSummary,
+    StoredSlotUsageWindows, StoredSlotUsageWindows as SlotUsageWindows,
+    TokenUsageBreakdown, VerificationOutcome,
 };
 
 use crate::PoolError;
@@ -432,6 +436,25 @@ impl PoolLedger {
 
     pub fn summary_counts(&self) -> Result<LedgerSummary, PoolError> {
         Ok(self.store.pool_summary_counts()?)
+    }
+
+    pub fn summarize_slot_usage_windows(
+        &self,
+        since_today_ms: u64,
+        since_7d_ms: u64,
+    ) -> Result<BTreeMap<String, SlotUsageWindows>, PoolError> {
+        Ok(self
+            .store
+            .summarize_slot_usage_windows(since_today_ms, since_7d_ms)?)
+    }
+
+    pub fn query_slot_ledger(
+        &self,
+        slot_id: &str,
+        since_ms: Option<u64>,
+        limit: usize,
+    ) -> Result<SlotLedgerPage, PoolError> {
+        Ok(self.store.query_slot_ledger(slot_id, since_ms, limit)?)
     }
 
     pub fn acquire_wave_leases_atomic(

@@ -15,6 +15,7 @@ use super::jobs_api::{
     handle_wait_jobs, parse_job_subroute,
 };
 use super::mcp::handle_mcp_request;
+use super::slot_ledger_api::try_handle_slot_ledger_route;
 use super::{
     DASHBOARD_CSP, DaemonState, IO_TIMEOUT, MAX_BODY_BYTES, MAX_HEADER_BYTES,
     reload_daemon_scheduler,
@@ -59,6 +60,7 @@ pub(super) fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) 
         InFlightHttpGuard(Arc::clone(&state))
     });
     if super::mission_http::try_handle_mission_route(&req.method, route_path, &mut stream, &state)
+        || try_handle_slot_ledger_route(&req.method, route_path, &req.path, &mut stream, &state)
         || super::openai_gateway::try_handle_openai_route(
             &req.method,
             route_path,
@@ -587,7 +589,7 @@ pub(super) fn check_ui_or_control_auth(
     }
     Ok(())
 }
-fn percent_decode_path_segment(raw: &str) -> Result<String, String> {
+pub(super) fn percent_decode_path_segment(raw: &str) -> Result<String, String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;

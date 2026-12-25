@@ -584,9 +584,6 @@ pub(super) fn handle_list_jobs(req_path: &str, state: &DaemonState) -> Result<Va
     let recent_json: Vec<Value> = recent_entries.into_iter().map(|(_, v)| v).collect();
 
     let pool = sched.status(now_ms).map_err(|e| e.to_string())?;
-    let max_queue_depth = sched.config().policy.max_queue_depth;
-    let uptime_ms = now_ms.saturating_sub(state.started_at_ms);
-
     Ok(json!({
         "ok": true,
         "nowMs": now_ms,
@@ -594,12 +591,12 @@ pub(super) fn handle_list_jobs(req_path: &str, state: &DaemonState) -> Result<Va
             "port": state.bind_addr.port(),
             "pid": std::process::id(),
             "startedAtMs": state.started_at_ms,
-            "uptimeMs": uptime_ms,
+            "uptimeMs": now_ms.saturating_sub(state.started_at_ms),
             "writerEnabled": state.writer_enabled,
             "activeJobs": active_count,
             "runningJobs": running_count,
             "queuedJobs": queued_count,
-            "maxQueueDepth": max_queue_depth,
+            "maxQueueDepth": sched.config().policy.max_queue_depth,
             "totalJobs": total_jobs,
             "startupReapedWorktrees": state.startup_reaped_worktrees,
         },
@@ -608,6 +605,7 @@ pub(super) fn handle_list_jobs(req_path: &str, state: &DaemonState) -> Result<Va
         "slots": {
             "cliAccounts": pool.cli_accounts,
             "endpoints": pool.endpoints,
+            "slotUsage": super::slot_ledger_api::build_slot_usage_payload(req_path, &sched, now_ms),
             "readyForDispatch": pool.ready_for_dispatch,
             "maxGlobalConcurrency": pool.max_global_concurrency,
             "globalInFlight": pool.global_in_flight,

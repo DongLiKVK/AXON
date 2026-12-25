@@ -8,6 +8,7 @@ mod pool_ledger_telemetry;
 pub mod replay_projection;
 pub mod scheduler;
 pub mod schema;
+pub mod slot_ledger;
 pub mod store;
 pub mod worktree_git;
 
@@ -23,6 +24,7 @@ pub use pool_ledger::{
     StoredSlotHealth, StoredSlotObservation, TokenUsageBreakdown, VerificationOutcome,
     accumulate_logical_task_cost,
 };
+pub use slot_ledger::{StoredSlotLedgerPage, StoredSlotUsageSummary, StoredSlotUsageWindows};
 pub use scheduler::{
     LeaseHandle, QueueStatus, QueueTaskRow, ReclaimReport, RecoveryDiagnosis,
     UnknownReservationInfo,

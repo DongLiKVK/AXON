@@ -1274,6 +1274,25 @@ impl PoolScheduler {
         cache.probed_at_ms = wall_now_ms();
         Ok(())
     }
+
+    pub fn summarize_slot_usage_windows(
+        &self,
+        since_today_ms: u64,
+        since_7d_ms: u64,
+    ) -> Result<BTreeMap<String, crate::ledger::SlotUsageWindows>, PoolError> {
+        let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.summarize_slot_usage_windows(since_today_ms, since_7d_ms)
+    }
+
+    pub fn query_slot_ledger(
+        &self,
+        slot_id: &str,
+        since_ms: Option<u64>,
+        limit: usize,
+    ) -> Result<crate::ledger::SlotLedgerPage, PoolError> {
+        let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.query_slot_ledger(slot_id, since_ms, limit)
+    }
 }
 
 #[cfg(test)]

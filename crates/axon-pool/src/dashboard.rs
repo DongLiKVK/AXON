@@ -139,11 +139,25 @@ section{margin-bottom:20px}
 .mitem input[type="checkbox"]{margin:0;cursor:pointer}
 .card-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding-top:4px;border-top:1px solid var(--bdr);margin-top:auto}
 .card-actions button{padding:4px 8px;font-size:11px}
+.card.clickable{cursor:pointer;transition:border-color .15s}
+.card.clickable:hover{border-color:var(--bl)}
+.card.selected{border-color:var(--bl);box-shadow:0 0 0 1px var(--bl)}
+.usage-box{padding:6px 8px;border-radius:8px;background:var(--elev);border:1px solid var(--bdr);display:flex;flex-direction:column;gap:2px;font-size:11px}
+.usage-main{font-weight:600;color:var(--txt);font-family:var(--mono)}
+.usage-sub{color:var(--mut);font-family:var(--mono)}
+.ledger-panel{background:var(--card);border:1px solid var(--bl);border-radius:12px;padding:14px 16px;margin-bottom:14px;display:flex;flex-direction:column;gap:10px}
+.kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px}
+.kpi{background:var(--elev);border:1px solid var(--bdr);border-radius:8px;padding:8px 10px}
+.kpi-lbl{font-size:11px;color:var(--mut)}
+.kpi-val{font-size:14px;font-weight:700;font-family:var(--mono);margin-top:2px}
+.kpi-sub{font-size:11px;color:var(--mut);font-family:var(--mono);margin-top:1px}
+.lrow-hd{display:grid;grid-template-columns:72px 76px 108px 1fr auto auto;gap:8px;align-items:center;padding:8px 12px;cursor:pointer;font-size:12px}
+.lrow-hd:hover{background:var(--elev)}
 button:disabled{opacity:.55;cursor:wait}
 details{font-size:12px;color:var(--mut)}
 details summary{cursor:pointer;color:var(--txt);margin-bottom:6px}
 footer{margin-top:26px;padding-top:14px;border-top:1px solid var(--bdr);text-align:center;font-size:12px;color:var(--mut)}
-@media (max-width:720px){.trow-hd{grid-template-columns:1fr auto}}
+@media (max-width:720px){.trow-hd,.lrow-hd{grid-template-columns:1fr auto}}
 </style>
 </head>
 <body>
@@ -154,6 +168,7 @@ footer{margin-top:26px;padding-top:14px;border-top:1px solid var(--bdr);text-ali
       <span class="pill">127.0.0.1:__AXON_PORT__</span>
       <span id="connPill" class="pill ok"><span class="dot pulse"></span><span>已连接 · 实时刷新</span></span>
       <span id="sumPill" class="pill">空闲 · 0 槽位就绪</span>
+      <span id="tokPill" class="pill" style="display:none"></span>
       <span id="hgPill" class="pill" style="display:none"></span>
     </div>
     <div class="ctrl-row">
@@ -165,7 +180,7 @@ footer{margin-top:26px;padding-top:14px;border-top:1px solid var(--bdr);text-ali
   <div id="errBanner" class="banner"></div>
   <section><div class="sec-hd"><h2>任务编排 (Missions)</h2><div class="chips"><span id="missionSsePill" class="pill">SSE 连接中</span><span id="missionCount" class="meta"></span></div></div><div id="missionHost"></div></section>
   <section><div class="sec-hd"><h2>正在执行与排队中的子代理</h2><span id="activeCount" class="meta"></span></div><div id="activeHost"></div></section>
-  <section><div class="sec-hd"><h2>算力池槽位状态</h2><div class="ctrl-row"><span id="slotMeta" class="meta"></span><button id="addEpBtn" class="active" type="button">+ 添加中转站 API</button></div></div><div id="epEditorHost"></div><div id="slotHost"></div></section>
+  <section><div class="sec-hd"><h2>算力池槽位状态</h2><div class="ctrl-row"><div id="usageWinTabs" class="chips"></div><span id="slotMeta" class="meta"></span><button id="addEpBtn" class="active" type="button">+ 添加中转站 API</button></div></div><div id="epEditorHost"></div><div id="slotLedgerHost"></div><div id="slotHost"></div></section>
   <section><div class="sec-hd"><h2>最近交付记录</h2><div id="filterTabs" class="chips"></div></div><div id="recentHost"></div></section>
   <footer>AXON / 本地仅回环展示 · 自动刷新 1.5s · 不包含完整提示词或凭据</footer>
 </div>
@@ -175,7 +190,9 @@ footer{margin-top:26px;padding-top:14px;border-top:1px solid var(--bdr);text-ali
 const CFG={port:__AXON_PORT__,token:"__AXON_UI_TOKEN__"};
 const STAGES={queued:"排队中",creating_worktree:"创建隔离工作树",probing_slots:"探测可用槽位",models:"读取模型列表",usage:"检查账号额度",prefill:"首字预填充",running_model:"模型执行中",running:"模型执行中",thinking:"思考中",tool:"调用工具",text:"生成输出",verifying:"运行验证命令",quota_after:"收尾额度采样",inspecting_changes:"核查工作树改动",cancelling:"终止中",completed:"已完成",failed:"失败",cancelled:"已取消"};
 const FILTERS=[["all","全部"],["writer","写入"],["readonly","只读"],["failed","失败/取消"]];
-const expandedIds=new Set(),loadedOutputs=new Map(),loadedDiffs=new Map(),cancelArmed=new Map(),deleteArmed=new Map();
+const expandedIds=new Set(),ledgerExpandedIds=new Set(),loadedOutputs=new Map(),loadedDiffs=new Map(),cancelArmed=new Map(),deleteArmed=new Map();
+const USAGE_WINS=[["today","今日"],["7d","7天"],["all","累计"]];
+let usageWindow="all",selectedSlotId=null,slotLedgerData=null,slotLedgerLoading=false,slotLedgerError=null;
 let showAllEndpoints=false,activeFilter="all",paused=false,pollTimer=null,lastData=null,clockSkewMs=0;
 let globalMaxCostTier="free_pool",epEditorState=null;
 const missionsMap=new Map();
@@ -184,6 +201,12 @@ let missionOrder=[],missionEs=null,missionSseOk=false;
 const $=id=>document.getElementById(id);
 const el=(tag,cls,txt)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(txt!==undefined&&txt!==null)n.textContent=String(txt);return n;};
 const fmtSec=s=>{const v=Math.max(0,Math.floor(s||0));if(v<60)return v+"s";const m=Math.floor(v/60),r=v%60;return m<60?(m+"m "+r+"s"):(Math.floor(m/60)+"h "+(m%60)+"m");};
+const fmtTok=n=>{if(n==null||!Number.isFinite(Number(n)))return "-";const v=Number(n);if(v>=1e6)return (v/1e6).toFixed(2)+"M";if(v>=1e3)return (v/1e3).toFixed(1)+"k";return String(Math.round(v));};
+const pad2=n=>String(n).padStart(2,"0");
+const fmtTs=ms=>{if(!ms)return "-";const d=new Date(Number(ms));return pad2(d.getMonth()+1)+"-"+pad2(d.getDate())+" "+pad2(d.getHours())+":"+pad2(d.getMinutes())+":"+pad2(d.getSeconds());};
+const localTodayStartMs=()=>{const d=new Date();return new Date(d.getFullYear(),d.getMonth(),d.getDate()).getTime();};
+const windowSinceMs=w=>w==="today"?localTodayStartMs():w==="7d"?(localTodayStartMs()-6*86400000):null;
+const pickWinStats=(map,id)=>{const u=map&&map[id];return !u?null:usageWindow==="today"?u.today:usageWindow==="7d"?u.last7d:u.allTime;};
 const stageZh=s=>STAGES[s]||s||"执行中";
 const roleZh=r=>r==="writer"?"工作树写入":"只读调研";
 const nowServerMs=()=>Date.now()+clockSkewMs;
@@ -229,6 +252,8 @@ function renderTop(d){
     hp.textContent="CPU "+(hg.cpuUsedPercent!=null?hg.cpuUsedPercent+"%":"-")+" · 内存 "+(hg.memoryUsedPercent!=null?hg.memoryUsedPercent+"%":"-")+" · 上限 "+(hg.effectiveGlobalConcurrency!=null?hg.effectiveGlobalConcurrency:"-");
     hp.title=hg.reason||"主机负载保护";
   }else hp.style.display="none";
+  const tp=$("tokPill"),tot=d.ledger&&d.ledger.totalTokens;
+  if(tp){if(tot>0){tp.style.display="inline-flex";tp.textContent="累计 "+fmtTok(tot)+" tok";}else tp.style.display="none";}
 }
 
 function activityPill(j,now){
@@ -334,15 +359,139 @@ function appendQuotaRow(card,label,rawFrac,resetRaw,extraTag){
   card.append(el("div","meta",txt),br);
 }
 
+function appendUsageBox(card,st){
+  const box=el("div","usage-box");
+  if(st&&st.tokenKnownCalls>0){
+    const hit=st.promptTokens>0?Math.round(st.cachedPromptTokens*100/st.promptTokens):0;
+    box.append(el("div","usage-main","总计 "+fmtTok(st.totalTokens)+" tok · "+st.calls+" 次"));
+    box.append(el("div","usage-sub","入 "+fmtTok(st.promptTokens)+" · 缓 "+fmtTok(st.cachedPromptTokens)+" ("+hit+"%) · 出 "+fmtTok(st.completionTokens)));
+  }else if(st&&st.calls>0){
+    box.append(el("div","usage-main","调用 "+st.calls+" 次 · 订阅制无明细"));
+    box.append(el("div","usage-sub","成功 "+st.completed+" · 失败 "+st.failed+(st.avgLatencyMs?" · 均耗时 "+fmtSec(st.avgLatencyMs/1000):"")));
+  }else{
+    box.append(el("div","usage-sub","本时段暂无调用"));
+  }
+  card.append(box);
+}
+
+function tokTip(u){
+  if(!u)return "";
+  const p=u.promptTokens??u.prompt_tokens,c=u.cachedPromptTokens??u.cached_prompt_tokens,o=u.completionTokens??u.completion_tokens;
+  return "入 "+fmtTok(p)+" · 缓 "+fmtTok(c)+" · 出 "+fmtTok(o);
+}
+
+function makeTokChip(u){
+  const tot=u&&(u.totalTokens??u.total_tokens);
+  const p=u&&(u.promptTokens??u.prompt_tokens),o=u&&(u.completionTokens??u.completion_tokens);
+  const val=tot!=null?tot:(p!=null||o!=null?(Number(p||0)+Number(o||0)):null);
+  if(val==null||val===0)return el("span","chip","订阅制无明细");
+  const ch=el("span","chip",fmtTok(val)+" tok");ch.title=tokTip(u);return ch;
+}
+
+function renderUsageWinTabs(){
+  const host=$("usageWinTabs");if(!host)return;host.replaceChildren();
+  for(const [k,lbl] of USAGE_WINS){
+    const b=el("button",usageWindow===k?"active":"",lbl);b.type="button";
+    b.onclick=()=>{if(usageWindow===k)return;usageWindow=k;renderUsageWinTabs();if(lastData)renderSlots(lastData);if(selectedSlotId)loadSlotLedger(selectedSlotId,false);};
+    host.append(b);
+  }
+}
+
+async function loadSlotLedger(slotId,shouldScroll){
+  selectedSlotId=slotId;slotLedgerLoading=true;slotLedgerError=null;
+  renderSlotLedger();if(lastData)renderSlots(lastData);
+  const since=windowSinceMs(usageWindow);
+  const qs="window="+encodeURIComponent(usageWindow)+"&limit=50"+(since!=null?("&sinceMs="+since):"");
+  try{
+    const r=await fetch("/api/slots/"+encodeURIComponent(slotId)+"/ledger?"+qs,{cache:"no-store"});
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok||!d.ok)throw new Error(d.error||("HTTP "+r.status));
+    if(selectedSlotId===slotId)slotLedgerData=d;
+  }catch(e){if(selectedSlotId===slotId)slotLedgerError=e.message;}
+  finally{if(selectedSlotId===slotId){slotLedgerLoading=false;renderSlotLedger();}}
+  if(shouldScroll){const h=$("slotLedgerHost");if(h&&h.scrollIntoView)h.scrollIntoView({behavior:"smooth",block:"nearest"});}
+}
+
+function toggleSlotLedger(slotId,forceOpen){
+  if(!forceOpen&&selectedSlotId===slotId){selectedSlotId=null;slotLedgerData=null;slotLedgerError=null;renderSlotLedger();if(lastData)renderSlots(lastData);return;}
+  loadSlotLedger(slotId,true);
+}
+
+function renderSlotLedger(){
+  const host=$("slotLedgerHost");if(!host)return;host.replaceChildren();
+  if(!selectedSlotId)return;
+  const panel=el("div","ledger-panel"),hd=el("div","sec-hd"),left=el("div","chips"),right=el("div","ctrl-row");
+  const d=slotLedgerData&&slotLedgerData.slotId===selectedSlotId?slotLedgerData:null;
+  left.append(el("strong","",d?(d.displayName||d.slotId):selectedSlotId),el("span","chip",selectedSlotId));
+  if(d&&d.model)left.append(el("span","chip",d.model));
+  if(d&&d.costTier)left.append(el("span","chip",d.costTier));
+  for(const [k,lbl] of USAGE_WINS){
+    const b=el("button",usageWindow===k?"active":"",lbl);b.type="button";
+    b.onclick=()=>{if(usageWindow===k)return;usageWindow=k;renderUsageWinTabs();if(lastData)renderSlots(lastData);loadSlotLedger(selectedSlotId,false);};
+    right.append(b);
+  }
+  const rb=el("button","","刷新");rb.type="button";rb.onclick=()=>loadSlotLedger(selectedSlotId,false);
+  const cb=el("button","","关闭");cb.type="button";cb.onclick=()=>{selectedSlotId=null;slotLedgerData=null;slotLedgerError=null;renderSlotLedger();if(lastData)renderSlots(lastData);};
+  right.append(rb,cb);hd.append(left,right);panel.append(hd);
+  if(slotLedgerError)panel.append(el("div","errbox","加载槽位账本失败："+slotLedgerError));
+  if(slotLedgerLoading&&!d)panel.append(el("div","meta","正在加载槽位调用账本..."));
+  if(d){
+    const s=d.summary||{},kg=el("div","kpi-grid");
+    const addKpi=(lbl,val,sub)=>{const k=el("div","kpi");k.append(el("div","kpi-lbl",lbl),el("div","kpi-val",val));if(sub)k.append(el("div","kpi-sub",sub));kg.append(k);};
+    const hit=s.promptTokens>0?Math.round(s.cachedPromptTokens*100/s.promptTokens):0;
+    addKpi("调用次数",String(s.calls||0),"成功 "+(s.completed||0)+" · 失败 "+(s.failed||0));
+    addKpi("总 Token",s.tokenKnownCalls>0?fmtTok(s.totalTokens):"订阅制无明细",s.tokenKnownCalls>0?(s.tokenKnownCalls+" 次含明细"):"");
+    addKpi("输入 / 缓存命中",s.tokenKnownCalls>0?fmtTok(s.promptTokens):"-",s.tokenKnownCalls>0?("缓 "+fmtTok(s.cachedPromptTokens)+" ("+hit+"%)"):"");
+    addKpi("输出 Token",s.tokenKnownCalls>0?fmtTok(s.completionTokens):"-","");
+    addKpi("平均耗时",s.avgLatencyMs?fmtSec(s.avgLatencyMs/1000):"-",s.lastUsedAtMs?("最近 "+fmtTs(s.lastUsedAtMs)):"");
+    panel.append(kg);
+    const list=d.entries||[];
+    if(!list.length)panel.append(el("div","empty","该槽位在当前时段暂无调用记录。"));
+    else{
+      const tbl=el("div","tbl");
+      for(const j of list){
+        const row=el("div","trow"),rh=el("div","lrow-hd");
+        rh.append(
+          el("span","pill "+(j.status==="completed"?"ok":j.status==="failed"?"rd":"am"),j.stageLabel||stageZh(j.status)),
+          el("span","pill "+(j.role==="writer"?"vi":"bl"),roleZh(j.role)),
+          el("span","meta",fmtTs(j.finishedAtMs||j.createdAtMs)),
+          el("span","title",j.title||j.jobId),
+          makeTokChip(j.usage),
+          el("span","meta",j.latencyMs!=null?fmtSec(j.latencyMs/1000):"-")
+        );
+        rh.onclick=()=>{if(ledgerExpandedIds.has(j.jobId))ledgerExpandedIds.delete(j.jobId);else ledgerExpandedIds.add(j.jobId);renderSlotLedger();};
+        row.append(rh);
+        if(ledgerExpandedIds.has(j.jobId)){
+          const dr=el("div","drawer"),os=loadedOutputs.get(j.jobId);
+          if(j.error)dr.append(el("div","errbox",j.error));
+          if(j.summaryPreview)dr.append(el("pre","pre",j.summaryPreview));
+          if(j.hasOutput||os){
+            const ob=el("button","",os?(os.hasMore?"加载更多输出":"重新加载输出"):"加载完整输出");ob.type="button";
+            ob.onclick=()=>loadOutput(j.jobId,Boolean(os&&os.hasMore));dr.append(el("div","chips",ob));
+          }
+          if(os)dr.append(el("pre","pre",os.text||"(空输出)"));
+          const det=el("details","");
+          det.append(el("summary","","技术元数据"),el("pre","pre",JSON.stringify({jobId:j.jobId,model:j.model,usage:j.usage,timings:j.timings,routingReason:j.routingReason,changedFiles:j.changedFiles},null,2)));
+          dr.append(det);row.append(dr);
+        }
+        tbl.append(row);
+      }
+      panel.append(tbl);
+    }
+  }
+  host.append(panel);
+}
+
 function renderSlots(d){
   const host=$("slotHost");host.replaceChildren();
-  const sl=d.slots||{},clis=(sl.cliAccounts||[]).filter(a=>a.enabled!==false),eps=sl.endpoints||[];
+  const sl=d.slots||{},clis=(sl.cliAccounts||[]).filter(a=>a.enabled!==false),eps=sl.endpoints||[],usageMap=sl.slotUsage||{};
   if(sl.maxCostTier)globalMaxCostTier=sl.maxCostTier;
   const priEps=eps.filter(e=>e.enabled&&(e.eligibleUnderPolicy||e.inFlight>0)),hidEps=eps.filter(e=>!e.enabled||(!e.eligibleUnderPolicy&&!e.inFlight));
   $("slotMeta").textContent="并发 "+(sl.globalInFlight||0)+"/"+(sl.maxGlobalConcurrency||"-")+" · 成本上限 "+globalMaxCostTier;
   const grid=el("div","slot-grid");
   for(const a of clis){
-    const c=el("div","card"),r1=el("div","row"),ch=el("div","chips");
+    const sid="cli:"+a.account,c=el("div","card clickable"+(selectedSlotId===sid?" selected":""),""),r1=el("div","row"),ch=el("div","chips");
+    c.onclick=ev=>{if(ev.target.closest("button,input,select,a"))return;toggleSlotLedger(sid,false);};
     r1.append(el("strong","",a.displayName||a.account),el("span","pill "+(a.inFlight>0?"bl":"ok"),(a.inFlight||0)+"/"+(a.maxConcurrency||1)));
     if(a.model)ch.append(el("span","chip",a.model));
     ch.append(el("span","chip",a.writerCapable?"写入/只读":"只读"));
@@ -362,10 +511,14 @@ function renderSlots(d){
       fill.style.width=pct+"%";br.append(fill);
       c.append(br,el("div","meta","剩余额度 "+pct+"%"+(a.budgetState?" · "+a.budgetState:"")));
     }else if(a.budgetState)c.append(el("div","meta","额度状态："+a.budgetState));
+    appendUsageBox(c,pickWinStats(usageMap,sid));
+    const act=el("div","card-actions"),lb=el("button",selectedSlotId===sid?"active":"","查看账本");
+    lb.type="button";lb.onclick=()=>toggleSlotLedger(sid,true);act.append(lb);c.append(act);
     grid.append(c);
   }
   for(const e of (showAllEndpoints?priEps.concat(hidEps):priEps)){
-    const c=el("div","card"),r1=el("div","row"),ch=el("div","chips");
+    const c=el("div","card clickable"+(selectedSlotId===e.id?" selected":""),""),r1=el("div","row"),ch=el("div","chips");
+    c.onclick=ev=>{if(ev.target.closest("button,input,select,a"))return;toggleSlotLedger(e.id,false);};
     const stCls=!e.enabled||!e.eligibleUnderPolicy?"":(e.inFlight>0?"bl":"ok");
     r1.append(el("strong","",e.displayName||e.id),el("span","pill "+stCls,(e.inFlight||0)+"/"+(e.maxConcurrency||1)));
     if(e.model)ch.append(el("span","chip",e.model));
@@ -377,12 +530,15 @@ function renderSlots(d){
     c.append(r1,ch);
     if(!e.enabled)c.append(el("div","meta","状态：已停用"));
     else if(e.skipReason)c.append(el("div","meta","受限："+e.skipReason));
+    appendUsageBox(c,pickWinStats(usageMap,e.id));
     const act=el("div","card-actions");
+    const lb=el("button",selectedSlotId===e.id?"active":"","查看账本");
+    lb.type="button";lb.onclick=()=>toggleSlotLedger(e.id,true);
     const editBtn=el("button","","编辑 / 获取模型");
     editBtn.type="button";editBtn.onclick=()=>openEditEndpoint(e.id);
     const togBtn=el("button","",e.enabled?"停用":"启用");
     togBtn.type="button";togBtn.onclick=()=>toggleEndpointEnabled(e.id,!e.enabled);
-    act.append(editBtn,togBtn);
+    act.append(lb,editBtn,togBtn);
     if(deleteArmed.has(e.id)){
       const okDel=el("button","danger","确认删除?");okDel.type="button";okDel.onclick=()=>doDeleteEndpoint(e.id);
       const keep=el("button","","保留");keep.type="button";
@@ -744,6 +900,7 @@ async function loadOutput(jobId,append){
     loadedOutputs.set(jobId,{text:(append?cur.text:"")+(d.chunk||""),nextOffset:d.nextOffset||0,hasMore:Boolean(d.hasMore),totalChars:d.totalChars||0});
   }catch(e){loadedOutputs.set(jobId,{text:"加载输出失败："+e.message,nextOffset:0,hasMore:false});}
   if(lastData)renderRecent(lastData);
+  if(selectedSlotId)renderSlotLedger();
 }
 
 async function loadDiff(jobId){
@@ -770,12 +927,13 @@ function renderRecent(d){
   if(!list.length){host.append(el("div","empty","暂无符合筛选条件的交付记录。"));return;}
   const tbl=el("div","tbl");
   for(const j of list){
-    const row=el("div","trow"),hd=el("div","trow-hd"),dur=j.latencyMs??j.durationMs;
+    const row=el("div","trow"),hd=el("div","trow-hd"),dur=j.latencyMs??j.durationMs,metaCh=el("div","chips");
+    metaCh.append(el("span","chip",j.slotDisplayName||j.slotId||"-"),makeTokChip(j.usage));
     hd.append(
       el("span","pill "+(j.status==="completed"?"ok":j.status==="failed"?"rd":"am"),stageZh(j.status)),
       el("span","pill "+(j.role==="writer"?"vi":"bl"),roleZh(j.role)),
       el("span","title",j.title||j.jobId),
-      el("span","chip",j.slotDisplayName||j.slotId||"-"),
+      metaCh,
       el("span","meta",dur!=null?fmtSec(dur/1000):"-")
     );
     hd.onclick=()=>{if(expandedIds.has(j.jobId))expandedIds.delete(j.jobId);else expandedIds.add(j.jobId);renderRecent(d);};
@@ -901,7 +1059,7 @@ function connectMissionSse(){
 
 async function pollNow(){
   try{
-    const r=await fetch("/api/jobs?limit=60",{cache:"no-store"});
+    const r=await fetch("/api/jobs?limit=60&todayStartMs="+localTodayStartMs(),{cache:"no-store"});
     if(!r.ok)throw new Error("HTTP "+r.status);
     const d=await r.json();
     if(d.nowMs)clockSkewMs=d.nowMs-Date.now();
@@ -917,7 +1075,7 @@ $("themeBtn").onclick=toggleTheme;
 $("addEpBtn").onclick=openCreateEndpoint;
 document.addEventListener("visibilitychange",()=>{schedulePoll();if(!document.hidden&&!paused)pollNow();});
 setInterval(()=>{const now=nowServerMs();document.querySelectorAll("[data-tick-base]").forEach(n=>updateTickEl(n,now));},1000);
-applyTheme(getTheme());renderFilterTabs();connectMissionSse();pollNow();schedulePoll();
+applyTheme(getTheme());renderUsageWinTabs();renderFilterTabs();connectMissionSse();pollNow();schedulePoll();
 })();
 </script>
 </body>
@@ -966,5 +1124,16 @@ mod tests {
         assert!(html.contains("5h 额度"));
         assert!(html.contains("周额度"));
         assert!(html.contains("resetAt"));
+    }
+
+    #[test]
+    fn renders_slot_usage_windows_and_ledger_drawer_controls() {
+        let html = render_dashboard_html(41820, "tok");
+        assert!(html.contains("id=\"slotLedgerHost\""));
+        assert!(html.contains("id=\"usageWinTabs\""));
+        assert!(html.contains("/api/slots/"));
+        assert!(html.contains("查看账本"));
+        assert!(html.contains("订阅制无明细"));
+        assert!(html.contains("todayStartMs"));
     }
 }
