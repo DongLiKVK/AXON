@@ -72,7 +72,7 @@ test('long-horizon suite has 12 unique lh-* tasks with ownedFiles and contextFil
 
   const manifest = buildFrozenManifest({ suite: 'long-horizon', baselineSha: 'a707a33' });
   assert.equal(manifest.protocolId, 'axon-real-billing-12pairs-long-horizon-v2');
-  assert.equal(manifest.timeoutMs, 180_000);
+  assert.equal(manifest.timeoutMs, 300_000);
   assert.equal(manifest.tasks.length, 12);
 });
 

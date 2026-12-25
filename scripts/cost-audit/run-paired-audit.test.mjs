@@ -331,6 +331,7 @@ test('createPoolMcpTransport pins slotId/maxCostTier, paginates output, writes e
     assert.equal(dispatchCall.args.slotId, 'deepseek-credits-pool');
     assert.equal(dispatchCall.args.maxCostTier, 'free_pool');
     assert.equal(dispatchCall.args.async, true);
+    assert.equal(dispatchCall.args.timeoutMs, 30_000);
     assert.match(dispatchCall.args.prompt, /## Editable Source Files \(ownedFiles\)/);
     assert.match(dispatchCall.args.prompt, /export const v = 1;/);
 

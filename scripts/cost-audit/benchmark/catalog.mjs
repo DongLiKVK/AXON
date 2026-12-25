@@ -309,7 +309,7 @@ export function buildFrozenManifest({
     (suite === 'long-horizon'
       ? 'axon-real-billing-12pairs-long-horizon-v2'
       : 'axon-real-billing-12pairs-v1');
-  const resolvedTimeoutMs = timeoutMs ?? (suite === 'long-horizon' ? 180_000 : 120_000);
+  const resolvedTimeoutMs = timeoutMs ?? (suite === 'long-horizon' ? 300_000 : 120_000);
   const resolvedBaselineSha = resolveBaselineSha(baselineSha);
   const tasks = listBenchmarkTasks({ suite }).map(task => {
     const digestPayload = {

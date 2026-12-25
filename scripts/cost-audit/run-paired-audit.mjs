@@ -628,6 +628,7 @@ export function createPoolMcpTransport({
           slotId,
           maxCostTier,
           async: true,
+          timeoutMs,
         },
         timeoutMs: Math.max(30_000, timeoutMs),
       });
