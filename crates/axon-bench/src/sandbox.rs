@@ -1,5 +1,8 @@
 //! Only verified LPAC + Job launches are supported. No host process fallback.
-use std::{io, path::Path};
+use std::{
+    io,
+    path::{Component, Path},
+};
 
 #[cfg(windows)]
 pub use axon_sandbox::{Child, Sandbox};
@@ -15,7 +18,80 @@ impl Sandbox {
     }
 }
 
+fn validate_sandbox_dir(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sandbox directory must not be empty",
+        ));
+    }
+    if let Some(raw) = dir.to_str() {
+        if raw.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sandbox directory must not be whitespace-only",
+            ));
+        }
+        if raw.chars().any(|c| c.is_control()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sandbox directory must not contain control characters",
+            ));
+        }
+        if raw.split(['/', '\\']).any(|seg| seg.trim() == "..") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sandbox directory must not contain path traversal",
+            ));
+        }
+    }
+    if dir
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sandbox directory must not contain path traversal",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_node_spec(node: &str) -> io::Result<&str> {
+    if node.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "node executable must not be empty or whitespace",
+        ));
+    }
+    if node != node.trim() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "node executable must not have leading or trailing whitespace",
+        ));
+    }
+    if node.chars().any(|c| c.is_control()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "node executable must not contain control characters",
+        ));
+    }
+    if node.split(['/', '\\']).any(|seg| seg.trim() == "..")
+        || Path::new(node)
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "node executable must not contain path traversal",
+        ));
+    }
+    Ok(node)
+}
+
 pub fn prepare(dir: &Path, node: Option<&str>) -> io::Result<Sandbox> {
+    validate_sandbox_dir(dir)?;
+    let node = node.map(validate_node_spec).transpose()?;
     use axon_security::{Level, Operation};
     let op = if node.is_some() {
         Operation::GeneratedCode
@@ -46,8 +122,25 @@ pub fn stop(child: &mut Child) {
 /// Keep credentials and local caches out of repository snapshots. This is a
 /// filter for known paths, not secret detection inside arbitrary source text.
 pub fn private_path(path: &str) -> bool {
+    if path.trim().is_empty() || path.chars().any(|c| c.is_control()) {
+        return true;
+    }
     path.split(['/', '\\']).any(|s| {
-        let n = s.to_ascii_lowercase();
+        let trimmed = s.trim();
+        if trimmed == ".." {
+            return true;
+        }
+        let base = if trimmed.len() == 2
+            && trimmed.as_bytes()[1] == b':'
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        {
+            trimmed
+        } else {
+            trimmed.split(':').next().unwrap_or(trimmed)
+        };
+        let n = base
+            .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+            .to_ascii_lowercase();
         matches!(
             n.as_str(),
             ".git"
@@ -76,6 +169,7 @@ pub fn private_path(path: &str) -> bool {
 /// Read tracked UTF-8 sources. Preserve only the existence of nonignored
 /// untracked names so post-merge drift checks cannot disclose their contents.
 pub fn node_inputs(root: &Path) -> io::Result<std::collections::BTreeMap<String, String>> {
+    validate_sandbox_dir(root)?;
     let files = std::process::Command::new("git")
         .current_dir(root)
         .args([
@@ -195,5 +289,67 @@ mod tests {
         assert_eq!(inputs["drift.flag"], "");
         assert!(!inputs.contains_key(".env"));
         assert!(!inputs.contains_key("ignored.txt"));
+    }
+
+    #[test]
+    fn prepare_rejects_empty_whitespace_and_traversal_specs() {
+        for bad_dir in ["", "   ", "\t\n", "../escape", "safe\\..\\escape", "dir\0x"] {
+            let err = prepare(Path::new(bad_dir), None)
+                .err()
+                .expect("invalid sandbox dir must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "dir={bad_dir:?}");
+        }
+
+        let valid_dir = Path::new("sandbox-work");
+        for bad_node in [
+            "",
+            "   ",
+            " node ",
+            "../node",
+            "bin\\..\\node.exe",
+            "node\0evil",
+        ] {
+            let err = prepare(valid_dir, Some(bad_node))
+                .err()
+                .expect("invalid node spec must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "node={bad_node:?}");
+        }
+    }
+
+    #[test]
+    fn private_path_rejects_empty_whitespace_traversal_and_padded_secrets() {
+        for blocked in [
+            "",
+            "   ",
+            "\t\n",
+            "../src/lib.rs",
+            "src/../lib.rs",
+            "src\\..\\lib.rs",
+            "src/ .. /lib.rs",
+            " .env ",
+            "dir/.env.",
+            "dir/.env.local ",
+            "certs/tls.key.",
+            "certs/tls.pem ",
+            ".git./config",
+            ".env:ads",
+            "src/ok\0.rs",
+        ] {
+            assert!(private_path(blocked), "expected private_path({blocked:?}) == true");
+        }
+
+        for allowed in ["src/lib.rs", "nested/app.test.js", "C:\\repo\\src\\main.rs"] {
+            assert!(!private_path(allowed), "expected private_path({allowed:?}) == false");
+        }
+    }
+
+    #[test]
+    fn node_inputs_rejects_empty_whitespace_and_traversal_roots() {
+        for bad_root in ["", "   ", "../outside", "a\\..\\outside"] {
+            let err = node_inputs(Path::new(bad_root))
+                .err()
+                .expect("invalid node_inputs root must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "root={bad_root:?}");
+        }
     }
 }

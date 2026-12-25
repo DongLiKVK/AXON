@@ -36,9 +36,16 @@ impl BackpressureLimiter {
     /// Block until a permit is available or `cancel` is set.
     pub fn acquire<'a>(&'a self, cancel: &AtomicBool) -> Result<PermitGuard<'a>, ProviderError> {
         let mut active = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while *active >= self.max_in_flight {
+        loop {
             if cancel.load(Ordering::Acquire) {
+                if *active < self.max_in_flight {
+                    self.cv.notify_one();
+                }
                 return Err(ProviderError::Cancelled);
+            }
+            if *active < self.max_in_flight {
+                *active += 1;
+                return Ok(PermitGuard { limiter: self });
             }
             let (guard, _) = self
                 .cv
@@ -46,8 +53,6 @@ impl BackpressureLimiter {
                 .unwrap_or_else(|e| e.into_inner());
             active = guard;
         }
-        *active += 1;
-        Ok(PermitGuard { limiter: self })
     }
 
     /// Acquire a permit immediately if below capacity, otherwise return `BackpressureExhausted`.
@@ -150,7 +155,8 @@ impl CircuitBreaker {
                     Ok(true)
                 } else {
                     let retry_after_ms =
-                        self.open_duration.saturating_sub(elapsed).as_millis() as u64;
+                        u64::try_from(self.open_duration.saturating_sub(elapsed).as_millis())
+                            .unwrap_or(u64::MAX);
                     Err(ProviderError::CircuitOpen {
                         failures: inner.consecutive_failures,
                         retry_after_ms: retry_after_ms.max(1),
@@ -191,6 +197,7 @@ impl CircuitBreaker {
         if is_probe || inner.consecutive_failures >= self.failure_threshold {
             inner.state = CircuitState::Open;
             inner.opened_at = Some(Instant::now());
+            inner.half_open_probe_in_flight = false;
         }
     }
 }
@@ -236,6 +243,32 @@ impl<P: Provider> GuardedProvider<P> {
     }
 }
 
+struct ProbeGuard<'a> {
+    breaker: &'a CircuitBreaker,
+    active: bool,
+}
+
+impl<'a> ProbeGuard<'a> {
+    fn new(breaker: &'a CircuitBreaker, is_probe: bool) -> Self {
+        Self {
+            breaker,
+            active: is_probe,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.breaker.record_failure(true, false);
+        }
+    }
+}
+
 impl<P: Provider> Provider for GuardedProvider<P> {
     fn name(&self) -> &str {
         self.inner.name()
@@ -252,23 +285,223 @@ impl<P: Provider> Provider for GuardedProvider<P> {
         on_event: &mut dyn FnMut(&StreamEvent),
     ) -> Result<ProviderResponse, ProviderError> {
         let is_probe = self.breaker.before_call()?;
-        let _permit = match self.limiter.acquire(cancel) {
-            Ok(p) => p,
-            Err(e) => {
-                self.breaker.record_failure(is_probe, false);
-                return Err(e);
-            }
-        };
+        let mut probe_guard = ProbeGuard::new(&self.breaker, is_probe);
+        let _permit = self.limiter.acquire(cancel)?;
         match self.inner.invoke(req, cancel, on_event) {
             Ok(resp) => {
+                probe_guard.disarm();
                 self.breaker.record_success();
                 Ok(resp)
             }
             Err(err) => {
+                probe_guard.disarm();
                 self.breaker
                     .record_failure(is_probe, should_trip_breaker(&err));
                 Err(err)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::UsageReport;
+    use std::collections::VecDeque;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::thread;
+
+    enum ScriptedOutcome {
+        Ok(&'static str),
+        Err(ProviderError),
+        Panic(&'static str),
+    }
+
+    struct ScriptedProvider {
+        outcomes: Mutex<VecDeque<ScriptedOutcome>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(outcomes: Vec<ScriptedOutcome>) -> Self {
+            Self {
+                outcomes: Mutex::new(outcomes.into()),
+            }
+        }
+    }
+
+    impl Provider for ScriptedProvider {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        fn source_kind(&self) -> ProviderSourceKind {
+            ProviderSourceKind::Mock
+        }
+
+        fn invoke(
+            &self,
+            req: &ProviderRequest,
+            _cancel: &AtomicBool,
+            _on_event: &mut dyn FnMut(&StreamEvent),
+        ) -> Result<ProviderResponse, ProviderError> {
+            let next = self
+                .outcomes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+                .expect("scripted outcome");
+            match next {
+                ScriptedOutcome::Ok(text) => Ok(ProviderResponse {
+                    request_id: req.request_id.clone(),
+                    response_id: "resp-1".into(),
+                    model: req.model.clone(),
+                    source_kind: ProviderSourceKind::Mock,
+                    text: text.into(),
+                    finish_reason: "stop".into(),
+                    usage: UsageReport::unknown("mock"),
+                    latency_ms: 1,
+                    deduplicated_chunks: 0,
+                    stream_events: Vec::new(),
+                }),
+                ScriptedOutcome::Err(err) => Err(err),
+                ScriptedOutcome::Panic(msg) => panic!("{msg}"),
+            }
+        }
+    }
+
+    #[test]
+    fn breaker_half_open_probe_failure_reopens_and_blocks_until_expiry() {
+        let breaker = CircuitBreaker::new(2, 40);
+        assert_eq!(breaker.state(), CircuitState::Closed);
+
+        assert!(!breaker.before_call().unwrap());
+        breaker.record_failure(false, true);
+        assert_eq!(breaker.state(), CircuitState::Closed);
+        assert_eq!(breaker.consecutive_failures(), 1);
+
+        assert!(!breaker.before_call().unwrap());
+        breaker.record_failure(false, true);
+        assert_eq!(breaker.state(), CircuitState::Open);
+        assert_eq!(breaker.consecutive_failures(), 2);
+
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+        assert!(breaker.before_call().unwrap());
+        assert!(matches!(
+            breaker.before_call(),
+            Err(ProviderError::CircuitOpen { failures: 2, .. })
+        ));
+
+        // Half-open probe failure must immediately re-open the breaker and block callers.
+        breaker.record_failure(true, true);
+        assert_eq!(breaker.state(), CircuitState::Open);
+        assert_eq!(breaker.consecutive_failures(), 3);
+        assert!(matches!(
+            breaker.before_call(),
+            Err(ProviderError::CircuitOpen { failures: 3, .. })
+        ));
+
+        // After the new open window expires, a successful probe closes and resets the breaker.
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+        assert!(breaker.before_call().unwrap());
+        breaker.record_success();
+        assert_eq!(breaker.state(), CircuitState::Closed);
+        assert_eq!(breaker.consecutive_failures(), 0);
+    }
+
+    #[test]
+    fn backpressure_permit_saturation_blocks_and_releases_on_drop_and_cancel() {
+        let limiter = Arc::new(BackpressureLimiter::new(2));
+        let pre_cancelled = AtomicBool::new(true);
+        assert!(matches!(
+            limiter.acquire(&pre_cancelled),
+            Err(ProviderError::Cancelled)
+        ));
+        assert_eq!(limiter.in_flight(), 0);
+
+        let p1 = limiter.try_acquire().unwrap();
+        let p2 = limiter.try_acquire().unwrap();
+        assert_eq!(limiter.in_flight(), 2);
+        assert!(matches!(
+            limiter.try_acquire(),
+            Err(ProviderError::BackpressureExhausted)
+        ));
+        assert!(matches!(
+            limiter.acquire(&pre_cancelled),
+            Err(ProviderError::Cancelled)
+        ));
+        assert_eq!(limiter.in_flight(), 2);
+
+        let limiter_t = limiter.clone();
+        let acquired = Arc::new(AtomicBool::new(false));
+        let acquired_t = acquired.clone();
+        let waiter = thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let permit = limiter_t.acquire(&cancel).unwrap();
+            acquired_t.store(true, Ordering::Release);
+            drop(permit);
+        });
+
+        thread::sleep(Duration::from_millis(25));
+        assert!(!acquired.load(Ordering::Acquire));
+
+        drop(p1);
+        waiter.join().unwrap();
+        assert!(acquired.load(Ordering::Acquire));
+        assert_eq!(limiter.in_flight(), 1);
+
+        drop(p2);
+        assert_eq!(limiter.in_flight(), 0);
+    }
+
+    #[test]
+    fn guarded_provider_releases_permit_and_half_open_probe_on_panic_and_error() {
+        let limiter = Arc::new(BackpressureLimiter::new(1));
+        let breaker = Arc::new(CircuitBreaker::new(1, 30));
+        let provider = GuardedProvider::new(
+            ScriptedProvider::new(vec![
+                ScriptedOutcome::Err(ProviderError::HttpStatus {
+                    status: 503,
+                    body: "busy".into(),
+                }),
+                ScriptedOutcome::Panic("probe panic"),
+                ScriptedOutcome::Err(ProviderError::Timeout),
+                ScriptedOutcome::Ok("recovered"),
+            ]),
+            limiter.clone(),
+            breaker.clone(),
+        );
+        let req = ProviderRequest::simple("r1", "mock", "hello");
+        let cancel = AtomicBool::new(false);
+
+        // Initial 503 trips breaker and releases permit.
+        let err = provider.invoke(&req, &cancel, &mut |_| {}).unwrap_err();
+        assert!(matches!(err, ProviderError::HttpStatus { status: 503, .. }));
+        assert_eq!(limiter.in_flight(), 0);
+        assert_eq!(breaker.state(), CircuitState::Open);
+
+        // Wait for HalfOpen; probe panics -> permit AND probe slot must both be released.
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = provider.invoke(&req, &cancel, &mut |_| {});
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(limiter.in_flight(), 0);
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+
+        // Next half-open probe fails with Timeout -> breaker re-opens and permit is released.
+        let err = provider.invoke(&req, &cancel, &mut |_| {}).unwrap_err();
+        assert!(matches!(err, ProviderError::Timeout));
+        assert_eq!(limiter.in_flight(), 0);
+        assert_eq!(breaker.state(), CircuitState::Open);
+
+        // After open duration elapses again, probe succeeds -> breaker closes.
+        thread::sleep(Duration::from_millis(40));
+        let resp = provider.invoke(&req, &cancel, &mut |_| {}).unwrap();
+        assert_eq!(resp.text, "recovered");
+        assert_eq!(limiter.in_flight(), 0);
+        assert_eq!(breaker.state(), CircuitState::Closed);
     }
 }

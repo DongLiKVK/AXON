@@ -20,9 +20,53 @@ pub fn default_build_cache_dir(state_dir: &Path) -> PathBuf {
     state_dir.join(BUILD_CACHE_DIR_NAME)
 }
 
+fn is_windows_drive_segment(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn normalize_cache_key_path(repo_root: &Path) -> String {
+    let raw = normalize_fs_path(repo_root);
+    let (prefix, rest) = if let Some(tail) = raw.strip_prefix("//") {
+        ("//", tail)
+    } else if let Some(tail) = raw.strip_prefix('/') {
+        ("/", tail)
+    } else {
+        ("", raw.as_str())
+    };
+
+    let mut segments: Vec<&str> = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                let min_depth = if prefix == "//" {
+                    2
+                } else if segments.first().is_some_and(|s| is_windows_drive_segment(s)) {
+                    1
+                } else {
+                    0
+                };
+                if segments.len() > min_depth && segments.last() != Some(&"..") {
+                    segments.pop();
+                } else if prefix.is_empty() && min_depth == 0 {
+                    segments.push("..");
+                }
+            }
+            _ => segments.push(part),
+        }
+    }
+
+    if prefix == "/" && segments.is_empty() {
+        String::new()
+    } else {
+        format!("{prefix}{}", segments.join("/"))
+    }
+}
+
 /// Return a stable 16-hex-char cache key derived from the normalized repository root path.
 pub fn repo_cache_hash(repo_root: &Path) -> String {
-    let normalized = normalize_fs_path(repo_root);
+    let normalized = normalize_cache_key_path(repo_root);
     let digest = sha256_hex(normalized.as_bytes());
     digest[..16.min(digest.len())].to_string()
 }
@@ -156,6 +200,7 @@ impl BuildCachePool {
             pool: self,
             slot_index,
             cargo_target_dir: self.slot_dir(repo_root, slot_index),
+            released: false,
         };
         fs::create_dir_all(&guard.cargo_target_dir)?;
         Ok(guard)
@@ -168,6 +213,7 @@ pub struct BuildCacheSlotGuard<'a> {
     pool: &'a BuildCachePool,
     slot_index: usize,
     cargo_target_dir: PathBuf,
+    released: bool,
 }
 
 impl BuildCacheSlotGuard<'_> {
@@ -182,11 +228,17 @@ impl BuildCacheSlotGuard<'_> {
 
 impl Drop for BuildCacheSlotGuard<'_> {
     fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
         let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = state.free_slots.get_mut(self.slot_index) {
-            *slot = true;
+            if !*slot {
+                *slot = true;
+                self.pool.cv.notify_one();
+            }
         }
-        self.pool.cv.notify_one();
     }
 }
 
@@ -343,6 +395,90 @@ mod tests {
         assert_eq!(h1.len(), 16);
         assert!(h1.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(h1, h2);
+    }
+
+    #[test]
+    fn repo_cache_hash_is_deterministic_across_normalized_and_nonexistent_path_variants() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("nested")).expect("create repo/nested");
+
+        let expected = repo_cache_hash(&repo);
+        assert_eq!(expected.len(), 16);
+        assert!(
+            expected
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, 'a'..='f'))
+        );
+        for variant in [
+            repo.clone(),
+            repo.join("."),
+            repo.join("nested").join(".."),
+            PathBuf::from(format!("{}/", repo.display())),
+        ] {
+            assert_eq!(repo_cache_hash(&variant), expected);
+        }
+
+        let missing = tmp.path().join("missing-repo");
+        let missing_expected = repo_cache_hash(&missing);
+        assert_eq!(missing_expected.len(), 16);
+        for variant in [
+            missing.join("."),
+            tmp.path().join(".").join("missing-repo").join("sub").join(".."),
+            PathBuf::from(format!("{}///.", missing.display())),
+        ] {
+            assert_eq!(repo_cache_hash(&variant), missing_expected);
+        }
+        assert_ne!(expected, missing_expected);
+    }
+
+    #[test]
+    fn release_and_reacquire_is_idempotent_across_normalized_repo_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = default_build_cache_dir(tmp.path());
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("sub")).expect("create repo/sub");
+
+        let pool = BuildCachePool::new(base, 1);
+        let expected_dir = pool.slot_dir(&repo, 0);
+
+        let variants = [
+            repo.clone(),
+            repo.join("."),
+            repo.join("sub").join(".."),
+            PathBuf::from(format!("{}/", repo.display())),
+        ];
+
+        for (round, variant) in variants.iter().enumerate() {
+            assert_eq!(pool.in_use_count(), 0);
+            let guard = match round % 3 {
+                0 => pool
+                    .try_acquire(variant)
+                    .expect("try_acquire")
+                    .expect("slot 0"),
+                1 => pool.acquire(variant).expect("acquire"),
+                _ => pool
+                    .acquire_timeout(variant, Duration::from_millis(50))
+                    .expect("acquire_timeout")
+                    .expect("slot 0"),
+            };
+            assert_eq!(guard.slot_index(), 0);
+            assert_eq!(guard.cargo_target_dir(), expected_dir.as_path());
+            assert!(guard.cargo_target_dir().is_dir());
+            assert_eq!(pool.in_use_count(), 1);
+            drop(guard);
+            assert_eq!(pool.in_use_count(), 0);
+        }
+
+        let blocked_base = tmp.path().join("blocked-base-file");
+        fs::write(&blocked_base, b"not a directory").expect("write file");
+        let blocked_pool = BuildCachePool::new(blocked_base, 1);
+        assert!(blocked_pool.try_acquire(&repo).is_err());
+        assert_eq!(
+            blocked_pool.in_use_count(),
+            0,
+            "failed prepare_guard must release slot back to pool"
+        );
     }
 
     #[test]

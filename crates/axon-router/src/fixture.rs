@@ -1,8 +1,101 @@
 //! Built-in offline synthetic trace dataset (explicitly tagged `offline_mock_trace`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use thiserror::Error;
 
 use crate::types::{OfflineModelTrace, OfflineTraceDataset, RouterPolicy};
+
+/// Validation errors returned when loading or checking an offline trace fixture.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum FixtureValidationError {
+    #[error("offline trace fixture origin must not be empty")]
+    EmptyOrigin,
+
+    #[error("offline trace fixture must contain at least one task")]
+    EmptyTasks,
+
+    #[error("offline trace fixture task id at index {index} must not be empty")]
+    BlankTaskId { index: usize },
+
+    #[error("offline trace fixture contains duplicate task id `{task_id}`")]
+    DuplicateTaskId { task_id: String },
+
+    #[error("offline trace fixture is missing entries for task `{task_id}`")]
+    MissingTaskEntry { task_id: String },
+
+    #[error("offline trace fixture has no model observations for task `{task_id}`")]
+    EmptyTaskEntry { task_id: String },
+
+    #[error("offline trace fixture has blank model name for task `{task_id}`")]
+    BlankModelName { task_id: String },
+
+    #[error("offline trace fixture has entry for undeclared task `{task_id}`")]
+    OrphanTaskEntry { task_id: String },
+}
+
+/// Validate an offline trace dataset before strategy evaluation.
+///
+/// Rejects empty origins, empty task lists, blank or duplicate task IDs,
+/// missing or empty task entry maps, blank model keys, and orphan entries.
+/// Deliberately preserves missing individual model observations and unknown
+/// costs (`None`) so strict unknown-outcome honesty remains intact.
+pub fn validate_offline_trace(
+    dataset: &OfflineTraceDataset,
+) -> Result<(), FixtureValidationError> {
+    if dataset.origin.trim().is_empty() {
+        return Err(FixtureValidationError::EmptyOrigin);
+    }
+    if dataset.tasks.is_empty() {
+        return Err(FixtureValidationError::EmptyTasks);
+    }
+
+    let mut seen_tasks = BTreeSet::new();
+    for (index, task_id) in dataset.tasks.iter().enumerate() {
+        if task_id.trim().is_empty() {
+            return Err(FixtureValidationError::BlankTaskId { index });
+        }
+        if !seen_tasks.insert(task_id.as_str()) {
+            return Err(FixtureValidationError::DuplicateTaskId {
+                task_id: task_id.clone(),
+            });
+        }
+
+        let Some(models) = dataset.entries.get(task_id) else {
+            return Err(FixtureValidationError::MissingTaskEntry {
+                task_id: task_id.clone(),
+            });
+        };
+        if models.is_empty() {
+            return Err(FixtureValidationError::EmptyTaskEntry {
+                task_id: task_id.clone(),
+            });
+        }
+        if models.keys().any(|model| model.trim().is_empty()) {
+            return Err(FixtureValidationError::BlankModelName {
+                task_id: task_id.clone(),
+            });
+        }
+    }
+
+    for entry_task_id in dataset.entries.keys() {
+        if !seen_tasks.contains(entry_task_id.as_str()) {
+            return Err(FixtureValidationError::OrphanTaskEntry {
+                task_id: entry_task_id.clone(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+/// Validate and return an offline trace fixture for evaluation.
+pub fn load_offline_trace(
+    dataset: OfflineTraceDataset,
+) -> Result<OfflineTraceDataset, FixtureValidationError> {
+    validate_offline_trace(&dataset)?;
+    Ok(dataset)
+}
 
 fn trace(
     passed: bool,
@@ -92,5 +185,116 @@ pub fn builtin_default_policy() -> RouterPolicy {
         budget_unit: "demo_logical_units".to_string(),
         budget_limit: 40,
         per_model_reserve: BTreeMap::from([("cheap".into(), 6), ("strong".into(), 25)]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_offline_trace_passes_validation_and_preserves_unknowns() {
+        let dataset = load_offline_trace(builtin_offline_trace()).unwrap();
+        assert_eq!(dataset.tasks.len(), 8);
+        assert_eq!(
+            dataset
+                .lookup("mock-unknown-cost", "cheap")
+                .and_then(|t| t.known_cost),
+            None
+        );
+        assert!(dataset.lookup("mock-missing-strong", "strong").is_none());
+    }
+
+    #[test]
+    fn rejects_empty_tasks_and_missing_entries() {
+        let empty_tasks = OfflineTraceDataset {
+            origin: "offline_mock_trace".into(),
+            tasks: Vec::new(),
+            entries: BTreeMap::new(),
+        };
+        assert_eq!(
+            load_offline_trace(empty_tasks),
+            Err(FixtureValidationError::EmptyTasks)
+        );
+
+        let missing_entry = OfflineTraceDataset {
+            origin: "offline_mock_trace".into(),
+            tasks: vec!["task-missing".into()],
+            entries: BTreeMap::new(),
+        };
+        assert_eq!(
+            validate_offline_trace(&missing_entry),
+            Err(FixtureValidationError::MissingTaskEntry {
+                task_id: "task-missing".into(),
+            })
+        );
+
+        let empty_models = OfflineTraceDataset {
+            origin: "offline_mock_trace".into(),
+            tasks: vec!["task-empty-models".into()],
+            entries: BTreeMap::from([("task-empty-models".into(), BTreeMap::new())]),
+        };
+        assert_eq!(
+            validate_offline_trace(&empty_models),
+            Err(FixtureValidationError::EmptyTaskEntry {
+                task_id: "task-empty-models".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_blank_duplicate_and_orphan_fixture_entries() {
+        let mut blank_origin = builtin_offline_trace();
+        blank_origin.origin = "   ".into();
+        assert_eq!(
+            validate_offline_trace(&blank_origin),
+            Err(FixtureValidationError::EmptyOrigin)
+        );
+
+        let blank_task = OfflineTraceDataset {
+            origin: "offline_mock_trace".into(),
+            tasks: vec!["  ".into()],
+            entries: BTreeMap::new(),
+        };
+        assert_eq!(
+            validate_offline_trace(&blank_task),
+            Err(FixtureValidationError::BlankTaskId { index: 0 })
+        );
+
+        let mut duplicate_task = builtin_offline_trace();
+        duplicate_task.tasks.push("mock-l1-a".into());
+        assert_eq!(
+            validate_offline_trace(&duplicate_task),
+            Err(FixtureValidationError::DuplicateTaskId {
+                task_id: "mock-l1-a".into(),
+            })
+        );
+
+        let blank_model = OfflineTraceDataset {
+            origin: "offline_mock_trace".into(),
+            tasks: vec!["task-1".into()],
+            entries: BTreeMap::from([(
+                "task-1".into(),
+                BTreeMap::from([(" \t ".into(), trace(true, 100, Some(1), None))]),
+            )]),
+        };
+        assert_eq!(
+            validate_offline_trace(&blank_model),
+            Err(FixtureValidationError::BlankModelName {
+                task_id: "task-1".into(),
+            })
+        );
+
+        let mut orphan_entry = builtin_offline_trace();
+        orphan_entry.entries.insert(
+            "undeclared-task".into(),
+            BTreeMap::from([("cheap".into(), trace(true, 100, Some(1), None))]),
+        );
+        assert_eq!(
+            validate_offline_trace(&orphan_entry),
+            Err(FixtureValidationError::OrphanTaskEntry {
+                task_id: "undeclared-task".into(),
+            })
+        );
     }
 }

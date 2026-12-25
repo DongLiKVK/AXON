@@ -1,6 +1,8 @@
 //! Types for offline routing strategy evaluation and strict unknown-outcome honesty.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -14,11 +16,106 @@ pub enum RoutingStrategy {
 }
 
 impl RoutingStrategy {
+    /// Parse a `->`-delimited tier list, trimming whitespace and dropping empty segments.
+    pub fn parse_tiers(raw: &str) -> Result<Vec<String>, RouterError> {
+        let tiers: Vec<String> = raw
+            .split("->")
+            .map(str::trim)
+            .filter(|tier| !tier.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if tiers.is_empty() {
+            return Err(RouterError::EmptyStrategy);
+        }
+        Ok(tiers)
+    }
+
+    /// Return a normalized copy with trimmed model/tier names and empty tier entries removed.
+    pub fn normalized(&self) -> Result<Self, RouterError> {
+        match self {
+            Self::SingleModel { model } => {
+                let trimmed = model.trim();
+                if trimmed.is_empty() {
+                    return Err(RouterError::EmptyStrategy);
+                }
+                Ok(Self::SingleModel {
+                    model: trimmed.to_string(),
+                })
+            }
+            Self::LowCostEscalate { tiers } => {
+                let cleaned: Vec<String> = tiers
+                    .iter()
+                    .map(|tier| tier.trim())
+                    .filter(|tier| !tier.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if cleaned.is_empty() {
+                    return Err(RouterError::EmptyStrategy);
+                }
+                Ok(Self::LowCostEscalate { tiers: cleaned })
+            }
+        }
+    }
+
+    /// Format a canonical strategy label, trimming whitespace and omitting empty tier entries.
     pub fn label(&self) -> String {
         match self {
-            Self::SingleModel { model } => format!("single_model:{model}"),
-            Self::LowCostEscalate { tiers } => format!("low_cost_escalate:{}", tiers.join("->")),
+            Self::SingleModel { model } => format!("single_model:{}", model.trim()),
+            Self::LowCostEscalate { tiers } => {
+                let cleaned: Vec<&str> = tiers
+                    .iter()
+                    .map(|tier| tier.trim())
+                    .filter(|tier| !tier.is_empty())
+                    .collect();
+                format!("low_cost_escalate:{}", cleaned.join("->"))
+            }
         }
+    }
+
+    /// Parse a strategy label (`single_model:<model>` or `low_cost_escalate:<t1>-><t2>`).
+    ///
+    /// Strategy prefixes are matched ASCII case-insensitively while preserving model/tier case.
+    pub fn parse_label(raw: &str) -> Result<Self, RouterError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(RouterError::EmptyStrategy);
+        }
+        let Some((kind, rest)) = trimmed.split_once(':') else {
+            return Err(RouterError::InvalidStrategy {
+                input: raw.to_string(),
+            });
+        };
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "single_model" => {
+                let model = rest.trim();
+                if model.is_empty() {
+                    return Err(RouterError::EmptyStrategy);
+                }
+                Ok(Self::SingleModel {
+                    model: model.to_string(),
+                })
+            }
+            "low_cost_escalate" => Ok(Self::LowCostEscalate {
+                tiers: Self::parse_tiers(rest)?,
+            }),
+            _ => Err(RouterError::InvalidStrategy {
+                input: raw.to_string(),
+            }),
+        }
+    }
+}
+
+impl fmt::Display for RoutingStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label())
+    }
+}
+
+impl FromStr for RoutingStrategy {
+    type Err = RouterError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_label(s)
     }
 }
 
@@ -69,6 +166,9 @@ pub enum RouterError {
 
     #[error("routing strategy has no models configured")]
     EmptyStrategy,
+
+    #[error("invalid routing strategy format: `{input}`")]
+    InvalidStrategy { input: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,4 +243,136 @@ pub struct ComparisonReport {
     pub disclaimer: String,
     pub baseline: StrategySummary,
     pub candidate: StrategySummary,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_trims_whitespace_and_omits_empty_tiers() {
+        let single = RoutingStrategy::SingleModel {
+            model: "  GPT-4o  ".into(),
+        };
+        assert_eq!(single.label(), "single_model:GPT-4o");
+        assert_eq!(single.to_string(), "single_model:GPT-4o");
+
+        let empty_single = RoutingStrategy::SingleModel {
+            model: "   ".into(),
+        };
+        assert_eq!(empty_single.label(), "single_model:");
+
+        let escalate = RoutingStrategy::LowCostEscalate {
+            tiers: vec![
+                "  cheap ".into(),
+                "   ".into(),
+                "\tStrong\n".into(),
+                "".into(),
+            ],
+        };
+        assert_eq!(escalate.label(), "low_cost_escalate:cheap->Strong");
+
+        let empty_tiers = RoutingStrategy::LowCostEscalate { tiers: vec![] };
+        assert_eq!(empty_tiers.label(), "low_cost_escalate:");
+
+        let blank_tiers = RoutingStrategy::LowCostEscalate {
+            tiers: vec![" ".into(), "\t".into()],
+        };
+        assert_eq!(blank_tiers.label(), "low_cost_escalate:");
+    }
+
+    #[test]
+    fn parse_label_handles_whitespace_case_and_empty_tiers() {
+        let single: RoutingStrategy = "  SINGLE_MODEL :  Claude-3.5  ".parse().unwrap();
+        assert_eq!(
+            single,
+            RoutingStrategy::SingleModel {
+                model: "Claude-3.5".into(),
+            }
+        );
+        assert_eq!(single.label().parse::<RoutingStrategy>().unwrap(), single);
+
+        let escalate: RoutingStrategy = "  Low_Cost_Escalate :  Cheap ->  -> Strong  "
+            .parse()
+            .unwrap();
+        assert_eq!(
+            escalate,
+            RoutingStrategy::LowCostEscalate {
+                tiers: vec!["Cheap".into(), "Strong".into()],
+            }
+        );
+        assert_eq!(
+            escalate.label().parse::<RoutingStrategy>().unwrap(),
+            escalate
+        );
+
+        assert_eq!(
+            RoutingStrategy::parse_label(""),
+            Err(RouterError::EmptyStrategy)
+        );
+        assert_eq!(
+            RoutingStrategy::parse_label("   "),
+            Err(RouterError::EmptyStrategy)
+        );
+        assert_eq!(
+            RoutingStrategy::parse_label("single_model:   "),
+            Err(RouterError::EmptyStrategy)
+        );
+        assert_eq!(
+            RoutingStrategy::parse_label("low_cost_escalate:"),
+            Err(RouterError::EmptyStrategy)
+        );
+        assert_eq!(
+            RoutingStrategy::parse_label("low_cost_escalate:  ->  "),
+            Err(RouterError::EmptyStrategy)
+        );
+        assert_eq!(
+            RoutingStrategy::parse_tiers(" ->  -> "),
+            Err(RouterError::EmptyStrategy)
+        );
+
+        assert_eq!(
+            RoutingStrategy::parse_label("unknown:foo"),
+            Err(RouterError::InvalidStrategy {
+                input: "unknown:foo".into(),
+            })
+        );
+        assert_eq!(
+            RoutingStrategy::parse_label("no_colon"),
+            Err(RouterError::InvalidStrategy {
+                input: "no_colon".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn normalized_rejects_empty_and_cleans_whitespace() {
+        assert_eq!(
+            RoutingStrategy::SingleModel {
+                model: "  ".into(),
+            }
+            .normalized(),
+            Err(RouterError::EmptyStrategy)
+        );
+        assert_eq!(
+            RoutingStrategy::LowCostEscalate { tiers: vec![] }.normalized(),
+            Err(RouterError::EmptyStrategy)
+        );
+        assert_eq!(
+            RoutingStrategy::LowCostEscalate {
+                tiers: vec![" \t ".into()],
+            }
+            .normalized(),
+            Err(RouterError::EmptyStrategy)
+        );
+        assert_eq!(
+            RoutingStrategy::LowCostEscalate {
+                tiers: vec![" cheap ".into(), "".into(), " Strong ".into()],
+            }
+            .normalized(),
+            Ok(RoutingStrategy::LowCostEscalate {
+                tiers: vec!["cheap".into(), "Strong".into()],
+            })
+        );
+    }
 }
