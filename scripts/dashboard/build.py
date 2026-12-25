@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -21,6 +22,167 @@ JSON_SCRIPT_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 PLACEHOLDERS = ("{{STYLES}}", "{{APP_DATA_JSON}}", "{{ITERATIONS_JSON}}", "{{APP_JS}}")
+_RUST_TEST_RE = re.compile(r"(?m)^\s*#\[(?:tokio::)?test\b")
+_RUST_CFG_TEST_RE = re.compile(r"^\s*#\[cfg\(test\)\]")
+_RUST_STRIP_RE = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"')
+_RUST_UNSAFE_RE = re.compile(r"\bunsafe\s*(?:\{|fn\b|impl\b|trait\b|extern\b|mod\b)")
+
+
+def _count_crate_metrics(crate_dir: Path) -> tuple[int, int, int, int]:
+    """Return (files, prod_lines, tests, unsafe_count) for a Rust crate directory."""
+    files = 0
+    prod_lines = 0
+    tests = 0
+    unsafe_count = 0
+
+    for rs_path in sorted(crate_dir.rglob("*.rs")):
+        rel = rs_path.relative_to(crate_dir)
+        if "target" in rel.parts:
+            continue
+        files += 1
+        text = rs_path.read_text(encoding="utf-8", errors="replace")
+        tests += len(_RUST_TEST_RE.findall(text))
+
+        is_test_file = (
+            "tests" in rel.parts
+            or rs_path.name == "tests.rs"
+            or rs_path.name.endswith("_tests.rs")
+        )
+        if not is_test_file:
+            for line in text.splitlines():
+                if _RUST_CFG_TEST_RE.match(line):
+                    break
+                prod_lines += 1
+
+        stripped = _RUST_STRIP_RE.sub(" ", text)
+        unsafe_count += len(_RUST_UNSAFE_RE.findall(stripped))
+
+    return files, prod_lines, tests, unsafe_count
+
+
+def _read_package_name(cargo_toml: Path, fallback_name: str) -> str:
+    try:
+        text = cargo_toml.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return fallback_name
+    in_pkg = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_pkg = stripped == "[package]"
+            continue
+        if in_pkg:
+            m = re.match(r'^name\s*=\s*"([^"]+)"', stripped)
+            if m:
+                return m.group(1)
+    return fallback_name
+
+
+def scan_client_repo(soma_repo: Path, fallback: dict | None) -> dict | None:
+    """Scan sibling axon-soma client repo and merge with curated fallback metadata."""
+    fb = fallback if isinstance(fallback, dict) else None
+    if not soma_repo.is_dir() or not (soma_repo / "Cargo.toml").is_file():
+        return dict(fb) if fb is not None else None
+
+    commit = run_git(soma_repo, "rev-parse", "--short", "HEAD") or (
+        str(fb.get("commit")) if fb and fb.get("commit") else "unknown"
+    )
+    branch = run_git(soma_repo, "rev-parse", "--abbrev-ref", "HEAD") or (
+        str(fb.get("branch")) if fb and fb.get("branch") else "main"
+    )
+
+    fb_crates_by_name: dict[str, dict] = {}
+    fb_order: list[str] = []
+    if fb and isinstance(fb.get("crates"), list):
+        for item in fb["crates"]:
+            if isinstance(item, dict) and item.get("name"):
+                cname = str(item["name"])
+                fb_crates_by_name[cname] = dict(item)
+                fb_order.append(cname)
+
+    discovered: dict[str, dict] = {}
+    discovered_order: list[str] = []
+    for root_name in ("crates", "apps"):
+        parent_dir = soma_repo / root_name
+        if not parent_dir.is_dir():
+            continue
+        for child in sorted(parent_dir.iterdir(), key=lambda p: p.name):
+            if not child.is_dir():
+                continue
+            cargo_toml = child / "Cargo.toml"
+            if not cargo_toml.is_file():
+                continue
+            cname = _read_package_name(cargo_toml, child.name)
+            files, prod_lines, tests, unsafe_count = _count_crate_metrics(child)
+            curated = fb_crates_by_name.get(cname, {})
+            entry = dict(curated)
+            entry["name"] = cname
+            entry["path"] = f"{root_name}/{child.name}"
+            entry["layer"] = str(curated.get("layer", "apps" if root_name == "apps" else "crates"))
+            entry["role"] = str(curated.get("role", ""))
+            entry["badges"] = list(curated.get("badges", []))
+            entry["files"] = files
+            entry["prodLines"] = prod_lines
+            entry["tests"] = tests
+            entry["unsafeCount"] = unsafe_count
+            discovered[cname] = entry
+            discovered_order.append(cname)
+
+    ordered_names: list[str] = []
+    for cname in fb_order:
+        if cname in discovered and cname not in ordered_names:
+            ordered_names.append(cname)
+    for cname in discovered_order:
+        if cname not in ordered_names:
+            ordered_names.append(cname)
+
+    scanned_crates = [discovered[cname] for cname in ordered_names]
+    totals = {
+        "crates": len(scanned_crates),
+        "files": sum(c["files"] for c in scanned_crates),
+        "prodLines": sum(c["prodLines"] for c in scanned_crates),
+        "tests": sum(c["tests"] for c in scanned_crates),
+        "unsafeCount": sum(c["unsafeCount"] for c in scanned_crates),
+    }
+
+    result: dict = {}
+    if fb is not None:
+        for key in ("name", "edition", "unsafePolicy", "protocolBoundary", "diagramNodes"):
+            if key in fb:
+                result[key] = fb[key]
+    result.setdefault("name", soma_repo.name or "axon-soma")
+    result["commit"] = commit
+    result["branch"] = branch
+    result["crates"] = scanned_crates
+    result["totals"] = totals
+    return result
+
+
+@contextmanager
+def memory_write_lock(events_path: Path):
+    """Acquire exclusive write lock matching scripts/axon_memory.py when events dir exists."""
+    if not events_path.parent.is_dir():
+        yield
+        return
+    lock_path = events_path.parent / ".write.lock"
+    with lock_path.open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def default_output_path() -> Path:
@@ -255,7 +417,6 @@ def merge_architecture(
         entry["protectedTests"] = protected_tests
         entry["protectedTestCount"] = len(protected_tests)
         entry["invariants"] = invariants
-        entry["modules"] = crate_modules
         merged_crates.append(entry)
 
         total_files += file_count
@@ -305,6 +466,7 @@ def merge_architecture(
     arch["describe"] = git_info["describe"]
     arch["crates"] = merged_crates
     arch["totals"] = totals
+    arch.pop("crateMeta", None)
     return arch
 
 
@@ -381,6 +543,7 @@ def build_dashboard(
     output: Path,
     events_path: Path,
     check_js: bool = False,
+    soma_repo: Path | None = None,
 ) -> dict:
     dashboard_dir = repo / "scripts" / "dashboard"
     data_dir = dashboard_dir / "data"
@@ -402,6 +565,26 @@ def build_dashboard(
     git_info = read_git_info(repo, loaded_data["health"])
 
     architecture = merge_architecture(loaded_data["architecture"], manifest, file_budget, loaded_data["health"], git_info)
+    soma_dir = soma_repo if soma_repo is not None else (repo.parent / "axon-soma")
+    client_repo = scan_client_repo(soma_dir, architecture.get("clientRepo"))
+    if client_repo:
+        architecture["clientRepo"] = client_repo
+        cr_totals = client_repo.get("totals", {}) if isinstance(client_repo.get("totals"), dict) else {}
+        cr_crates = client_repo.get("crates", []) if isinstance(client_repo.get("crates"), list) else []
+        arch_totals = architecture.setdefault("totals", {})
+        arch_totals["somaCrates"] = int(cr_totals.get("crates", len(cr_crates)))
+        arch_totals["somaProdLines"] = int(
+            cr_totals.get(
+                "prodLines",
+                sum(int(c.get("prodLines", 0)) for c in cr_crates if isinstance(c, dict)),
+            )
+        )
+        arch_totals["somaTests"] = int(
+            cr_totals.get(
+                "tests",
+                sum(int(c.get("tests", 0)) for c in cr_crates if isinstance(c, dict)),
+            )
+        )
     evaluated_at = (
         loaded_data["health"].get("evaluatedAt")
         or loaded_data["health"].get("evaluated_at")
@@ -433,8 +616,6 @@ def build_dashboard(
     }
 
     app_data_json = canonical_json(app_data)
-    events = read_events_readonly(events_path)
-    iterations_json = canonical_json(events)
 
     styles_css = (src_dir / "styles.css").read_text(encoding="utf-8")
     template_html = (src_dir / "template.html").read_text(encoding="utf-8")
@@ -446,16 +627,18 @@ def build_dashboard(
     if check_js:
         check_js_syntax(app_js)
 
-    html = (
-        template_html.replace("{{STYLES}}", styles_css)
-        .replace("{{APP_DATA_JSON}}", app_data_json)
-        .replace("{{ITERATIONS_JSON}}", iterations_json)
-        .replace("{{APP_JS}}", app_js)
-    )
-
-    validate_html(html, app_data_json, iterations_json)
-    html_bytes = html.encode("utf-8")
-    write_atomic(output, html_bytes)
+    with memory_write_lock(events_path):
+        events = read_events_readonly(events_path)
+        iterations_json = canonical_json(events)
+        html = (
+            template_html.replace("{{STYLES}}", styles_css)
+            .replace("{{APP_DATA_JSON}}", app_data_json)
+            .replace("{{ITERATIONS_JSON}}", iterations_json)
+            .replace("{{APP_JS}}", app_js)
+        )
+        validate_html(html, app_data_json, iterations_json)
+        html_bytes = html.encode("utf-8")
+        write_atomic(output, html_bytes)
 
     stats = {
         "output": str(output),
@@ -501,6 +684,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Run `node --check` on the assembled inline JS before writing output.",
     )
+    parser.add_argument(
+        "--soma-repo",
+        type=Path,
+        default=None,
+        help="Optional path to sibling axon-soma client repo; defaults to <repo>/../axon-soma.",
+    )
     return parser.parse_args(argv)
 
 
@@ -513,8 +702,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.events is not None
         else (output.parent / "Axon-Iterations" / "events.jsonl")
     )
+    soma_repo = args.soma_repo.expanduser().resolve() if args.soma_repo else None
 
-    stats = build_dashboard(repo=repo, output=output, events_path=events_path, check_js=args.check_js)
+    stats = build_dashboard(
+        repo=repo,
+        output=output,
+        events_path=events_path,
+        check_js=args.check_js,
+        soma_repo=soma_repo,
+    )
     print(f"Built {stats['output']}")
     print(f"  HTML template : {format_size(stats['template_bytes'])}")
     print(f"  CSS           : {format_size(stats['css_bytes'])}")

@@ -71,7 +71,7 @@
     const edition = arch.edition || "Rust Edition 2024";
     const violations = health.violations ?? totals.violations ?? 0;
 
-    const crates = totals.crates ?? (Array.isArray(arch.crates) ? arch.crates.length : 17);
+    const crates = totals.crates ?? (Array.isArray(arch.crates) ? arch.crates.length : 22);
     const prodLoc = totals.prodLines ?? totals.prodLoc ?? totals.prod_loc ?? totals.productionLines ?? 92243;
     const unitTests = totals.rustTests ?? totals.unitTests ?? totals.unit_tests ?? 703;
     const intTests = totals.nodeTests ?? totals.integrationTests ?? totals.integration_tests ?? 127;
@@ -101,8 +101,8 @@
           ${renderScoreRing(health.overallScore ?? 85.4, health.grade ?? "A-")}
           <div class="hero-stats">
             <div class="hero-stat">
-              <span class="hero-stat-val">${esc(crates)} Crates</span>
-              <span class="hero-stat-lbl muted">工作空间模块</span>
+              <span class="hero-stat-val">${esc(crates)}${totals.somaCrates ? ` + ${esc(totals.somaCrates)}` : ""} Crates</span>
+              <span class="hero-stat-lbl muted">${totals.somaCrates ? "引擎底座 + Soma 客户端" : "工作空间模块"}</span>
             </div>
             <div class="hero-stat">
               <span class="hero-stat-val">${esc(fmtNum(prodLoc))} 生产行</span>
@@ -129,10 +129,11 @@
 
     const score = health.overallScore ?? 85.4;
     const grade = health.grade ?? "A-";
-    const crates = totals.crates ?? 17;
-    const cli = totals.cliCommands ?? totals.cli ?? 20;
-    const mcp = totals.mcpTools ?? totals.mcp ?? 8;
-    const http = totals.httpEndpoints ?? totals.http ?? 17;
+    const crates = totals.crates ?? (Array.isArray(arch.crates) ? arch.crates.length : 22);
+    const cli = totals.cliCount ?? totals.cliCommands ?? totals.cli ?? 20;
+    const mcp = totals.mcpCount ?? totals.mcpTools ?? totals.mcp ?? 10;
+    const http = totals.httpCount ?? totals.httpEndpoints ?? totals.http ?? 17;
+    const somaSuffix = totals.somaCrates ? ` + ${totals.somaCrates} Soma` : "";
 
     const latest = uniqueIters[0];
     const iterSub = latest
@@ -156,7 +157,7 @@
 
         <button type="button" class="card kpi-card" data-go-sub="architecture:layers">
           <div class="kpi-label">架构规模</div>
-          <div class="kpi-value">${esc(crates)} <span class="kpi-unit">Crates</span></div>
+          <div class="kpi-value">${esc(crates)}${totals.somaCrates ? ` <span class="kpi-unit">${esc(somaSuffix)}</span>` : ` <span class="kpi-unit">Crates</span>`}</div>
           <div class="kpi-sub muted">${esc(cli)} CLI / ${esc(mcp)} MCP / ${esc(http)} HTTP</div>
         </button>
 

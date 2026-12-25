@@ -164,7 +164,20 @@ class DashboardBuildTests(unittest.TestCase):
         rounds = _pick_list(app_data.get("archive", {}), "rounds")
         releases = _pick_list(app_data.get("archive", {}), "versions", "releases")
 
-        self.assertEqual(len(crates), 17, f"Expected 17 crates, got {len(crates)}")
+        manifest = json.loads((REPO_ROOT / "scripts" / "module_manifest.json").read_text(encoding="utf-8"))
+        expected_crates = len(manifest.get("crates", []))
+        self.assertGreaterEqual(expected_crates, 22, f"Expected >= 22 manifest crates, got {expected_crates}")
+        self.assertEqual(len(crates), expected_crates, f"Expected {expected_crates} crates, got {len(crates)}")
+
+        client_repo = app_data.get("architecture", {}).get("clientRepo")
+        self.assertIsInstance(client_repo, dict, "Expected architecture.clientRepo to be a dict")
+        self.assertEqual(client_repo.get("name"), "axon-soma")
+        soma_crates = _pick_list(client_repo, "crates")
+        self.assertGreaterEqual(len(soma_crates), 13, f"Expected >= 13 axon-soma crates, got {len(soma_crates)}")
+
+        mcp_tools = _pick_list(app_data.get("architecture", {}).get("interfaces", {}), "mcp")
+        self.assertGreaterEqual(len(mcp_tools), 10, f"Expected >= 10 MCP tools, got {len(mcp_tools)}")
+
         self.assertEqual(len(dims), 17, f"Expected 17 ability dims, got {len(dims)}")
         self.assertEqual(len(peers), 8, f"Expected 8 peers, got {len(peers)}")
         self.assertEqual(len(idea_nodes), 76, f"Expected 76 idea journal nodes, got {len(idea_nodes)}")
