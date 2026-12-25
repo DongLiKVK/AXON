@@ -16,7 +16,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-core` | `crates` | 8 | 4406 | - | `-p axon-core --lib` |
 | `axon-monty` | `crates` | 3 | 839 | security | `-p axon-monty --lib` |
 | `axon-ops-adapter` | `acf` | 1 | 905 | protocol | `acf -p axon-ops-adapter --lib` |
-| `axon-pool` | `crates` | 41 | 26981 | core, provider, router, security, store | `-p axon-pool --lib` |
+| `axon-pool` | `crates` | 43 | 27467 | core, provider, router, security, store | `-p axon-pool --lib` |
 | `axon-protocol` | `acf` | 1 | 608 | - | `acf -p axon-protocol --lib` |
 | `axon-provider` | `crates` | 6 | 1332 | - | `-p axon-provider --lib` |
 | `axon-router` | `crates` | 6 | 2316 | - | `-p axon-router --lib` |
@@ -26,7 +26,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-store` | `crates` | 10 | 6702 | core | `-p axon-store --lib` |
 | `axon-swarm` | `crates` | 14 | 6024 | bench, core, security, store | `-p axon-swarm --lib` |
 
-## Hotspots & Protected Modules (47)
+## Hotspots & Protected Modules (45)
 | Path | ProdL | Role | Invariants |
 | --- | ---: | --- | --- |
 | `crates/axon-core/src/state.rs` | 2178 | `pure_core` | kani, lean4, protocol_model_check, test_guard |
@@ -52,9 +52,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `crates/axon-context/src/rust_index.rs` | 1073 | `pure_core` | - |
 | `crates/axon-cli/src/setup.rs` | 1070 | `io_shell` | test_guard |
 | `crates/axon-pool/src/scheduler/routing.rs` | 1063 | `pure_core` | test_guard |
-| `crates/axon-pool/src/scheduler/dispatch_exec.rs` | 1059 | `pure_core` | - |
 | `crates/axon-sandbox/src/windows.rs` | 1022 | `io_shell` | test_guard |
-| `crates/axon-pool/src/daemon/dispatch.rs` | 1016 | `io_shell` | test_guard |
 | `crates/axon-core/src/kani_proofs.rs` | 1005 | `test_helper` | kani, referee_protected, test_guard |
 | `crates/axon-router/src/online.rs` | 976 | `pure_core` | test_guard |
 | `crates/axon-cli/src/pipeline/attempt_exec.rs` | 951 | `io_shell` | - |

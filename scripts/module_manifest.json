@@ -149,8 +149,8 @@
         "axon-store"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
-      "file_count": 41,
-      "prod_lines": 26981,
+      "file_count": 43,
+      "prod_lines": 27467,
       "protected_tests": [
         "crates/axon-pool/tests/c_line_pool_concurrency.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
@@ -2179,7 +2179,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 184,
+      "budget_headroom": 498,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2193,7 +2193,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/daemon/dispatch.rs",
-      "prod_lines": 1016,
+      "prod_lines": 702,
       "protected_tests": [
         "crates/axon-pool/tests/closed_loop_spine.rs",
         "crates/axon-pool/tests/daemon_suite.rs",
@@ -2205,6 +2205,25 @@
       ],
       "role": "io_shell",
       "summary": "Rust module dispatch"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 685,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib dispatch_queue",
+      "invariants": [],
+      "path": "crates/axon-pool/src/daemon/dispatch_queue.rs",
+      "prod_lines": 515,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Rust module dispatch_queue"
     },
     {
       "budget_ceiling": 1200,
@@ -2739,7 +2758,26 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 141,
+      "budget_headroom": 403,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib dispatch_cli_writer",
+      "invariants": [],
+      "path": "crates/axon-pool/src/scheduler/dispatch_cli_writer.rs",
+      "prod_lines": 797,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "Execute an isolated workspace writer turn on the best eligible CLI account."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 653,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2751,7 +2789,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib dispatch_exec",
       "invariants": [],
       "path": "crates/axon-pool/src/scheduler/dispatch_exec.rs",
-      "prod_lines": 1059,
+      "prod_lines": 547,
       "protected_tests": [],
       "role": "pure_core",
       "summary": "Dispatch a read-only request across free OpenAI endpoints and CLI accounts (and paid tiers only if authorized)."

@@ -196,10 +196,6 @@
       "count": 1,
       "max_lines": 173
     },
-    "crates/axon-pool/src/daemon/dispatch.rs": {
-      "count": 2,
-      "max_lines": 589
-    },
     "crates/axon-pool/src/daemon/http_api.rs": {
       "count": 1,
       "max_lines": 429
@@ -231,10 +227,6 @@
     "crates/axon-pool/src/scheduler.rs": {
       "count": 1,
       "max_lines": 126
-    },
-    "crates/axon-pool/src/scheduler/dispatch_exec.rs": {
-      "count": 2,
-      "max_lines": 519
     },
     "crates/axon-pool/src/scheduler/routing.rs": {
       "count": 2,
