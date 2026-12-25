@@ -961,6 +961,22 @@ fn sanitize_progress_token(raw: &str, max_len: usize, allow_dot_colon: bool) -> 
     if token.is_empty() { None } else { Some(token) }
 }
 
+fn kill_child_process(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn spawn_dispatch_json(
     node_exe: &Path,
     script_path: &Path,
@@ -989,9 +1005,17 @@ fn spawn_dispatch_json(
             cmd.env(key, val);
         }
     }
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"] {
+        if let Ok(val) = env::var(key)
+            && !val.contains('@')
+        {
+            cmd.env(key, val);
+        }
+    }
     // Mark spawned CLI workers so host PreToolUse/Stop hooks never self-block.
     cmd.env("AXON_WORKER", "1")
-        .env("PYTHONDONTWRITEBYTECODE", "1");
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("AXON_CLI_TIMEOUT_MS", timeout_ms.to_string());
     if progress.is_some() {
         cmd.env(AXON_PROGRESS_ENV, "1");
     }
@@ -1011,8 +1035,7 @@ fn spawn_dispatch_json(
             let write_res = stdin.write_all(&payload).and_then(|()| stdin.flush());
             drop(stdin);
             if let Err(e) = write_res {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_process(&mut child);
                 return Err(PoolError::CliDriver(format!(
                     "failed writing prompt to dispatch.mjs stdin: {e}"
                 )));
@@ -1029,23 +1052,20 @@ fn spawn_dispatch_json(
 
     let status = loop {
         if cancel.load(Ordering::Acquire) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_child_process(&mut child);
             return Err(PoolError::Cancelled);
         }
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_process(&mut child);
                     return Err(PoolError::Timeout);
                 }
                 thread::sleep(POLL_INTERVAL);
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_process(&mut child);
                 return Err(PoolError::CliDriver(format!("wait failed: {e}")));
             }
         }

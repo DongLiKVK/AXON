@@ -1065,7 +1065,7 @@ impl PoolScheduler {
         }
 
         let effective_free_openai = free_openai.saturating_sub(pending_non_cli);
-        let overflow_non_cli = pending_non_cli.saturating_sub(free_openai);
+        let overflow_non_cli = Self::readonly_overflow_non_cli(req, pending_non_cli, free_openai);
         let effective_free_cli = free_cli
             .saturating_sub(pending_cli.saturating_add(overflow_non_cli))
             .min(

@@ -585,7 +585,7 @@ fn decide_http_writer_failure_cancelled_timeout_invalid_request_and_auth() {
     assert_eq!(
         timeout_clean.cooldown,
         CooldownAction::ApplyCooldown {
-            cooldown_ms: 30_000
+            cooldown_ms: 45_000
         }
     );
     assert_eq!(

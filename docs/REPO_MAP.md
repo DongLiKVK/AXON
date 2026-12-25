@@ -21,7 +21,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-monty` | `crates` | 3 | 839 | security | `-p axon-monty --lib` |
 | `axon-observability` | `acf` | 3 | 1060 | protocol | `acf -p axon-observability --lib` |
 | `axon-ops-adapter` | `acf` | 1 | 905 | protocol | `acf -p axon-ops-adapter --lib` |
-| `axon-pool` | `crates` | 55 | 33565 | core, provider, router, security, store | `-p axon-pool --lib` |
+| `axon-pool` | `crates` | 55 | 34610 | core, provider, router, security, store | `-p axon-pool --lib` |
 | `axon-protocol` | `acf` | 1 | 608 | - | `acf -p axon-protocol --lib` |
 | `axon-provider` | `crates` | 6 | 1475 | - | `-p axon-provider --lib` |
 | `axon-router` | `crates` | 6 | 2509 | - | `-p axon-router --lib` |
@@ -31,7 +31,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-store` | `crates` | 10 | 6856 | core | `-p axon-store --lib` |
 | `axon-swarm` | `crates` | 14 | 6387 | bench, core, security, store | `-p axon-swarm --lib` |
 
-## Hotspots & Protected Modules (44)
+## Hotspots & Protected Modules (45)
 | Path | ProdL | Role | Invariants |
 | --- | ---: | --- | --- |
 | `crates/axon-cli/src/setup/hosts.rs` | 1512 | `io_shell` | - |
@@ -42,17 +42,18 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `crates/axon-store/src/scheduler.rs` | 1327 | `io_shell` | protocol_model_check, test_guard |
 | `crates/axon-pool/src/scheduler.rs` | 1303 | `io_shell` | test_guard |
 | `crates/axon-cli/src/hook_cmd/source_guard.rs` | 1281 | `io_shell` | - |
-| `crates/axon-pool/src/scheduler/slot_exec.rs` | 1257 | `pure_core` | - |
+| `crates/axon-pool/src/scheduler/slot_exec.rs` | 1245 | `pure_core` | - |
 | `crates/axon-pool/src/http.rs` | 1200 | `io_shell` | test_guard |
-| `crates/axon-pool/src/scheduler/routing.rs` | 1191 | `pure_core` | test_guard |
-| `crates/axon-pool/src/cli_driver.rs` | 1155 | `io_shell` | test_guard |
+| `crates/axon-pool/src/scheduler/routing.rs` | 1196 | `pure_core` | test_guard |
+| `crates/axon-pool/src/cli_driver.rs` | 1175 | `io_shell` | test_guard |
 | `crates/axon-cli/src/main.rs` | 1151 | `cli_entry` | - |
 | `crates/axon-cli/src/inspect.rs` | 1150 | `pure_core` | test_guard |
 | `crates/axon-pool/src/daemon/jobs_api.rs` | 1132 | `io_shell` | - |
 | `crates/axon-pool/src/worktree.rs` | 1124 | `io_shell` | test_guard |
+| `crates/axon-pool/src/daemon/dispatch_race.rs` | 1113 | `io_shell` | - |
+| `crates/axon-pool/src/daemon/dispatch.rs` | 1102 | `io_shell` | test_guard |
 | `crates/axon-context/src/rust_index.rs` | 1073 | `pure_core` | - |
 | `crates/axon-cli/src/setup.rs` | 1070 | `io_shell` | test_guard |
-| `crates/axon-pool/src/daemon/dispatch.rs` | 1066 | `io_shell` | test_guard |
 | `crates/axon-cli/src/hook_cmd.rs` | 1046 | `cli_entry` | - |
 | `crates/axon-sandbox/src/windows.rs` | 1022 | `io_shell` | test_guard |
 | `crates/axon-core/src/kani_proofs.rs` | 1005 | `test_helper` | kani, referee_protected, test_guard |

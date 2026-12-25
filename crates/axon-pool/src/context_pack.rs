@@ -230,10 +230,8 @@ fn is_definition_line(line: &str, symbol: &str) -> bool {
         if token.is_empty() {
             continue;
         }
-        if token == symbol {
-            if matches!(previous, Some(keyword) if DEF_KEYWORDS.contains(&keyword)) {
-                return true;
-            }
+        if token == symbol && matches!(previous, Some(keyword) if DEF_KEYWORDS.contains(&keyword)) {
+            return true;
         }
         previous = Some(token);
     }

@@ -1,4 +1,8 @@
 use super::*;
+use crate::scheduler_writer_policy::{
+    format_route_summary, is_unbilled_failover_rejection as is_unbilled,
+    unbilled_failover_summary as release_summary,
+};
 
 impl PoolScheduler {
     #[allow(clippy::too_many_arguments)]
@@ -26,6 +30,7 @@ impl PoolScheduler {
             drop(slot_permit);
             return Ok(None);
         };
+        self.notify_all_waiters();
         let queue_wait_ms =
             base_queue_wait_ms.saturating_add(queue_t0.elapsed().as_millis() as u64);
 
@@ -435,15 +440,9 @@ impl PoolScheduler {
                         routing_snapshot_sha256: route_snap_opt,
                     });
                     if let Some(ref ka) = kernel_attempt {
-                        if failure_reason == "rate_limited_429" {
-                            let summary = if route_event_tag.is_empty() {
-                                "upstream rate_limited_429 (unbilled rejection; safe to fail over)"
-                                    .to_string()
-                            } else {
-                                format!(
-                                    "upstream rate_limited_429 (unbilled rejection; safe to fail over) {route_event_tag}"
-                                )
-                            };
+                        if is_unbilled(ep.cost_tier, failure_reason, &err_code) {
+                            let summary =
+                                release_summary(failure_reason, &err_code, route_event_tag);
                             let _ = release_kernel_attempt(&mut ledger, ka, &summary, finish_ms);
                         } else {
                             let exec_status = if matches!(err, PoolError::Timeout) {
@@ -453,11 +452,8 @@ impl PoolScheduler {
                             } else {
                                 ExecutionStatus::Failed
                             };
-                            let summary = if route_event_tag.is_empty() {
-                                format!("upstream error: {err_code}")
-                            } else {
-                                format!("upstream error: {err_code} {route_event_tag}")
-                            };
+                            let base = format!("upstream error: {err_code}");
+                            let summary = format_route_summary(&base, route_event_tag);
                             let _ = finalize_kernel_attempt(
                                 &mut ledger,
                                 ka,
@@ -475,17 +471,13 @@ impl PoolScheduler {
                             .ok()
                             .and_then(|m| m.get(&ep.id).map(|h| h.consecutive_failures))
                             .unwrap_or(0);
-                        let cooldown_ms = if is_auth {
-                            AUTH_COOLDOWN_MS
-                        } else if failure_reason == "rate_limited_429" {
-                            RATE_LIMIT_BASE_COOLDOWN_MS
-                                .saturating_mul(1u64 << prev_failures.min(4))
-                                .min(MAX_COOLDOWN_MS)
-                        } else {
-                            BASE_COOLDOWN_MS
-                                .saturating_mul(1u64 << prev_failures.min(5))
-                                .min(MAX_COOLDOWN_MS)
-                        };
+                        let cooldown_ms =
+                            crate::scheduler_writer_policy::compute_fast_timeout_cooldown_ms(
+                                is_auth,
+                                failure_reason,
+                                prev_failures,
+                                false,
+                            );
                         let _ = ledger.record_slot_failure(
                             &ep.id,
                             &err_code,
@@ -542,6 +534,7 @@ impl PoolScheduler {
             drop(cli_permit);
             return Ok(None);
         };
+        self.notify_all_waiters();
         let queue_wait_ms =
             base_queue_wait_ms.saturating_add(queue_t0.elapsed().as_millis() as u64);
         let prompt = req.prompt_text();
@@ -995,32 +988,27 @@ impl PoolScheduler {
                     .find(|a| a.account == account)
                     .map(|a| a.max_concurrency)
                     .unwrap_or(1);
-                let is_isolated_timeout = !long_cooldown
-                    && !is_rate_limit
-                    && acc_max_conc > 1
-                    && prev_failures == 0
-                    && (err_code.eq_ignore_ascii_case("TIMEOUT") || status_label == "timeout");
-                if is_isolated_timeout {
-                    let _ = ledger.record_slot_failure(slot_id, err_code, 0, finish_ms);
+                let is_timeout =
+                    err_code.eq_ignore_ascii_case("TIMEOUT") || status_label == "timeout";
+                let reason = if is_timeout {
+                    "timeout"
+                } else if is_rate_limit {
+                    "rate_limited_429"
                 } else {
-                    let cooldown_ms = if long_cooldown {
-                        AUTH_COOLDOWN_MS
-                    } else if is_rate_limit {
-                        RATE_LIMIT_BASE_COOLDOWN_MS
-                            .saturating_mul(1u64 << prev_failures.min(5))
-                            .min(MAX_COOLDOWN_MS)
-                    } else {
-                        BASE_COOLDOWN_MS
-                            .saturating_mul(1u64 << prev_failures.min(5))
-                            .min(MAX_COOLDOWN_MS)
-                    };
-                    let _ = ledger.record_slot_failure(
-                        slot_id,
-                        err_code,
-                        finish_ms.saturating_add(cooldown_ms),
-                        finish_ms,
-                    );
-                }
+                    "transient_error"
+                };
+                let cooldown_ms = crate::scheduler_writer_policy::compute_fast_timeout_cooldown_ms(
+                    long_cooldown,
+                    reason,
+                    prev_failures,
+                    !long_cooldown && !is_rate_limit && acc_max_conc > 1,
+                );
+                let until_ms = if cooldown_ms == 0 {
+                    0
+                } else {
+                    finish_ms.saturating_add(cooldown_ms)
+                };
+                let _ = ledger.record_slot_failure(slot_id, err_code, until_ms, finish_ms);
                 if is_rate_limit {
                     let _ = ledger.record_slot_aimd_state(slot_id, 1, None, None, finish_ms);
                 }

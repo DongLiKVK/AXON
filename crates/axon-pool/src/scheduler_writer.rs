@@ -29,7 +29,7 @@ use crate::scheduler::{
 use crate::scheduler_writer_policy::{
     BreakerAction, KernelSettlementAction, NegativeResultAction, WriterCandidateSortKey,
     WriterHealthSortKey, evaluate_writer_slot_efficiency, is_cli_family_allowed,
-    rank_writer_candidate_indices,
+    prefers_http_writer_fast_lane, rank_writer_candidate_indices,
 };
 
 pub(super) const DEFAULT_VERIFY_TIMEOUT_MS: u64 = 120_000;
@@ -166,7 +166,7 @@ impl PoolScheduler {
         };
         ctx.emit_stage("probing_slots");
         let cli_family_allowed = is_cli_family_allowed(req.family.as_deref());
-        if self.cli_driver.is_available() && cli_family_allowed {
+        if self.cli_driver.is_available() && cli_family_allowed && !self.has_warm_cli_probes() {
             let _ = self.probe_cli_if_needed(false, cancel);
         }
 
@@ -441,7 +441,13 @@ impl PoolScheduler {
                 static_candidates.into_iter().map(|x| (x.3, None)).collect()
             };
 
-        self.sort_writer_candidates(ordered, &cands, &demoted_by_id, routing)
+        self.sort_writer_candidates(
+            ordered,
+            &cands,
+            &demoted_by_id,
+            routing,
+            prefers_http_writer_fast_lane(ctx.req.owned_files.len()),
+        )
     }
 
     fn sort_writer_candidates<'a>(
@@ -450,6 +456,7 @@ impl PoolScheduler {
         cands: &[OnlineSlotCandidate],
         demoted_by_id: &BTreeMap<String, bool>,
         routing: &WriterRoutingState,
+        prefer_http_fast_lane: bool,
     ) -> Vec<(WriterCandidate<'a>, Option<RouteMeta>)> {
         let mut slots: Vec<Option<_>> = ordered.into_iter().map(Some).collect();
         let order = if self.scheduling_mode == PoolSchedulingMode::OnlineFeedback {
@@ -488,6 +495,10 @@ impl PoolScheduler {
                         soft_degraded,
                         cost_tier: tier,
                         saturated,
+                        lane_rank: u8::from(
+                            prefer_http_fast_lane
+                                && matches!(item.as_ref().unwrap().0, WriterCandidate::Cli(_)),
+                        ),
                         neg_efficiency_score: neg_eff,
                         load_permille,
                     }

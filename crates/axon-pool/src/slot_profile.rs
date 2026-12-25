@@ -12,6 +12,8 @@ use crate::ledger::DispatchLogEntry;
 
 /// Default lookback window (7 days in milliseconds) used when profiling slots.
 pub const DEFAULT_PROFILE_WINDOW_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Latency ceiling (ms) defining low-latency fast-lane readonly slots.
+pub const FAST_READONLY_P95_THRESHOLD_MS: u64 = 30_000;
 /// Default upper bound on the number of ledger rows folded into one profile snapshot.
 pub const DEFAULT_PROFILE_MAX_ROWS: usize = 200;
 /// Default upper bound on the number of profiles retained when compacting for transport.
@@ -129,7 +131,7 @@ pub fn aggregate_slot_profiles(
         .iter()
         .filter(|row| is_terminal_row(row) && row_timestamp_ms(row) >= cutoff_ms)
         .collect();
-    recent.sort_by(|left, right| row_timestamp_ms(right).cmp(&row_timestamp_ms(left)));
+    recent.sort_by_key(|left| std::cmp::Reverse(row_timestamp_ms(left)));
     recent.truncate(max_rows);
 
     let mut groups: BTreeMap<(String, String), Vec<&DispatchLogEntry>> = BTreeMap::new();
@@ -156,6 +158,20 @@ fn serialized_len(profiles: &[SlotCapabilityProfile]) -> usize {
     serde_json::to_vec(profiles)
         .map(|bytes| bytes.len())
         .unwrap_or(usize::MAX)
+}
+
+/// Return `true` when latency fits the low-latency readonly fast lane (`p95 < 30s`).
+///
+/// Cold-start slots without latency observations qualify when they are local/loopback or LAN.
+pub fn is_fast_readonly_latency(p95_ms: Option<u64>, is_local_or_lan: bool) -> bool {
+    p95_ms.map_or(is_local_or_lan, |ms| ms < FAST_READONLY_P95_THRESHOLD_MS)
+}
+
+/// Return `true` when a populated capability profile qualifies for the fast readonly lane.
+pub fn is_fast_readonly_profile(profile: &SlotCapabilityProfile) -> bool {
+    profile.samples > 0
+        && profile.p95_ms < FAST_READONLY_P95_THRESHOLD_MS
+        && profile.timeout_rate < 0.35
 }
 
 /// Keep at most `max_items` profiles, dropping the lowest-ranked ones until the serialized JSON

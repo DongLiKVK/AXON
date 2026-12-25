@@ -110,7 +110,7 @@ fn daemon_job_snapshot_output_schema() -> Value {
 fn dispatch_tool_spec() -> Value {
     json!({
         "name": "axon_dispatch",
-        "description": "Offload multi-file investigation, independent review, or parallel analysis to free_pool (role='readonly', default async=true) to save lead quota; use role='writer' with isolation='worktree', keepWorktree=true, and disjoint ownedFiles only when writerEnabled is true (never auto-merges). Never send secrets, forbid worker recursion, and never exceed free_pool without explicit user approval.",
+        "description": "Offload multi-file investigation, independent review, or parallel analysis to free_pool (role='readonly', default async=true) to save lead quota; use role='writer' with isolation='worktree', keepWorktree=true, disjoint ownedFiles, precise contextSymbols, and a minimal single-crate verifyCommand only when writerEnabled is true (never auto-merges). Free-pool writers enable adaptive tail-latency hedging by default (override via hedgeAfterMs, 0 disables). Never send secrets, forbid worker recursion, and never exceed free_pool without explicit user approval.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -150,7 +150,8 @@ fn dispatch_tool_spec() -> Value {
                 "keepFailedWorktree": { "type": "boolean", "description": "Retain failed writer worktree snapshot for axon_retry (defaults to auto-retaining verify_failed and max_turns_exceeded)." },
                 "contextSymbols": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "description": "Optional Rust symbol names to auto-pack in the background (definition, caller signatures, minimal tests) into the prompt." },
                 "contextBudgetBytes": { "type": "integer", "minimum": 256, "maximum": 65536, "default": 16384, "description": "Optional byte budget cap for auto-packed contextSymbols." },
-                "race": { "type": "integer", "minimum": 1, "maximum": 3, "default": 1, "description": "Free-pool-only multi-family concurrent racing count (1..=3). Hard-rejected for any paid maxCostTier." }
+                "race": { "type": "integer", "minimum": 1, "maximum": 3, "default": 1, "description": "Free-pool-only multi-family concurrent racing count (1..=3). Hard-rejected for any paid maxCostTier." },
+                "hedgeAfterMs": { "type": "integer", "minimum": 0, "maximum": 300000, "description": "Optional tail-latency speculative hedging threshold in ms (0 disables; 50..=300000 enables early isolated hedge copy on an idle alternate slot; free_pool writers default to adaptive 90000ms)." }
             },
             "required": ["prompt"]
         },
@@ -205,7 +206,7 @@ fn daemon_tools_list() -> Vec<Value> {
         }),
         json!({
             "name": "axon_wait",
-            "description": "Wait via Condvar wakeup (zero busy-polling) until any or all tracked async jobIds reach a terminal state (completed or failed) or timeoutMs elapses. Returns ready, pending, and unknown job snapshots in the same schema as axon_job_status.",
+            "description": "Wait via Condvar wakeup (zero busy-polling) until any or all tracked async jobIds reach a terminal state (completed or failed) or timeoutMs elapses. Prefer mode=\"any\" (default) for rolling streaming pipelines — inspect each completed job's worktree.diffBrief, land verified slices with axon_apply_batch, and refill idle slots immediately instead of blocking on mode=\"all\".",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,

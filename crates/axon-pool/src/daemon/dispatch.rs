@@ -42,6 +42,7 @@ struct CommonDispatchArgs {
     min_output_tokens: Option<u32>,
     allow_truncated: bool,
     timeout_ms: Option<u64>,
+    hedge_after_ms: Option<u64>,
     exclude_slots: Vec<String>,
     exclude_models: Vec<String>,
     exclude_families: Vec<String>,
@@ -113,6 +114,17 @@ fn parse_timeout_ms(args: &Value) -> Result<Option<u64>, String> {
     }
 }
 
+fn parse_hedge_after_ms(args: &Value) -> Result<Option<u64>, String> {
+    match args.get("hedgeAfterMs") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(0) => Ok(Some(0)),
+            Some(ms) if (50..=300_000).contains(&ms) => Ok(Some(ms)),
+            _ => Err("invalid hedgeAfterMs: expected 0 or integer in 50..=300000".into()),
+        },
+    }
+}
+
 fn parse_common_dispatch_args(
     args: &Value,
     state: &DaemonState,
@@ -171,6 +183,7 @@ fn parse_common_dispatch_args(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let timeout_ms = parse_timeout_ms(args)?;
+    let hedge_after_ms = parse_hedge_after_ms(args)?;
     let workspace_root = args
         .get("workspaceKey")
         .and_then(Value::as_str)
@@ -206,6 +219,7 @@ fn parse_common_dispatch_args(
         min_output_tokens,
         allow_truncated,
         timeout_ms,
+        hedge_after_ms,
         exclude_slots: parse_string_array(args, "excludeSlots"),
         exclude_models: parse_string_array(args, "excludeModels"),
         exclude_families: parse_string_array(args, "excludeFamilies"),
@@ -619,6 +633,28 @@ fn dispatch_writer(
             );
         }
     }
+    if let Some(hedge_ms) = dispatch_race::resolve_effective_hedge_ms(
+        common.hedge_after_ms,
+        common.requested_tier,
+        common.race,
+        writer_req.slot_id.as_deref(),
+    ) {
+        return dispatch_race::run_hedged_writer_dispatch(
+            state,
+            dispatch_race::HedgeLaunchCtx {
+                parent_job_id: job_id,
+                base_req: writer_req,
+                repo_root: cfg.repo_root,
+                keep_worktree: cfg.keep_worktree,
+                keep_failed_worktree: cfg.keep_failed_worktree,
+                overlay_uncommitted: cfg.overlay_uncommitted,
+                retry_meta,
+                hedge_after_ms: hedge_ms,
+                is_async: common.is_async,
+                context_pack_bytes,
+            },
+        );
+    }
     launch_single_writer(
         state,
         job_id,
@@ -927,7 +963,7 @@ fn execute_writer_job(
     Ok(())
 }
 
-fn handle_writer_failure(
+pub(super) fn handle_writer_failure(
     state: &DaemonState,
     job_id: &str,
     wt: &mut IsolatedWorktree,

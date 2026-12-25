@@ -29,25 +29,45 @@ enum InitialAdmission<P> {
     Terminated,
 }
 
+const BLOCKED_EPOCH_REPROBE_MS: u64 = 200;
+
+fn is_entry_blocked_for_epoch(entry: &QueuedEntry, epoch: u64, now_ms: u64) -> bool {
+    entry.blocked_epoch == Some(epoch)
+        && entry
+            .blocked_at_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) < BLOCKED_EPOCH_REPROBE_MS)
+}
+
 fn is_queue_turn(
     queue: &VecDeque<QueuedEntry>,
     job_id: &str,
     role: &'static str,
+    epoch: u64,
+    now_ms: u64,
     role_fast_lane_free: bool,
 ) -> bool {
-    if role_fast_lane_free && matches!(role, "readonly" | "writer") {
-        queue
-            .iter()
-            .find(|e| e.role == role)
-            .is_some_and(|e| e.job_id == job_id)
-    } else {
-        queue.front().is_some_and(|e| e.job_id == job_id)
+    let filter_role = role_fast_lane_free && matches!(role, "readonly" | "writer");
+    for entry in queue {
+        if filter_role && entry.role != role {
+            continue;
+        }
+        if entry.job_id == job_id {
+            return !is_entry_blocked_for_epoch(entry, epoch, now_ms);
+        }
+        if !is_entry_blocked_for_epoch(entry, epoch, now_ms) {
+            return false;
+        }
     }
+    false
 }
 
 pub(in crate::daemon) fn remove_from_queue(state: &DaemonState, job_id: &str) {
     let mut queue = state.queue.lock().unwrap_or_else(|e| e.into_inner());
+    let before = queue.len();
     queue.retain(|e| e.job_id != job_id);
+    if queue.len() != before {
+        state.queue_turn_seq.fetch_add(1, Ordering::Release);
+    }
 }
 
 pub(in crate::daemon) fn queue_position(state: &DaemonState, job_id: &str) -> Option<usize> {
@@ -149,14 +169,16 @@ pub(super) fn build_async_dispatch_response(
     resp
 }
 
-fn try_initial_admission<P, R>(
+fn try_initial_admission<P, R, F>(
     state: &DaemonState,
     sched: &PoolScheduler,
     ctx: &QueueAdmissionCtx<'_>,
     try_reserve: &mut R,
+    has_fast_lane_free: &mut F,
 ) -> Result<InitialAdmission<P>, String>
 where
     R: FnMut(u64) -> Result<P, AdmissionCheck>,
+    F: FnMut(u64) -> bool,
 {
     let policy = &sched.config().policy;
     let max_queue_depth = policy.max_queue_depth;
@@ -168,8 +190,20 @@ where
         return Ok(InitialAdmission::Terminated);
     }
 
+    let epoch = sched.slot_release_epoch();
     let mut queue = state.queue.lock().unwrap_or_else(|e| e.into_inner());
-    if queue.is_empty() {
+    let fast_lane_free = has_fast_lane_free(ctx.enqueued_at_ms);
+    let can_try_immediately = queue
+        .iter()
+        .all(|e| is_entry_blocked_for_epoch(e, epoch, ctx.enqueued_at_ms))
+        || (fast_lane_free
+            && matches!(ctx.role, "readonly" | "writer")
+            && queue
+                .iter()
+                .filter(|e| e.role == ctx.role)
+                .all(|e| is_entry_blocked_for_epoch(e, epoch, ctx.enqueued_at_ms)));
+    let mut initial_blocked = (None, None);
+    if can_try_immediately {
         match try_reserve(ctx.enqueued_at_ms) {
             Ok(permit) => {
                 drop(queue);
@@ -183,7 +217,9 @@ where
                 send_admission(ctx.admission_tx, Ok(("failed", None)));
                 return Ok(InitialAdmission::Terminated);
             }
-            Err(AdmissionCheck::BusyWaitable | AdmissionCheck::ReadyNow) => {}
+            Err(AdmissionCheck::BusyWaitable | AdmissionCheck::ReadyNow) => {
+                initial_blocked = (Some(epoch), Some(ctx.enqueued_at_ms));
+            }
         }
     }
 
@@ -207,8 +243,11 @@ where
         job_id: ctx.job_id.to_string(),
         role: ctx.role,
         enqueued_at_ms: ctx.enqueued_at_ms,
+        blocked_epoch: initial_blocked.0,
+        blocked_at_ms: initial_blocked.1,
     });
     let pos = queue.len();
+    state.queue_turn_seq.fetch_add(1, Ordering::Release);
     drop(queue);
     send_admission(ctx.admission_tx, Ok(("queued", Some(pos))));
     Ok(InitialAdmission::Enqueued)
@@ -252,15 +291,19 @@ where
             return None;
         }
 
+        let turn_seq = state.queue_turn_seq.load(Ordering::Acquire);
         let epoch = sched.slot_release_epoch();
         let now_ms = wall_now_ms();
+        let mut self_blocked = false;
+        let mut woke_successor = false;
         {
             let mut queue = state.queue.lock().unwrap_or_else(|e| e.into_inner());
             let fast_lane_free = has_fast_lane_free(now_ms);
-            if is_queue_turn(&queue, ctx.job_id, ctx.role, fast_lane_free) {
+            if is_queue_turn(&queue, ctx.job_id, ctx.role, epoch, now_ms, fast_lane_free) {
                 match try_reserve(now_ms) {
                     Ok(permit) => {
                         queue.retain(|e| e.job_id != ctx.job_id);
+                        state.queue_turn_seq.fetch_add(1, Ordering::Release);
                         drop(queue);
                         let waited = wait_t0.elapsed().as_millis() as u64;
                         mark_job_running(state, ctx.job_id, waited);
@@ -269,21 +312,41 @@ where
                     }
                     Err(AdmissionCheck::PermanentUnavailable(msg)) => {
                         queue.retain(|e| e.job_id != ctx.job_id);
+                        state.queue_turn_seq.fetch_add(1, Ordering::Release);
                         drop(queue);
                         finish_failed(state, ctx.job_id, msg);
                         sched.notify_all_waiters();
                         return None;
                     }
-                    Err(AdmissionCheck::BusyWaitable | AdmissionCheck::ReadyNow) => {}
+                    Err(AdmissionCheck::BusyWaitable | AdmissionCheck::ReadyNow) => {
+                        if let Some(entry) = queue.iter_mut().find(|e| e.job_id == ctx.job_id) {
+                            entry.blocked_epoch = Some(epoch);
+                            entry.blocked_at_ms = Some(now_ms);
+                        }
+                        state.queue_turn_seq.fetch_add(1, Ordering::Release);
+                        self_blocked = true;
+                        woke_successor = true;
+                    }
                 }
+            } else if let Some(entry) = queue.iter().find(|e| e.job_id == ctx.job_id) {
+                self_blocked = is_entry_blocked_for_epoch(entry, epoch, now_ms);
             }
+        }
+        if woke_successor {
+            sched.wake_waiters_same_epoch();
         }
 
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             continue;
         }
-        let _ = sched.wait_for_slot_release(epoch, rem.min(Duration::from_millis(200)));
+        if self_blocked {
+            let _ = sched.wait_for_slot_release(epoch, rem.min(Duration::from_millis(200)));
+        } else if state.queue_turn_seq.load(Ordering::Acquire) == turn_seq
+            && sched.slot_release_epoch() == epoch
+        {
+            let _ = sched.wait_for_slot_or_turn(epoch, rem.min(Duration::from_millis(200)));
+        }
     }
 }
 
@@ -298,7 +361,7 @@ where
     R: FnMut(u64) -> Result<P, AdmissionCheck>,
     F: FnMut(u64) -> bool,
 {
-    match try_initial_admission(state, sched, ctx, &mut try_reserve)? {
+    match try_initial_admission(state, sched, ctx, &mut try_reserve, &mut has_fast_lane_free)? {
         InitialAdmission::Acquired(permit) => Ok(Some((permit, 0))),
         InitialAdmission::Terminated => Ok(None),
         InitialAdmission::Enqueued => Ok(wait_for_queued_permit(

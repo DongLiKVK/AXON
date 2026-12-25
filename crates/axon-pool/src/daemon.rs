@@ -67,12 +67,16 @@ Whenever `free_pool` slots are ready on a trusted workspace, prefer `axon_dispat
 (`role: \"readonly\"`, `maxCostTier: \"free_pool\"`, `async: true`) to offload multi-file \
 investigation, independent review, or parallel analysis and save lead quota. \
 Use `role: \"writer\"` (`isolation: \"worktree\"`, disjoint `ownedFiles`, `keepWorktree: true`) \
-only when `writerEnabled` is true; writers never auto-merge, so the lead must inspect diffs \
-and run tests before accepting, then may apply verified candidate edits with `axon_apply_worktree`. \
-Wait for terminal receipts with `axon_wait` (or poll `axon_job_status`), read truncated \
-outputs with `axon_read_output`, and never accept empty receipts. Never transmit secrets or \
-credentials, forbid worker recursion, never escalate past `free_pool` without explicit user \
-approval, and fall back locally if unavailable or L0-blocked.";
+only when `writerEnabled` is true; always attach precise `contextSymbols` and a minimal \
+single-crate `verifyCommand` so writers finish cleanly without over-running verification. \
+Writers never auto-merge: for multi-job concurrency, drive a rolling streaming pipeline with \
+`axon_wait(mode=\"any\")` — as each job completes, inspect `worktree.diffBrief`, enqueue verified \
+slices into `axon_apply_batch`, and refill idle slots immediately instead of blocking on \
+`mode=\"all\"`. Free-pool writers automatically enable adaptive tail-latency hedging (override \
+with `hedgeAfterMs`, or pass `0` to disable). Read truncated outputs with `axon_read_output`, \
+and never accept empty receipts. Never transmit secrets or credentials, forbid worker recursion, \
+never escalate past `free_pool` without explicit user approval, and fall back locally if \
+unavailable or L0-blocked.";
 
 /// Configuration for starting the pure-Rust loopback daemon.
 #[derive(Debug, Clone)]
@@ -176,6 +180,8 @@ struct QueuedEntry {
     role: &'static str,
     #[allow(dead_code)]
     enqueued_at_ms: u64,
+    blocked_epoch: Option<u64>,
+    blocked_at_ms: Option<u64>,
 }
 
 type AdmissionOutcome = Result<(&'static str, Option<usize>), String>;
@@ -207,6 +213,7 @@ struct DaemonState {
     startup_reaped_worktrees: usize,
     shutdown: Arc<AtomicBool>,
     queue: Mutex<VecDeque<QueuedEntry>>,
+    queue_turn_seq: std::sync::atomic::AtomicU64,
     jobs: Mutex<JobStore>,
     job_events: Arc<Condvar>,
     outputs: Mutex<OutputStore>,
@@ -438,12 +445,20 @@ fn spawn_daemon_host_monitor(state: &Arc<DaemonState>) -> Option<thread::JoinHan
 }
 
 fn spawn_startup_probe(state: &Arc<DaemonState>) {
-    let scheduler_bg = state.scheduler();
+    let state_bg = Arc::clone(state);
     let shutdown_bg = Arc::clone(&state.shutdown);
     let _ = thread::Builder::new()
         .name("axon-daemon-startup-probe".into())
         .spawn(move || {
-            let _ = scheduler_bg.probe_cli_if_needed(true, &shutdown_bg);
+            while !shutdown_bg.load(Ordering::Acquire) {
+                let _ = state_bg.scheduler().probe_cli_if_needed(true, &shutdown_bg);
+                let mut slept_ms = 0u64;
+                while slept_ms < 45_000 && !shutdown_bg.load(Ordering::Acquire) {
+                    let step = 500u64.min(45_000 - slept_ms);
+                    thread::sleep(Duration::from_millis(step));
+                    slept_ms = slept_ms.saturating_add(step);
+                }
+            }
         });
 }
 
@@ -544,6 +559,7 @@ fn prepare_daemon(
         startup_reaped_worktrees,
         shutdown: Arc::new(AtomicBool::new(false)),
         queue: Mutex::new(VecDeque::new()),
+        queue_turn_seq: std::sync::atomic::AtomicU64::new(0),
         jobs: Mutex::new(JobStore::default()),
         job_events: Arc::new(Condvar::new()),
         outputs: Mutex::new(OutputStore::default()),

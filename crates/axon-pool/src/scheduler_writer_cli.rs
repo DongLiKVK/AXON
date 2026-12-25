@@ -74,6 +74,7 @@ impl PoolScheduler {
             drop(local_cli_permit);
             return Ok(None);
         };
+        self.notify_all_waiters();
 
         let total_queue_wait_ms = ctx.total_queue_wait_ms();
         let probe = probes_snapshot.get(&acc.account);

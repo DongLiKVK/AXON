@@ -469,11 +469,13 @@ fn bisect_apply_subset(subset: &[usize], state: &mut BisectState<'_>) -> Result<
     bisect_apply_subset(&subset[mid..], state)
 }
 
+type SavedFileSnapshots = Vec<(PathBuf, Option<Vec<u8>>)>;
+
 fn snapshot_targets(
     canon_workspace: &Path,
     slices: &[StagedSlice],
     indices: &[usize],
-) -> Result<Vec<(PathBuf, Option<Vec<u8>>)>, PoolError> {
+) -> Result<SavedFileSnapshots, PoolError> {
     let mut snaps = Vec::new();
     for &idx in indices {
         for rel in &slices[idx].affected {

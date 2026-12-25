@@ -17,6 +17,13 @@ use crate::scheduler::{
     classify_error,
 };
 
+/// Consecutive timeout count triggering fast cooldown circuit breaking.
+pub const FAST_TIMEOUT_TRIP_THRESHOLD: u32 = 2;
+/// Base cooldown window applied immediately on the 2nd consecutive timeout.
+pub const FAST_TIMEOUT_COOLDOWN_MS: u64 = 45_000;
+/// Maximum `ownedFiles` count eligible for the HTTP writer fast lane preference.
+pub const SCOPED_WRITER_MAX_FILES: usize = 3;
+
 /// Circuit-breaker update directive produced after a writer attempt finishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakerAction {
@@ -107,8 +114,50 @@ pub struct WriterHealthSortKey {
     pub soft_degraded: bool,
     pub cost_tier: CostTier,
     pub saturated: bool,
+    pub lane_rank: u8,
     pub neg_efficiency_score: i64,
     pub load_permille: usize,
+}
+
+/// Deterministic ascending sort key favoring fast LAN/HTTP slots for readonly work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReadonlyFastLaneSortKey {
+    pub demoted: bool,
+    pub soft_degraded: bool,
+    pub cost_tier: CostTier,
+    pub lane_tier: u8,
+    pub load_permille: usize,
+}
+
+/// Return `true` when a scoped writer task (`1..=3` owned files) should prefer HTTP writers.
+pub fn prefers_http_writer_fast_lane(owned_files_len: usize) -> bool {
+    (1..=SCOPED_WRITER_MAX_FILES).contains(&owned_files_len)
+}
+
+/// Compute readonly lane tier: `0` fast HTTP/LAN, `1` other HTTP, `2` CLI, `3` saturated.
+pub fn readonly_lane_tier(is_http: bool, is_fast_http: bool, saturated: bool) -> u8 {
+    if saturated {
+        3
+    } else if is_http && is_fast_http {
+        0
+    } else if is_http {
+        1
+    } else {
+        2
+    }
+}
+
+/// Return `1` to allow a single half-open recovery probe for a soft-degraded idle slot.
+pub fn half_open_recovery_probe_slot(
+    soft_degraded: bool,
+    capability_demoted: bool,
+    in_cooldown: bool,
+    breaker_open: bool,
+    in_flight: usize,
+) -> usize {
+    usize::from(
+        soft_degraded && !capability_demoted && !in_cooldown && !breaker_open && in_flight == 0,
+    )
 }
 
 /// Evaluate writer slot efficiency using task-profile-scoped observations when available.
@@ -260,6 +309,34 @@ pub fn format_route_summary(base: &str, route_event_tag: &str) -> String {
     }
 }
 
+/// True for unbilled rejections safe to fail over without marking the task `ReconciliationPending`.
+pub(crate) fn is_unbilled_failover_rejection(
+    cost_tier: CostTier,
+    failure_reason: &str,
+    err_code: &str,
+) -> bool {
+    failure_reason == "rate_limited_429"
+        || (cost_tier == CostTier::FreePool
+            && matches!(
+                err_code,
+                "http_502" | "http_503" | "http_504" | "network_error" | "tls_error"
+            ))
+}
+
+/// Format the kernel release summary for unbilled failover rejections.
+pub(crate) fn unbilled_failover_summary(
+    failure_reason: &str,
+    err_code: &str,
+    route_event_tag: &str,
+) -> String {
+    let base = if failure_reason == "rate_limited_429" {
+        "upstream rate_limited_429 (unbilled rejection; safe to fail over)".to_string()
+    } else {
+        format!("upstream {err_code} (unbilled free_pool rejection; safe to fail over)")
+    };
+    format_route_summary(&base, route_event_tag)
+}
+
 const MAX_VERIFY_SIGNATURE_CHARS: usize = 200;
 
 /// Return `true` when a trimmed verification output line is build or test-runner progress noise.
@@ -347,6 +424,34 @@ pub fn extract_verify_failure_signature(redacted_output: &str, timed_out: bool) 
         .or(first_non_empty)
         .unwrap_or("verify_failed");
     selected.chars().take(MAX_VERIFY_SIGNATURE_CHARS).collect()
+}
+
+/// Compute slot cooldown with fast 2-consecutive-timeout tripping and exponential backoff.
+///
+/// For multi-concurrency CLI accounts, the first isolated timeout applies `0ms` cooldown so
+/// the remaining concurrency lane stays usable; the 2nd consecutive timeout immediately trips
+/// into [`FAST_TIMEOUT_COOLDOWN_MS`] (45s), scaling exponentially up to [`MAX_COOLDOWN_MS`].
+pub fn compute_fast_timeout_cooldown_ms(
+    is_auth: bool,
+    failure_reason: &str,
+    prev_failures: u32,
+    is_multi_conc_cli: bool,
+) -> u64 {
+    if failure_reason == "timeout" {
+        if prev_failures == 0 {
+            if is_multi_conc_cli {
+                0
+            } else {
+                BASE_COOLDOWN_MS
+            }
+        } else {
+            FAST_TIMEOUT_COOLDOWN_MS
+                .saturating_mul(1u64 << (prev_failures - 1).min(3))
+                .min(MAX_COOLDOWN_MS)
+        }
+    } else {
+        compute_slot_cooldown_ms(is_auth, failure_reason, prev_failures)
+    }
 }
 
 /// Compute the slot cooldown duration in milliseconds after a non-capability failure.
@@ -457,7 +562,12 @@ pub fn decide_http_writer_failure(
 
     let cooldown = if !is_capability && status_label != "cancelled" {
         CooldownAction::ApplyCooldown {
-            cooldown_ms: compute_slot_cooldown_ms(is_auth, failure_reason, prev_failures),
+            cooldown_ms: compute_fast_timeout_cooldown_ms(
+                is_auth,
+                failure_reason,
+                prev_failures,
+                false,
+            ),
         }
     } else {
         CooldownAction::None

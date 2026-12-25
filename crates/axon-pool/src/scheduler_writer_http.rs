@@ -28,6 +28,7 @@ impl PoolScheduler {
             drop(slot_permit);
             return Ok(None);
         };
+        self.notify_all_waiters();
         let key_opt = match &ep.api_key_env {
             Some(env_name) => match self.resolve_api_key(env_name) {
                 Some(v) => Some(v),

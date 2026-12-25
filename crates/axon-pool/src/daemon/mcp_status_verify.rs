@@ -398,7 +398,7 @@ pub(super) fn run_post_apply_verification(
 pub(super) fn apply_batch_tool_spec() -> Value {
     json!({
         "name": "axon_apply_batch",
-        "description": "Batch-apply multiple disjoint isolated writer worktrees with one combined verification command and automatic bisection to isolate any failing slice.",
+        "description": "Batch-apply multiple disjoint isolated writer worktrees with one combined verification command and automatic bisection to isolate any failing slice. Pair with rolling axon_wait(mode=\"any\") and worktree.diffBrief inspection for single-verify batch landing.",
         "inputSchema": {
             "type": "object",
             "required": ["workspaceKey", "items"],

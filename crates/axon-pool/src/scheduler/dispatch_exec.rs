@@ -35,6 +35,55 @@ struct ReadonlyAttemptCtx<'a> {
 }
 
 impl PoolScheduler {
+    pub(super) fn readonly_overflow_non_cli(
+        req: &DispatchRequest,
+        pending_non_cli: usize,
+        free_openai: usize,
+    ) -> usize {
+        if req
+            .slot_id
+            .as_deref()
+            .is_some_and(|s| s.starts_with("cli:"))
+        {
+            0
+        } else {
+            pending_non_cli.saturating_sub(free_openai)
+        }
+    }
+
+    pub(crate) fn has_warm_cli_probes(&self) -> bool {
+        self.cli_probes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .probed_at_ms
+            > 0
+    }
+
+    /// Wake waiters sleeping on turn/queue changes without advancing the slot-release epoch.
+    pub fn wake_waiters_same_epoch(&self) {
+        let _guard = self
+            .slot_notify_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.slot_notify_cv.notify_all();
+    }
+
+    /// Wait until either `slot_notify_epoch` changes, a same-epoch wakeup fires, or `timeout` elapses.
+    pub fn wait_for_slot_or_turn(&self, observed_epoch: u64, timeout: Duration) -> u64 {
+        let guard = self
+            .slot_notify_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *guard != observed_epoch {
+            return *guard;
+        }
+        let (guard, _) = self
+            .slot_notify_cv
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+
     /// Dispatch a read-only request across free OpenAI endpoints and CLI accounts (and paid tiers only if authorized).
     pub fn dispatch_readonly(
         &self,
@@ -87,7 +136,13 @@ impl PoolScheduler {
             });
         }
         // Opportunistically refresh CLI probe cache once per TTL; never block OpenAI fallback on probe error.
-        let _ = self.probe_cli_if_needed(false, cancel);
+        let pinned_non_cli = req
+            .slot_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && !s.starts_with("cli:"));
+        if !pinned_non_cli && !self.has_warm_cli_probes() {
+            let _ = self.probe_cli_if_needed(false, cancel);
+        }
 
         let now_ms = wall_now_ms();
         let ceiling = req.max_cost_tier.min(self.config.policy.max_cost_tier);
@@ -268,6 +323,96 @@ impl PoolScheduler {
         }
     }
 
+    fn readonly_sort_key(
+        &self,
+        candidate: &ReadonlyCandidate<'_>,
+        prof_map: &BTreeMap<&str, &SlotProfile>,
+        snapshot: &RoutingLedgerSnapshot,
+    ) -> crate::scheduler_writer_policy::ReadonlyFastLaneSortKey {
+        match candidate {
+            ReadonlyCandidate::OpenAi(ep) => {
+                let prof = prof_map.get(ep.id.as_str()).copied();
+                let sc = snapshot
+                    .scoped_obs
+                    .get(&ep.id)
+                    .map_or(&[][..], Vec::as_slice);
+                let gl = snapshot
+                    .global_obs
+                    .get(&ep.id)
+                    .map_or(&[][..], Vec::as_slice);
+                let consec = snapshot
+                    .health
+                    .get(&ep.id)
+                    .map_or(0, |h| h.consecutive_failures);
+                let (demoted, soft_degraded) = prof.map_or((false, consec >= 2), |p| {
+                    (
+                        p.capability_demoted,
+                        crate::scheduler_writer_policy::evaluate_writer_slot_efficiency(
+                            p, sc, gl, consec,
+                        )
+                        .soft_degraded,
+                    )
+                });
+                let (saturated, load_permille) = self.openai_load_key(ep);
+                let is_local_or_lan = is_loopback_host(&ep.base_url)
+                    || ep.allow_private_network
+                    || ep.capabilities.iter().any(|c| {
+                        c.eq_ignore_ascii_case("local-gpu") || c.eq_ignore_ascii_case("fast-bulk")
+                    });
+                let is_fast_http = crate::slot_profile::is_fast_readonly_latency(
+                    prof.and_then(|p| p.latency_p95_ms),
+                    is_local_or_lan,
+                );
+                crate::scheduler_writer_policy::ReadonlyFastLaneSortKey {
+                    demoted,
+                    soft_degraded,
+                    cost_tier: ep.cost_tier,
+                    lane_tier: crate::scheduler_writer_policy::readonly_lane_tier(
+                        true,
+                        is_fast_http,
+                        saturated,
+                    ),
+                    load_permille,
+                }
+            }
+            ReadonlyCandidate::Cli(acc) => {
+                let slot_id = format!("cli:{}", acc.account);
+                let prof = prof_map.get(slot_id.as_str()).copied();
+                let sc = snapshot
+                    .scoped_obs
+                    .get(&slot_id)
+                    .map_or(&[][..], Vec::as_slice);
+                let gl = snapshot
+                    .global_obs
+                    .get(&slot_id)
+                    .map_or(&[][..], Vec::as_slice);
+                let consec = snapshot
+                    .health
+                    .get(&slot_id)
+                    .map_or(0, |h| h.consecutive_failures);
+                let (demoted, soft_degraded) = prof.map_or((false, consec >= 2), |p| {
+                    (
+                        p.capability_demoted,
+                        crate::scheduler_writer_policy::evaluate_writer_slot_efficiency(
+                            p, sc, gl, consec,
+                        )
+                        .soft_degraded,
+                    )
+                });
+                let (saturated, load_permille) = self.cli_load_key(acc);
+                crate::scheduler_writer_policy::ReadonlyFastLaneSortKey {
+                    demoted,
+                    soft_degraded,
+                    cost_tier: CostTier::FreePool,
+                    lane_tier: crate::scheduler_writer_policy::readonly_lane_tier(
+                        false, false, saturated,
+                    ),
+                    load_permille,
+                }
+            }
+        }
+    }
+
     fn rank_readonly_candidates<'a>(
         &'a self,
         req: &DispatchRequest,
@@ -315,28 +460,15 @@ impl PoolScheduler {
                     &self.online_policy,
                 )
             });
-        let demoted_by_id: BTreeMap<String, bool> = pool
-            .cands
+        let cands = std::mem::take(&mut pool.cands);
+        let prof_map: BTreeMap<&str, &SlotProfile> = cands
             .iter()
-            .map(|c| (c.profile.slot_id.clone(), c.profile.capability_demoted))
+            .map(|c| (c.profile.slot_id.as_str(), &c.profile))
             .collect();
 
         let mut ordered = self.order_readonly_candidates(pool, decision_opt.as_ref());
-        ordered.sort_by_key(|(candidate, _)| match candidate {
-            ReadonlyCandidate::OpenAi(ep) => (
-                demoted_by_id.get(&ep.id).copied().unwrap_or(false),
-                ep.cost_tier,
-                self.openai_load_key(ep),
-            ),
-            ReadonlyCandidate::Cli(acc) => {
-                let slot_id = format!("cli:{}", acc.account);
-                (
-                    demoted_by_id.get(&slot_id).copied().unwrap_or(false),
-                    CostTier::FreePool,
-                    self.cli_load_key(acc),
-                )
-            }
-        });
+        ordered
+            .sort_by_key(|(candidate, _)| self.readonly_sort_key(candidate, &prof_map, snapshot));
         ordered
     }
 
@@ -405,10 +537,13 @@ impl PoolScheduler {
                         Ok(Some(receipt)) => return Ok(receipt),
                         Ok(None) => continue,
                         Err(err) => {
-                            let stop = matches!(
-                                err,
-                                PoolError::Cancelled | PoolError::L0SecretBlocked { .. }
-                            );
+                            let stop =
+                                matches!(
+                                    err,
+                                    PoolError::Cancelled | PoolError::L0SecretBlocked { .. }
+                                ) || ctx.req.budget.as_ref().is_some_and(|spec| {
+                                    self.is_budget_reconciliation_pending(spec)
+                                });
                             last_err = Some(err);
                             if stop {
                                 break;
@@ -436,7 +571,10 @@ impl PoolScheduler {
                             let stop = matches!(
                                 err,
                                 PoolError::Cancelled | PoolError::L0SecretBlocked { .. }
-                            ) || matches!(&err, PoolError::InvalidRequest(m) if m.contains("secret"));
+                            ) || matches!(&err, PoolError::InvalidRequest(m) if m.contains("secret"))
+                                || ctx.req.budget.as_ref().is_some_and(|spec| {
+                                    self.is_budget_reconciliation_pending(spec)
+                                });
                             last_err = Some(err);
                             if stop {
                                 break;
