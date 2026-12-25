@@ -755,3 +755,86 @@ fn extract_workspace_roots_resolves_git_root_from_nested_cwd() {
         );
     }
 }
+
+#[test]
+fn pool_probe_zero_healthy_free_writer_fails_open_for_strict_edit_but_keeps_readonly_gate() {
+    let body = json!({
+        "ok": true,
+        "activeJobs": 0,
+        "freeReadonlyIdle": 2,
+        "freeWriterIdle": 3,
+        "healthyFreeWriterIdle": 0,
+        "pool": {
+            "readyForDispatch": true,
+            "maxGlobalConcurrency": 12,
+            "globalInFlight": 0
+        }
+    });
+    let probe = parse_pool_probe_json(&body);
+    assert!(probe.ready);
+    assert_eq!(probe.free_slots, 12);
+    assert_eq!(probe.free_writer_slots, Some(0));
+    assert_eq!(probe.free_readonly_slots, Some(2));
+    assert!(
+        !has_free_slots_for(&probe, true),
+        "strict edit gate must fail open when healthyFreeWriterIdle == 0"
+    );
+    assert!(
+        has_free_slots_for(&probe, false),
+        "non-strict subagent gate must still see freeReadonlyIdle == 2"
+    );
+}
+
+#[test]
+fn pool_probe_positive_healthy_free_writer_enables_strict_edit_gate() {
+    let body = json!({
+        "ok": true,
+        "activeJobs": 1,
+        "freeReadonlyIdle": 4,
+        "freeWriterIdle": 3,
+        "healthyFreeWriterIdle": 2,
+        "pool": {
+            "readyForDispatch": true,
+            "maxGlobalConcurrency": 12,
+            "globalInFlight": 1
+        }
+    });
+    let probe = parse_pool_probe_json(&body);
+    assert!(probe.ready);
+    assert_eq!(probe.free_writer_slots, Some(2));
+    assert!(has_free_slots_for(&probe, true));
+    assert!(has_free_slots_for(&probe, false));
+}
+
+#[test]
+fn pool_probe_legacy_status_json_falls_back_to_global_free_slots() {
+    let body_with_capacity = json!({
+        "ok": true,
+        "activeJobs": 3,
+        "pool": {
+            "readyForDispatch": true,
+            "maxGlobalConcurrency": 10,
+            "globalInFlight": 2
+        }
+    });
+    let probe = parse_pool_probe_json(&body_with_capacity);
+    assert_eq!(probe.free_slots, 7);
+    assert_eq!(probe.free_writer_slots, None);
+    assert_eq!(probe.free_readonly_slots, None);
+    assert!(has_free_slots_for(&probe, true));
+    assert!(has_free_slots_for(&probe, false));
+
+    let body_full = json!({
+        "ok": true,
+        "activeJobs": 10,
+        "pool": {
+            "readyForDispatch": true,
+            "maxGlobalConcurrency": 10,
+            "globalInFlight": 4
+        }
+    });
+    let full_probe = parse_pool_probe_json(&body_full);
+    assert_eq!(full_probe.free_slots, 0);
+    assert!(!has_free_slots_for(&full_probe, true));
+    assert!(!has_free_slots_for(&full_probe, false));
+}

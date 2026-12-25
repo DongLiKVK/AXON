@@ -643,6 +643,92 @@ impl PoolScheduler {
         Ok((total_read as u64, total_write as u64))
     }
 
+    /// Return idle `free_pool` writer slots excluding `capability_demoted` HTTP endpoints.
+    pub fn healthy_free_writer_idle(
+        &self,
+        now_ms: u64,
+        allow_writer: bool,
+    ) -> Result<u64, PoolError> {
+        if !allow_writer {
+            return Ok(0);
+        }
+        let hg = self.host_guard_status();
+        if hg.state == HostPressureState::Paused {
+            return Ok(0);
+        }
+        let global_free = hg
+            .effective_global_concurrency
+            .saturating_sub(self.global_limiter.in_flight());
+        let writer_free = hg
+            .effective_writer_concurrency
+            .saturating_sub(self.writer_limiter.in_flight());
+        if global_free == 0 || writer_free == 0 {
+            return Ok(0);
+        }
+
+        let (health, observations) = {
+            let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            let health = ledger.load_slot_health()?;
+            let obs = ledger
+                .load_slot_observations(self.online_policy.window_size, None)
+                .unwrap_or_default();
+            (health, obs)
+        };
+        let cache = self.cli_probes.lock().unwrap_or_else(|e| e.into_inner());
+        let dummy = DispatchRequest::simple("", CostTier::FreePool);
+        let ceiling = CostTier::FreePool.min(self.config.policy.max_cost_tier);
+
+        let mut http_write_free = 0usize;
+        for ep in &self.config.endpoints {
+            if !ep.supports_tools
+                || self
+                    .skip_reason_for(ep, ceiling, &dummy, &health, now_ms)
+                    .is_some()
+            {
+                continue;
+            }
+            let samples = map_observations(observations.get(&ep.id));
+            let hs = to_health_snapshot(health.get(&ep.id));
+            let profile = build_slot_profile(
+                &ep.id,
+                to_online_tier(ep.cost_tier),
+                ep.rank,
+                &samples,
+                &hs,
+                now_ms,
+                &self.online_policy,
+            );
+            if profile.capability_demoted {
+                continue;
+            }
+            let g = &self.guards[&ep.id];
+            let avail = ep.max_concurrency.saturating_sub(g.limiter.in_flight());
+            http_write_free = http_write_free.saturating_add(avail);
+        }
+
+        let cli_global_free = hg
+            .effective_cli_concurrency
+            .saturating_sub(self.cli_global_limiter.in_flight());
+        let mut cli_write_free = 0usize;
+        if cli_global_free > 0 && self.cli_driver.is_available() {
+            for acc in &self.config.cli_accounts {
+                if acc.isolation.eq_ignore_ascii_case("readonly")
+                    || !self.cli_account_eligible(acc, &health, &cache.probes, now_ms)
+                {
+                    continue;
+                }
+                let g = &self.cli_guards[&acc.account];
+                let avail = acc.max_concurrency.saturating_sub(g.limiter.in_flight());
+                cli_write_free = cli_write_free.saturating_add(avail);
+            }
+        }
+        let total_write = http_write_free
+            .saturating_add(cli_write_free.min(cli_global_free))
+            .min(writer_free)
+            .min(global_free);
+        Ok(total_write as u64)
+    }
+
     /// Return the most recent persisted dispatch log entries from the ledger.
     pub fn recent_dispatches(
         &self,

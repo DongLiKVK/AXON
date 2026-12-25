@@ -474,15 +474,22 @@ fn handle_health(stream: &mut TcpStream, state: &DaemonState) {
 
 fn handle_api_status(stream: &mut TcpStream, state: &DaemonState) {
     let sched = state.scheduler();
-    match sched.status(wall_now_ms()) {
+    let now_ms = wall_now_ms();
+    match sched.status(now_ms) {
         Ok(pool) => {
+            let (free_ro, free_wr) = sched
+                .free_lane_counts(now_ms, state.writer_enabled)
+                .unwrap_or((0, 0));
+            let healthy_wr = sched
+                .healthy_free_writer_idle(now_ms, state.writer_enabled)
+                .unwrap_or(0);
             let (active_jobs, running_jobs, queued_jobs, total_jobs) = {
-                let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                let j = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
                 (
-                    jobs.active_count(),
-                    jobs.running_count(),
-                    jobs.queued_count(),
-                    jobs.map.len(),
+                    j.active_count(),
+                    j.running_count(),
+                    j.queued_count(),
+                    j.map.len(),
                 )
             };
             send_json_response(
@@ -502,18 +509,19 @@ fn handle_api_status(stream: &mut TcpStream, state: &DaemonState) {
                     "maxQueueDepth": sched.config().policy.max_queue_depth,
                     "totalJobs": total_jobs,
                     "startupReapedWorktrees": state.startup_reaped_worktrees,
+                    "freeReadonlyIdle": free_ro,
+                    "freeWriterIdle": free_wr,
+                    "healthyFreeWriterIdle": healthy_wr,
                     "pool": pool,
                 }),
             );
         }
-        Err(e) => {
-            send_json_response(
-                stream,
-                500,
-                "Internal Server Error",
-                &json!({"ok": false, "error": e.to_string()}),
-            );
-        }
+        Err(e) => send_json_response(
+            stream,
+            500,
+            "Internal Server Error",
+            &json!({"ok": false, "error": e.to_string()}),
+        ),
     }
 }
 

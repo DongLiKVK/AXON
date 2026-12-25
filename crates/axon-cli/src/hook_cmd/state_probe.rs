@@ -11,8 +11,64 @@ use tempfile::Builder;
 
 use super::{
     DEFAULT_MAX_STATE_FILES, HookHost, MAX_PENDING_JOB_IDS, MAX_STATE_FILE_BYTES, MAX_STATUS_BYTES,
-    PoolProbe, STATE_TTL_MS, SessionState, default_state_dir, wall_now_ms,
+    STATE_TTL_MS, SessionState, default_state_dir, wall_now_ms,
 };
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PoolProbe {
+    pub(super) ready: bool,
+    pub(super) max_conc: u64,
+    pub(super) free_slots: u64,
+    pub(super) active_jobs: u64,
+    pub(super) free_writer_slots: Option<u64>,
+    pub(super) free_readonly_slots: Option<u64>,
+}
+
+pub(super) fn has_free_slots_for(pool: &PoolProbe, is_strict_edit: bool) -> bool {
+    if is_strict_edit {
+        pool.free_writer_slots.unwrap_or(pool.free_slots) > 0
+    } else {
+        pool.free_readonly_slots.unwrap_or(pool.free_slots) > 0
+    }
+}
+
+pub(super) fn parse_pool_probe_json(body: &Value) -> PoolProbe {
+    let ready = body.get("ok").and_then(Value::as_bool) == Some(true)
+        && body
+            .get("pool")
+            .and_then(|p| p.get("readyForDispatch"))
+            .and_then(Value::as_bool)
+            == Some(true);
+    let max_conc = body
+        .get("pool")
+        .and_then(|p| p.get("maxGlobalConcurrency"))
+        .and_then(value_as_u64_lossy)
+        .unwrap_or(0);
+    let in_flight = body
+        .get("pool")
+        .and_then(|p| p.get("globalInFlight"))
+        .and_then(value_as_u64_lossy)
+        .unwrap_or(0);
+    let active_jobs = body
+        .get("activeJobs")
+        .and_then(value_as_u64_lossy)
+        .unwrap_or(0);
+    let effective_in_flight = in_flight.max(active_jobs);
+    let free_slots = max_conc.saturating_sub(effective_in_flight);
+    let free_writer_slots = body
+        .get("healthyFreeWriterIdle")
+        .and_then(value_as_u64_lossy)
+        .or_else(|| body.get("freeWriterIdle").and_then(value_as_u64_lossy));
+    let free_readonly_slots = body.get("freeReadonlyIdle").and_then(value_as_u64_lossy);
+    PoolProbe {
+        ready,
+        max_conc,
+        free_slots,
+        active_jobs,
+        free_writer_slots,
+        free_readonly_slots,
+    }
+}
 
 fn state_file_hash(session_id: &str) -> String {
     let full = sha256_hex(session_id.as_bytes());
@@ -337,34 +393,7 @@ pub(super) fn probe_pool(port: u16, timeout_ms: u64) -> Option<PoolProbe> {
     };
 
     let body: Value = serde_json::from_slice(&body_bytes).ok()?;
-    let ready = body.get("ok").and_then(Value::as_bool) == Some(true)
-        && body
-            .get("pool")
-            .and_then(|p| p.get("readyForDispatch"))
-            .and_then(Value::as_bool)
-            == Some(true);
-    let max_conc = body
-        .get("pool")
-        .and_then(|p| p.get("maxGlobalConcurrency"))
-        .and_then(value_as_u64_lossy)
-        .unwrap_or(0);
-    let in_flight = body
-        .get("pool")
-        .and_then(|p| p.get("globalInFlight"))
-        .and_then(value_as_u64_lossy)
-        .unwrap_or(0);
-    let active_jobs = body
-        .get("activeJobs")
-        .and_then(value_as_u64_lossy)
-        .unwrap_or(0);
-    let effective_in_flight = in_flight.max(active_jobs);
-    let free_slots = max_conc.saturating_sub(effective_in_flight);
-    Some(PoolProbe {
-        ready,
-        max_conc,
-        free_slots,
-        active_jobs,
-    })
+    Some(parse_pool_probe_json(&body))
 }
 
 fn is_http_200(status_line: &str) -> bool {

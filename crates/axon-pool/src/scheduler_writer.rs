@@ -202,7 +202,18 @@ impl PoolScheduler {
                     drop(permits);
                     return Ok(*receipt);
                 }
-                Some(CandidateOutcome::Continue(err)) => last_err = Some(err),
+                Some(CandidateOutcome::Continue(err)) => {
+                    if ctx
+                        .req
+                        .budget
+                        .as_ref()
+                        .is_some_and(|spec| self.is_budget_reconciliation_pending(spec))
+                    {
+                        drop(permits);
+                        return Err(err);
+                    }
+                    last_err = Some(err);
+                }
                 Some(CandidateOutcome::Stop(err)) => {
                     drop(permits);
                     return Err(err);

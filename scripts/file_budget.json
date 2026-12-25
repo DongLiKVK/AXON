@@ -301,7 +301,7 @@
     "crates/axon-cli/src/git_ops.rs": 1550,
     "crates/axon-cli/src/harness/phase.rs": 2074,
     "crates/axon-cli/src/harness/pool.rs": 1473,
-    "crates/axon-cli/src/hook_cmd.rs": 1438,
+    "crates/axon-cli/src/hook_cmd.rs": 1430,
     "crates/axon-cli/src/hook_cmd/source_guard.rs": 1281,
     "crates/axon-cli/src/setup/hosts.rs": 1512,
     "crates/axon-cli/src/soak.rs": 1849,

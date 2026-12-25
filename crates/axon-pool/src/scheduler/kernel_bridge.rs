@@ -194,6 +194,29 @@ pub(crate) fn finalize_kernel_attempt(
     Ok(())
 }
 
+pub(crate) fn is_task_reconciliation_pending(
+    ledger: &PoolLedger,
+    spec: &DispatchBudgetSpec,
+) -> bool {
+    let Ok(existing_events) = ledger.store().load_events(&spec.run_id, 0) else {
+        return false;
+    };
+    let Ok(replay_state) = axon_core::replay_events(None, &existing_events) else {
+        return false;
+    };
+    replay_state
+        .tasks
+        .get(&spec.task_id)
+        .is_some_and(|t| t.phase == axon_core::TaskPhase::ReconciliationPending)
+}
+
+impl PoolScheduler {
+    pub(crate) fn is_budget_reconciliation_pending(&self, spec: &DispatchBudgetSpec) -> bool {
+        let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        is_task_reconciliation_pending(&ledger, spec)
+    }
+}
+
 pub(crate) fn classify_cli_failure_reason(code: &str) -> &'static str {
     let upper = code.to_ascii_uppercase();
     if upper.contains("429") || upper.contains("RATE") || upper.contains("QUOTA") {
@@ -395,5 +418,67 @@ pub(super) fn circuit_state_str(s: CircuitState) -> &'static str {
         CircuitState::Closed => "closed",
         CircuitState::Open => "open",
         CircuitState::HalfOpen => "half_open",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_task_reconciliation_pending_tracks_unknown_cost_hold_and_release() {
+        let mut ledger = PoolLedger::open_in_memory().expect("in-memory ledger");
+
+        let spec_unknown = DispatchBudgetSpec::logical_default("recon_unknown");
+        assert!(!is_task_reconciliation_pending(&ledger, &spec_unknown));
+        let ka_unknown = reserve_kernel_attempt(&mut ledger, &spec_unknown, "att-u1", 1_000)
+            .expect("reserve unknown-cost attempt");
+        assert!(!is_task_reconciliation_pending(&ledger, &spec_unknown));
+        finalize_kernel_attempt(
+            &mut ledger,
+            &ka_unknown,
+            ExecutionStatus::Failed,
+            None,
+            None,
+            "missing upstream billing",
+            1_100,
+        )
+        .expect("finalize unknown-cost attempt");
+        assert!(is_task_reconciliation_pending(&ledger, &spec_unknown));
+
+        let spec_released = DispatchBudgetSpec::logical_default("recon_released");
+        let ka_released = reserve_kernel_attempt(&mut ledger, &spec_released, "att-r1", 2_000)
+            .expect("reserve released attempt");
+        assert!(!is_task_reconciliation_pending(&ledger, &spec_released));
+        release_kernel_attempt(&mut ledger, &ka_released, "unbilled rejection", 2_100)
+            .expect("release unbilled attempt");
+        assert!(!is_task_reconciliation_pending(&ledger, &spec_released));
+    }
+
+    #[test]
+    fn reconciliation_pending_rejects_second_reserve_and_signals_failover_stop() {
+        let mut ledger = PoolLedger::open_in_memory().expect("in-memory ledger");
+        let spec = DispatchBudgetSpec::logical_default("recon_stop");
+
+        let ka1 = reserve_kernel_attempt(&mut ledger, &spec, "att-1", 1_000)
+            .expect("reserve first attempt");
+        finalize_kernel_attempt(
+            &mut ledger,
+            &ka1,
+            ExecutionStatus::Failed,
+            None,
+            None,
+            "provider failed without billing",
+            1_100,
+        )
+        .expect("finalize with unknown cost");
+
+        assert!(is_task_reconciliation_pending(&ledger, &spec));
+        let err = reserve_kernel_attempt(&mut ledger, &spec, "att-2", 1_200)
+            .expect_err("second reserve must fail while reconciliation pending");
+        assert!(
+            err.to_string().contains("ReconciliationPending"),
+            "unexpected error: {err}"
+        );
     }
 }

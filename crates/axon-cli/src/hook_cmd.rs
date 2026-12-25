@@ -484,14 +484,6 @@ pub(super) struct SessionState {
     pub(super) updated_at: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct PoolProbe {
-    pub(super) ready: bool,
-    pub(super) max_conc: u64,
-    pub(super) free_slots: u64,
-    pub(super) active_jobs: u64,
-}
-
 /// Evaluate a single decoded hook event payload using the unified cross-harness policy.
 pub fn evaluate_event(payload: Option<&Value>, cfg: &EvalConfig) -> Value {
     let Some(obj) = payload.and_then(Value::as_object) else {
@@ -652,7 +644,7 @@ pub fn evaluate_event(payload: Option<&Value>, cfg: &EvalConfig) -> Value {
     let Some(pool) = probe_pool(cfg.port, cfg.timeout_ms) else {
         return fallback;
     };
-    if !pool.ready || pool.free_slots == 0 {
+    if !pool.ready || !state_probe::has_free_slots_for(&pool, strict_edit_reason.is_some()) {
         return fallback;
     }
 

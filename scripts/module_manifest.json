@@ -51,7 +51,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib",
       "file_count": 43,
-      "prod_lines": 27820,
+      "prod_lines": 27924,
       "protected_tests": [
         "crates/axon-cli/tests/build_identity.rs",
         "crates/axon-cli/tests/c_line_double_recovery.rs",
@@ -150,7 +150,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
       "file_count": 41,
-      "prod_lines": 26852,
+      "prod_lines": 26981,
       "protected_tests": [
         "crates/axon-pool/tests/c_line_pool_concurrency.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
@@ -1022,7 +1022,7 @@
       "summary": "Rust renders the entire graph, including every edge. The file needs no runtime."
     },
     {
-      "budget_ceiling": 1438,
+      "budget_ceiling": 1430,
       "budget_headroom": 0,
       "crate": "axon-cli",
       "deps": [
@@ -1039,7 +1039,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib hook_cmd",
       "invariants": [],
       "path": "crates/axon-cli/src/hook_cmd.rs",
-      "prod_lines": 1438,
+      "prod_lines": 1430,
       "protected_tests": [],
       "role": "cli_entry",
       "summary": "Native cross-harness hook gate (`axon hook`)."
@@ -1069,7 +1069,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 715,
+      "budget_headroom": 686,
       "crate": "axon-cli",
       "deps": [
         "axon-bench",
@@ -1085,14 +1085,14 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib state_probe",
       "invariants": [],
       "path": "crates/axon-cli/src/hook_cmd/state_probe.rs",
-      "prod_lines": 485,
+      "prod_lines": 514,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Clear completed or unknown job IDs returned by `axon wait` from the active session's hook state."
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 443,
+      "budget_headroom": 360,
       "crate": "axon-cli",
       "deps": [
         "axon-bench",
@@ -1110,7 +1110,7 @@
         "test_guard"
       ],
       "path": "crates/axon-cli/src/hook_cmd/tests.rs",
-      "prod_lines": 757,
+      "prod_lines": 840,
       "protected_tests": [
         "crates/axon-cli/tests/build_identity.rs",
         "crates/axon-cli/tests/cargo_verifier.rs",
@@ -2208,7 +2208,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 402,
+      "budget_headroom": 394,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2220,7 +2220,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib http_api",
       "invariants": [],
       "path": "crates/axon-pool/src/daemon/http_api.rs",
-      "prod_lines": 798,
+      "prod_lines": 806,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Rust module http_api"
@@ -2758,7 +2758,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 801,
+      "budget_headroom": 777,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2770,14 +2770,14 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib kernel_bridge",
       "invariants": [],
       "path": "crates/axon-pool/src/scheduler/kernel_bridge.rs",
-      "prod_lines": 399,
+      "prod_lines": 423,
       "protected_tests": [],
       "role": "pure_core",
       "summary": "Rust module kernel_bridge"
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 223,
+      "budget_headroom": 137,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2791,7 +2791,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/scheduler/routing.rs",
-      "prod_lines": 977,
+      "prod_lines": 1063,
       "protected_tests": [
         "crates/axon-pool/tests/ingraham_hardening.rs",
         "crates/axon-pool/tests/online_routing_eval.rs"
@@ -2820,7 +2820,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 623,
+      "budget_headroom": 612,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2832,7 +2832,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib scheduler_writer",
       "invariants": [],
       "path": "crates/axon-pool/src/scheduler_writer.rs",
-      "prod_lines": 577,
+      "prod_lines": 588,
       "protected_tests": [],
       "role": "pure_core",
       "summary": "Unified constrained writer dispatch across HTTP tool-calling endpoints and CLI accounts."
