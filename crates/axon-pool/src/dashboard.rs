@@ -173,7 +173,7 @@ footer{margin-top:26px;padding-top:14px;border-top:1px solid var(--bdr);text-ali
 (function(){
 "use strict";
 const CFG={port:__AXON_PORT__,token:"__AXON_UI_TOKEN__"};
-const STAGES={queued:"排队中",creating_worktree:"创建隔离工作树",probing_slots:"探测可用槽位",models:"读取模型列表",usage:"检查账号额度",running_model:"模型执行中",running:"模型执行中",thinking:"思考中",tool:"调用工具",text:"生成输出",verifying:"运行验证命令",quota_after:"收尾额度采样",inspecting_changes:"核查工作树改动",cancelling:"终止中",completed:"已完成",failed:"失败",cancelled:"已取消"};
+const STAGES={queued:"排队中",creating_worktree:"创建隔离工作树",probing_slots:"探测可用槽位",models:"读取模型列表",usage:"检查账号额度",prefill:"首字预填充",running_model:"模型执行中",running:"模型执行中",thinking:"思考中",tool:"调用工具",text:"生成输出",verifying:"运行验证命令",quota_after:"收尾额度采样",inspecting_changes:"核查工作树改动",cancelling:"终止中",completed:"已完成",failed:"失败",cancelled:"已取消"};
 const FILTERS=[["all","全部"],["writer","写入"],["readonly","只读"],["failed","失败/取消"]];
 const expandedIds=new Set(),loadedOutputs=new Map(),loadedDiffs=new Map(),cancelArmed=new Map(),deleteArmed=new Map();
 let showAllEndpoints=false,activeFilter="all",paused=false,pollTimer=null,lastData=null,clockSkewMs=0;
@@ -232,9 +232,11 @@ function renderTop(d){
 }
 
 function activityPill(j,now){
+  const p=el("span","pill");
+  if(j.blockingState==="needs_human"){p.className="pill am";p.title=j.blockingReason||"needs_human";p.append(el("span","dot"),el("span","","需人工介入"));return p;}
+  if(j.blockingState==="stopped"){p.className="pill rd";p.title=j.blockingReason||"stopped";p.append(el("span","dot"),el("span","","已停止"));return p;}
   const st=j.activityState||j.activity||(j.status==="cancelling"?"cancelling":j.status==="queued"?"queued":"working");
   const age=Math.max(0,Math.floor((now-(j.lastActivityAtMs||j.lastHeartbeatAtMs||j.lastEventAtMs||j.startedAtMs||j.createdAtMs||now))/1000));
-  const p=el("span","pill");
   if(st==="active"){p.className="pill ok";p.append(el("span","dot pulse"),el("span","","活跃 · "+age+"s 前有心跳"));}
   else if(st==="starting"){p.className="pill bl";p.append(el("span","dot pulse"),el("span","","启动中"));}
   else if(st==="queued"){p.className="pill";p.append(el("span","dot"),el("span","","排队等待中"));}
@@ -279,6 +281,8 @@ function renderActive(d){
     updateTickEl(tm,now);mid.append(tm,el("span","","阶段："+stageZh(j.stage||j.status)));c.append(mid);
 
     const ev=el("div","chips"),tc=j.toolCalls??j.toolCallCount??0;
+    if(j.prefillElapsedMs!=null){const sec=(j.prefillElapsedMs/1000).toFixed(1);const tok=j.estimatedContextTokens!=null?(" · ~"+j.estimatedContextTokens+" tok"):"";ev.append(el("span","chip","预填充 "+sec+"s"+tok));}
+    if(j.blockingState&&j.blockingReason)ev.append(el("span","chip",j.blockingReason));
     if(tc>0||j.lastToolName)ev.append(el("span","chip","工具调用 "+tc+" 次"+(j.lastToolName?" · "+j.lastToolName:"")));
     if(j.streamBytes>0)ev.append(el("span","chip",(j.streamBytes/1024).toFixed(1)+" KB"));
     if(Array.isArray(j.touchedFiles)&&j.touchedFiles.length)ev.append(el("span","chip",j.touchedFiles.length+" 个文件"));

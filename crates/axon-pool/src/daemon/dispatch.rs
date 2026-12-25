@@ -52,6 +52,8 @@ struct CommonDispatchArgs {
     race: usize,
     is_async: bool,
     job_id: String,
+    swarm_id: Option<String>,
+    parent_job_id: Option<String>,
 }
 
 struct WriterTaskConfig {
@@ -124,6 +126,30 @@ fn parse_hedge_after_ms(args: &Value) -> Result<Option<u64>, String> {
             _ => Err("invalid hedgeAfterMs: expected 0 or integer in 50..=300000".into()),
         },
     }
+}
+
+fn parse_swarm_links(
+    args: &Value,
+    state: &DaemonState,
+) -> Result<(Option<String>, Option<String>), String> {
+    let swarm_id = args
+        .get("swarmId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let parent_job_id = args
+        .get("parentJobId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref sid) = swarm_id
+        && state.swarms.is_retired(sid)
+    {
+        return Err(format!("swarm `{sid}` is retired; refusing orphan wakeup"));
+    }
+    Ok((swarm_id, parent_job_id))
 }
 
 fn parse_common_dispatch_args(
@@ -214,6 +240,7 @@ fn parse_common_dispatch_args(
         &role,
         slot_id.as_deref(),
     )?;
+    let (swarm_id, parent_job_id) = parse_swarm_links(args, state)?;
     let is_async = args.get("async").and_then(Value::as_bool).unwrap_or(true);
     let job_id = format!("job_{}", &Uuid::new_v4().simple().to_string()[..16]);
 
@@ -238,6 +265,8 @@ fn parse_common_dispatch_args(
         race,
         is_async,
         job_id,
+        swarm_id,
+        parent_job_id,
     })
 }
 
@@ -340,6 +369,8 @@ fn apply_receipt_completion(job: &mut DaemonJob, receipt: &DispatchReceipt, now:
     job.family = Some(receipt.family.clone());
     job.model = Some(receipt.model.clone());
     job.cost_tier = Some(receipt.cost_tier.as_str().to_string());
+    job.blocking_state = None;
+    job.blocking_reason = None;
     job.last_event = Some("已完成".into());
 }
 
@@ -391,16 +422,25 @@ fn dispatch_readonly(
     let title = make_job_title(&common.prompt);
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let job_id = common.job_id;
+    if let Some(ref sid) = common.swarm_id {
+        let parent_key = common.parent_job_id.as_deref().unwrap_or(job_id.as_str());
+        state
+            .swarms
+            .register_swarm(parent_key, sid, Arc::clone(&cancel_flag))?;
+    }
     {
         let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        jobs.insert(new_queued_daemon_job(
+        let mut job = new_queued_daemon_job(
             job_id.clone(),
             "readonly",
             title,
             enqueued_at_ms,
             Arc::clone(&cancel_flag),
             None,
-        ));
+        );
+        job.swarm_id = common.swarm_id;
+        job.parent_job_id = common.parent_job_id;
+        jobs.insert(job);
     }
 
     let prompt_with_ctx = if !common.context_symbols.is_empty()
@@ -536,13 +576,18 @@ fn record_readonly_outcome(
             }));
         }
         Err(e) => {
+            let msg = e.to_string();
             job.finished_at_ms = Some(now);
             job.stage_changed_at_ms = now;
             job.last_activity_at_ms = now;
             job.status = "failed";
             job.stage = "failed".to_string();
+            if crate::cli_driver::is_blocked_human_error(&msg) {
+                job.blocking_state = Some(super::lifecycle::ServerBlockingState::NeedsHuman);
+                job.blocking_reason = Some(msg.clone());
+            }
             job.last_event = Some("执行失败".into());
-            job.error = Some(e.to_string());
+            job.error = Some(msg);
         }
     }
     state.job_events.notify_all();
@@ -587,6 +632,12 @@ fn dispatch_writer(
     common: CommonDispatchArgs,
     state: &Arc<DaemonState>,
 ) -> Result<Value, String> {
+    super::lifecycle::preflight_mcp_args(
+        "axon_dispatch",
+        args,
+        &state.hardening.restricted_scopes,
+    )?;
+    super::lifecycle::check_pre_isolation_sandbox_probe(&state.hardening)?;
     let cfg = parse_writer_task_config(args, state)?;
     let retry_meta = build_writer_retry_meta(&common, &cfg);
     let packed = if !common.context_symbols.is_empty() {
@@ -630,7 +681,8 @@ fn dispatch_writer(
         budget: Some(budget_spec),
         task_profile_key: Some(task_profile.to_string()),
     };
-    if common.race > 1 {
+    let has_swarm_link = common.swarm_id.is_some() || common.parent_job_id.is_some();
+    if common.race > 1 && !has_swarm_link {
         let targets = dispatch_race::select_race_targets(
             state,
             common.race,
@@ -655,13 +707,15 @@ fn dispatch_writer(
             );
         }
     }
-    if let Some(hedge_ms) = dispatch_race::resolve_effective_hedge_ms(
-        common.hedge_after_ms,
-        common.requested_tier,
-        state.scheduler().config().policy.default_hedge_after_ms,
-        common.race,
-        writer_req.slot_id.as_deref(),
-    ) {
+    if !has_swarm_link
+        && let Some(hedge_ms) = dispatch_race::resolve_effective_hedge_ms(
+            common.hedge_after_ms,
+            common.requested_tier,
+            state.scheduler().config().policy.default_hedge_after_ms,
+            common.race,
+            writer_req.slot_id.as_deref(),
+        )
+    {
         return dispatch_race::run_hedged_writer_dispatch(
             state,
             dispatch_race::HedgeLaunchCtx {
@@ -689,6 +743,7 @@ fn dispatch_writer(
         retry_meta,
         None,
         context_pack_bytes,
+        (common.swarm_id, common.parent_job_id),
         common.is_async,
     )
 }
@@ -705,11 +760,18 @@ fn launch_single_writer(
     retry_meta: super::retry::WriterRetryMeta,
     retry_from_worktree: Option<PathBuf>,
     context_pack_bytes: Option<usize>,
+    swarm_links: (Option<String>, Option<String>),
     is_async: bool,
 ) -> Result<Value, String> {
     let enqueued_at_ms = wall_now_ms();
     let title = make_job_title(&retry_meta.prompt);
     let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Some(ref sid) = swarm_links.0 {
+        let parent_key = swarm_links.1.as_deref().unwrap_or(job_id.as_str());
+        state
+            .swarms
+            .register_swarm(parent_key, sid, Arc::clone(&cancel_flag))?;
+    }
     {
         let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if jobs.has_active_overlap(&repo_root, &writer_req.owned_files) {
@@ -724,6 +786,8 @@ fn launch_single_writer(
             Some((repo_root.clone(), writer_req.owned_files.clone())),
         );
         job.retry_meta = Some(Box::new(retry_meta));
+        job.swarm_id = swarm_links.0;
+        job.parent_job_id = swarm_links.1;
         jobs.insert(job);
     }
     let (admission_tx, admission_rx) = if is_async {
@@ -758,6 +822,7 @@ pub(super) fn dispatch_writer_from_retry(
     _hint: Option<String>,
     is_async: bool,
 ) -> Result<Value, String> {
+    super::lifecycle::check_pre_isolation_sandbox_probe(&state.hardening)?;
     let job_id = format!("job_{}", &Uuid::new_v4().simple().to_string()[..16]);
     let budget_spec = DispatchBudgetSpec::logical_default(&job_id);
     let logical_task_id = budget_spec.logical_task_id.clone();
@@ -805,6 +870,7 @@ pub(super) fn dispatch_writer_from_retry(
         meta,
         Some(failed_wt),
         None,
+        (None, None),
         is_async,
     )
 }

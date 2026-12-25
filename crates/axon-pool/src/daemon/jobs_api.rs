@@ -21,6 +21,9 @@ use super::dispatch::{
     compute_activity_state, finish_cancelled, queue_position, remove_from_queue, stage_label_zh,
 };
 use super::http_api::check_ui_or_control_auth;
+use super::lifecycle::{
+    ServerBlockingState, cascade_retire_parent_swarms, handle_job_archive_impl,
+};
 use super::{DaemonJob, DaemonState, MAX_DIFF_BYTES, OutputStore, SUMMARY_PREVIEW_UTF16};
 
 pub(super) struct JobSnapshot {
@@ -43,6 +46,11 @@ pub(super) struct JobSnapshot {
     retryable: bool,
     failed_worktree_path: Option<String>,
     failed_slot_id: Option<String>,
+    blocking_state: Option<ServerBlockingState>,
+    blocking_reason: Option<String>,
+    archived: bool,
+    prefill_elapsed_ms: Option<u64>,
+    estimated_context_tokens: Option<u64>,
 }
 
 impl JobSnapshot {
@@ -78,12 +86,17 @@ impl JobSnapshot {
                 .retry_meta
                 .as_ref()
                 .and_then(|m| m.failed_slot_id.clone()),
+            blocking_state: job.blocking_state,
+            blocking_reason: job.blocking_reason.clone(),
+            archived: job.archived,
+            prefill_elapsed_ms: job.prefill_elapsed_ms,
+            estimated_context_tokens: job.estimated_context_tokens,
         }
     }
 }
 
 pub(super) fn snapshot_job_for_json(state: &DaemonState, snap: JobSnapshot) -> Value {
-    match snap.status {
+    let mut obj = match snap.status {
         "queued" => {
             let queue_pos = queue_position(state, &snap.job_id);
             let queued_ms = wall_now_ms().saturating_sub(snap.enqueued_at_ms);
@@ -155,7 +168,13 @@ pub(super) fn snapshot_job_for_json(state: &DaemonState, snap: JobSnapshot) -> V
             }
             obj
         }
-    }
+    };
+    obj["blockingState"] = json!(snap.blocking_state);
+    obj["blockingReason"] = json!(snap.blocking_reason);
+    obj["archived"] = json!(snap.archived);
+    obj["prefillElapsedMs"] = json!(snap.prefill_elapsed_ms);
+    obj["estimatedContextTokens"] = json!(snap.estimated_context_tokens);
+    obj
 }
 
 pub(super) fn is_valid_job_id(id: &str) -> bool {
@@ -196,34 +215,39 @@ fn has_query_param(req_path: &str, key: &str) -> bool {
     })
 }
 
-struct ListJobItem {
-    job_id: String,
-    role: &'static str,
-    title: String,
-    status: &'static str,
-    stage: String,
-    slot_id: Option<String>,
-    slot_display_name: Option<String>,
-    family: Option<String>,
-    model: Option<String>,
-    cost_tier: Option<String>,
-    backend_kind: Option<&'static str>,
-    result: Option<Value>,
-    error: Option<String>,
-    owned_files: Vec<String>,
-    worktree_path: Option<PathBuf>,
-    enqueued_at_ms: u64,
-    started_at_ms: Option<u64>,
-    queue_wait_ms: u64,
-    finished_at_ms: Option<u64>,
-    stage_changed_at_ms: u64,
-    last_activity_at_ms: u64,
-    tool_calls: u64,
-    last_tool_name: Option<String>,
-    stream_bytes: u64,
-    heartbeat_count: u64,
-    last_event: Option<String>,
-    cancel_requested_at_ms: Option<u64>,
+pub(super) struct ListJobItem {
+    pub(super) job_id: String,
+    pub(super) role: &'static str,
+    pub(super) title: String,
+    pub(super) status: &'static str,
+    pub(super) stage: String,
+    pub(super) slot_id: Option<String>,
+    pub(super) slot_display_name: Option<String>,
+    pub(super) family: Option<String>,
+    pub(super) model: Option<String>,
+    pub(super) cost_tier: Option<String>,
+    pub(super) backend_kind: Option<&'static str>,
+    pub(super) result: Option<Value>,
+    pub(super) error: Option<String>,
+    pub(super) owned_files: Vec<String>,
+    pub(super) worktree_path: Option<PathBuf>,
+    pub(super) enqueued_at_ms: u64,
+    pub(super) started_at_ms: Option<u64>,
+    pub(super) queue_wait_ms: u64,
+    pub(super) finished_at_ms: Option<u64>,
+    pub(super) stage_changed_at_ms: u64,
+    pub(super) last_activity_at_ms: u64,
+    pub(super) tool_calls: u64,
+    pub(super) last_tool_name: Option<String>,
+    pub(super) stream_bytes: u64,
+    pub(super) heartbeat_count: u64,
+    pub(super) last_event: Option<String>,
+    pub(super) cancel_requested_at_ms: Option<u64>,
+    pub(super) blocking_state: Option<ServerBlockingState>,
+    pub(super) blocking_reason: Option<String>,
+    pub(super) archived: bool,
+    pub(super) prefill_elapsed_ms: Option<u64>,
+    pub(super) estimated_context_tokens: Option<u64>,
 }
 
 pub(super) fn handle_list_jobs(req_path: &str, state: &DaemonState) -> Result<Value, String> {
@@ -274,6 +298,11 @@ pub(super) fn handle_list_jobs(req_path: &str, state: &DaemonState) -> Result<Va
                 heartbeat_count: job.heartbeat_count,
                 last_event: job.last_event.clone(),
                 cancel_requested_at_ms: job.cancel_requested_at_ms,
+                blocking_state: job.blocking_state,
+                blocking_reason: job.blocking_reason.clone(),
+                archived: job.archived,
+                prefill_elapsed_ms: job.prefill_elapsed_ms,
+                estimated_context_tokens: job.estimated_context_tokens,
             };
             if matches!(job.status, "running" | "queued") {
                 active.push(item);
@@ -370,61 +399,22 @@ pub(super) fn handle_list_jobs(req_path: &str, state: &DaemonState) -> Result<Va
             elapsed_ms,
             idle_ms,
         );
-        active_json.push(json!({
-            "jobId": item.job_id,
-            "role": item.role,
-            "title": item.title,
-            "status": effective_status,
-            "stage": item.stage,
-            "stageLabel": stage_label_zh(&item.stage),
-            "activityState": activity_state,
-            "slotId": item.slot_id,
-            "slotDisplayName": item.slot_display_name,
-            "family": item.family,
-            "model": item.model,
-            "costTier": item.cost_tier,
-            "backendKind": item.backend_kind,
-            "enqueuedAtMs": item.enqueued_at_ms,
-            "startedAtMs": item.started_at_ms,
-            "queueWaitMs": item.queue_wait_ms,
-            "stageChangedAtMs": item.stage_changed_at_ms,
-            "lastActivityAtMs": last_activity_ms,
-            "elapsedMs": elapsed_ms,
-            "idleMs": idle_ms,
-            "toolCalls": item.tool_calls,
-            "lastToolName": item.last_tool_name,
-            "streamBytes": item.stream_bytes,
-            "heartbeatCount": item.heartbeat_count,
-            "lastEvent": item.last_event,
-            "ownedFiles": item.owned_files,
-            "touchedFiles": touched_files,
-        }));
+        active_json.push(super::lifecycle::build_running_job_json(
+            &item,
+            effective_status,
+            activity_state,
+            last_activity_ms,
+            elapsed_ms,
+            idle_ms,
+            touched_files,
+        ));
     }
     for item in queued_items {
         let queue_pos = queue_positions.get(&item.job_id).copied();
         let queued_ms = now_ms.saturating_sub(item.enqueued_at_ms);
-        active_json.push(json!({
-            "jobId": item.job_id,
-            "role": item.role,
-            "title": item.title,
-            "status": "queued",
-            "stage": item.stage,
-            "stageLabel": stage_label_zh(&item.stage),
-            "activityState": "queued",
-            "slotId": item.slot_id,
-            "slotDisplayName": item.slot_display_name,
-            "family": item.family,
-            "model": item.model,
-            "costTier": item.cost_tier,
-            "backendKind": item.backend_kind,
-            "enqueuedAtMs": item.enqueued_at_ms,
-            "queuePosition": queue_pos,
-            "queuedMs": queued_ms,
-            "stageChangedAtMs": item.stage_changed_at_ms,
-            "lastActivityAtMs": item.last_activity_at_ms,
-            "lastEvent": item.last_event,
-            "ownedFiles": item.owned_files,
-        }));
+        active_json.push(super::lifecycle::build_queued_job_json(
+            &item, queue_pos, queued_ms,
+        ));
     }
 
     let mut recent_entries: Vec<(u64, Value)> = Vec::with_capacity(recent_items.len() + limit);
@@ -522,6 +512,11 @@ pub(super) fn handle_list_jobs(req_path: &str, state: &DaemonState) -> Result<Va
                 "changedFiles": changed_files,
                 "untrackedFiles": untracked_files,
                 "ownedFiles": item.owned_files,
+                "blockingState": item.blocking_state,
+                "blockingReason": item.blocking_reason,
+                "archived": item.archived,
+                "prefillElapsedMs": item.prefill_elapsed_ms,
+                "estimatedContextTokens": item.estimated_context_tokens,
                 "source": "memory",
             }),
         ));
@@ -881,6 +876,11 @@ pub(super) fn handle_job_cancel(
     }
 
     let now = wall_now_ms();
+    enum CancelTransition {
+        Queued,
+        Running,
+        AlreadyTerminal(&'static str),
+    }
     let transition = {
         let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let Some(job) = jobs.map.get_mut(job_id) else {
@@ -893,7 +893,9 @@ pub(super) fn handle_job_cancel(
         match job.status {
             "queued" => {
                 job.cancel_flag.store(true, Ordering::Release);
-                Some("queued")
+                job.blocking_state = Some(ServerBlockingState::Stopped);
+                job.blocking_reason = Some("cancelled by user".into());
+                CancelTransition::Queued
             }
             "running" => {
                 job.cancel_flag.store(true, Ordering::Release);
@@ -901,28 +903,31 @@ pub(super) fn handle_job_cancel(
                 job.stage = "cancelling".to_string();
                 job.stage_changed_at_ms = now;
                 job.last_activity_at_ms = now;
+                job.blocking_state = Some(ServerBlockingState::Stopped);
+                job.blocking_reason = Some("cancelled by user".into());
                 job.last_event = Some("已请求终止，等待子进程退出".into());
                 state.job_events.notify_all();
-                Some("running")
+                CancelTransition::Running
             }
-            terminal => {
-                return (
-                    200,
-                    "OK",
-                    json!({
-                        "ok": true,
-                        "jobId": job_id,
-                        "cancelled": false,
-                        "alreadyTerminal": true,
-                        "status": terminal,
-                    }),
-                );
-            }
+            terminal => CancelTransition::AlreadyTerminal(terminal),
         }
     };
 
+    let retired = cascade_retire_parent_swarms(state, job_id, "parent_cancelled", now);
     match transition {
-        Some("queued") => {
+        CancelTransition::AlreadyTerminal(terminal) => (
+            200,
+            "OK",
+            json!({
+                "ok": true,
+                "jobId": job_id,
+                "cancelled": false,
+                "alreadyTerminal": true,
+                "status": terminal,
+                "retiredSwarms": retired,
+            }),
+        ),
+        CancelTransition::Queued => {
             remove_from_queue(state, job_id);
             finish_cancelled(state, job_id);
             state.scheduler().notify_all_waiters();
@@ -934,10 +939,11 @@ pub(super) fn handle_job_cancel(
                     "jobId": job_id,
                     "cancelled": true,
                     "status": "cancelled",
+                    "retiredSwarms": retired,
                 }),
             )
         }
-        _ => (
+        CancelTransition::Running => (
             200,
             "OK",
             json!({
@@ -945,9 +951,18 @@ pub(super) fn handle_job_cancel(
                 "jobId": job_id,
                 "cancelled": true,
                 "status": "cancelling",
+                "retiredSwarms": retired,
             }),
         ),
     }
+}
+
+pub(super) fn handle_job_archive(
+    job_id: &str,
+    headers: &HashMap<String, String>,
+    state: &DaemonState,
+) -> (u16, &'static str, Value) {
+    handle_job_archive_impl(job_id, headers, state)
 }
 
 pub(super) fn handle_wait_jobs(req_path: &str, state: &DaemonState) -> Result<Value, String> {

@@ -43,25 +43,36 @@ pub(super) fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Optio
         "tools/list" => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": { "tools": daemon_tools_list() }
+            "result": {
+                "tools": super::lifecycle::apply_scope_projection_to_tools(
+                    daemon_tools_list(),
+                    &state.hardening.restricted_scopes,
+                )
+            }
         }),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(rpc_error(&id, -32602, "Expected tool name"));
             };
             let args = params.get("arguments").unwrap_or(&Value::Null);
-            let payload = match name {
-                "axon_status" => status_verify::tool_status(args, state),
-                "axon_dispatch" => tool_dispatch_arc(args, state),
-                "axon_job_status" => tool_job_status(args, state),
-                "axon_wait" => tool_wait(args, state),
-                "axon_read_output" => tool_read_output(args, state),
-                "axon_apply_worktree" => tool_apply_worktree(args, state),
-                "axon_retry" => super::retry::tool_retry(args, state),
-                "axon_apply_batch" => status_verify::tool_apply_batch(args, state),
-                "axon_mission" => super::mission_mcp::tool_mission(args, state),
-                "axon_mission_watch" => super::mission_mcp::tool_mission_watch(args, state),
-                _ => Err(format!("unknown tool `{name}`")),
+            let payload = if let Err(msg) =
+                super::lifecycle::preflight_mcp_args(name, args, &state.hardening.restricted_scopes)
+            {
+                Err(msg)
+            } else {
+                match name {
+                    "axon_status" => status_verify::tool_status(args, state),
+                    "axon_dispatch" => tool_dispatch_arc(args, state),
+                    "axon_job_status" => tool_job_status(args, state),
+                    "axon_wait" => tool_wait(args, state),
+                    "axon_read_output" => tool_read_output(args, state),
+                    "axon_apply_worktree" => tool_apply_worktree(args, state),
+                    "axon_retry" => super::retry::tool_retry(args, state),
+                    "axon_apply_batch" => status_verify::tool_apply_batch(args, state),
+                    "axon_mission" => super::mission_mcp::tool_mission(args, state),
+                    "axon_mission_watch" => super::mission_mcp::tool_mission_watch(args, state),
+                    _ => Err(format!("unknown tool `{name}`")),
+                }
             };
             let (is_error, json_val) = match payload {
                 Ok(v) => (false, v),
@@ -152,7 +163,9 @@ fn dispatch_tool_spec() -> Value {
                 "contextSymbols": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "description": "Optional Rust symbol names to auto-pack in the background (definition, caller signatures, minimal tests) into the prompt." },
                 "contextBudgetBytes": { "type": "integer", "minimum": 256, "maximum": 65536, "default": 16384, "description": "Optional byte budget cap for auto-packed contextSymbols." },
                 "race": { "type": "integer", "minimum": 1, "maximum": 3, "default": 1, "description": "Free-pool-only multi-family concurrent racing count (1..=3). Hard-rejected for any paid maxCostTier." },
-                "hedgeAfterMs": { "type": "integer", "minimum": 0, "maximum": 300000, "description": "Optional tail-latency speculative hedging threshold in ms (0 disables; 50..=300000 enables early isolated hedge copy on an idle alternate slot; free_pool writers default to adaptive 90000ms)." }
+                "hedgeAfterMs": { "type": "integer", "minimum": 0, "maximum": 300000, "description": "Optional tail-latency speculative hedging threshold in ms (0 disables; 50..=300000 enables early isolated hedge copy on an idle alternate slot; free_pool writers default to adaptive 90000ms)." },
+                "swarmId": { "type": "string", "minLength": 1, "description": "Optional swarm identifier linking child jobs to a parent lifecycle; retired swarms are rejected." },
+                "parentJobId": { "type": "string", "minLength": 1, "description": "Optional parent job ID whose cancellation or archival cascade-retires associated swarms." }
             },
             "required": ["prompt"]
         },

@@ -409,7 +409,9 @@ fn insert_top_level_entry(
         } else if !out.ends_with('\n') {
             out.push_str(eol);
         }
-        out.push_str(&format!("{indent}{key_json}: {val_indented}{eol}{close_indent}"));
+        out.push_str(&format!(
+            "{indent}{key_json}: {val_indented}{eol}{close_indent}"
+        ));
         out.push_str(&body[close..]);
         Ok(out)
     } else {
@@ -418,7 +420,9 @@ fn insert_top_level_entry(
         if !out.ends_with('\n') {
             out.push_str(eol);
         }
-        out.push_str(&format!("{indent}{key_json}: {val_indented}{eol}{close_indent}"));
+        out.push_str(&format!(
+            "{indent}{key_json}: {val_indented}{eol}{close_indent}"
+        ));
         out.push_str(&body[close..]);
         Ok(out)
     }
@@ -465,10 +469,8 @@ pub fn patch_toml_table_section(
             }
             if let Some((lhs, rhs)) = line.split_once('=') {
                 let key = lhs.trim();
-                if let Some((idx, (_, new_val))) = kv_updates
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (k, _))| *k == key)
+                if let Some((idx, (_, new_val))) =
+                    kv_updates.iter().enumerate().find(|(_, (k, _))| *k == key)
                 {
                     let inline_comment = find_toml_inline_comment(rhs);
                     let suffix = inline_comment.map_or_else(String::new, |c| format!(" {c}"));

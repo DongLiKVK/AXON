@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::PoolError;
 pub use crate::worktree_conflict_cache as conflict_cache;
 
+pub(crate) use worktree_add_guard::git_worktree_move_with_retry;
 pub(crate) use worktree_hygiene::overlay_owned_files_into_worktree as overlay_owned_into_worktree;
 pub(crate) fn write_stamp_file(
     parent_dir: &Path,
@@ -477,6 +478,7 @@ impl IsolatedWorktree {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn adopt_standby(
         &mut self,
+        worktree_base_dir: &Path,
         current_head: &str,
         normalized_owned: &[String],
         logical_task_id: &str,
@@ -487,26 +489,21 @@ impl IsolatedWorktree {
         created_at_ms: u64,
         overlay_uncommitted: bool,
     ) -> Result<(), PoolError> {
-        let mut stamp = crate::worktree_pool::make_owner_stamp(
+        let stamp = crate::worktree_pool::relocate_and_reset_standby(
+            &self.repo_root,
+            &mut self.parent_dir,
+            &mut self.worktree_path,
+            &self.base_head,
+            worktree_base_dir,
+            current_head,
+            normalized_owned,
             logical_task_id,
             attempt_id,
             run_id,
             reservation_id,
             slot_id,
-            &self.repo_root,
-            &self.worktree_path,
-            current_head,
             created_at_ms,
-        )?;
-        crate::worktree_pool::reset_standby_checkout(
-            &self.repo_root,
-            &self.worktree_path,
-            &self.parent_dir,
-            &self.base_head,
-            current_head,
-            normalized_owned,
             overlay_uncommitted,
-            &mut stamp,
         )?;
         self.base_head = current_head.to_string();
         self.overlay_uncommitted = stamp.overlay_uncommitted;

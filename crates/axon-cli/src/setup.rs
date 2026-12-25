@@ -1,4 +1,8 @@
+#[allow(dead_code)]
+mod backup;
 mod hosts;
+#[allow(dead_code)]
+mod patch;
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -19,10 +23,40 @@ const MAX_BODY_BYTES: usize = 1024;
 const CSP_HEADER: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; connect-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 #[derive(Debug, clap::Args)]
-pub(super) struct Options {}
+pub(super) struct Options {
+    /// Roll back host config changes using a verified pre-write snapshot instead of starting the browser setup page.
+    #[arg(long)]
+    pub rollback: bool,
+    /// Filter snapshot rollback to a single host (codex, claude, dsh, antigravity).
+    #[arg(long)]
+    pub host: Option<String>,
+    /// Specific snapshot ID to roll back (defaults to latest matching snapshot).
+    #[arg(long)]
+    pub snapshot: Option<String>,
+    /// Emit machine-readable JSON for --rollback.
+    #[arg(long)]
+    pub json: bool,
+}
 
 impl Options {
     pub(super) fn run(self) -> Result<(), String> {
+        if self.rollback {
+            let report = backup::rollback_snapshot(self.host.as_deref(), self.snapshot.as_deref())?;
+            if self.json {
+                let body = serde_json::to_string_pretty(&report)
+                    .map_err(|err| format!("failed to serialize rollback report: {err}"))?;
+                println!("{body}");
+            } else {
+                println!(
+                    "rolled back snapshot {} (host={}): restored={} removed={}",
+                    report.snapshot_id,
+                    report.host,
+                    report.restored_files.len(),
+                    report.removed_files.len()
+                );
+            }
+            return Ok(());
+        }
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .map_err(|err| format!("failed to bind local setup server on 127.0.0.1:0: {err}"))?;
         let local_addr = listener

@@ -32,6 +32,18 @@ pub(super) fn read_line_bounded<R: BufRead>(
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<String, PoolError> {
+    read_line_bounded_with_prefill(reader, deadline, cancel, None)
+}
+
+pub(super) fn read_line_bounded_with_prefill<R: BufRead>(
+    reader: &mut R,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    mut prefill: Option<&mut (
+        crate::prefill_heartbeat::PrefillTracker,
+        &dyn Fn(crate::prefill_heartbeat::PrefillHeartbeatSample),
+    )>,
+) -> Result<String, PoolError> {
     let mut out = Vec::new();
     loop {
         check_deadline(deadline, cancel)?;
@@ -39,6 +51,9 @@ pub(super) fn read_line_bounded<R: BufRead>(
             Ok(buf) => {
                 if buf.is_empty() {
                     break;
+                }
+                if let Some((tracker, _)) = prefill.as_deref_mut() {
+                    tracker.mark_first_byte();
                 }
                 if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                     let take = pos + 1;
@@ -66,6 +81,12 @@ pub(super) fn read_line_bounded<R: BufRead>(
                     ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
                 ) =>
             {
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                    && let Some((tracker, cb)) = prefill.as_deref_mut()
+                    && let Some(sample) = tracker.maybe_emit(Instant::now())
+                {
+                    (*cb)(sample);
+                }
                 continue;
             }
             Err(e) => {

@@ -57,3 +57,31 @@ pub(super) fn git_worktree_add_with_retry(
         }
     }
 }
+
+pub(crate) fn git_worktree_move_with_retry(
+    canonical_repo: &Path,
+    old_dos_wt: &str,
+    new_dos_wt: &str,
+) -> Result<(), PoolError> {
+    let repo_lock = repo_worktree_lock(canonical_repo);
+    let _guard = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut delays = RETRY_DELAYS_MS.iter().copied();
+    loop {
+        match super::git_out(
+            canonical_repo,
+            "worktree move",
+            &["worktree", "move", old_dos_wt, new_dos_wt],
+        ) {
+            Ok(_) => return Ok(()),
+            Err(err) if is_transient_worktree_add_error(&err, new_dos_wt) => {
+                if let Some(ms) = delays.next() {
+                    thread::sleep(Duration::from_millis(ms));
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}

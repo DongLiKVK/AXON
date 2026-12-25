@@ -11,6 +11,7 @@ use crate::scheduler::{
     AdmissionCheck, DispatchLiveCallback, DispatchLiveEvent, PoolScheduler, wall_now_ms,
 };
 
+use super::super::lifecycle::ServerBlockingState;
 use super::super::{
     AdmissionOutcome, AdmissionSender, DaemonJob, DaemonState, MAX_TITLE_CHARS, QueuedEntry,
 };
@@ -91,6 +92,8 @@ fn mark_job_running(state: &DaemonState, job_id: &str, queue_wait_ms: u64) {
         job.stage = "probing_slots".to_string();
         job.stage_changed_at_ms = now;
         job.last_activity_at_ms = now;
+        job.blocking_state = None;
+        job.blocking_reason = None;
         job.last_event = Some("已获准执行".into());
     }
 }
@@ -151,6 +154,13 @@ pub(super) fn new_queued_daemon_job(
         cancel_flag,
         cancel_requested_at_ms: None,
         retry_meta: None,
+        blocking_state: None,
+        blocking_reason: None,
+        archived: false,
+        swarm_id: None,
+        parent_job_id: None,
+        prefill_elapsed_ms: None,
+        estimated_context_tokens: None,
     }
 }
 
@@ -376,10 +386,15 @@ where
 
 pub(super) fn finish_failed(state: &DaemonState, job_id: &str, error: String) {
     let now = wall_now_ms();
+    let needs_human = crate::cli_driver::is_blocked_human_error(&error);
     let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(job) = jobs.map.get_mut(job_id) {
         job.status = "failed";
         job.stage = "failed".to_string();
+        if needs_human {
+            job.blocking_state = Some(ServerBlockingState::NeedsHuman);
+            job.blocking_reason = Some(error.clone());
+        }
         job.error = Some(error);
         job.finished_at_ms = Some(now);
         job.stage_changed_at_ms = now;
@@ -396,6 +411,8 @@ pub(in crate::daemon) fn finish_cancelled(state: &DaemonState, job_id: &str) {
         job.status = "cancelled";
         job.stage = "cancelled".to_string();
         job.error = Some("cancelled by user".into());
+        job.blocking_state = Some(ServerBlockingState::Stopped);
+        job.blocking_reason = Some("cancelled by user".into());
         job.finished_at_ms = Some(now);
         job.stage_changed_at_ms = now;
         job.last_activity_at_ms = now;
@@ -426,6 +443,7 @@ pub(in crate::daemon) fn stage_label_zh(stage: &str) -> &'static str {
         "probing_slots" => "探测可用槽位",
         "models" => "读取模型列表",
         "usage" => "检查账号额度",
+        "prefill" => "首字预填充",
         "running_model" | "running" => "模型执行中",
         "thinking" => "思考中",
         "tool" => "调用工具",
@@ -454,6 +472,12 @@ pub(super) fn set_job_stage(
             job.stage = stage.to_string();
             job.stage_changed_at_ms = now;
         }
+        if job.cancel_requested_at_ms.is_none()
+            && !matches!(stage, "cancelling" | "failed" | "cancelled")
+        {
+            job.blocking_state = None;
+            job.blocking_reason = None;
+        }
         job.last_activity_at_ms = now;
         if let Some(ev) = last_event {
             job.last_event = Some(ev.to_string());
@@ -464,6 +488,10 @@ pub(super) fn set_job_stage(
 fn apply_progress_event(job: &mut DaemonJob, ev: CliProgressEvent, now: u64) {
     job.heartbeat_count = job.heartbeat_count.saturating_add(1);
     job.last_activity_at_ms = now;
+    if job.cancel_requested_at_ms.is_none() {
+        job.blocking_state = None;
+        job.blocking_reason = None;
+    }
     if let Some(m) = ev.model.filter(|s| !s.is_empty()) {
         job.model = Some(m);
     }
@@ -543,6 +571,29 @@ pub(super) fn make_live_observer(state: &Arc<DaemonState>, job_id: &str) -> Disp
                 job.last_event = Some(format!("已分配 {display_name} ({model})"));
             }
             DispatchLiveEvent::Progress(ev) => apply_progress_event(job, ev, now),
+            DispatchLiveEvent::PrefillHeartbeat {
+                elapsed_ms,
+                estimated_context_tokens,
+                ..
+            } => {
+                if job.cancel_requested_at_ms.is_none() {
+                    if job.stage != "prefill" {
+                        job.stage = "prefill".to_string();
+                        job.stage_changed_at_ms = now;
+                    }
+                    job.blocking_state = None;
+                    job.blocking_reason = None;
+                }
+                job.prefill_elapsed_ms = Some(elapsed_ms);
+                job.estimated_context_tokens = Some(estimated_context_tokens);
+                job.last_activity_at_ms = now;
+                job.heartbeat_count = job.heartbeat_count.saturating_add(1);
+                job.last_event = Some(format!(
+                    "首字预填充中 · {:.1}s · ~{} tok",
+                    elapsed_ms as f64 / 1000.0,
+                    estimated_context_tokens
+                ));
+            }
         }
     })
 }

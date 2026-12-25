@@ -3,6 +3,8 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use super::backup::SnapshotRecorder;
+use super::patch::{parse_jsonc_object, patch_jsonc_top_level_key};
 use axon_cli::hook_cmd::HookMode;
 use serde_json::{Map, Value, json};
 use tempfile::Builder;
@@ -86,19 +88,23 @@ fn apply_with_context(
     enable: bool,
     hook_mode: Option<HookMode>,
 ) -> Result<(), String> {
-    match host {
-        "codex" => apply_codex(ctx, enable, hook_mode),
-        "dsh" => apply_dsh(ctx, enable, hook_mode),
-        "antigravity" => apply_antigravity(ctx, enable, hook_mode),
-        "claude" => apply_claude(ctx, enable, hook_mode),
+    let mut rec = SnapshotRecorder::new(host)?;
+    let res = match host {
+        "codex" => apply_codex(ctx, &mut rec, enable, hook_mode),
+        "dsh" => apply_dsh(ctx, &mut rec, enable, hook_mode),
+        "antigravity" => apply_antigravity(ctx, &mut rec, enable, hook_mode),
+        "claude" => apply_claude(ctx, &mut rec, enable, hook_mode),
         _ => Err(format!(
             "unsupported host '{host}': expected one of \"codex\", \"dsh\", \"antigravity\", or \"claude\""
         )),
-    }
+    };
+    let _ = rec.finalize()?;
+    res
 }
 
 fn apply_codex(
     ctx: &SetupContext,
+    rec: &mut SnapshotRecorder,
     enable: bool,
     hook_mode: Option<HookMode>,
 ) -> Result<(), String> {
@@ -117,17 +123,17 @@ fn apply_codex(
         }
     };
 
-    apply_markdown_file(&anchor, &codex_home, &target_file, enable)?;
+    apply_markdown_file(rec, &anchor, &codex_home, &target_file, enable)?;
 
     let hooks_path = codex_home.join("hooks.json");
     let bak_path = codex_home.join("hooks.json.bak");
     if enable {
         if let Some(mode) = hook_mode {
             ensure_safe_dir_chain(&anchor, &codex_home)?;
-            enable_codex_hooks(&hooks_path, &bak_path, &ctx.exe_path, mode)?;
+            enable_codex_hooks(rec, &hooks_path, &bak_path, &ctx.exe_path, mode)?;
         }
     } else if validate_existing_dir_chain(&anchor, &codex_home)? {
-        disable_codex_hooks(&hooks_path, &bak_path)?;
+        disable_codex_hooks(rec, &hooks_path, &bak_path)?;
     }
 
     Ok(())
@@ -135,30 +141,36 @@ fn apply_codex(
 
 fn apply_claude(
     ctx: &SetupContext,
+    rec: &mut SnapshotRecorder,
     enable: bool,
     hook_mode: Option<HookMode>,
 ) -> Result<(), String> {
     let (anchor, claude_home) = ctx.resolve_subdir(ctx.claude_home.as_deref(), ".claude");
     let rules_file = claude_home.join("CLAUDE.md");
-    apply_markdown_file(&anchor, &claude_home, &rules_file, enable)?;
+    apply_markdown_file(rec, &anchor, &claude_home, &rules_file, enable)?;
 
     let settings_path = claude_home.join("settings.json");
     if enable {
         if let Some(mode) = hook_mode {
             ensure_safe_dir_chain(&anchor, &claude_home)?;
-            enable_claude_hooks(&settings_path, &ctx.exe_path, mode)?;
+            enable_claude_hooks(rec, &settings_path, &ctx.exe_path, mode)?;
         }
     } else if validate_existing_dir_chain(&anchor, &claude_home)? {
-        disable_claude_hooks(&settings_path)?;
+        disable_claude_hooks(rec, &settings_path)?;
     }
 
     Ok(())
 }
 
-fn apply_dsh(ctx: &SetupContext, enable: bool, hook_mode: Option<HookMode>) -> Result<(), String> {
+fn apply_dsh(
+    ctx: &SetupContext,
+    rec: &mut SnapshotRecorder,
+    enable: bool,
+    hook_mode: Option<HookMode>,
+) -> Result<(), String> {
     let (anchor, dsh_home) = ctx.resolve_subdir(ctx.dsh_home.as_deref(), ".dsh");
     let target_file = dsh_home.join("AGENTS.md");
-    apply_markdown_file(&anchor, &dsh_home, &target_file, enable)?;
+    apply_markdown_file(rec, &anchor, &dsh_home, &target_file, enable)?;
 
     let plugins_dir = dsh_home.join("plugins");
     let bridge_dir = plugins_dir.join(DSH_BRIDGE_DIR_NAME);
@@ -172,16 +184,21 @@ fn apply_dsh(ctx: &SetupContext, enable: bool, hook_mode: Option<HookMode>) -> R
             let manifest = serialize_dsh_bridge_manifest(&ctx.exe_path, mode)?;
             let bridge_js = render_dsh_bridge_js(&ctx.exe_path, mode);
             let readme = render_dsh_bridge_readme(&ctx.exe_path, mode);
-            atomic_write_file(&manifest_path, manifest.as_bytes(), None)?;
-            atomic_write_file(&bridge_dir.join("bridge.mjs"), bridge_js.as_bytes(), None)?;
-            atomic_write_file(&bridge_dir.join("README.md"), readme.as_bytes(), None)?;
+            atomic_write_file(rec, &manifest_path, manifest.as_bytes(), None)?;
+            atomic_write_file(
+                rec,
+                &bridge_dir.join("bridge.mjs"),
+                bridge_js.as_bytes(),
+                None,
+            )?;
+            atomic_write_file(rec, &bridge_dir.join("README.md"), readme.as_bytes(), None)?;
         }
     } else if validate_existing_dir_chain(&anchor, &bridge_dir)? {
         let manifest_path = bridge_dir.join("plugin.json");
         if validate_dsh_bridge_manifest(&manifest_path)? {
-            safe_remove_regular_file(&bridge_dir.join("bridge.mjs"))?;
-            safe_remove_regular_file(&bridge_dir.join("README.md"))?;
-            safe_remove_regular_file(&manifest_path)?;
+            safe_remove_regular_file(rec, &bridge_dir.join("bridge.mjs"))?;
+            safe_remove_regular_file(rec, &bridge_dir.join("README.md"))?;
+            safe_remove_regular_file(rec, &manifest_path)?;
             remove_dir_if_empty(&bridge_dir)?;
             remove_dir_if_empty(&plugins_dir)?;
         }
@@ -192,6 +209,7 @@ fn apply_dsh(ctx: &SetupContext, enable: bool, hook_mode: Option<HookMode>) -> R
 
 fn apply_antigravity(
     ctx: &SetupContext,
+    rec: &mut SnapshotRecorder,
     enable: bool,
     hook_mode: Option<HookMode>,
 ) -> Result<(), String> {
@@ -226,17 +244,17 @@ fn apply_antigravity(
 
         if !manifest_exists {
             let manifest_bytes = serialize_antigravity_manifest()?;
-            atomic_write_file(&manifest_path, manifest_bytes.as_bytes(), None)?;
+            atomic_write_file(rec, &manifest_path, manifest_bytes.as_bytes(), None)?;
         }
 
         if let Some(updated) = next_rules {
             let perms = existing_permissions(&rules_path)?;
-            atomic_write_file(&rules_path, updated.as_bytes(), perms)?;
+            atomic_write_file(rec, &rules_path, updated.as_bytes(), perms)?;
         }
 
         if let Some(hooks_json) = planned_hooks {
             let perms = existing_permissions(&hooks_path)?;
-            atomic_write_file(&hooks_path, hooks_json.as_bytes(), perms)?;
+            atomic_write_file(rec, &hooks_path, hooks_json.as_bytes(), perms)?;
         }
 
         eprintln!(
@@ -264,10 +282,10 @@ fn apply_antigravity(
             DisablePlan::NoOp => {}
             DisablePlan::Write(updated) => {
                 let perms = existing_permissions(&rules_path)?;
-                atomic_write_file(&rules_path, updated.as_bytes(), perms)?;
+                atomic_write_file(rec, &rules_path, updated.as_bytes(), perms)?;
             }
             DisablePlan::Remove => {
-                safe_remove_regular_file(&rules_path)?;
+                safe_remove_regular_file(rec, &rules_path)?;
             }
         }
 
@@ -275,15 +293,15 @@ fn apply_antigravity(
             DisablePlan::NoOp => {}
             DisablePlan::Write(updated) => {
                 let perms = existing_permissions(&hooks_path)?;
-                atomic_write_file(&hooks_path, updated.as_bytes(), perms)?;
+                atomic_write_file(rec, &hooks_path, updated.as_bytes(), perms)?;
             }
             DisablePlan::Remove => {
-                safe_remove_regular_file(&hooks_path)?;
+                safe_remove_regular_file(rec, &hooks_path)?;
             }
         }
 
         if manifest_exists {
-            safe_remove_regular_file(&manifest_path)?;
+            safe_remove_regular_file(rec, &manifest_path)?;
         }
 
         if rules_dir_exists {
@@ -503,29 +521,16 @@ fn append_hook_group(events_obj: &mut Map<String, Value>, event_name: &str, grou
     }
 }
 
+fn cmd_hook(command: &str) -> Value {
+    json!({ "type": "command", "command": command, "timeout": 5 })
+}
+
 fn read_json_object_or_empty(path: &Path) -> Result<(Option<String>, Map<String, Value>), String> {
     let Some(raw) = read_optional_utf8_file(path)? else {
         return Ok((None, Map::new()));
     };
-    let parsed: Value = serde_json::from_str(&raw).map_err(|_| {
-        format!(
-            "existing JSON config is invalid; refusing to overwrite '{}'",
-            path.display()
-        )
-    })?;
-    let obj = parsed.as_object().cloned().ok_or_else(|| {
-        format!(
-            "existing JSON config must be an object; refusing to overwrite '{}'",
-            path.display()
-        )
-    })?;
+    let obj = parse_jsonc_object(&raw, path)?;
     Ok((Some(raw), obj))
-}
-
-fn serialize_pretty_json(obj: &Map<String, Value>, label: &str) -> Result<String, String> {
-    let pretty = serde_json::to_string_pretty(&Value::Object(obj.clone()))
-        .map_err(|_| format!("failed to serialize {label}"))?;
-    Ok(format!("{pretty}\n"))
 }
 
 fn ensure_child_object<'a>(
@@ -533,11 +538,9 @@ fn ensure_child_object<'a>(
     key: &str,
     path: &Path,
 ) -> Result<&'a mut Map<String, Value>, String> {
-    if !root.contains_key(key) {
-        root.insert(key.to_string(), Value::Object(Map::new()));
-    }
-    root.get_mut(key)
-        .and_then(Value::as_object_mut)
+    root.entry(key)
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
         .ok_or_else(|| {
             format!(
                 "existing '{key}' field is not a JSON object; refusing to overwrite '{}'",
@@ -555,7 +558,7 @@ fn plan_enable_antigravity_hooks(
     exe_path: &Path,
     mode: HookMode,
 ) -> Result<String, String> {
-    let (_raw, mut root) = read_json_object_or_empty(hooks_path)?;
+    let (raw, mut root) = read_json_object_or_empty(hooks_path)?;
     let plugin_hooks = ensure_child_object(&mut root, "axon-controller", hooks_path)?;
     let _ = strip_matching_commands_from_events(plugin_hooks, |cmd| {
         is_axon_managed_hook_command(cmd, "antigravity")
@@ -569,37 +572,19 @@ fn plan_enable_antigravity_hooks(
     append_hook_group(
         plugin_hooks,
         "PreToolUse",
-        json!({
-            "matcher": pre_matcher,
-            "hooks": [{
-                "type": "command",
-                "command": command,
-                "timeout": 5
-            }]
-        }),
+        json!({ "matcher": pre_matcher, "hooks": [cmd_hook(&command)] }),
     );
     append_hook_group(
         plugin_hooks,
         "PostToolUse",
-        json!({
-            "matcher": ANTIGRAVITY_POST_MATCHER,
-            "hooks": [{
-                "type": "command",
-                "command": command,
-                "timeout": 5
-            }]
-        }),
+        json!({ "matcher": ANTIGRAVITY_POST_MATCHER, "hooks": [cmd_hook(&command)] }),
     );
-    append_hook_group(
-        plugin_hooks,
-        "Stop",
-        json!({
-            "type": "command",
-            "command": command,
-            "timeout": 5
-        }),
-    );
-    serialize_pretty_json(&root, "Antigravity hooks.json")
+    append_hook_group(plugin_hooks, "Stop", cmd_hook(&command));
+    patch_jsonc_top_level_key(
+        raw.as_deref().unwrap_or(""),
+        "axon-controller",
+        root.get("axon-controller"),
+    )
 }
 
 fn plan_disable_antigravity_hooks(hooks_path: &Path) -> Result<DisablePlan, String> {
@@ -622,14 +607,16 @@ fn plan_disable_antigravity_hooks(hooks_path: &Path) -> Result<DisablePlan, Stri
     if root.is_empty() {
         Ok(DisablePlan::Remove)
     } else {
-        Ok(DisablePlan::Write(serialize_pretty_json(
-            &root,
-            "Antigravity hooks.json",
+        Ok(DisablePlan::Write(patch_jsonc_top_level_key(
+            raw.as_deref().unwrap_or(""),
+            "axon-controller",
+            root.get("axon-controller"),
         )?))
     }
 }
 
 fn enable_codex_hooks(
+    rec: &mut SnapshotRecorder,
     hooks_path: &Path,
     bak_path: &Path,
     exe_path: &Path,
@@ -643,7 +630,7 @@ fn enable_codex_hooks(
     {
         if !validate_regular_file_if_exists(bak_path)? {
             let perms = existing_permissions(hooks_path)?;
-            atomic_write_file(bak_path, raw.as_bytes(), perms)?;
+            atomic_write_file(rec, bak_path, raw.as_bytes(), perms)?;
         }
         let _ = strip_matching_commands_from_events(hooks_obj, is_legacy_gate_command);
     }
@@ -653,29 +640,28 @@ fn enable_codex_hooks(
     });
 
     let command = format_hook_command(exe_path, "codex", mode);
-    let group = json!({
-        "hooks": [{
-            "type": "command",
-            "command": command,
-            "timeout": 5
-        }]
-    });
+    let group = json!({ "hooks": [cmd_hook(&command)] });
     append_hook_group(hooks_obj, "PreToolUse", group.clone());
     append_hook_group(hooks_obj, "PostToolUse", group.clone());
     append_hook_group(hooks_obj, "Stop", group);
 
-    let next = serialize_pretty_json(&root, "Codex hooks.json")?;
+    let next =
+        patch_jsonc_top_level_key(raw_opt.as_deref().unwrap_or(""), "hooks", root.get("hooks"))?;
     let perms = existing_permissions(hooks_path)?;
-    atomic_write_file(hooks_path, next.as_bytes(), perms)
+    atomic_write_file(rec, hooks_path, next.as_bytes(), perms)
 }
 
-fn disable_codex_hooks(hooks_path: &Path, bak_path: &Path) -> Result<(), String> {
+fn disable_codex_hooks(
+    rec: &mut SnapshotRecorder,
+    hooks_path: &Path,
+    bak_path: &Path,
+) -> Result<(), String> {
     let _ = validate_regular_file_if_exists(hooks_path)?;
     if validate_regular_file_if_exists(bak_path)? {
         let backup_raw = read_optional_utf8_file(bak_path)?.unwrap_or_default();
         let perms = existing_permissions(bak_path)?;
-        atomic_write_file(hooks_path, backup_raw.as_bytes(), perms)?;
-        safe_remove_regular_file(bak_path)?;
+        atomic_write_file(rec, hooks_path, backup_raw.as_bytes(), perms)?;
+        safe_remove_regular_file(rec, bak_path)?;
         return Ok(());
     }
 
@@ -696,20 +682,25 @@ fn disable_codex_hooks(hooks_path: &Path, bak_path: &Path) -> Result<(), String>
         root.remove("hooks");
     }
     if root.is_empty() {
-        safe_remove_regular_file(hooks_path)
+        safe_remove_regular_file(rec, hooks_path)
     } else {
-        let next = serialize_pretty_json(&root, "Codex hooks.json")?;
+        let next = patch_jsonc_top_level_key(
+            raw_opt.as_deref().unwrap_or(""),
+            "hooks",
+            root.get("hooks"),
+        )?;
         let perms = existing_permissions(hooks_path)?;
-        atomic_write_file(hooks_path, next.as_bytes(), perms)
+        atomic_write_file(rec, hooks_path, next.as_bytes(), perms)
     }
 }
 
 fn enable_claude_hooks(
+    rec: &mut SnapshotRecorder,
     settings_path: &Path,
     exe_path: &Path,
     mode: HookMode,
 ) -> Result<(), String> {
-    let (_raw, mut root) = read_json_object_or_empty(settings_path)?;
+    let (raw_opt, mut root) = read_json_object_or_empty(settings_path)?;
     let hooks_obj = ensure_child_object(&mut root, "hooks", settings_path)?;
     let _ = strip_matching_commands_from_events(hooks_obj, |cmd| {
         is_axon_managed_hook_command(cmd, "claude")
@@ -723,45 +714,22 @@ fn enable_claude_hooks(
     append_hook_group(
         hooks_obj,
         "PreToolUse",
-        json!({
-            "matcher": pre_matcher,
-            "hooks": [{
-                "type": "command",
-                "command": command,
-                "timeout": 5
-            }]
-        }),
+        json!({ "matcher": pre_matcher, "hooks": [cmd_hook(&command)] }),
     );
     append_hook_group(
         hooks_obj,
         "PostToolUse",
-        json!({
-            "matcher": CLAUDE_POST_MATCHER,
-            "hooks": [{
-                "type": "command",
-                "command": command,
-                "timeout": 5
-            }]
-        }),
+        json!({ "matcher": CLAUDE_POST_MATCHER, "hooks": [cmd_hook(&command)] }),
     );
-    append_hook_group(
-        hooks_obj,
-        "Stop",
-        json!({
-            "hooks": [{
-                "type": "command",
-                "command": command,
-                "timeout": 5
-            }]
-        }),
-    );
+    append_hook_group(hooks_obj, "Stop", json!({ "hooks": [cmd_hook(&command)] }));
 
-    let next = serialize_pretty_json(&root, "Claude settings.json")?;
+    let next =
+        patch_jsonc_top_level_key(raw_opt.as_deref().unwrap_or(""), "hooks", root.get("hooks"))?;
     let perms = existing_permissions(settings_path)?;
-    atomic_write_file(settings_path, next.as_bytes(), perms)
+    atomic_write_file(rec, settings_path, next.as_bytes(), perms)
 }
 
-fn disable_claude_hooks(settings_path: &Path) -> Result<(), String> {
+fn disable_claude_hooks(rec: &mut SnapshotRecorder, settings_path: &Path) -> Result<(), String> {
     let (raw_opt, mut root) = read_json_object_or_empty(settings_path)?;
     if raw_opt.is_none() {
         return Ok(());
@@ -779,11 +747,15 @@ fn disable_claude_hooks(settings_path: &Path) -> Result<(), String> {
         root.remove("hooks");
     }
     if root.is_empty() {
-        safe_remove_regular_file(settings_path)
+        safe_remove_regular_file(rec, settings_path)
     } else {
-        let next = serialize_pretty_json(&root, "Claude settings.json")?;
+        let next = patch_jsonc_top_level_key(
+            raw_opt.as_deref().unwrap_or(""),
+            "hooks",
+            root.get("hooks"),
+        )?;
         let perms = existing_permissions(settings_path)?;
-        atomic_write_file(settings_path, next.as_bytes(), perms)
+        atomic_write_file(rec, settings_path, next.as_bytes(), perms)
     }
 }
 
@@ -927,6 +899,7 @@ fn render_dsh_bridge_readme(exe_path: &Path, mode: HookMode) -> String {
 // ---------------------------------------------------------------------------
 
 fn apply_markdown_file(
+    rec: &mut SnapshotRecorder,
     anchor: &Path,
     parent_dir: &Path,
     target_file: &Path,
@@ -941,7 +914,7 @@ fn apply_markdown_file(
 
         if let Some(updated) = next_content {
             let perms = existing_permissions(target_file)?;
-            atomic_write_file(target_file, updated.as_bytes(), perms)?;
+            atomic_write_file(rec, target_file, updated.as_bytes(), perms)?;
         }
         Ok(())
     } else {
@@ -953,9 +926,9 @@ fn apply_markdown_file(
             DisablePlan::NoOp => Ok(()),
             DisablePlan::Write(updated) => {
                 let perms = existing_permissions(target_file)?;
-                atomic_write_file(target_file, updated.as_bytes(), perms)
+                atomic_write_file(rec, target_file, updated.as_bytes(), perms)
             }
-            DisablePlan::Remove => safe_remove_regular_file(target_file),
+            DisablePlan::Remove => safe_remove_regular_file(rec, target_file),
         }
     }
 }
@@ -1232,10 +1205,12 @@ fn existing_permissions(path: &Path) -> Result<Option<fs::Permissions>, String> 
 }
 
 fn atomic_write_file(
+    rec: &mut SnapshotRecorder,
     path: &Path,
     content: &[u8],
     permissions: Option<fs::Permissions>,
 ) -> Result<(), String> {
+    rec.record_before_write(path)?;
     let parent = path
         .parent()
         .ok_or_else(|| format!("cannot determine parent directory for '{}'", path.display()))?;
@@ -1290,10 +1265,11 @@ fn atomic_write_file(
     Ok(())
 }
 
-fn safe_remove_regular_file(path: &Path) -> Result<(), String> {
+fn safe_remove_regular_file(rec: &mut SnapshotRecorder, path: &Path) -> Result<(), String> {
     if !validate_regular_file_if_exists(path)? {
         return Ok(());
     }
+    rec.record_before_write(path)?;
     fs::remove_file(path)
         .map_err(|err| format!("failed to remove file '{}': {}", path.display(), err.kind()))
 }
@@ -1782,5 +1758,28 @@ mod tests {
         fs::create_dir_all(&bridge_dir).unwrap();
         fs::write(bridge_dir.join("plugin.json"), r#"{"name":"custom"}"#).unwrap();
         assert!(apply_with_context(&ctx, "dsh", true, Some(HookMode::FillPool)).is_err());
+    }
+
+    #[test]
+    fn claude_jsonc_comments_survive_enable_and_disable() {
+        let dir = tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let claude_dir = ctx.claude_home.as_ref().unwrap();
+        fs::create_dir_all(claude_dir).unwrap();
+        let settings_path = claude_dir.join("settings.json");
+        let original = "{\n  // preserve user header comment\n  \"model\": \"claude-sonnet\" /* inline */\n}\n";
+        fs::write(&settings_path, original).unwrap();
+
+        apply_with_context(&ctx, "claude", true, Some(HookMode::FillPool)).unwrap();
+        let enabled = fs::read_to_string(&settings_path).unwrap();
+        assert!(enabled.contains("// preserve user header comment"));
+        assert!(enabled.contains("/* inline */"));
+        assert!(enabled.contains("\"hooks\""));
+
+        apply_with_context(&ctx, "claude", false, None).unwrap();
+        let disabled = fs::read_to_string(&settings_path).unwrap();
+        assert!(disabled.contains("// preserve user header comment"));
+        assert!(disabled.contains("/* inline */"));
+        assert!(!disabled.contains("\"hooks\""));
     }
 }

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::{
     EndpointCallResult, MAX_RESPONSE_BYTES, PoolError, build_tls_config, check_deadline,
     extract_usage, parse_endpoint_url, parse_status_code, read_chunked, read_exact_with_deadline,
-    read_line_bounded, read_to_eof_bounded, scan_outbound_texts,
+    read_line_bounded, read_line_bounded_with_prefill, read_to_eof_bounded, scan_outbound_texts,
 };
 
 const HANDSHAKE_BACKOFF_MS: [u64; 2] = [300, 800];
@@ -630,6 +630,10 @@ pub(super) fn send_openai_chat_stream_request(
     max_tokens: Option<u32>,
     timeout_ms: u64,
     cancel: &AtomicBool,
+    prefill: Option<&mut (
+        crate::prefill_heartbeat::PrefillTracker,
+        &dyn Fn(crate::prefill_heartbeat::PrefillHeartbeatSample),
+    )>,
 ) -> Result<EndpointCallResult, PoolError> {
     if cancel.load(Ordering::Acquire) {
         return Err(PoolError::Cancelled);
@@ -681,7 +685,7 @@ pub(super) fn send_openai_chat_stream_request(
     write_http_request(&mut transport, &req, &body_bytes)?;
 
     let mut reader = BufReader::new(transport);
-    let status_line = read_line_bounded(&mut reader, deadline, cancel)?;
+    let status_line = read_line_bounded_with_prefill(&mut reader, deadline, cancel, prefill)?;
     let status = parse_status_code(&status_line)?;
     let (content_length, is_chunked, content_type, retry_after_ms) =
         read_sse_response_headers(&mut reader, deadline, cancel)?;

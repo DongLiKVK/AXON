@@ -139,8 +139,9 @@ impl SnapshotRecorder {
                         target.display()
                     ));
                 }
-                let bytes = fs::read(target)
-                    .map_err(|e| format!("failed reading '{}' for snapshot: {e}", target.display()))?;
+                let bytes = fs::read(target).map_err(|e| {
+                    format!("failed reading '{}' for snapshot: {e}", target.display())
+                })?;
                 let digest = sha256_hex(&bytes);
                 let rel = format!("files/{}.bak", self.manifest.entries.len());
                 let dest = self.snapshot_dir.join(&rel);
@@ -245,14 +246,15 @@ pub fn rollback_snapshot_from_root(
     for entry in manifest.entries.iter().rev() {
         let target = PathBuf::from(&entry.target_path);
         if entry.existed {
-            let rel = entry
-                .backup_rel_path
-                .as_deref()
-                .ok_or_else(|| format!("snapshot missing backup_rel_path for '{}'", entry.target_path))?;
-            let bak_path = snap_dir.join(rel);
-            let bytes = fs::read(&bak_path).map_err(|e| {
-                format!("failed reading backup '{}': {e}", bak_path.display())
+            let rel = entry.backup_rel_path.as_deref().ok_or_else(|| {
+                format!(
+                    "snapshot missing backup_rel_path for '{}'",
+                    entry.target_path
+                )
             })?;
+            let bak_path = snap_dir.join(rel);
+            let bytes = fs::read(&bak_path)
+                .map_err(|e| format!("failed reading backup '{}': {e}", bak_path.display()))?;
             if let Some(expected_sha) = entry.sha256_before.as_deref() {
                 let actual_sha = sha256_hex(&bytes);
                 if actual_sha != expected_sha {

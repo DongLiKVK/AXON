@@ -29,6 +29,7 @@ pub mod merge_queue;
 pub mod mission;
 pub mod mission_audit;
 pub mod mission_exec;
+pub mod prefill_heartbeat;
 pub mod retry_after;
 pub mod retry_support;
 pub mod scheduler;
@@ -74,10 +75,11 @@ pub use context_pack::{
     resolve_packed_context,
 };
 pub use daemon::{
-    DEFAULT_DAEMON_PORT, DEFAULT_INLINE_UTF16_LIMIT, DaemonHandle, DaemonOptions,
-    DaemonRuntimeMeta, query_daemon_health, query_daemon_status, request_daemon_shutdown,
-    runtime_meta_path, serve_daemon, serve_daemon_with_hooks, slice_utf16, spawn_daemon,
-    spawn_daemon_with_hooks, wait_daemon_jobs,
+    DEFAULT_DAEMON_PORT, DEFAULT_INLINE_UTF16_LIMIT, DaemonHandle, DaemonHardeningConfig,
+    DaemonOptions, DaemonRuntimeMeta, SandboxProbeHook, ServerBlockingState, query_daemon_health,
+    query_daemon_status, request_daemon_shutdown, runtime_meta_path, serve_daemon,
+    serve_daemon_with_hardening, serve_daemon_with_hooks, slice_utf16, spawn_daemon,
+    spawn_daemon_with_hardening, spawn_daemon_with_hooks, wait_daemon_jobs,
 };
 pub use diff_brief::{
     DiffBrief, DiffBriefBudgetWarning, DiffBriefFileEntry, MAX_DIFF_BRIEF_BYTES,

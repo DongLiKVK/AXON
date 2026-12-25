@@ -49,6 +49,10 @@ pub use jobs_api::slice_utf16;
 pub const DEFAULT_DAEMON_PORT: u16 = 4771;
 pub const DEFAULT_INLINE_UTF16_LIMIT: usize = 16_000;
 
+mod lifecycle;
+
+pub use lifecycle::ServerBlockingState;
+
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OUTPUT_HANDLES: usize = 256;
@@ -78,6 +82,37 @@ with `hedgeAfterMs`, or pass `0` to disable). Read truncated outputs with `axon_
 and never accept empty receipts. Never transmit secrets or credentials, forbid worker recursion, \
 never escalate past `free_pool` without explicit user approval, and fall back locally if \
 unavailable or L0-blocked.";
+
+/// Optional test/runtime hook overriding the native OS sandbox probe for isolated writers.
+pub type SandboxProbeHook = Arc<dyn Fn() -> axon_security::SandboxProbeReport + Send + Sync>;
+
+/// Optional daemon hardening policy (scope projection + pre-isolation sandbox probe gate).
+#[derive(Clone)]
+pub struct DaemonHardeningConfig {
+    pub restricted_scopes: Vec<String>,
+    pub enforce_sandbox_probe: bool,
+    pub sandbox_probe_hook: Option<SandboxProbeHook>,
+}
+
+impl std::fmt::Debug for DaemonHardeningConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonHardeningConfig")
+            .field("restricted_scopes", &self.restricted_scopes)
+            .field("enforce_sandbox_probe", &self.enforce_sandbox_probe)
+            .field("sandbox_probe_hook", &self.sandbox_probe_hook.is_some())
+            .finish()
+    }
+}
+
+impl Default for DaemonHardeningConfig {
+    fn default() -> Self {
+        Self {
+            restricted_scopes: Vec::new(),
+            enforce_sandbox_probe: true,
+            sandbox_probe_hook: None,
+        }
+    }
+}
 
 /// Configuration for starting the pure-Rust loopback daemon.
 #[derive(Debug, Clone)]
@@ -224,6 +259,8 @@ struct DaemonState {
     job_events: Arc<Condvar>,
     outputs: Mutex<OutputStore>,
     hooks: crate::context_pack::DaemonHooks,
+    hardening: DaemonHardeningConfig,
+    swarms: lifecycle::SwarmRetirementRegistry,
 }
 
 #[derive(Debug)]
@@ -258,6 +295,13 @@ struct DaemonJob {
     cancel_flag: Arc<AtomicBool>,
     cancel_requested_at_ms: Option<u64>,
     retry_meta: Option<Box<retry::WriterRetryMeta>>,
+    blocking_state: Option<lifecycle::ServerBlockingState>,
+    blocking_reason: Option<String>,
+    archived: bool,
+    swarm_id: Option<String>,
+    parent_job_id: Option<String>,
+    prefill_elapsed_ms: Option<u64>,
+    estimated_context_tokens: Option<u64>,
 }
 
 impl DaemonState {
@@ -364,8 +408,18 @@ pub fn spawn_daemon_with_hooks(
     scheduler: Arc<PoolScheduler>,
     hooks: crate::context_pack::DaemonHooks,
 ) -> Result<DaemonHandle, PoolError> {
+    spawn_daemon_with_hardening(opts, scheduler, hooks, DaemonHardeningConfig::default())
+}
+
+/// Spawn the daemon on a background thread with explicit context-pack hooks and hardening policy.
+pub fn spawn_daemon_with_hardening(
+    opts: DaemonOptions,
+    scheduler: Arc<PoolScheduler>,
+    hooks: crate::context_pack::DaemonHooks,
+    hardening: DaemonHardeningConfig,
+) -> Result<DaemonHandle, PoolError> {
     let probe_on_start = opts.probe_on_start;
-    let (listener, meta, state) = prepare_daemon(opts, scheduler, hooks)?;
+    let (listener, meta, state) = prepare_daemon(opts, scheduler, hooks, hardening)?;
     let addr = listener.local_addr()?;
     let meta_path = runtime_meta_path(&state.state_dir, addr.port());
     let control_token = meta.control_token.clone();
@@ -408,8 +462,18 @@ pub fn serve_daemon_with_hooks(
     scheduler: Arc<PoolScheduler>,
     hooks: crate::context_pack::DaemonHooks,
 ) -> Result<(), PoolError> {
+    serve_daemon_with_hardening(opts, scheduler, hooks, DaemonHardeningConfig::default())
+}
+
+/// Serve the daemon synchronously on the current thread with explicit hooks and hardening policy.
+pub fn serve_daemon_with_hardening(
+    opts: DaemonOptions,
+    scheduler: Arc<PoolScheduler>,
+    hooks: crate::context_pack::DaemonHooks,
+    hardening: DaemonHardeningConfig,
+) -> Result<(), PoolError> {
     let probe_on_start = opts.probe_on_start;
-    let (listener, meta, state) = prepare_daemon(opts.clone(), scheduler, hooks)?;
+    let (listener, meta, state) = prepare_daemon(opts.clone(), scheduler, hooks, hardening)?;
     let meta_path = runtime_meta_path(&opts.state_dir, meta.port);
     if probe_on_start {
         spawn_startup_probe(&state);
@@ -476,10 +540,19 @@ fn reap_startup_state(worktree_dir: &Path, scheduler: &PoolScheduler, daemon_epo
     if let Ok(ledger) = scheduler.ledger.lock() {
         let _ = ledger.reap_stale_epoch_leases(daemon_epoch);
     }
-    scheduler
-        .reap_abandoned_worktrees(worktree_dir, wall_now_ms())
+    let now = wall_now_ms();
+    let mut removed = scheduler
+        .reap_abandoned_worktrees(worktree_dir, now)
         .map(|items| items.iter().filter(|o| o.worktree_removed).count())
-        .unwrap_or(0)
+        .unwrap_or(0);
+    let standby = crate::worktree_pool::standby_base_dir(worktree_dir);
+    if standby.is_dir() {
+        removed += scheduler
+            .reap_abandoned_worktrees(&standby, now)
+            .map(|items| items.iter().filter(|o| o.worktree_removed).count())
+            .unwrap_or(0);
+    }
+    removed
 }
 
 fn build_daemon_cache_pool(
@@ -502,6 +575,7 @@ fn prepare_daemon(
     opts: DaemonOptions,
     scheduler: Arc<PoolScheduler>,
     hooks: crate::context_pack::DaemonHooks,
+    hardening: DaemonHardeningConfig,
 ) -> Result<(TcpListener, DaemonRuntimeMeta, Arc<DaemonState>), PoolError> {
     validate_loopback_host(&opts.host)?;
     fs::create_dir_all(&opts.state_dir)?;
@@ -580,6 +654,8 @@ fn prepare_daemon(
         job_events: Arc::new(Condvar::new()),
         outputs: Mutex::new(OutputStore::default()),
         hooks,
+        hardening,
+        swarms: lifecycle::SwarmRetirementRegistry::default(),
     });
 
     Ok((listener, meta, state))

@@ -258,6 +258,12 @@ pub enum DispatchLiveEvent {
         backend_kind: &'static str,
     },
     Progress(CliProgressEvent),
+    PrefillHeartbeat {
+        elapsed_ms: u64,
+        estimated_context_tokens: u64,
+        prompt_bytes: usize,
+        model: String,
+    },
 }
 
 /// Thread-safe callback invoked live while a dispatch executes (never called under ledger mutex).

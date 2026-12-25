@@ -62,7 +62,7 @@ enum Commands {
     /// Read-only diagnostics, redacted timeline replay, trace diagnostic bundle, and HTML/text/JSON export.
     Inspect {
         #[arg(long)]
-        db: PathBuf,
+        db: Option<PathBuf>,
         #[arg(long = "run-id")]
         run_id: Option<String>,
         #[arg(long, value_enum, default_value_t = InspectFormatArg::Json)]
@@ -70,6 +70,15 @@ enum Commands {
         /// Emit a strictly read-only redacted JSON trace diagnostic bundle (whole DB or filtered by --run-id).
         #[arg(long = "trace-bundle")]
         trace_bundle: bool,
+        /// Inspect all host integrations and run a live loopback HTTP MCP handshake self-check.
+        #[arg(long = "mcp-check")]
+        mcp_check: bool,
+        /// Loopback HTTP MCP endpoint URL to probe with --mcp-check.
+        #[arg(long = "mcp-url")]
+        mcp_url: Option<String>,
+        /// Per-step HTTP timeout in milliseconds for --mcp-check.
+        #[arg(long = "timeout-ms", default_value_t = 3_000)]
+        timeout_ms: u64,
         /// Convenience flag for JSON output (trace-bundle always emits JSON).
         #[arg(long)]
         json: bool,
@@ -529,45 +538,20 @@ fn main() -> ExitCode {
             run_id,
             format,
             trace_bundle,
+            mcp_check,
+            mcp_url,
+            timeout_ms,
             json,
-        } => {
-            if trace_bundle {
-                let bundle = inspect::build_trace_bundle(&db, run_id.as_deref());
-                let mut val = match serde_json::to_value(&bundle) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        eprintln!("axon inspect trace-bundle serialize error: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                inspect::redact_json_value(&mut val);
-                print_json(&val);
-                if bundle.ok {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                }
-            } else {
-                let Some(rid) = run_id else {
-                    eprintln!(
-                        "axon inspect error: --run-id is required unless --trace-bundle is passed"
-                    );
-                    return ExitCode::FAILURE;
-                };
-                let report = inspect::inspect_run(&db, &rid);
-                let effective_fmt = if json { InspectFormatArg::Json } else { format };
-                match effective_fmt {
-                    InspectFormatArg::Json => print_json(&report),
-                    InspectFormatArg::Text => print!("{}", inspect::render_text(&report)),
-                    InspectFormatArg::Html => print!("{}", inspect::render_html(&report)),
-                }
-                if report.replay_ok {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        } => run_inspect_cmd(
+            db,
+            run_id,
+            format,
+            trace_bundle,
+            mcp_check,
+            mcp_url,
+            timeout_ms,
+            json,
+        ),
         Commands::Demo { db, json } => match demo::run_demo(&db) {
             Ok(report) => {
                 if json {
@@ -1140,6 +1124,65 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_inspect_cmd(
+    db: Option<PathBuf>,
+    run_id: Option<String>,
+    format: InspectFormatArg,
+    trace_bundle: bool,
+    mcp_check: bool,
+    mcp_url: Option<String>,
+    timeout_ms: u64,
+    json: bool,
+) -> ExitCode {
+    if mcp_check {
+        let report = inspect::inspect_multi_host_setup(mcp_url.as_deref(), None, timeout_ms);
+        if json || matches!(format, InspectFormatArg::Json) {
+            print_json(&report);
+        } else {
+            print!("{}", inspect::render_multi_host_text(&report));
+        }
+        return if report.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    let Some(db) = db else {
+        eprintln!("axon inspect error: --db is required unless --mcp-check is passed");
+        return ExitCode::FAILURE;
+    };
+    if trace_bundle {
+        let bundle = inspect::build_trace_bundle(&db, run_id.as_deref());
+        let Ok(mut val) = serde_json::to_value(&bundle) else {
+            eprintln!("axon inspect trace-bundle serialize error");
+            return ExitCode::FAILURE;
+        };
+        inspect::redact_json_value(&mut val);
+        print_json(&val);
+        return if bundle.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    let Some(rid) = run_id else {
+        eprintln!("axon inspect error: --run-id is required unless --trace-bundle is passed");
+        return ExitCode::FAILURE;
+    };
+    let report = inspect::inspect_run(&db, &rid);
+    match if json { InspectFormatArg::Json } else { format } {
+        InspectFormatArg::Json => print_json(&report),
+        InspectFormatArg::Text => print!("{}", inspect::render_text(&report)),
+        InspectFormatArg::Html => print!("{}", inspect::render_html(&report)),
+    }
+    if report.replay_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 

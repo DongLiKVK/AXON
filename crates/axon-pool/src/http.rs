@@ -20,11 +20,18 @@ use crate::PoolError;
 mod http_framing;
 #[path = "http_pool.rs"]
 mod http_pool;
+#[path = "http_prefill.rs"]
+mod http_prefill;
 #[path = "http_transport.rs"]
 mod http_transport;
+use crate::prefill_heartbeat::{PrefillHeartbeatSample, PrefillTracker};
+pub use http_prefill::{
+    post_openai_chat_with_prefill_threshold, post_openai_chat_with_stream_and_prefill,
+};
+type PrefillState<'a> = (PrefillTracker, &'a dyn Fn(PrefillHeartbeatSample));
 use http_framing::{
     check_deadline, parse_status_code, read_chunked, read_exact_with_deadline, read_line_bounded,
-    read_to_eof_bounded,
+    read_line_bounded_with_prefill, read_to_eof_bounded,
 };
 use http_transport::{
     Transport, open_connected_transport, read_json_response_headers,
@@ -594,6 +601,27 @@ fn send_openai_json_request(
     timeout_ms: u64,
     cancel: &AtomicBool,
 ) -> Result<(Value, u64), PoolError> {
+    send_openai_json_request_with_prefill(
+        base_url,
+        key_opt,
+        extra_headers,
+        body_obj,
+        timeout_ms,
+        cancel,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_openai_json_request_with_prefill(
+    base_url: &str,
+    key_opt: Option<&str>,
+    extra_headers: &BTreeMap<String, String>,
+    body_obj: &Value,
+    timeout_ms: u64,
+    cancel: &AtomicBool,
+    prefill: Option<&mut PrefillState<'_>>,
+) -> Result<(Value, u64), PoolError> {
     if cancel.load(Ordering::Acquire) {
         return Err(PoolError::Cancelled);
     }
@@ -647,6 +675,7 @@ fn send_openai_json_request(
         &mut cached_addrs,
         deadline,
         cancel,
+        prefill,
     )?;
     let status = parse_status_code(&status_line)?;
 
@@ -705,6 +734,7 @@ fn send_with_keepalive_retry(
     cached_addrs: &mut Option<Vec<SocketAddr>>,
     deadline: Instant,
     cancel: &AtomicBool,
+    mut prefill: Option<&mut PrefillState<'_>>,
 ) -> Result<(BufReader<Transport>, String), PoolError> {
     for attempt in 0..2 {
         let (mut transport, reused) = if attempt == 0
@@ -742,7 +772,7 @@ fn send_with_keepalive_retry(
             return Err(err);
         }
         let mut r = BufReader::new(transport);
-        match read_line_bounded(&mut r, deadline, cancel) {
+        match read_line_bounded_with_prefill(&mut r, deadline, cancel, prefill.as_deref_mut()) {
             Ok(line) if !line.trim().is_empty() => return Ok((r, line)),
             Ok(_) if reused && !cancel.load(Ordering::Acquire) => continue,
             Ok(line) => return Ok((r, line)),
@@ -798,65 +828,18 @@ pub fn post_openai_chat_with_stream(
     timeout_ms: u64,
     cancel: &AtomicBool,
 ) -> Result<EndpointCallResult, PoolError> {
-    if stream {
-        return send_openai_chat_stream_request(
-            base_url,
-            api_key,
-            extra_headers,
-            model,
-            messages,
-            max_tokens,
-            timeout_ms,
-            cancel,
-        );
-    }
-    if cancel.load(Ordering::Acquire) {
-        return Err(PoolError::Cancelled);
-    }
-    // Defense-in-depth L0 secret scan before opening socket or writing request bytes.
-    scan_outbound_texts(messages.iter().map(|m| m.content.as_str()), extra_headers)?;
-
-    let mut body_obj = json!({
-        "model": model,
-        "messages": messages,
-        "stream": false,
-    });
-    if let Some(mt) = max_tokens {
-        body_obj["max_tokens"] = json!(mt);
-    }
-
-    let (parsed_body, latency_ms) = send_openai_json_request(
+    post_openai_chat_with_stream_and_prefill(
         base_url,
         api_key,
         extra_headers,
-        &body_obj,
+        model,
+        messages,
+        max_tokens,
+        stream,
         timeout_ms,
         cancel,
-    )?;
-
-    let choice = parsed_body["choices"]
-        .get(0)
-        .ok_or_else(|| PoolError::InvalidResponse("missing choices[0]".into()))?;
-    let text = choice["message"]["content"]
-        .as_str()
-        .ok_or_else(|| PoolError::InvalidResponse("missing choices[0].message.content".into()))?
-        .to_string();
-    let finish_reason = choice["finish_reason"]
-        .as_str()
-        .unwrap_or("stop")
-        .to_string();
-    let response_id = parsed_body["id"].as_str().unwrap_or("").to_string();
-    let resp_model = parsed_body["model"].as_str().unwrap_or(model).to_string();
-    let usage = extract_usage(parsed_body.get("usage"));
-
-    Ok(EndpointCallResult {
-        response_id,
-        model: resp_model,
-        text,
-        finish_reason,
-        usage,
-        latency_ms,
-    })
+        None,
+    )
 }
 
 fn parse_tool_calls(msg_val: &Value) -> Result<Vec<ToolCall>, PoolError> {

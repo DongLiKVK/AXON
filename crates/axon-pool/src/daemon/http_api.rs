@@ -11,8 +11,8 @@ use crate::ledger::{StoredDispatchVerification, VerificationOutcome};
 use crate::scheduler::wall_now_ms;
 
 use super::jobs_api::{
-    handle_job_cancel, handle_job_diff, handle_job_output, handle_list_jobs, handle_wait_jobs,
-    parse_job_subroute,
+    handle_job_archive, handle_job_cancel, handle_job_diff, handle_job_output, handle_list_jobs,
+    handle_wait_jobs, parse_job_subroute,
 };
 use super::mcp::handle_mcp_request;
 use super::{
@@ -371,12 +371,7 @@ pub(super) fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) 
                     &mut stream,
                     200,
                     "OK",
-                    &json!({
-                        "ok": true,
-                        "updated": updated,
-                        "requestId": request_id,
-                        "outcome": parsed.as_str(),
-                    }),
+                    &json!({"ok": true, "updated": updated, "requestId": request_id, "outcome": parsed.as_str()}),
                 ),
                 Err(e) => send_json_response(
                     &mut stream,
@@ -438,6 +433,17 @@ pub(super) fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) 
         ("POST", p) if parse_job_subroute(p, "/cancel").is_some() => {
             let job_id = parse_job_subroute(p, "/cancel").unwrap_or("");
             let (status, reason, body) = handle_job_cancel(job_id, &req.headers, &state);
+            send_json_response_with_headers(
+                &mut stream,
+                status,
+                reason,
+                "Cache-Control: no-store\r\n",
+                &body,
+            );
+        }
+        ("POST", p) if parse_job_subroute(p, "/archive").is_some() => {
+            let job_id = parse_job_subroute(p, "/archive").unwrap_or("");
+            let (status, reason, body) = handle_job_archive(job_id, &req.headers, &state);
             send_json_response_with_headers(
                 &mut stream,
                 status,

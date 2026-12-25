@@ -27,7 +27,8 @@ pub fn evaluate_probe_outcome(
 ) -> SandboxProbeReport {
     let reason = match &cleanup_state {
         SandboxCleanupState::Clean => launch_result.err(),
-        SandboxCleanupState::Unknown(msg) | SandboxCleanupState::Failed(msg) => Some(msg.clone()),
+        SandboxCleanupState::Unknown(msg) => Some(format!("UNKNOWN cleanup: {msg}")),
+        SandboxCleanupState::Failed(msg) => Some(format!("FAILED cleanup: {msg}")),
     };
     SandboxProbeReport {
         ok: reason.is_none(),
@@ -48,21 +49,28 @@ fn launch_probe(id: &windows::Identity, dir: &Path) -> Result<(), String> {
     }
     let system32 = root.join("System32");
     let exe = system32.join("cmd.exe");
+    let mut vars = std::collections::BTreeMap::<&str, std::ffi::OsString>::new();
+    vars.insert("APPDATA", dir.as_os_str().to_os_string());
+    vars.insert("HOME", dir.as_os_str().to_os_string());
+    vars.insert("LOCALAPPDATA", dir.as_os_str().to_os_string());
+    vars.insert("PATH", system32.into_os_string());
+    vars.insert("SYSTEMROOT", root.as_os_str().to_os_string());
+    vars.insert("TEMP", dir.as_os_str().to_os_string());
+    vars.insert("TMP", dir.as_os_str().to_os_string());
+    vars.insert("USERPROFILE", dir.as_os_str().to_os_string());
+    vars.insert("WINDIR", root.as_os_str().to_os_string());
     let mut env = Vec::new();
-    for (key, value) in [
-        ("PATH=", system32.as_path()),
-        ("SYSTEMROOT=", root),
-        ("WINDIR=", root),
-    ] {
+    for (key, value) in vars {
         env.extend(key.encode_utf16());
-        env.extend(value.as_os_str().encode_wide());
+        env.push(b'=' as u16);
+        env.extend(value.encode_wide());
         env.push(0);
     }
     env.push(0);
     // Disable cmd AutoRun so registry settings cannot add commands to the probe.
     let cmd_line = std::ffi::OsString::from("cmd.exe /D /C exit 0");
     let child = windows::launch(id, false, &exe, &cmd_line, dir, &env)
-        .map_err(|e| format!("probe launch: {:?}", e.kind()))?;
+        .map_err(|e| format!("probe launch: {e}"))?;
     let status = child
         .wait_for_exit(Duration::from_secs(5))
         .map_err(|e| format!("probe wait: {:?}", e.kind()))?;

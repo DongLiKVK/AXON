@@ -129,6 +129,7 @@ impl StandbyWorktreePool {
                 let current_head = head_raw.trim();
                 if wt
                     .adopt_standby(
+                        worktree_base_dir,
                         current_head,
                         &normalized_owned,
                         logical_task_id,
@@ -231,7 +232,7 @@ impl StandbyWorktreePool {
 
         let pool = Arc::clone(self);
         let repo = canonical_repo.to_path_buf();
-        let base = worktree_base_dir.to_path_buf();
+        let base = standby_base_dir(worktree_base_dir);
         let _ = thread::Builder::new()
             .name("axon-wt-refill".into())
             .spawn(move || {
@@ -262,6 +263,91 @@ impl StandbyWorktreePool {
                 inner.refilling = inner.refilling.saturating_sub(1);
             });
     }
+}
+
+/// Sibling directory for idle standby worktrees so active `worktree_base_dir` stays unpolluted.
+pub(crate) fn standby_base_dir(worktree_base_dir: &Path) -> PathBuf {
+    let base = worktree_base_dir
+        .canonicalize()
+        .unwrap_or_else(|_| worktree_base_dir.to_path_buf());
+    let name = base
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("worktrees");
+    match base.parent() {
+        Some(parent) => parent.join(format!(".{name}-standby")),
+        None => base.join(".standby"),
+    }
+}
+
+/// Move a standby worktree from the sibling standby pool into `worktree_base_dir` upon adoption.
+pub(crate) fn relocate_standby_worktree(
+    repo_root: &Path,
+    old_parent_dir: &Path,
+    old_worktree_path: &Path,
+    worktree_base_dir: &Path,
+) -> Result<(PathBuf, PathBuf), PoolError> {
+    std::fs::create_dir_all(worktree_base_dir)?;
+    let base_canon = worktree_base_dir
+        .canonicalize()
+        .map_err(|_| PoolError::Worktree("cannot resolve worktree base dir".into()))?;
+    let short_id = uuid::Uuid::new_v4().simple().to_string();
+    let new_parent = base_canon.join(format!("wt_{}", &short_id[..12]));
+    std::fs::create_dir(&new_parent)?;
+    let new_wt = new_parent.join("repo");
+    let old_dos =
+        axon_store::worktree_git::dos_git_path(old_worktree_path).map_err(PoolError::Worktree)?;
+    let new_dos = axon_store::worktree_git::dos_git_path(&new_wt).map_err(PoolError::Worktree)?;
+    if let Err(err) = crate::worktree::git_worktree_move_with_retry(repo_root, &old_dos, &new_dos) {
+        let _ = std::fs::remove_dir_all(&new_parent);
+        return Err(err);
+    }
+    let _ = std::fs::remove_dir_all(old_parent_dir);
+    Ok((new_parent, new_wt))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn relocate_and_reset_standby(
+    repo_root: &Path,
+    parent_dir: &mut PathBuf,
+    worktree_path: &mut PathBuf,
+    prev_head: &str,
+    worktree_base_dir: &Path,
+    current_head: &str,
+    normalized_owned: &[String],
+    logical_task_id: &str,
+    attempt_id: &str,
+    run_id: Option<&str>,
+    reservation_id: Option<&str>,
+    slot_id: Option<&str>,
+    created_at_ms: u64,
+    overlay_uncommitted: bool,
+) -> Result<crate::worktree::WorktreeOwnerStamp, PoolError> {
+    (*parent_dir, *worktree_path) =
+        relocate_standby_worktree(repo_root, parent_dir, worktree_path, worktree_base_dir)?;
+    let mut stamp = make_owner_stamp(
+        logical_task_id,
+        attempt_id,
+        run_id,
+        reservation_id,
+        slot_id,
+        repo_root,
+        worktree_path,
+        current_head,
+        created_at_ms,
+    )?;
+    reset_standby_checkout(
+        repo_root,
+        worktree_path,
+        parent_dir,
+        prev_head,
+        current_head,
+        normalized_owned,
+        overlay_uncommitted,
+        &mut stamp,
+    )?;
+    Ok(stamp)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -713,6 +713,7 @@ fn hedge_observer(
                     p.stage.clone_from(stage);
                 }
             }
+            DispatchLiveEvent::PrefillHeartbeat { .. } => p.stage = "prefill".to_string(),
         }
         drop(p);
         live(event);
