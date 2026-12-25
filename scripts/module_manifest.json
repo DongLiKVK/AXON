@@ -82,6 +82,23 @@
       "scan_root": "crates"
     },
     {
+      "crate": "axon-client-context",
+      "deps": [
+        "axon-budget",
+        "axon-cache",
+        "axon-live-cut",
+        "axon-memory",
+        "axon-ops-adapter",
+        "axon-protocol",
+        "axon-session"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-client-context --lib",
+      "file_count": 3,
+      "prod_lines": 1120,
+      "protected_tests": [],
+      "scan_root": "axon-client-foundation"
+    },
+    {
       "crate": "axon-context",
       "deps": [
         "axon-bench"
@@ -110,6 +127,21 @@
         "crates/axon-core/tests/state_machine_props.rs"
       ],
       "scan_root": "crates"
+    },
+    {
+      "crate": "axon-gateway",
+      "deps": [
+        "axon-budget",
+        "axon-cache",
+        "axon-client-context",
+        "axon-observability",
+        "axon-protocol"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-gateway --lib",
+      "file_count": 3,
+      "prod_lines": 1183,
+      "protected_tests": [],
+      "scan_root": "axon-client-foundation"
     },
     {
       "crate": "axon-live-cut",
@@ -385,6 +417,126 @@
       "protected_tests": [],
       "role": "test_helper",
       "summary": "Rust module tests"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 930,
+      "crate": "axon-client-context",
+      "deps": [
+        "axon-budget",
+        "axon-cache",
+        "axon-live-cut",
+        "axon-memory",
+        "axon-ops-adapter",
+        "axon-protocol",
+        "axon-session"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-client-context --lib",
+      "invariants": [],
+      "path": "axon-client-foundation/axon-client-context/src/lib.rs",
+      "prod_lines": 270,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Errors produced during L3 context assembly, attachment verification, or budget enforcement."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 891,
+      "crate": "axon-client-context",
+      "deps": [
+        "axon-budget",
+        "axon-cache",
+        "axon-live-cut",
+        "axon-memory",
+        "axon-ops-adapter",
+        "axon-protocol",
+        "axon-session"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-client-context --lib orchestrator",
+      "invariants": [],
+      "path": "axon-client-foundation/axon-client-context/src/orchestrator.rs",
+      "prod_lines": 309,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "L3 context orchestrator compiling attributed fragments, verified attachments,"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 659,
+      "crate": "axon-client-context",
+      "deps": [
+        "axon-budget",
+        "axon-cache",
+        "axon-live-cut",
+        "axon-memory",
+        "axon-ops-adapter",
+        "axon-protocol",
+        "axon-session"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-client-context --lib tests",
+      "invariants": [],
+      "path": "axon-client-foundation/axon-client-context/src/tests.rs",
+      "prod_lines": 541,
+      "protected_tests": [],
+      "role": "test_helper",
+      "summary": "Rust module tests"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 946,
+      "crate": "axon-gateway",
+      "deps": [
+        "axon-budget",
+        "axon-cache",
+        "axon-client-context",
+        "axon-observability",
+        "axon-protocol"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-gateway --lib",
+      "invariants": [],
+      "path": "axon-client-foundation/axon-gateway/src/lib.rs",
+      "prod_lines": 254,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "Errors produced by gateway configuration, transport, TLS, framing, or protocol checks."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 701,
+      "crate": "axon-gateway",
+      "deps": [
+        "axon-budget",
+        "axon-cache",
+        "axon-client-context",
+        "axon-observability",
+        "axon-protocol"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-gateway --lib tests",
+      "invariants": [],
+      "path": "axon-client-foundation/axon-gateway/src/tests.rs",
+      "prod_lines": 499,
+      "protected_tests": [],
+      "role": "test_helper",
+      "summary": "Rust module tests"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 770,
+      "crate": "axon-gateway",
+      "deps": [
+        "axon-budget",
+        "axon-cache",
+        "axon-client-context",
+        "axon-observability",
+        "axon-protocol"
+      ],
+      "fast_verify_cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline -p axon-gateway --lib transport",
+      "invariants": [],
+      "path": "axon-client-foundation/axon-gateway/src/transport.rs",
+      "prod_lines": 430,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "Pure-Rust HTTP/1.1 + `rustls` client for versioned gateway requests, SSE streams,"
     },
     {
       "budget_ceiling": 1200,

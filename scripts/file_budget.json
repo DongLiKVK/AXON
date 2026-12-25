@@ -7,6 +7,22 @@
       "axon-cache": [
         "axon-protocol"
       ],
+      "axon-client-context": [
+        "axon-budget",
+        "axon-cache",
+        "axon-live-cut",
+        "axon-memory",
+        "axon-ops-adapter",
+        "axon-protocol",
+        "axon-session"
+      ],
+      "axon-gateway": [
+        "axon-budget",
+        "axon-cache",
+        "axon-client-context",
+        "axon-observability",
+        "axon-protocol"
+      ],
       "axon-live-cut": [
         "axon-cache",
         "axon-protocol",

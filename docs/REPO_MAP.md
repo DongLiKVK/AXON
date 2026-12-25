@@ -3,7 +3,7 @@
 
 Manifest: `scripts/module_manifest.json` | Sync: `python -I -X utf8 scripts/check_code_health.py --sync-map`
 
-## Crates (20)
+## Crates (22)
 Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest-path axon-client-foundation/Cargo.toml`).
 
 | Crate | Root | Files | ProdL | Deps | Verify |
@@ -12,8 +12,10 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-budget` | `acf` | 2 | 540 | protocol | `acf -p axon-budget --lib` |
 | `axon-cache` | `acf` | 2 | 626 | protocol | `acf -p axon-cache --lib` |
 | `axon-cli` | `crates` | 55 | 29541 | bench, context, core, pool, provider, router, security, store, swarm | `-p axon-cli --lib` |
+| `axon-client-context` | `acf` | 3 | 1120 | budget, cache, live-cut, memory, ops-adapter, protocol, session | `acf -p axon-client-context --lib` |
 | `axon-context` | `crates` | 10 | 3228 | bench | `-p axon-context --lib` |
 | `axon-core` | `crates` | 11 | 4832 | - | `-p axon-core --lib` |
+| `axon-gateway` | `acf` | 3 | 1183 | budget, cache, client-context, observability, protocol | `acf -p axon-gateway --lib` |
 | `axon-live-cut` | `acf` | 3 | 908 | cache, protocol, session | `acf -p axon-live-cut --lib` |
 | `axon-memory` | `acf` | 3 | 1077 | protocol | `acf -p axon-memory --lib` |
 | `axon-monty` | `crates` | 3 | 839 | security | `-p axon-monty --lib` |
