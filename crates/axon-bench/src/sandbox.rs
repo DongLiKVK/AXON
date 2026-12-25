@@ -335,20 +335,25 @@ mod tests {
             ".env:ads",
             "src/ok\0.rs",
         ] {
-            assert!(private_path(blocked), "expected private_path({blocked:?}) == true");
+            assert!(
+                private_path(blocked),
+                "expected private_path({blocked:?}) == true"
+            );
         }
 
         for allowed in ["src/lib.rs", "nested/app.test.js", "C:\\repo\\src\\main.rs"] {
-            assert!(!private_path(allowed), "expected private_path({allowed:?}) == false");
+            assert!(
+                !private_path(allowed),
+                "expected private_path({allowed:?}) == false"
+            );
         }
     }
 
     #[test]
     fn node_inputs_rejects_empty_whitespace_and_traversal_roots() {
         for bad_root in ["", "   ", "../outside", "a\\..\\outside"] {
-            let err = node_inputs(Path::new(bad_root))
-                .err()
-                .expect("invalid node_inputs root must fail");
+            let err =
+                node_inputs(Path::new(bad_root)).expect_err("invalid node_inputs root must fail");
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "root={bad_root:?}");
         }
     }

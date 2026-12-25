@@ -247,8 +247,7 @@ fn parse_writer_task_config(args: &Value, state: &DaemonState) -> Result<WriterT
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if overlay_uncommitted {
-        crate::file_budget::validate_referee_protection(&owned_files)
-            .map_err(|e| e.to_string())?;
+        crate::file_budget::validate_referee_protection(&owned_files).map_err(|e| e.to_string())?;
     }
 
     Ok(WriterTaskConfig {
@@ -752,7 +751,10 @@ mod tests {
 
     #[test]
     fn parse_timeout_ms_valid_and_clamped() {
-        assert_eq!(parse_timeout_ms(&json!({"timeoutMs": 50})).unwrap(), Some(50));
+        assert_eq!(
+            parse_timeout_ms(&json!({"timeoutMs": 50})).unwrap(),
+            Some(50)
+        );
         assert_eq!(
             parse_timeout_ms(&json!({"timeoutMs": 180_000})).unwrap(),
             Some(180_000)
@@ -765,7 +767,14 @@ mod tests {
 
     #[test]
     fn parse_timeout_ms_rejects_invalid_values() {
-        for invalid in [json!(0), json!(49), json!(-1), json!(-500), json!("180000"), json!(100.5)] {
+        for invalid in [
+            json!(0),
+            json!(49),
+            json!(-1),
+            json!(-500),
+            json!("180000"),
+            json!(100.5),
+        ] {
             let err = parse_timeout_ms(&json!({"timeoutMs": invalid})).unwrap_err();
             assert_eq!(err, "invalid timeoutMs: expected integer >= 50");
         }

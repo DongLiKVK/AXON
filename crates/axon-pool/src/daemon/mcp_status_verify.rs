@@ -233,7 +233,10 @@ fn build_compact_status_sections(
 }
 
 pub(super) fn tool_status(args: &Value, state: &DaemonState) -> Result<Value, String> {
-    let verbose = args.get("verbose").and_then(Value::as_bool).unwrap_or(false);
+    let verbose = args
+        .get("verbose")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let now_ms = wall_now_ms();
     let sched = state.scheduler();
     let pool = sched.status(now_ms).map_err(|e| e.to_string())?;

@@ -228,11 +228,11 @@
     },
     "crates/axon-pool/src/scheduler/routing.rs": {
       "count": 2,
-      "max_lines": 345
+      "max_lines": 287
     },
     "crates/axon-pool/src/scheduler/slot_exec.rs": {
       "count": 2,
-      "max_lines": 499
+      "max_lines": 497
     },
     "crates/axon-pool/src/worktree.rs": {
       "count": 2,
@@ -288,7 +288,7 @@
     "crates/axon-cli/src/hook_cmd/source_guard.rs": 1281,
     "crates/axon-cli/src/setup/hosts.rs": 1512,
     "crates/axon-pool/src/scheduler.rs": 1312,
-    "crates/axon-pool/src/scheduler/slot_exec.rs": 1259,
+    "crates/axon-pool/src/scheduler/slot_exec.rs": 1257,
     "crates/axon-security/src/l0_preflight.rs": 1391,
     "crates/axon-store/src/pool_ledger.rs": 1363,
     "crates/axon-store/src/replay_projection.rs": 1338,

@@ -42,7 +42,10 @@ fn normalize_cache_key_path(repo_root: &Path) -> String {
             ".." => {
                 let min_depth = if prefix == "//" {
                     2
-                } else if segments.first().is_some_and(|s| is_windows_drive_segment(s)) {
+                } else if segments
+                    .first()
+                    .is_some_and(|s| is_windows_drive_segment(s))
+                {
                     1
                 } else {
                     0
@@ -233,11 +236,11 @@ impl Drop for BuildCacheSlotGuard<'_> {
         }
         self.released = true;
         let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = state.free_slots.get_mut(self.slot_index) {
-            if !*slot {
-                *slot = true;
-                self.pool.cv.notify_one();
-            }
+        if let Some(slot) = state.free_slots.get_mut(self.slot_index)
+            && !*slot
+        {
+            *slot = true;
+            self.pool.cv.notify_one();
         }
     }
 }
@@ -424,7 +427,11 @@ mod tests {
         assert_eq!(missing_expected.len(), 16);
         for variant in [
             missing.join("."),
-            tmp.path().join(".").join("missing-repo").join("sub").join(".."),
+            tmp.path()
+                .join(".")
+                .join("missing-repo")
+                .join("sub")
+                .join(".."),
             PathBuf::from(format!("{}///.", missing.display())),
         ] {
             assert_eq!(repo_cache_hash(&variant), missing_expected);

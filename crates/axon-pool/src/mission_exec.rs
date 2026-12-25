@@ -13,8 +13,7 @@ use uuid::Uuid;
 
 use crate::PoolError;
 use crate::build_cache::{
-    BuildCachePool, BuildCacheSlotGuard, attach_readonly_node_modules,
-    detach_readonly_node_modules,
+    BuildCachePool, BuildCacheSlotGuard, attach_readonly_node_modules, detach_readonly_node_modules,
 };
 use crate::fast_path::{
     FastPathDecision, PublicApiGuard, evaluate_direct_fast_path, extract_seed_patch,

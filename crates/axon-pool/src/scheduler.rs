@@ -31,7 +31,6 @@ use crate::host_guard::{
     CpuTickSample, HostGuard, HostGuardStatus, HostPressureState, HostResourceSnapshot,
     probe_host_resources,
 };
-use crate::http::post_openai_chat;
 use crate::ledger::{
     DispatchFailureClass, DispatchFinish, DispatchStart, LedgerSummary, LogicalTaskDeliveryCost,
     PoolLedger, SlotHealth, StageTimings, StoredDispatchVerification, VerificationOutcome,
@@ -102,10 +101,8 @@ pub(crate) struct ActiveKernelAttempt {
 
 /// Current wall-clock time in Unix milliseconds.
 pub fn wall_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    let ok = SystemTime::now().duration_since(UNIX_EPOCH);
+    ok.map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Request submitted to [`PoolScheduler::dispatch_openai`] or [`PoolScheduler::dispatch_readonly`].
@@ -1032,8 +1029,11 @@ impl PoolScheduler {
                 }
                 Some("cooldown") | Some("circuit_open") => {
                     if skip.as_deref() == Some("cooldown")
-                        && let Some(err) = self.check_pinned_cooldown_overflow(&ep.id, req, &health, now_ms)
-                    { return Err(err); }
+                        && let Some(err) =
+                            self.check_pinned_cooldown_overflow(&ep.id, req, &health, now_ms)
+                    {
+                        return Err(err);
+                    }
                     possible_openai += 1;
                 }
                 Some(_) => {}
@@ -1350,7 +1350,9 @@ mod tests {
         match err {
             AdmissionCheck::PermanentUnavailable(msg) => {
                 assert!(
-                    msg.contains("pinned slot `ep_pinned` is in cooldown for 30s (exceeds queue_wait_ms=10s)"),
+                    msg.contains(
+                        "pinned slot `ep_pinned` is in cooldown for 30s (exceeds queue_wait_ms=10s)"
+                    ),
                     "unexpected message: {msg}"
                 );
             }

@@ -282,7 +282,7 @@ impl RepoIndex {
             };
             if matched {
                 use std::fmt::Write as _;
-                let _ = write!(&mut buf, "{}:{}\0{}\n", path.len(), path, fi.content_sha256);
+                let _ = writeln!(&mut buf, "{}:{}\0{}", path.len(), path, fi.content_sha256);
             }
         }
         sha256_hex(buf.as_bytes())
@@ -403,7 +403,10 @@ mod tests {
             fwd.prefix_fingerprint("src"),
             rev.prefix_fingerprint("  ./src\\  ")
         );
-        assert_ne!(fwd.prefix_fingerprint("src"), fwd.prefix_fingerprint("src2"));
+        assert_ne!(
+            fwd.prefix_fingerprint("src"),
+            fwd.prefix_fingerprint("src2")
+        );
         assert_ne!(fwd.prefix_fingerprint("src"), fwd.prefix_fingerprint(""));
     }
 
@@ -423,7 +426,10 @@ mod tests {
         assert_eq!(idx.cache_invalidations, inv_before);
 
         let evicted = idx.evict_prefix("  ./src/  ");
-        assert_eq!(evicted, vec!["src/a.rs".to_string(), "src/b.rs".to_string()]);
+        assert_eq!(
+            evicted,
+            vec!["src/a.rs".to_string(), "src/b.rs".to_string()]
+        );
         assert_eq!(idx.files.len(), 1);
         assert!(idx.files.contains_key("src2/c.rs"));
     }

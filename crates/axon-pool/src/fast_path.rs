@@ -248,9 +248,7 @@ fn contains_ascii_phrase_word_bounded(text: &str, phrase: &str) -> bool {
     let mut offset = 0;
     while let Some(pos) = text[offset..].find(phrase) {
         let (start, end) = (offset + pos, offset + pos + phrase.len());
-        if (start == 0 || !is_id(bytes[start - 1]))
-            && (end == bytes.len() || !is_id(bytes[end]))
-        {
+        if (start == 0 || !is_id(bytes[start - 1])) && (end == bytes.len() || !is_id(bytes[end])) {
             return true;
         }
         offset = start + 1;
@@ -655,7 +653,9 @@ mod tests {
         ));
         let (symbols, sig_lines, _) = extract_public_api("src/helper.rs", helper_src);
         assert_eq!(symbols, vec!["Helper"]);
-        assert!(sig_lines.contains(&"pub fn detect(raw: &str) -> bool { !raw.is_empty() }".to_string()));
+        assert!(
+            sig_lines.contains(&"pub fn detect(raw: &str) -> bool { !raw.is_empty() }".to_string())
+        );
     }
 
     #[test]

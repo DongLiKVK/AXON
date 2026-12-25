@@ -377,7 +377,9 @@ impl PoolScheduler {
         let (sig, err_msg, kernel_prefix, ret_err) = match execute_verify_command_with_target_dir(
             ctx.worktree_path,
             vcmd,
-            ctx.req.verify_timeout_ms.unwrap_or(DEFAULT_VERIFY_TIMEOUT_MS),
+            ctx.req
+                .verify_timeout_ms
+                .unwrap_or(DEFAULT_VERIFY_TIMEOUT_MS),
             ctx.req.cargo_target_dir.as_deref(),
             ctx.cancel,
         ) {

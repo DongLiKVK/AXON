@@ -40,9 +40,7 @@ pub enum FixtureValidationError {
 /// missing or empty task entry maps, blank model keys, and orphan entries.
 /// Deliberately preserves missing individual model observations and unknown
 /// costs (`None`) so strict unknown-outcome honesty remains intact.
-pub fn validate_offline_trace(
-    dataset: &OfflineTraceDataset,
-) -> Result<(), FixtureValidationError> {
+pub fn validate_offline_trace(dataset: &OfflineTraceDataset) -> Result<(), FixtureValidationError> {
     if dataset.origin.trim().is_empty() {
         return Err(FixtureValidationError::EmptyOrigin);
     }

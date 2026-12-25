@@ -49,18 +49,14 @@ impl PoolScheduler {
             let scan = axon_security::l0_redact::scan_outbound_text(&msg.content, secret_policy);
             if scan.hits > 0 {
                 redaction_hits = redaction_hits.saturating_add(scan.hits as u32);
-                for c in scan.categories {
-                    let s = c.to_string();
-                    if !redaction_cats.contains(&s) {
-                        redaction_cats.push(s);
-                    }
-                }
+                redaction_cats.extend(scan.categories.into_iter().map(|c| c.to_string()));
                 if let Some(redacted) = scan.redacted_text {
                     msg.content = redacted;
                 }
             }
         }
         redaction_cats.sort();
+        redaction_cats.dedup();
         let redaction_cats_csv = (!redaction_cats.is_empty()).then(|| redaction_cats.join(","));
 
         if redaction_hits > 0
@@ -205,7 +201,9 @@ impl PoolScheduler {
             model,
             &outgoing_messages,
             req.max_tokens,
-            ep.stream, timeout_ms, cancel,
+            ep.stream,
+            timeout_ms,
+            cancel,
         );
         let llm_wait_ms = llm_t0.elapsed().as_millis() as u64;
         drop(api_key);

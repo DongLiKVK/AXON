@@ -161,14 +161,20 @@ pub(super) struct QueueOccupancyGuard<'a> {
 
 impl<'a> QueueOccupancyGuard<'a> {
     pub(super) fn enter(telemetry: &'a Arc<Mutex<RepoQueueTelemetry>>) -> Self {
-        telemetry.lock().unwrap_or_else(|e| e.into_inner()).enter_queue();
+        telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enter_queue();
         Self { telemetry }
     }
 }
 
 impl Drop for QueueOccupancyGuard<'_> {
     fn drop(&mut self) {
-        self.telemetry.lock().unwrap_or_else(|e| e.into_inner()).leave_queue();
+        self.telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .leave_queue();
     }
 }
 
@@ -194,7 +200,10 @@ pub fn land_staging_batch_with_report(
         let outcome = land_staging_mission(registry, req, None)?;
         let verify_invocations = usize::from(outcome_ran_verify(req, &outcome));
         return Ok(BatchLandingReport {
-            items: vec![BatchLandingItemReport { mission_id: req.mission_id.clone(), outcome }],
+            items: vec![BatchLandingItemReport {
+                mission_id: req.mission_id.clone(),
+                outcome,
+            }],
             verify_invocations,
             bisected: false,
             batch_merged_count: 0,
@@ -203,7 +212,10 @@ pub fn land_staging_batch_with_report(
 
     let repo_root = &requests[0].repo_root;
     let expected_key = normalize_fs_path(repo_root);
-    if requests[1..].iter().any(|r| normalize_fs_path(&r.repo_root) != expected_key) {
+    if requests[1..]
+        .iter()
+        .any(|r| normalize_fs_path(&r.repo_root) != expected_key)
+    {
         return Err(PoolError::InvalidRequest(
             "batch landing requests must target the same repository root".into(),
         ));
@@ -328,7 +340,12 @@ fn partition_batch_requests(
             .collect();
         if template_matches && !has_path_overlap(&claimed, &norm_paths) {
             claimed.extend(norm_paths);
-            disjoint.push(BatchCandidate { orig_idx, req, staging_sha, changed_files });
+            disjoint.push(BatchCandidate {
+                orig_idx,
+                req,
+                staging_sha,
+                changed_files,
+            });
         } else {
             deferred.push((orig_idx, req));
         }
@@ -383,8 +400,14 @@ fn execute_disjoint_train(
     }
 
     if let Some(vcmd) = staged[0].candidate.req.verify_command.as_deref() {
-        let max_timeout_ms = staged.iter().map(|s| s.candidate.req.verify_timeout_ms).max().unwrap_or(0);
-        let cargo_dir = staged.iter().find_map(|s| s.candidate.req.cargo_target_dir.as_deref());
+        let max_timeout_ms = staged
+            .iter()
+            .map(|s| s.candidate.req.verify_timeout_ms)
+            .max()
+            .unwrap_or(0);
+        let cargo_dir = staged
+            .iter()
+            .find_map(|s| s.candidate.req.cargo_target_dir.as_deref());
         state.verify_invocations += 1;
         let (ok, detail) = run_verify_in_dir(merge_wt.path(), vcmd, max_timeout_ms, cargo_dir)?;
         if !ok {
@@ -423,7 +446,11 @@ fn stage_disjoint_entries<'a>(
         )? {
             Ok((commit_sha, changed_files)) => {
                 prev_sha = commit_sha.clone();
-                staged.push(StagedEntry { candidate: entry, commit_sha, changed_files });
+                staged.push(StagedEntry {
+                    candidate: entry,
+                    commit_sha,
+                    changed_files,
+                });
             }
             Err(detail) => {
                 git_bytes(merge_wt.path(), &["reset", "--hard", &prev_sha])?;
@@ -449,8 +476,10 @@ fn finalize_staged_train(
     staged: Vec<StagedEntry<'_>>,
     state: &mut BatchExecState<'_>,
 ) -> Result<(), PoolError> {
-    let union_files: BTreeSet<String> =
-        staged.iter().flat_map(|s| s.changed_files.iter().cloned()).collect();
+    let union_files: BTreeSet<String> = staged
+        .iter()
+        .flat_map(|s| s.changed_files.iter().cloned())
+        .collect();
     let all_changed: Vec<String> = union_files.into_iter().collect();
 
     if let Some((reason, detail)) = check_main_landing_guards(
@@ -524,7 +553,11 @@ fn land_single_on_branch(
         detail,
         only.changed_files.clone(),
     )?;
-    state.record(only.candidate.orig_idx, &only.candidate.req.mission_id, outcome);
+    state.record(
+        only.candidate.orig_idx,
+        &only.candidate.req.mission_id,
+        outcome,
+    );
     Ok(())
 }
 

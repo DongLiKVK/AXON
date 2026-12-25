@@ -402,8 +402,12 @@ fn batch_landing_overlapping_files_zero_conflict_misallowance() {
             "b\n",
             None,
         ),
-        create_staging_change(&repo_root, &wt_base, &base_head, "m_c", "c.txt", "c\n", None),
-        create_staging_change(&repo_root, &wt_base, &base_head, "m_d", "d.txt", "d\n", None),
+        create_staging_change(
+            &repo_root, &wt_base, &base_head, "m_c", "c.txt", "c\n", None,
+        ),
+        create_staging_change(
+            &repo_root, &wt_base, &base_head, "m_d", "d.txt", "d\n", None,
+        ),
     ];
 
     let registry = RepoMergeQueueRegistry::new();

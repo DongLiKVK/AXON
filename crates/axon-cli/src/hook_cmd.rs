@@ -1040,7 +1040,7 @@ pub use source_guard::{is_dev_code_path, is_dev_code_path_in_workspace};
 #[cfg(test)]
 use state_probe::*;
 use state_probe::{build_strict_deny_reason, build_subagent_deny_reason, load_state, probe_pool};
+pub use state_probe::{prune_state_dir, record_waited_jobs_from_env};
+use stop_guard::evaluate_stop_event;
 #[cfg(test)]
 use stop_guard::extract_axon_job_response;
-use stop_guard::evaluate_stop_event;
-pub use state_probe::{prune_state_dir, record_waited_jobs_from_env};

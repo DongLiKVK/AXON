@@ -348,10 +348,7 @@ mod tests {
     #[test]
     fn normalized_rejects_empty_and_cleans_whitespace() {
         assert_eq!(
-            RoutingStrategy::SingleModel {
-                model: "  ".into(),
-            }
-            .normalized(),
+            RoutingStrategy::SingleModel { model: "  ".into() }.normalized(),
             Err(RouterError::EmptyStrategy)
         );
         assert_eq!(

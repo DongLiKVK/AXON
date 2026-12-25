@@ -457,7 +457,10 @@ mod tests {
         let decoded_near_max = EventEnvelope::from_json_str(&near_max_json)
             .expect("u64::MAX - 1 envelope should deserialize");
         assert_eq!(decoded_near_max, near_max);
-        assert_eq!(decoded_near_max.validate_sequence_after(u64::MAX - 2), Ok(()));
+        assert_eq!(
+            decoded_near_max.validate_sequence_after(u64::MAX - 2),
+            Ok(())
+        );
         assert_eq!(decoded_near_max.next_seq(), Ok(u64::MAX));
 
         let max_env = sample_envelope(
@@ -470,8 +473,8 @@ mod tests {
         let max_json = max_env
             .to_canonical_json()
             .expect("u64::MAX envelope should serialize");
-        let decoded_max = EventEnvelope::from_json_str(&max_json)
-            .expect("u64::MAX envelope should deserialize");
+        let decoded_max =
+            EventEnvelope::from_json_str(&max_json).expect("u64::MAX envelope should deserialize");
         assert_eq!(decoded_max, max_env);
         assert_eq!(decoded_max.validate_sequence_after(u64::MAX - 1), Ok(()));
         assert!(matches!(
@@ -511,7 +514,10 @@ mod tests {
         empty_run.run_id = String::new();
         assert!(matches!(
             empty_run.validate_boundary(),
-            Err(CoreError::InvalidIdentifier { field: "run_id", .. })
+            Err(CoreError::InvalidIdentifier {
+                field: "run_id",
+                ..
+            })
         ));
 
         let mut empty_event_id = sample_envelope(

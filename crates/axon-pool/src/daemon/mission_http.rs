@@ -264,7 +264,11 @@ mod tests {
             1
         );
         assert_eq!(
-            parse_mission_limit("/api/missions?foo=bar&limit=25&baz=1", LIST_LIMIT, MAX_LIST_LIMIT),
+            parse_mission_limit(
+                "/api/missions?foo=bar&limit=25&baz=1",
+                LIST_LIMIT,
+                MAX_LIST_LIMIT
+            ),
             25
         );
         assert_eq!(
@@ -299,7 +303,10 @@ mod tests {
 
     #[test]
     fn mission_http_split_route_and_query_handles_query_strings() {
-        assert_eq!(split_route_and_query("/api/missions"), ("/api/missions", None));
+        assert_eq!(
+            split_route_and_query("/api/missions"),
+            ("/api/missions", None)
+        );
         assert_eq!(
             split_route_and_query("/api/missions?limit=10"),
             ("/api/missions", Some("limit=10"))

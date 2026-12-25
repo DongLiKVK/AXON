@@ -10,9 +10,7 @@ const MAX_EDIT_BYTES_TOTAL: usize = 256 * 1024 * 1024;
 
 pub(crate) fn checked_limit_sum(values: &[usize], max_limit: usize) -> Result<usize, SwarmError> {
     if max_limit == 0 {
-        return Err(SwarmError::Invariant(
-            "guard limit must be non-zero".into(),
-        ));
+        return Err(SwarmError::Invariant("guard limit must be non-zero".into()));
     }
     let total = values.iter().try_fold(0usize, |acc, &v| {
         acc.checked_add(v)
@@ -298,7 +296,10 @@ mod tests {
 
     #[test]
     fn validate_writes_rejects_empty_workers_and_invalid_worker_states() {
-        assert!(matches!(validate_writes(&[], &[]), Err(SwarmError::EmptyDag)));
+        assert!(matches!(
+            validate_writes(&[], &[]),
+            Err(SwarmError::EmptyDag)
+        ));
 
         let empty_owned = make_worker("w1", &[], &[], &[]);
         assert!(matches!(
@@ -334,7 +335,10 @@ mod tests {
 
         let valid = make_worker("w1", &["src/a.rs"], &[("src/a.rs", "ok")], &[]);
         assert!(matches!(
-            validate_writes(&[valid.clone()], &["target/post.test.mjs".into()]),
+            validate_writes(
+                std::slice::from_ref(&valid),
+                &["target/post.test.mjs".into()]
+            ),
             Err(SwarmError::Invariant(_))
         ));
 

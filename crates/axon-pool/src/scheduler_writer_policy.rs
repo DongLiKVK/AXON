@@ -343,7 +343,9 @@ pub fn extract_verify_failure_signature(redacted_output: &str, timed_out: bool) 
         };
         return msg.chars().take(MAX_VERIFY_SIGNATURE_CHARS).collect();
     }
-    let selected = first_non_noise.or(first_non_empty).unwrap_or("verify_failed");
+    let selected = first_non_noise
+        .or(first_non_empty)
+        .unwrap_or("verify_failed");
     selected.chars().take(MAX_VERIFY_SIGNATURE_CHARS).collect()
 }
 

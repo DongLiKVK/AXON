@@ -292,17 +292,17 @@ fn normalize_dirty_overlap_path(repo_root_norm: &str, raw: &str) -> String {
     let lexical = normalize_path_lexical(raw);
     let case_insensitive =
         cfg!(windows) || is_windows_abs_path(repo_root_norm) || is_windows_abs_path(&lexical);
-    let stripped =
-        if let Some(rel) = strip_repo_prefix(&lexical, repo_root_norm, case_insensitive) {
-            rel.to_string()
-        } else if lexical.starts_with('/') || is_windows_abs_path(&lexical) {
-            let canon = normalize_fs_path(Path::new(raw));
-            strip_repo_prefix(&canon, repo_root_norm, case_insensitive)
-                .map(str::to_string)
-                .unwrap_or(lexical)
-        } else {
-            lexical
-        };
+    let stripped = if let Some(rel) = strip_repo_prefix(&lexical, repo_root_norm, case_insensitive)
+    {
+        rel.to_string()
+    } else if lexical.starts_with('/') || is_windows_abs_path(&lexical) {
+        let canon = normalize_fs_path(Path::new(raw));
+        strip_repo_prefix(&canon, repo_root_norm, case_insensitive)
+            .map(str::to_string)
+            .unwrap_or(lexical)
+    } else {
+        lexical
+    };
 
     let mut rel = stripped.as_str();
     while let Some(rest) = rel.strip_prefix("./") {

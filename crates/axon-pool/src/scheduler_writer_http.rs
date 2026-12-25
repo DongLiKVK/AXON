@@ -125,7 +125,9 @@ impl PoolScheduler {
             ep.timeout_ms,
             MIN_HTTP_WRITER_TIMEOUT_MS,
             ctx.req.verify_command.clone(),
-            ctx.req.verify_timeout_ms.unwrap_or(DEFAULT_VERIFY_TIMEOUT_MS),
+            ctx.req
+                .verify_timeout_ms
+                .unwrap_or(DEFAULT_VERIFY_TIMEOUT_MS),
             self.config.policy.outbound_secret_policy,
         );
         hw_cfg.cargo_target_dir = ctx.req.cargo_target_dir.clone();

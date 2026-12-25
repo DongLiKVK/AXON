@@ -40,7 +40,9 @@ fn mcp_call(port: u16, name: &str, arguments: Value) -> (bool, Value) {
     }))
     .unwrap();
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
     let req = format!(
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -60,8 +62,17 @@ fn mcp_call(port: u16, name: &str, arguments: Value) -> (bool, Value) {
 }
 
 fn run_git(repo: &Path, args: &[&str]) {
-    let out = Command::new("git").current_dir(repo).args(args).output().unwrap();
-    assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 fn init_repo(dir: &Path) -> String {
@@ -72,7 +83,11 @@ fn init_repo(dir: &Path) -> String {
     fs::write(dir.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
     run_git(dir, &["add", "."]);
     run_git(dir, &["commit", "-m", "init"]);
-    let out = Command::new("git").current_dir(dir).args(["rev-parse", "HEAD"]).output().unwrap();
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
@@ -101,7 +116,9 @@ fn spawn_mock_writer_server(delay_ms: u64, stop: Arc<AtomicBool>) -> (u16, threa
                                 .lines()
                                 .find_map(|l| {
                                     let (k, v) = l.split_once(':')?;
-                                    k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())?
                                 })
                                 .unwrap_or(0);
                             if buf.len() >= pos + 4 + cl {
@@ -113,11 +130,16 @@ fn spawn_mock_writer_server(delay_ms: u64, stop: Arc<AtomicBool>) -> (u16, threa
                 }
             }
             let req_text = String::from_utf8_lossy(&buf);
-            let has_tool_result = req_text.contains("\"role\":\"tool\"") || req_text.contains("\"role\": \"tool\"");
+            let has_tool_result =
+                req_text.contains("\"role\":\"tool\"") || req_text.contains("\"role\": \"tool\"");
             if delay_ms > 0 && !has_tool_result {
                 thread::sleep(Duration::from_millis(delay_ms));
             }
-            let target_path = if req_text.contains("src/b.rs") { "src/b.rs" } else { "src/lib.rs" };
+            let target_path = if req_text.contains("src/b.rs") {
+                "src/b.rs"
+            } else {
+                "src/lib.rs"
+            };
             let tool_args = serde_json::to_string(&json!({"path": target_path, "mode": "write", "content": "pub fn v() -> i32 { 42 }\n"})).unwrap();
             let payload = if !has_tool_result {
                 json!({
@@ -165,34 +187,52 @@ fn spawn_mock_writer_server(delay_ms: u64, stop: Arc<AtomicBool>) -> (u16, threa
     (port, handle)
 }
 
-fn seed_obs(ledger: &PoolLedger, req_id: &str, slot: &str, ok: bool, latency_ms: u64, reason: Option<&str>, profile: &str) {
+fn seed_obs(
+    ledger: &PoolLedger,
+    req_id: &str,
+    slot: &str,
+    ok: bool,
+    latency_ms: u64,
+    reason: Option<&str>,
+    profile: &str,
+) {
     let now = wall_now_ms();
-    let mut start = DispatchStart::minimal(req_id, "openai_tool_writer", slot, "openai", "mock", "free_pool", now);
+    let mut start = DispatchStart::minimal(
+        req_id,
+        "openai_tool_writer",
+        slot,
+        "openai",
+        "mock",
+        "free_pool",
+        now,
+    );
     start.task_profile_key = Some(profile);
     ledger.record_start(&start).unwrap();
-    ledger.record_finish(&DispatchFinish {
-        request_id: req_id,
-        status: if ok { "completed" } else { "failed" },
-        prompt_tokens: Some(10),
-        completion_tokens: Some(5),
-        total_tokens: Some(15),
-        cached_prompt_tokens: None,
-        finish_reason: if ok { Some("stop") } else { None },
-        cost_known: false,
-        cost_unit: None,
-        cost_amount: None,
-        latency_ms,
-        error_code: if ok { None } else { reason },
-        finished_at_ms: now + latency_ms,
-        empty_output: false,
-        failure_class: if ok { None } else { Some("transient") },
-        failure_reason: reason,
-        timings: StageTimings::default(),
-        redaction_hits: Some(0),
-        redaction_categories: None,
-        routing_reason: None,
-        routing_snapshot_sha256: None,
-    }).unwrap();
+    ledger
+        .record_finish(&DispatchFinish {
+            request_id: req_id,
+            status: if ok { "completed" } else { "failed" },
+            prompt_tokens: Some(10),
+            completion_tokens: Some(5),
+            total_tokens: Some(15),
+            cached_prompt_tokens: None,
+            finish_reason: if ok { Some("stop") } else { None },
+            cost_known: false,
+            cost_unit: None,
+            cost_amount: None,
+            latency_ms,
+            error_code: if ok { None } else { reason },
+            finished_at_ms: now + latency_ms,
+            empty_output: false,
+            failure_class: if ok { None } else { Some("transient") },
+            failure_reason: reason,
+            timings: StageTimings::default(),
+            redaction_hits: Some(0),
+            redaction_categories: None,
+            routing_reason: None,
+            routing_snapshot_sha256: None,
+        })
+        .unwrap();
 }
 
 #[test]
@@ -239,7 +279,9 @@ fn axon_status_compact_default_and_verbose_mode() {
     });
     let ledger = PoolLedger::open_in_memory().unwrap();
     let now = wall_now_ms();
-    ledger.record_slot_failure("ep-cool", "timeout", now + 60_000, now).unwrap();
+    ledger
+        .record_slot_failure("ep-cool", "timeout", now + 60_000, now)
+        .unwrap();
     let sched = Arc::new(PoolScheduler::new(cfg, ledger).unwrap());
     let daemon = spawn_daemon(make_opts(tmp.path(), true), sched).unwrap();
     let port = daemon.port();
@@ -247,13 +289,23 @@ fn axon_status_compact_default_and_verbose_mode() {
     let (is_err, compact) = mcp_call(port, "axon_status", json!({}));
     assert!(!is_err, "compact status failed: {compact}");
     let encoded = serde_json::to_string(&compact).unwrap();
-    assert!(encoded.len() <= 3072, "compact status exceeded 3KB: {} bytes", encoded.len());
+    assert!(
+        encoded.len() <= 3072,
+        "compact status exceeded 3KB: {} bytes",
+        encoded.len()
+    );
     assert_eq!(compact["pool"]["verbose"], false);
     assert!(compact["pool"].get("endpoints").is_none());
     assert!(compact["pool"].get("cliAccounts").is_none());
     assert!(compact["pool"].get("ledger").is_none());
-    assert_eq!(compact["pool"]["readySlots"]["writer"], json!(["ep-writer"]));
-    assert_eq!(compact["pool"]["readySlots"]["readonly"], json!(["ep-writer", "ep-readonly"]));
+    assert_eq!(
+        compact["pool"]["readySlots"]["writer"],
+        json!(["ep-writer"])
+    );
+    assert_eq!(
+        compact["pool"]["readySlots"]["readonly"],
+        json!(["ep-writer", "ep-readonly"])
+    );
     let degraded = compact["pool"]["degradedSlots"].as_array().unwrap();
     assert_eq!(degraded.len(), 1);
     assert_eq!(degraded[0]["slotId"], "ep-cool");
@@ -313,26 +365,48 @@ fn writer_ranking_prefers_stable_slot_over_consecutive_timeout_slot() {
     let ledger = PoolLedger::open_in_memory().unwrap();
     let now = wall_now_ms();
     for i in 0..3 {
-        seed_obs(&ledger, &format!("to_{i}"), "slot-timeout", false, 120_000, Some("timeout"), "writer_rust");
-        ledger.record_slot_failure("slot-timeout", "timeout", now.saturating_sub(1_000), now).unwrap();
+        seed_obs(
+            &ledger,
+            &format!("to_{i}"),
+            "slot-timeout",
+            false,
+            120_000,
+            Some("timeout"),
+            "writer_rust",
+        );
+        ledger
+            .record_slot_failure("slot-timeout", "timeout", now.saturating_sub(1_000), now)
+            .unwrap();
     }
     for i in 0..4 {
-        seed_obs(&ledger, &format!("ok_{i}"), "slot-stable", true, 500, None, "writer_rust");
+        seed_obs(
+            &ledger,
+            &format!("ok_{i}"),
+            "slot-stable",
+            true,
+            500,
+            None,
+            "writer_rust",
+        );
     }
     let sched = Arc::new(PoolScheduler::new(cfg, ledger).unwrap());
     let daemon = spawn_daemon(make_opts(tmp.path(), true), sched).unwrap();
     let port = daemon.port();
 
-    let (d_err, disp) = mcp_call(port, "axon_dispatch", json!({
-        "prompt": "update src/lib.rs",
-        "role": "writer",
-        "workspaceKey": repo,
-        "ownedFiles": ["src/lib.rs"],
-        "isolation": "worktree",
-        "keepWorktree": true,
-        "maxCostTier": "free_pool",
-        "async": false
-    }));
+    let (d_err, disp) = mcp_call(
+        port,
+        "axon_dispatch",
+        json!({
+            "prompt": "update src/lib.rs",
+            "role": "writer",
+            "workspaceKey": repo,
+            "ownedFiles": ["src/lib.rs"],
+            "isolation": "worktree",
+            "keepWorktree": true,
+            "maxCostTier": "free_pool",
+            "async": false
+        }),
+    );
     assert!(!d_err, "dispatch failed: {disp}");
     assert_eq!(disp["job"]["status"], "completed", "{disp}");
     assert_eq!(disp["job"]["result"]["slotId"], "slot-stable", "{disp}");
@@ -376,26 +450,34 @@ fn writer_queues_gracefully_when_healthy_slot_temporarily_full() {
     let daemon = spawn_daemon(make_opts(tmp.path(), true), sched).unwrap();
     let port = daemon.port();
 
-    let (e1, d1) = mcp_call(port, "axon_dispatch", json!({
-        "prompt": "update src/lib.rs",
-        "role": "writer",
-        "workspaceKey": repo,
-        "ownedFiles": ["src/lib.rs"],
-        "isolation": "worktree",
-        "keepWorktree": true,
-        "maxCostTier": "free_pool",
-        "async": true
-    }));
-    let (e2, d2) = mcp_call(port, "axon_dispatch", json!({
-        "prompt": "update src/b.rs",
-        "role": "writer",
-        "workspaceKey": repo,
-        "ownedFiles": ["src/b.rs"],
-        "isolation": "worktree",
-        "keepWorktree": true,
-        "maxCostTier": "free_pool",
-        "async": true
-    }));
+    let (e1, d1) = mcp_call(
+        port,
+        "axon_dispatch",
+        json!({
+            "prompt": "update src/lib.rs",
+            "role": "writer",
+            "workspaceKey": repo,
+            "ownedFiles": ["src/lib.rs"],
+            "isolation": "worktree",
+            "keepWorktree": true,
+            "maxCostTier": "free_pool",
+            "async": true
+        }),
+    );
+    let (e2, d2) = mcp_call(
+        port,
+        "axon_dispatch",
+        json!({
+            "prompt": "update src/b.rs",
+            "role": "writer",
+            "workspaceKey": repo,
+            "ownedFiles": ["src/b.rs"],
+            "isolation": "worktree",
+            "keepWorktree": true,
+            "maxCostTier": "free_pool",
+            "async": true
+        }),
+    );
     assert!(!e1, "job 1 failed: {d1}");
     assert!(!e2, "job 2 should queue cleanly, not fail: {d2}");
     assert_eq!(d1["status"], "running");
@@ -436,32 +518,53 @@ fn axon_apply_worktree_verify_status_all_three_branches() {
 
     // Branch 1: skipped_no_command
     let wt1 = IsolatedWorktree::create_for_owned(&repo, &wt_base, &["src/lib.rs".into()]).unwrap();
-    fs::write(wt1.worktree_path().join("src/lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
-    let (e1, r1) = mcp_call(port, "axon_apply_worktree", json!({
-        "workspaceKey": repo,
-        "worktreePath": wt1.worktree_path(),
-        "ownedFiles": ["src/lib.rs"],
-        "expectedRepoHead": head,
-        "cleanupWorktree": true
-    }));
+    fs::write(
+        wt1.worktree_path().join("src/lib.rs"),
+        "pub fn v() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    let (e1, r1) = mcp_call(
+        port,
+        "axon_apply_worktree",
+        json!({
+            "workspaceKey": repo,
+            "worktreePath": wt1.worktree_path(),
+            "ownedFiles": ["src/lib.rs"],
+            "expectedRepoHead": head,
+            "cleanupWorktree": true
+        }),
+    );
     assert!(!e1, "{r1}");
     assert_eq!(r1["ok"], true);
     assert_eq!(r1["verified"], false);
     assert_eq!(r1["verifyStatus"], "skipped_no_command");
-    assert!(r1["verifyDetail"].as_str().unwrap_or("").contains("verifyCommand"));
+    assert!(
+        r1["verifyDetail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("verifyCommand")
+    );
     run_git(&repo, &["checkout", "--", "src/lib.rs"]);
 
     // Branch 2: passed
     let wt2 = IsolatedWorktree::create_for_owned(&repo, &wt_base, &["src/lib.rs".into()]).unwrap();
-    fs::write(wt2.worktree_path().join("src/lib.rs"), "pub fn v() -> i32 { 3 }\n").unwrap();
-    let (e2, r2) = mcp_call(port, "axon_apply_worktree", json!({
-        "workspaceKey": repo,
-        "worktreePath": wt2.worktree_path(),
-        "ownedFiles": ["src/lib.rs"],
-        "expectedRepoHead": head,
-        "verifyCommand": "git rev-parse HEAD",
-        "cleanupWorktree": true
-    }));
+    fs::write(
+        wt2.worktree_path().join("src/lib.rs"),
+        "pub fn v() -> i32 { 3 }\n",
+    )
+    .unwrap();
+    let (e2, r2) = mcp_call(
+        port,
+        "axon_apply_worktree",
+        json!({
+            "workspaceKey": repo,
+            "worktreePath": wt2.worktree_path(),
+            "ownedFiles": ["src/lib.rs"],
+            "expectedRepoHead": head,
+            "verifyCommand": "git rev-parse HEAD",
+            "cleanupWorktree": true
+        }),
+    );
     assert!(!e2, "{r2}");
     assert_eq!(r2["ok"], true);
     assert_eq!(r2["verified"], true);
@@ -471,15 +574,23 @@ fn axon_apply_worktree_verify_status_all_three_branches() {
 
     // Branch 3: failed
     let wt3 = IsolatedWorktree::create_for_owned(&repo, &wt_base, &["src/lib.rs".into()]).unwrap();
-    fs::write(wt3.worktree_path().join("src/lib.rs"), "pub fn v() -> i32 { 4 }\n").unwrap();
-    let (e3, r3) = mcp_call(port, "axon_apply_worktree", json!({
-        "workspaceKey": repo,
-        "worktreePath": wt3.worktree_path(),
-        "ownedFiles": ["src/lib.rs"],
-        "expectedRepoHead": head,
-        "verifyCommand": "git rev-parse --verify nonexistent_ref_xyz_98765",
-        "cleanupWorktree": true
-    }));
+    fs::write(
+        wt3.worktree_path().join("src/lib.rs"),
+        "pub fn v() -> i32 { 4 }\n",
+    )
+    .unwrap();
+    let (e3, r3) = mcp_call(
+        port,
+        "axon_apply_worktree",
+        json!({
+            "workspaceKey": repo,
+            "worktreePath": wt3.worktree_path(),
+            "ownedFiles": ["src/lib.rs"],
+            "expectedRepoHead": head,
+            "verifyCommand": "git rev-parse --verify nonexistent_ref_xyz_98765",
+            "cleanupWorktree": true
+        }),
+    );
     assert!(!e3, "{r3}");
     assert_eq!(r3["ok"], true);
     assert_eq!(r3["verified"], false);
@@ -489,17 +600,30 @@ fn axon_apply_worktree_verify_status_all_three_branches() {
 
     // Branch 4: L0-blocked verifyCommand rejected BEFORE mutating workspace
     let wt4 = IsolatedWorktree::create_for_owned(&repo, &wt_base, &["src/lib.rs".into()]).unwrap();
-    fs::write(wt4.worktree_path().join("src/lib.rs"), "pub fn v() -> i32 { 99 }\n").unwrap();
-    let (e4, r4) = mcp_call(port, "axon_apply_worktree", json!({
-        "workspaceKey": repo,
-        "worktreePath": wt4.worktree_path(),
-        "ownedFiles": ["src/lib.rs"],
-        "expectedRepoHead": head,
-        "verifyCommand": "git reset --hard",
-        "cleanupWorktree": true
-    }));
+    fs::write(
+        wt4.worktree_path().join("src/lib.rs"),
+        "pub fn v() -> i32 { 99 }\n",
+    )
+    .unwrap();
+    let (e4, r4) = mcp_call(
+        port,
+        "axon_apply_worktree",
+        json!({
+            "workspaceKey": repo,
+            "worktreePath": wt4.worktree_path(),
+            "ownedFiles": ["src/lib.rs"],
+            "expectedRepoHead": head,
+            "verifyCommand": "git reset --hard",
+            "cleanupWorktree": true
+        }),
+    );
     assert!(e4, "expected L0 block: {r4}");
-    assert_eq!(fs::read_to_string(repo.join("src/lib.rs")).unwrap().replace("\r\n", "\n"), "pub fn v() -> i32 { 1 }\n");
+    assert_eq!(
+        fs::read_to_string(repo.join("src/lib.rs"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "pub fn v() -> i32 { 1 }\n"
+    );
     wt4.cleanup();
 
     daemon.stop();

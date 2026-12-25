@@ -65,8 +65,7 @@ fn get_and_post_accept_server_delay_over_50ms() {
     let headers = BTreeMap::new();
     let cancel = AtomicBool::new(false);
 
-    let models =
-        fetch_openai_models(&base_url, None, &headers, true, 2000, &cancel).unwrap();
+    let models = fetch_openai_models(&base_url, None, &headers, true, 2000, &cancel).unwrap();
     assert_eq!(models.models, vec!["relay-model-1"]);
 
     let messages = vec![ChatMessage {
@@ -89,7 +88,6 @@ fn get_and_post_accept_server_delay_over_50ms() {
     server.join().unwrap();
 }
 
-
 #[test]
 fn open_connected_transport_retries_tls_handshake_drop_before_write() {
     use std::sync::atomic::AtomicUsize;
@@ -110,15 +108,11 @@ fn open_connected_transport_retries_tls_handshake_drop_before_write() {
 
     let cancel = AtomicBool::new(false);
     let deadline = Instant::now() + Duration::from_secs(6);
-    let res = open_connected_transport(
-        &[addr],
-        "localhost",
-        true,
-        "localhost",
-        deadline,
-        &cancel,
+    let res = open_connected_transport(&[addr], "localhost", true, "localhost", deadline, &cancel);
+    assert!(
+        res.is_err(),
+        "expected TLS handshake failure against closing peer"
     );
-    assert!(res.is_err(), "expected TLS handshake failure against closing peer");
     server.join().unwrap();
     assert!(
         accepts.load(Ordering::SeqCst) >= 2,
@@ -138,30 +132,33 @@ fn post_openai_chat_with_stream_parses_chunked_sse_with_reasoning_and_usage() {
         let mut req_bytes = Vec::new();
         let mut req_buf = [0u8; 4096];
         let mut expected_total: Option<usize> = None;
-        while expected_total.map_or(true, |total| req_bytes.len() < total) {
+        while expected_total.is_none_or(|total| req_bytes.len() < total) {
             let n = stream.read(&mut req_buf).unwrap();
             if n == 0 {
                 break;
             }
             req_bytes.extend_from_slice(&req_buf[..n]);
-            if expected_total.is_none() {
-                if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
-                    let content_len = hdr
-                        .lines()
-                        .find_map(|line| {
-                            let (k, v) = line.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse::<usize>().ok())
-                                .flatten()
-                        })
-                        .unwrap_or(0);
-                    expected_total = Some(pos + 4 + content_len);
-                }
+            if expected_total.is_none()
+                && let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
+                let content_len = hdr
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                expected_total = Some(pos + 4 + content_len);
             }
         }
         let req_str = String::from_utf8_lossy(&req_bytes).into_owned();
-        assert!(req_str.contains("\"stream\":true"), "request must enable stream: {req_str}");
+        assert!(
+            req_str.contains("\"stream\":true"),
+            "request must enable stream: {req_str}"
+        );
         assert!(
             req_str.contains("\"include_usage\":true"),
             "request must ask for include_usage: {req_str}"

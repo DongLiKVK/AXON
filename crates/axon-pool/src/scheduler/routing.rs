@@ -99,12 +99,13 @@ impl PoolScheduler {
             .map(|r| r.slot_id.clone())
             .collect();
         let cost_tier = Some(from_online_tier(top_tier));
-        if capped_n == 1 {
-            let degraded = req.best_of_n > 1;
-            let reason = if degraded {
-                "best_of_n_capped_by_policy"
+        if capped_n == 1 || same_tier.len() < 2 {
+            let (degraded, reason) = if capped_n == 1 && req.best_of_n <= 1 {
+                (false, "single_dispatch")
+            } else if capped_n == 1 {
+                (true, "best_of_n_capped_by_policy")
             } else {
-                "single_dispatch"
+                (true, "best_of_n_degraded_insufficient_slots")
             };
             return Ok((
                 BestOfNPlan {
@@ -112,19 +113,6 @@ impl PoolScheduler {
                     effective_n: 1,
                     degraded_to_single: degraded,
                     reason: reason.to_string(),
-                    selected_slots: vec![same_tier[0].clone()],
-                    cost_tier,
-                },
-                decision,
-            ));
-        }
-        if same_tier.len() < 2 {
-            return Ok((
-                BestOfNPlan {
-                    requested_n: req.best_of_n,
-                    effective_n: 1,
-                    degraded_to_single: true,
-                    reason: "best_of_n_degraded_insufficient_slots".to_string(),
                     selected_slots: vec![same_tier[0].clone()],
                     cost_tier,
                 },
@@ -264,16 +252,7 @@ impl PoolScheduler {
                 handles.push(scope.spawn(move || {
                     let Some(ep) = ep_opt else {
                         return (
-                            BestOfNAttemptSummary {
-                                request_id: cand_req.request_id,
-                                slot_id: slot_id.clone(),
-                                won: false,
-                                cancelled: false,
-                                generation_ok: false,
-                                verification_outcome: VerificationOutcome::Unverified,
-                                error: Some("slot_not_found".into()),
-                                worktree_retained: false,
-                            },
+                            bon_err(cand_req.request_id, slot_id.clone(), "slot_not_found"),
                             None,
                         );
                     };
@@ -291,39 +270,20 @@ impl PoolScheduler {
                             Some(&ep.id),
                             wall_now_ms(),
                         ) {
-                            Ok(w) => {
+                            Ok(mut w) => {
                                 if let Err(e) = w.assert_clean_fresh() {
                                     w.cleanup();
                                     return (
-                                        BestOfNAttemptSummary {
-                                            request_id: cand_req.request_id,
-                                            slot_id: ep.id.clone(),
-                                            won: false,
-                                            cancelled: false,
-                                            generation_ok: false,
-                                            verification_outcome: VerificationOutcome::Unverified,
-                                            error: Some(e.to_string()),
-                                            worktree_retained: false,
-                                        },
+                                        bon_err(cand_req.request_id, ep.id.clone(), e.to_string()),
                                         None,
                                     );
                                 }
-                                let mut w = w;
                                 let _ = w.mark_dispatched(Some(&ep.id));
                                 Some(w)
                             }
                             Err(e) => {
                                 return (
-                                    BestOfNAttemptSummary {
-                                        request_id: cand_req.request_id,
-                                        slot_id: ep.id.clone(),
-                                        won: false,
-                                        cancelled: false,
-                                        generation_ok: false,
-                                        verification_outcome: VerificationOutcome::Unverified,
-                                        error: Some(e.to_string()),
-                                        worktree_retained: false,
-                                    },
+                                    bon_err(cand_req.request_id, ep.id.clone(), e.to_string()),
                                     None,
                                 );
                             }
@@ -352,16 +312,14 @@ impl PoolScheduler {
                                     w.cleanup();
                                 }
                                 return (
-                                    BestOfNAttemptSummary {
-                                        request_id: receipt.request_id,
-                                        slot_id: ep.id.clone(),
-                                        won: false,
-                                        cancelled: true,
-                                        generation_ok: true,
-                                        verification_outcome: VerificationOutcome::Unverified,
-                                        error: Some("cancelled_after_winner".into()),
-                                        worktree_retained: false,
-                                    },
+                                    bon_miss(
+                                        receipt.request_id,
+                                        ep.id.clone(),
+                                        true,
+                                        true,
+                                        VerificationOutcome::Unverified,
+                                        Some("cancelled_after_winner".into()),
+                                    ),
                                     None,
                                 );
                             }
@@ -414,16 +372,14 @@ impl PoolScheduler {
                                         w.cleanup();
                                     }
                                     (
-                                        BestOfNAttemptSummary {
-                                            request_id: receipt.request_id,
-                                            slot_id: ep.id.clone(),
-                                            won: false,
-                                            cancelled: true,
-                                            generation_ok: true,
-                                            verification_outcome: v_out.outcome,
-                                            error: Some("lost_race_after_verify".into()),
-                                            worktree_retained: false,
-                                        },
+                                        bon_miss(
+                                            receipt.request_id,
+                                            ep.id.clone(),
+                                            true,
+                                            true,
+                                            v_out.outcome,
+                                            Some("lost_race_after_verify".into()),
+                                        ),
                                         None,
                                     )
                                 }
@@ -432,16 +388,14 @@ impl PoolScheduler {
                                     w.cleanup();
                                 }
                                 (
-                                    BestOfNAttemptSummary {
-                                        request_id: receipt.request_id,
-                                        slot_id: ep.id.clone(),
-                                        won: false,
-                                        cancelled: false,
-                                        generation_ok: true,
-                                        verification_outcome: v_out.outcome,
-                                        error: v_out.failure_signature,
-                                        worktree_retained: false,
-                                    },
+                                    bon_miss(
+                                        receipt.request_id,
+                                        ep.id.clone(),
+                                        false,
+                                        true,
+                                        v_out.outcome,
+                                        v_out.failure_signature,
+                                    ),
                                     None,
                                 )
                             }
@@ -451,16 +405,11 @@ impl PoolScheduler {
                                 w.cleanup();
                             }
                             (
-                                BestOfNAttemptSummary {
-                                    request_id: cand_req.request_id,
-                                    slot_id: ep.id.clone(),
-                                    won: false,
-                                    cancelled: false,
-                                    generation_ok: false,
-                                    verification_outcome: VerificationOutcome::Unverified,
-                                    error: Some("slot_busy_or_circuit_open".into()),
-                                    worktree_retained: false,
-                                },
+                                bon_err(
+                                    cand_req.request_id,
+                                    ep.id.clone(),
+                                    "slot_busy_or_circuit_open",
+                                ),
                                 None,
                             )
                         }
@@ -468,20 +417,10 @@ impl PoolScheduler {
                             if let Some(w) = wt.take() {
                                 w.cleanup();
                             }
-                            let is_cancelled = matches!(err, PoolError::Cancelled);
-                            (
-                                BestOfNAttemptSummary {
-                                    request_id: cand_req.request_id,
-                                    slot_id: ep.id.clone(),
-                                    won: false,
-                                    cancelled: is_cancelled,
-                                    generation_ok: false,
-                                    verification_outcome: VerificationOutcome::Unverified,
-                                    error: Some(err.to_string()),
-                                    worktree_retained: false,
-                                },
-                                None,
-                            )
+                            let mut s =
+                                bon_err(cand_req.request_id, ep.id.clone(), err.to_string());
+                            s.cancelled = matches!(err, PoolError::Cancelled);
+                            (s, None)
                         }
                     }
                 }));
@@ -491,16 +430,7 @@ impl PoolScheduler {
                 .map(|h| match h.join() {
                     Ok(res) => res,
                     Err(_) => (
-                        BestOfNAttemptSummary {
-                            request_id: String::new(),
-                            slot_id: String::new(),
-                            won: false,
-                            cancelled: false,
-                            generation_ok: false,
-                            verification_outcome: VerificationOutcome::Unverified,
-                            error: Some("candidate_thread_panicked".into()),
-                            worktree_retained: false,
-                        },
+                        bon_err(String::new(), String::new(), "candidate_thread_panicked"),
                         None,
                     ),
                 })
@@ -1107,24 +1037,44 @@ impl PoolScheduler {
 
     /// Estimate writer admission capacity across HTTP endpoints and CLI accounts.
     pub(super) fn evaluate_writer_admission_capacity(
-        &self, req: &WriterDispatchRequest, now_ms: u64,
-        health: &BTreeMap<String, SlotHealth>, probes: &BTreeMap<String, CliAccountProbe>,
+        &self,
+        req: &WriterDispatchRequest,
+        now_ms: u64,
+        health: &BTreeMap<String, SlotHealth>,
+        probes: &BTreeMap<String, CliAccountProbe>,
         eff_cli: usize,
     ) -> WriterAdmissionCapacity {
         let profile_key = req.effective_task_profile_key();
-        let (scoped, global) = self.ledger.lock().unwrap_or_else(|e| e.into_inner())
+        let (scoped, global) = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .load_scoped_slot_observations(&profile_key, self.online_policy.window_size, None)
             .unwrap_or_default();
         let online = self.scheduling_mode == PoolSchedulingMode::OnlineFeedback;
         let is_degraded = |sid: &str, tier: OnlineCostTier, rank: i32| -> bool {
-            if !online { return false; }
+            if !online {
+                return false;
+            }
             let (sc, gl, hs) = (scoped.get(sid), global.get(sid), health.get(sid));
             let prof = build_slot_profile_from_split(
-                sid, Some(&profile_key), tier, rank, &map_observations(sc),
-                &map_observations(gl), &to_health_snapshot(hs), now_ms, &self.online_policy);
+                sid,
+                Some(&profile_key),
+                tier,
+                rank,
+                &map_observations(sc),
+                &map_observations(gl),
+                &to_health_snapshot(hs),
+                now_ms,
+                &self.online_policy,
+            );
             crate::scheduler_writer_policy::evaluate_writer_slot_efficiency(
-                &prof, sc.map_or(&[][..], Vec::as_slice), gl.map_or(&[][..], Vec::as_slice),
-                hs.map_or(0, |h| h.consecutive_failures)).soft_degraded
+                &prof,
+                sc.map_or(&[][..], Vec::as_slice),
+                gl.map_or(&[][..], Vec::as_slice),
+                hs.map_or(0, |h| h.consecutive_failures),
+            )
+            .soft_degraded
         };
         let filter_req = req.to_filter_request();
         let ceiling = req.max_cost_tier.min(self.config.policy.max_cost_tier);
@@ -1136,39 +1086,68 @@ impl PoolScheduler {
             let deg = is_degraded(&ep.id, to_online_tier(ep.cost_tier), ep.rank);
             if skip.is_none() {
                 let avail = ep.max_concurrency.saturating_sub(in_fl);
-                pos_t += 1; free_ht += avail;
-                if !deg { pos_h += 1; free_hh += avail; }
+                pos_t += 1;
+                free_ht += avail;
+                if !deg {
+                    pos_h += 1;
+                    free_hh += avail;
+                }
             } else if matches!(skip.as_deref(), Some("cooldown") | Some("circuit_open")) {
-                pos_t += 1; if !deg { pos_h += 1; }
+                pos_t += 1;
+                if !deg {
+                    pos_h += 1;
+                }
             }
         }
         let (mut free_ch, mut free_ct) = (0, 0);
-        let gemini = req.family.as_deref().is_none_or(|f| f.eq_ignore_ascii_case("gemini"));
+        let gemini = req
+            .family
+            .as_deref()
+            .is_none_or(|f| f.eq_ignore_ascii_case("gemini"));
         if gemini && self.cli_driver.is_available() {
-            for acc in self.config.cli_accounts.iter()
-                .filter(|a| !a.isolation.eq_ignore_ascii_case("readonly")) {
+            for acc in self
+                .config
+                .cli_accounts
+                .iter()
+                .filter(|a| !a.isolation.eq_ignore_ascii_case("readonly"))
+            {
                 let sid = format!("cli:{}", acc.account);
                 let in_fl = self.cli_guards[&acc.account].limiter.in_flight();
                 sum_in_flight += in_fl;
                 let deg = is_degraded(&sid, OnlineCostTier::FreePool, acc.rank);
                 if self.cli_account_statically_possible(acc, &filter_req, probes) {
-                    pos_t += 1; if !deg { pos_h += 1; }
+                    pos_t += 1;
+                    if !deg {
+                        pos_h += 1;
+                    }
                 }
                 let cli_skip = self.cli_skip_reason_for(acc, &filter_req, health, probes, now_ms);
                 if cli_skip.is_none() {
-                    let avail = self.effective_cli_concurrency(&acc.account, health)
+                    let avail = self
+                        .effective_cli_concurrency(&acc.account, health)
                         .saturating_sub(in_fl);
-                    free_ct += avail; if !deg { free_ch += avail; }
+                    free_ct += avail;
+                    if !deg {
+                        free_ch += avail;
+                    }
                 }
             }
         }
         let cli_rem = eff_cli.saturating_sub(self.cli_global_limiter.in_flight());
-        let pending = self.writer_limiter.in_flight().saturating_sub(sum_in_flight);
-        WriterAdmissionCapacity { possible_healthy: pos_h, possible_total: pos_t,
-            effective_free_healthy: free_hh.saturating_add(free_ch.min(cli_rem))
+        let pending = self
+            .writer_limiter
+            .in_flight()
+            .saturating_sub(sum_in_flight);
+        WriterAdmissionCapacity {
+            possible_healthy: pos_h,
+            possible_total: pos_t,
+            effective_free_healthy: free_hh
+                .saturating_add(free_ch.min(cli_rem))
                 .saturating_sub(pending),
-            effective_free_total: free_ht.saturating_add(free_ct.min(cli_rem))
-                .saturating_sub(pending) }
+            effective_free_total: free_ht
+                .saturating_add(free_ct.min(cli_rem))
+                .saturating_sub(pending),
+        }
     }
 }
 
@@ -1177,6 +1156,37 @@ pub(super) struct WriterAdmissionCapacity {
     pub(super) possible_total: usize,
     pub(super) effective_free_healthy: usize,
     pub(super) effective_free_total: usize,
+}
+
+fn bon_err(request_id: String, slot_id: String, err: impl Into<String>) -> BestOfNAttemptSummary {
+    bon_miss(
+        request_id,
+        slot_id,
+        false,
+        false,
+        VerificationOutcome::Unverified,
+        Some(err.into()),
+    )
+}
+
+fn bon_miss(
+    request_id: String,
+    slot_id: String,
+    cancelled: bool,
+    generation_ok: bool,
+    verification_outcome: VerificationOutcome,
+    error: Option<String>,
+) -> BestOfNAttemptSummary {
+    BestOfNAttemptSummary {
+        request_id,
+        slot_id,
+        won: false,
+        cancelled,
+        generation_ok,
+        verification_outcome,
+        error,
+        worktree_retained: false,
+    }
 }
 
 #[cfg(test)]

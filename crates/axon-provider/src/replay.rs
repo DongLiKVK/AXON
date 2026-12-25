@@ -271,7 +271,8 @@ mod tests {
         assert!(matches!(err, ProviderError::ProtocolError(msg) if msg.contains("empty")));
 
         // Entry with empty or malformed fingerprint is rejected by JSON / JSONL / try_new.
-        let mut bad_empty_fp = RecordedExchange::from_outcome(&req, Ok(sample_response(&req, "ok")));
+        let mut bad_empty_fp =
+            RecordedExchange::from_outcome(&req, Ok(sample_response(&req, "ok")));
         bad_empty_fp.fingerprint = "   ".into();
         let bad_json = serde_json::to_string(&vec![bad_empty_fp.clone()]).unwrap();
         assert!(matches!(
@@ -317,10 +318,12 @@ mod tests {
         let req = ProviderRequest::simple("r-norm", "axon/free", "normalize");
         let expected_fp = request_fingerprint(&req);
 
-        let mut empty_entry = RecordedExchange::from_outcome(&req, Ok(sample_response(&req, "bad")));
+        let mut empty_entry =
+            RecordedExchange::from_outcome(&req, Ok(sample_response(&req, "bad")));
         empty_entry.fingerprint.clear();
 
-        let mut short_entry = RecordedExchange::from_outcome(&req, Ok(sample_response(&req, "bad")));
+        let mut short_entry =
+            RecordedExchange::from_outcome(&req, Ok(sample_response(&req, "bad")));
         short_entry.fingerprint = "deadbeef".into();
 
         let mut upper_padded =

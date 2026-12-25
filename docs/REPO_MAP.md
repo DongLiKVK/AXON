@@ -11,7 +11,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-bench` | `crates` | 6 | 1946 | security | `-p axon-bench --lib` |
 | `axon-budget` | `acf` | 2 | 540 | protocol | `acf -p axon-budget --lib` |
 | `axon-cache` | `acf` | 2 | 626 | protocol | `acf -p axon-cache --lib` |
-| `axon-cli` | `crates` | 56 | 29407 | bench, context, core, pool, provider, router, security, store, swarm | `-p axon-cli --lib` |
+| `axon-cli` | `crates` | 56 | 29549 | bench, context, core, pool, provider, router, security, store, swarm | `-p axon-cli --lib` |
 | `axon-client-context` | `acf` | 3 | 1120 | budget, cache, live-cut, memory, ops-adapter, protocol, session | `acf -p axon-client-context --lib` |
 | `axon-context` | `crates` | 10 | 3228 | bench | `-p axon-context --lib` |
 | `axon-core` | `crates` | 11 | 4832 | - | `-p axon-core --lib` |
@@ -21,15 +21,15 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-monty` | `crates` | 3 | 839 | security | `-p axon-monty --lib` |
 | `axon-observability` | `acf` | 3 | 1060 | protocol | `acf -p axon-observability --lib` |
 | `axon-ops-adapter` | `acf` | 1 | 905 | protocol | `acf -p axon-ops-adapter --lib` |
-| `axon-pool` | `crates` | 48 | 30336 | core, provider, router, security, store | `-p axon-pool --lib` |
+| `axon-pool` | `crates` | 48 | 30404 | core, provider, router, security, store | `-p axon-pool --lib` |
 | `axon-protocol` | `acf` | 1 | 608 | - | `acf -p axon-protocol --lib` |
 | `axon-provider` | `crates` | 6 | 1475 | - | `-p axon-provider --lib` |
-| `axon-router` | `crates` | 6 | 2511 | - | `-p axon-router --lib` |
+| `axon-router` | `crates` | 6 | 2509 | - | `-p axon-router --lib` |
 | `axon-sandbox` | `crates` | 4 | 1698 | - | `-p axon-sandbox --lib` |
 | `axon-security` | `crates` | 4 | 2770 | core | `-p axon-security --lib` |
 | `axon-session` | `acf` | 3 | 1113 | protocol | `acf -p axon-session --lib` |
 | `axon-store` | `crates` | 10 | 6856 | core | `-p axon-store --lib` |
-| `axon-swarm` | `crates` | 14 | 6389 | bench, core, security, store | `-p axon-swarm --lib` |
+| `axon-swarm` | `crates` | 14 | 6387 | bench, core, security, store | `-p axon-swarm --lib` |
 
 ## Hotspots & Protected Modules (43)
 | Path | ProdL | Role | Invariants |
@@ -42,9 +42,9 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `crates/axon-store/src/scheduler.rs` | 1327 | `io_shell` | protocol_model_check, test_guard |
 | `crates/axon-pool/src/scheduler.rs` | 1312 | `io_shell` | test_guard |
 | `crates/axon-cli/src/hook_cmd/source_guard.rs` | 1281 | `io_shell` | - |
-| `crates/axon-pool/src/scheduler/slot_exec.rs` | 1259 | `pure_core` | - |
-| `crates/axon-pool/src/http.rs` | 1196 | `io_shell` | test_guard |
-| `crates/axon-pool/src/scheduler/routing.rs` | 1181 | `pure_core` | test_guard |
+| `crates/axon-pool/src/scheduler/slot_exec.rs` | 1257 | `pure_core` | - |
+| `crates/axon-pool/src/http.rs` | 1200 | `io_shell` | test_guard |
+| `crates/axon-pool/src/scheduler/routing.rs` | 1191 | `pure_core` | test_guard |
 | `crates/axon-pool/src/cli_driver.rs` | 1155 | `io_shell` | test_guard |
 | `crates/axon-cli/src/main.rs` | 1151 | `cli_entry` | - |
 | `crates/axon-cli/src/inspect.rs` | 1150 | `pure_core` | test_guard |
@@ -55,15 +55,15 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `crates/axon-cli/src/hook_cmd.rs` | 1046 | `cli_entry` | - |
 | `crates/axon-sandbox/src/windows.rs` | 1022 | `io_shell` | test_guard |
 | `crates/axon-core/src/kani_proofs.rs` | 1005 | `test_helper` | kani, referee_protected, test_guard |
-| `crates/axon-pool/src/mission_exec.rs` | 996 | `pure_core` | public_api_guard, test_guard |
+| `crates/axon-pool/src/mission_exec.rs` | 995 | `pure_core` | public_api_guard, test_guard |
 | `crates/axon-swarm/src/orchestrator.rs` | 981 | `pure_core` | test_guard |
 | `crates/axon-router/src/online.rs` | 976 | `pure_core` | test_guard |
 | `crates/axon-cli/src/pipeline/attempt_exec.rs` | 951 | `io_shell` | - |
 | `crates/axon-store/src/store.rs` | 931 | `io_shell` | lean4, protocol_model_check, test_guard |
 | `crates/axon-pool/src/dashboard.rs` | 922 | `pure_core` | test_guard |
+| `crates/axon-pool/src/merge_queue.rs` | 913 | `io_shell` | lean4 |
 | `axon-client-foundation/axon-ops-adapter/src/lib.rs` | 905 | `pure_core` | - |
 | `crates/axon-pool/src/config.rs` | 903 | `io_shell` | test_guard |
-| `crates/axon-pool/src/merge_queue.rs` | 897 | `io_shell` | lean4 |
 | `crates/axon-pool/src/file_budget.rs` | 863 | `io_shell` | referee_protected, test_guard |
 | `crates/axon-cli/src/hook_cmd/tests.rs` | 840 | `test_helper` | test_guard |
 | `crates/axon-bench/src/runner.rs` | 828 | `io_shell` | - |

@@ -465,7 +465,10 @@ impl PoolScheduler {
                     };
                     let sc = routing.scoped_obs.get(&sid).map_or(&[][..], Vec::as_slice);
                     let gl = routing.global_obs.get(&sid).map_or(&[][..], Vec::as_slice);
-                    let consec = routing.health.get(&sid).map_or(0, |h| h.consecutive_failures);
+                    let consec = routing
+                        .health
+                        .get(&sid)
+                        .map_or(0, |h| h.consecutive_failures);
                     let (demoted, soft_degraded, neg_eff) = prof_map
                         .get(sid.as_str())
                         .map(|p| {

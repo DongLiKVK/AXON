@@ -27,7 +27,11 @@ fn init_test_repo(dir: &Path) -> String {
     fs::create_dir_all(dir.join("src")).unwrap();
     fs::write(dir.join("src/lib.rs"), "pub fn base() -> i32 { 1 }\n").unwrap();
     fs::write(dir.join("src/other.rs"), "pub fn other() -> i32 { 2 }\n").unwrap();
-    fs::write(dir.join("src/unrelated.rs"), "pub fn unrelated() -> i32 { 3 }\n").unwrap();
+    fs::write(
+        dir.join("src/unrelated.rs"),
+        "pub fn unrelated() -> i32 { 3 }\n",
+    )
+    .unwrap();
     fs::write(dir.join(".gitignore"), "*.log\nbuild_cache/\n").unwrap();
     run_git(dir, &["add", "."]);
     run_git(dir, &["commit", "-m", "init"]);
@@ -89,7 +93,8 @@ fn worktree_still_rejects_unowned_real_source_files() {
         ("scripts/extra.py", "x = 1\n"),
         ("src/other.rs", "pub fn other() -> i32 { 99 }\n"),
     ] {
-        let wt = IsolatedWorktree::create_for_owned(&repo, &wt_base, &["src/lib.rs".into()]).unwrap();
+        let wt =
+            IsolatedWorktree::create_for_owned(&repo, &wt_base, &["src/lib.rs".into()]).unwrap();
         let wt_root = wt.worktree_path();
         fs::write(wt_root.join("src/lib.rs"), "pub fn base() -> i32 { 10 }\n").unwrap();
         let target = wt_root.join(rel);
@@ -98,8 +103,14 @@ fn worktree_still_rejects_unowned_real_source_files() {
         }
         fs::write(target, body).unwrap();
 
-        let inspect_err = wt.inspect_changes(&["src/lib.rs".into()]).unwrap_err().to_string();
-        assert!(inspect_err.contains("out-of-scope"), "expected out-of-scope for {rel}: {inspect_err}");
+        let inspect_err = wt
+            .inspect_changes(&["src/lib.rs".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            inspect_err.contains("out-of-scope"),
+            "expected out-of-scope for {rel}: {inspect_err}"
+        );
         let apply_err = apply_candidate_worktree(
             &repo,
             wt_root,
@@ -110,7 +121,10 @@ fn worktree_still_rejects_unowned_real_source_files() {
         )
         .unwrap_err()
         .to_string();
-        assert!(apply_err.contains("out-of-scope"), "expected apply out-of-scope for {rel}: {apply_err}");
+        assert!(
+            apply_err.contains("out-of-scope"),
+            "expected apply out-of-scope for {rel}: {apply_err}"
+        );
     }
 }
 
@@ -164,10 +178,18 @@ fn overlay_uncommitted_false_rejects_and_true_overlays_and_applies_safely() {
     )
     .unwrap();
     wt.assert_clean_fresh().unwrap();
-    assert_eq!(fs::read_to_string(wt.worktree_path().join("src/lib.rs")).unwrap(), lib_wip);
-    assert_eq!(fs::read_to_string(wt.worktree_path().join("src/wip.rs")).unwrap(), wip_initial);
     assert_eq!(
-        fs::read_to_string(wt.worktree_path().join("src/unrelated.rs")).unwrap().replace("\r\n", "\n"),
+        fs::read_to_string(wt.worktree_path().join("src/lib.rs")).unwrap(),
+        lib_wip
+    );
+    assert_eq!(
+        fs::read_to_string(wt.worktree_path().join("src/wip.rs")).unwrap(),
+        wip_initial
+    );
+    assert_eq!(
+        fs::read_to_string(wt.worktree_path().join("src/unrelated.rs"))
+            .unwrap()
+            .replace("\r\n", "\n"),
         "pub fn unrelated() -> i32 { 3 }\n"
     );
 
@@ -178,24 +200,60 @@ fn overlay_uncommitted_false_rejects_and_true_overlays_and_applies_safely() {
 
     let report = wt.inspect_changes(&owned).unwrap();
     assert!(report.overlay_uncommitted);
-    assert_eq!(report.changed_files, vec!["src/lib.rs".to_string(), "src/wip.rs".to_string()]);
+    assert_eq!(
+        report.changed_files,
+        vec!["src/lib.rs".to_string(), "src/wip.rs".to_string()]
+    );
     let preview = report.diff_preview.expect("expected diff_preview");
-    assert!(preview.contains("+// incremental edit"), "missing incremental line: {preview}");
-    assert!(!preview.contains("+// uncommitted wip"), "must not replay base wip line: {preview}");
+    assert!(
+        preview.contains("+// incremental edit"),
+        "missing incremental line: {preview}"
+    );
+    assert!(
+        !preview.contains("+// uncommitted wip"),
+        "must not replay base wip line: {preview}"
+    );
 
     // CAS rejection when main workspace diverges after snapshot.
     fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 999 }\n").unwrap();
-    let cas_err = apply_candidate_worktree(&repo, wt.worktree_path(), &wt_base, &owned, Some(&head), false)
-        .unwrap_err()
-        .to_string();
-    assert!(cas_err.contains("changed after overlayUncommitted snapshot"), "unexpected CAS err: {cas_err}");
+    let cas_err = apply_candidate_worktree(
+        &repo,
+        wt.worktree_path(),
+        &wt_base,
+        &owned,
+        Some(&head),
+        false,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        cas_err.contains("changed after overlayUncommitted snapshot"),
+        "unexpected CAS err: {cas_err}"
+    );
 
     // Restore exact snapshot bytes -> apply succeeds and preserves unrelated dirty file.
     fs::write(repo.join("src/lib.rs"), lib_wip).unwrap();
-    let applied = apply_candidate_worktree(&repo, wt.worktree_path(), &wt_base, &owned, Some(&head), true).unwrap();
+    let applied = apply_candidate_worktree(
+        &repo,
+        wt.worktree_path(),
+        &wt_base,
+        &owned,
+        Some(&head),
+        true,
+    )
+    .unwrap();
     assert!(applied.ok);
     assert_eq!(applied.verify_status, "skipped_no_command");
-    assert_eq!(fs::read_to_string(repo.join("src/lib.rs")).unwrap(), lib_final);
-    assert_eq!(fs::read_to_string(repo.join("src/wip.rs")).unwrap(), wip_final);
-    assert_eq!(fs::read_to_string(repo.join("src/unrelated.rs")).unwrap(), unrelated_wip);
+    assert_eq!(
+        fs::read_to_string(repo.join("src/lib.rs")).unwrap(),
+        lib_final
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/wip.rs")).unwrap(),
+        wip_final
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/unrelated.rs")).unwrap(),
+        unrelated_wip
+    );
 }

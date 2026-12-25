@@ -61,20 +61,24 @@ impl RepoMergeQueueRegistry {
         Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
     }
 
-    fn telemetry_handle(
-        &self,
-        repo_root: &Path,
-    ) -> Arc<Mutex<batch::RepoQueueTelemetry>> {
+    fn telemetry_handle(&self, repo_root: &Path) -> Arc<Mutex<batch::RepoQueueTelemetry>> {
         let key = normalize_fs_path(repo_root);
         let mut guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(Default::default())));
+        let entry = guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(Default::default())));
         Arc::clone(entry)
     }
 
     /// Return a point-in-time merge-queue metrics snapshot for `repo_root`.
     pub fn metrics_snapshot(&self, repo_root: &Path) -> MergeQueueMetricsSnapshot {
         let key = normalize_fs_path(repo_root);
-        let handle = self.telemetry.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        let handle = self
+            .telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
         handle.map_or_else(MergeQueueMetricsSnapshot::default, |h| {
             h.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
         })
@@ -84,7 +88,10 @@ impl RepoMergeQueueRegistry {
     pub fn all_metrics(&self) -> BTreeMap<String, MergeQueueMetricsSnapshot> {
         let handles: Vec<_> = {
             let guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-            guard.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+            guard
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
         };
         handles
             .into_iter()
@@ -778,7 +785,10 @@ fn drain_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
 }
 
 pub(super) fn resolve_head_commit(repo_root: &Path) -> Result<String, PoolError> {
-    Ok(git_text(repo_root, &["rev-parse", "--verify", "HEAD^{commit}"])?)
+    Ok(git_text(
+        repo_root,
+        &["rev-parse", "--verify", "HEAD^{commit}"],
+    )?)
 }
 
 pub(super) fn resolve_current_branch(repo_root: &Path) -> Option<String> {
@@ -856,7 +866,13 @@ fn sync_repo_map_if_applicable(
     }
     let Ok(status_text) = git_text(
         merge_wt,
-        &["status", "--porcelain", "--", MODULE_MANIFEST_REL, REPO_MAP_REL],
+        &[
+            "status",
+            "--porcelain",
+            "--",
+            MODULE_MANIFEST_REL,
+            REPO_MAP_REL,
+        ],
     ) else {
         return;
     };
@@ -959,7 +975,9 @@ mod tests {
             "working tree should be clean after amend"
         );
         assert_eq!(
-            git_text(a, &["show", "HEAD:docs/REPO_MAP.md"]).unwrap().trim(),
+            git_text(a, &["show", "HEAD:docs/REPO_MAP.md"])
+                .unwrap()
+                .trim(),
             "# synced"
         );
 
@@ -998,7 +1016,11 @@ mod tests {
 
         let staging_wt = create_temp_detached_worktree(repo, wt_base_dir.path(), "stg", &base_head)
             .expect("create staging worktree");
-        fs::write(staging_wt.path().join("src/lib.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
+        fs::write(
+            staging_wt.path().join("src/lib.rs"),
+            "pub fn a() -> i32 { 2 }\n",
+        )
+        .unwrap();
         let staging_sha = commit_all(staging_wt.path(), "update lib");
         let stg_ref = staging_ref_name("m_skip").expect("staging ref name");
         update_ref(repo, &stg_ref, &staging_sha).expect("update staging ref");

@@ -18,7 +18,11 @@ use crate::PoolError;
 
 #[path = "http_transport.rs"]
 mod http_transport;
-use http_transport::{Transport, open_connected_transport, send_openai_chat_stream_request, write_http_request};
+#[cfg(test)]
+use http_transport::Transport;
+use http_transport::{
+    open_connected_transport, send_openai_chat_stream_request, write_http_request,
+};
 
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
@@ -77,11 +81,9 @@ impl ParsedUrl {
 }
 
 fn has_version_or_compat_suffix(trimmed: &str) -> bool {
-    trimmed.ends_with("/v1")
-        || trimmed.ends_with("/v2")
-        || trimmed.ends_with("/v3")
-        || trimmed.ends_with("/v4")
-        || trimmed.ends_with("/openai")
+    ["/v1", "/v2", "/v3", "/v4", "/openai"]
+        .iter()
+        .any(|s| trimmed.ends_with(s))
         || trimmed.contains("/v1beta")
 }
 
@@ -1194,7 +1196,7 @@ fn read_chunked<R: BufRead>(
 
 #[cfg(test)]
 mod tests {
-    use super::{*, http_transport::connect_any_addr};
+    use super::{http_transport::connect_any_addr, *};
 
     #[test]
     fn tls_config_initializes_with_webpki_roots() {
@@ -1592,4 +1594,6 @@ mod tests {
     }
 }
 
-#[cfg(test)] #[path = "http_timeout_tests.rs"] mod http_timeout_tests;
+#[cfg(test)]
+#[path = "http_timeout_tests.rs"]
+mod http_timeout_tests;

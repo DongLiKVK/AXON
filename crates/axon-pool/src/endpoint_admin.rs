@@ -296,8 +296,7 @@ pub fn upsert_endpoint_action(
     let is_create = payload
         .mode
         .as_deref()
-        .map(str::trim)
-        .is_none_or(|m| m.eq_ignore_ascii_case("create"));
+        .is_none_or(|m| m.trim().eq_ignore_ascii_case("create"));
 
     let base_url = normalize_user_base_url(&payload.base_url);
     if base_url.is_empty() {
@@ -494,7 +493,8 @@ pub fn upsert_endpoint_action(
         pool_tier: existing.and_then(|e| e.pool_tier),
         billing: existing.and_then(|e| e.billing),
         effort_tiers: existing.map(|e| e.effort_tiers.clone()).unwrap_or_default(),
-        is_relay: existing.is_some_and(|e| e.is_relay), stream: existing.is_some_and(|e| e.stream),
+        is_relay: existing.is_some_and(|e| e.is_relay),
+        stream: existing.is_some_and(|e| e.stream),
     };
 
     let mut next_cfg = current_cfg.clone();

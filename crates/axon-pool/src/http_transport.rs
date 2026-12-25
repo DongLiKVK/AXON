@@ -300,9 +300,8 @@ impl SseAccumulator {
             self.done = true;
             return Ok(true);
         }
-        let val: Value = serde_json::from_str(payload).map_err(|e| {
-            PoolError::InvalidResponse(format!("invalid SSE JSON chunk: {e}"))
-        })?;
+        let val: Value = serde_json::from_str(payload)
+            .map_err(|e| PoolError::InvalidResponse(format!("invalid SSE JSON chunk: {e}")))?;
         if !val["error"].is_null() {
             let msg = val["error"]["message"]
                 .as_str()
