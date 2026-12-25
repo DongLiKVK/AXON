@@ -102,8 +102,8 @@
       "crate": "axon-core",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-core --lib",
-      "file_count": 8,
-      "prod_lines": 4406,
+      "file_count": 11,
+      "prod_lines": 4741,
       "protected_tests": [
         "crates/axon-core/tests/kernel_tests.rs",
         "crates/axon-core/tests/spec_conformance.rs",
@@ -1963,8 +1963,8 @@
       "summary": "Pure, zero-IO repository-relative path normalization and overlap validation."
     },
     {
-      "budget_ceiling": 2178,
-      "budget_headroom": 0,
+      "budget_ceiling": 1200,
+      "budget_headroom": 548,
       "crate": "axon-core",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-core --lib state",
@@ -1975,7 +1975,7 @@
         "test_guard"
       ],
       "path": "crates/axon-core/src/state.rs",
-      "prod_lines": 2178,
+      "prod_lines": 652,
       "protected_tests": [
         "crates/axon-core/tests/kernel_tests.rs",
         "crates/axon-core/tests/spec_conformance.rs",
@@ -1984,6 +1984,45 @@
       ],
       "role": "pure_core",
       "summary": "Deterministic kernel state machine, checkpointing, and replay."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 578,
+      "crate": "axon-core",
+      "deps": [],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-core --lib state_apply",
+      "invariants": [],
+      "path": "crates/axon-core/src/state_apply.rs",
+      "prod_lines": 622,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "Deterministic event-payload application for [`KernelState`]."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 569,
+      "crate": "axon-core",
+      "deps": [],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-core --lib state_plan",
+      "invariants": [],
+      "path": "crates/axon-core/src/state_plan.rs",
+      "prod_lines": 631,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "Command planning for run, task, reservation, execution, and verification transitions,"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 592,
+      "crate": "axon-core",
+      "deps": [],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-core --lib state_plan_delivery",
+      "invariants": [],
+      "path": "crates/axon-core/src/state_plan_delivery.rs",
+      "prod_lines": 608,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "Delivery-phase and budget-lifecycle command planning for [`KernelState`]."
     },
     {
       "budget_ceiling": 1200,
