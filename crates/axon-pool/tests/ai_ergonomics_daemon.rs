@@ -117,6 +117,8 @@ fn spawn_mock_writer_server(delay_ms: u64, stop: Arc<AtomicBool>) -> (u16, threa
             if delay_ms > 0 && !has_tool_result {
                 thread::sleep(Duration::from_millis(delay_ms));
             }
+            let target_path = if req_text.contains("src/b.rs") { "src/b.rs" } else { "src/lib.rs" };
+            let tool_args = serde_json::to_string(&json!({"path": target_path, "mode": "write", "content": "pub fn v() -> i32 { 42 }\n"})).unwrap();
             let payload = if !has_tool_result {
                 json!({
                     "id": "cmpl_1",
@@ -131,8 +133,8 @@ fn spawn_mock_writer_server(delay_ms: u64, stop: Arc<AtomicBool>) -> (u16, threa
                                 "id": "call_1",
                                 "type": "function",
                                 "function": {
-                                    "name": "write_file",
-                                    "arguments": "{\"path\":\"src/lib.rs\",\"content\":\"pub fn v() -> i32 { 42 }\\n\"}"
+                                    "name": "edit_file",
+                                    "arguments": tool_args
                                 }
                             }]
                         }
@@ -171,9 +173,9 @@ fn seed_obs(ledger: &PoolLedger, req_id: &str, slot: &str, ok: bool, latency_ms:
     ledger.record_finish(&DispatchFinish {
         request_id: req_id,
         status: if ok { "completed" } else { "failed" },
-        prompt_tokens: 10,
-        completion_tokens: 5,
-        total_tokens: 15,
+        prompt_tokens: Some(10),
+        completion_tokens: Some(5),
+        total_tokens: Some(15),
         cached_prompt_tokens: None,
         finish_reason: if ok { Some("stop") } else { None },
         cost_known: false,
@@ -493,11 +495,11 @@ fn axon_apply_worktree_verify_status_all_three_branches() {
         "worktreePath": wt4.worktree_path(),
         "ownedFiles": ["src/lib.rs"],
         "expectedRepoHead": head,
-        "verifyCommand": "rm -rf /",
+        "verifyCommand": "git reset --hard",
         "cleanupWorktree": true
     }));
     assert!(e4, "expected L0 block: {r4}");
-    assert_eq!(fs::read_to_string(repo.join("src/lib.rs")).unwrap(), "pub fn v() -> i32 { 1 }\n");
+    assert_eq!(fs::read_to_string(repo.join("src/lib.rs")).unwrap().replace("\r\n", "\n"), "pub fn v() -> i32 { 1 }\n");
     wt4.cleanup();
 
     daemon.stop();
