@@ -37,6 +37,7 @@ mod jobs_api;
 mod mcp;
 mod mission_http;
 mod mission_mcp;
+mod retry;
 
 pub use client::{
     query_daemon_health, query_daemon_status, request_daemon_shutdown, validate_wait_job_ids,
@@ -209,6 +210,7 @@ struct DaemonState {
     jobs: Mutex<JobStore>,
     job_events: Arc<Condvar>,
     outputs: Mutex<OutputStore>,
+    hooks: crate::context_pack::DaemonHooks,
 }
 
 #[derive(Debug)]
@@ -242,6 +244,7 @@ struct DaemonJob {
     last_event: Option<String>,
     cancel_flag: Arc<AtomicBool>,
     cancel_requested_at_ms: Option<u64>,
+    retry_meta: Option<Box<retry::WriterRetryMeta>>,
 }
 
 impl DaemonState {
@@ -339,8 +342,17 @@ pub fn spawn_daemon(
     opts: DaemonOptions,
     scheduler: Arc<PoolScheduler>,
 ) -> Result<DaemonHandle, PoolError> {
+    spawn_daemon_with_hooks(opts, scheduler, crate::context_pack::DaemonHooks::default())
+}
+
+/// Spawn the daemon on a background thread with explicit context-pack hooks.
+pub fn spawn_daemon_with_hooks(
+    opts: DaemonOptions,
+    scheduler: Arc<PoolScheduler>,
+    hooks: crate::context_pack::DaemonHooks,
+) -> Result<DaemonHandle, PoolError> {
     let probe_on_start = opts.probe_on_start;
-    let (listener, meta, state) = prepare_daemon(opts, scheduler)?;
+    let (listener, meta, state) = prepare_daemon(opts, scheduler, hooks)?;
     let addr = listener.local_addr()?;
     let meta_path = runtime_meta_path(&state.state_dir, addr.port());
     let control_token = meta.control_token.clone();
@@ -372,8 +384,17 @@ pub fn spawn_daemon(
 
 /// Serve the daemon synchronously on the current thread until `POST /shutdown` or error.
 pub fn serve_daemon(opts: DaemonOptions, scheduler: Arc<PoolScheduler>) -> Result<(), PoolError> {
+    serve_daemon_with_hooks(opts, scheduler, crate::context_pack::DaemonHooks::default())
+}
+
+/// Serve the daemon synchronously on the current thread with explicit context-pack hooks.
+pub fn serve_daemon_with_hooks(
+    opts: DaemonOptions,
+    scheduler: Arc<PoolScheduler>,
+    hooks: crate::context_pack::DaemonHooks,
+) -> Result<(), PoolError> {
     let probe_on_start = opts.probe_on_start;
-    let (listener, meta, state) = prepare_daemon(opts.clone(), scheduler)?;
+    let (listener, meta, state) = prepare_daemon(opts.clone(), scheduler, hooks)?;
     let meta_path = runtime_meta_path(&opts.state_dir, meta.port);
     if probe_on_start {
         spawn_startup_probe(&state);
@@ -455,6 +476,7 @@ fn build_daemon_cache_pool(
 fn prepare_daemon(
     opts: DaemonOptions,
     scheduler: Arc<PoolScheduler>,
+    hooks: crate::context_pack::DaemonHooks,
 ) -> Result<(TcpListener, DaemonRuntimeMeta, Arc<DaemonState>), PoolError> {
     validate_loopback_host(&opts.host)?;
     fs::create_dir_all(&opts.state_dir)?;
@@ -489,6 +511,7 @@ fn prepare_daemon(
 
     let startup_reaped_worktrees =
         reap_startup_state(&opts.worktree_dir, &scheduler, &daemon_epoch);
+    crate::retry_support::sweep_expired_failed_worktrees(&opts.worktree_dir, wall_now_ms());
     let build_cache = build_daemon_cache_pool(&opts.state_dir, &scheduler);
     let merge_queues = Arc::new(crate::merge_queue::RepoMergeQueueRegistry::new());
 
@@ -524,6 +547,7 @@ fn prepare_daemon(
         jobs: Mutex::new(JobStore::default()),
         job_events: Arc::new(Condvar::new()),
         outputs: Mutex::new(OutputStore::default()),
+        hooks,
     });
 
     Ok((listener, meta, state))

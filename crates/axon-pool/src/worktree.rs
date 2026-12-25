@@ -50,6 +50,8 @@ pub struct WorktreeOwnerStamp {
     pub dispatched: bool,
     #[serde(default)]
     pub retained_completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_failed_until_ms: Option<u64>,
     #[serde(default)]
     pub overlay_uncommitted: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -81,6 +83,8 @@ pub struct WorktreeChangeReport {
     pub overlay_uncommitted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_brief: Option<crate::diff_brief::DiffBrief>,
 }
 
 /// Summary returned after applying verified candidate changes back to a target workspace.
@@ -358,6 +362,7 @@ impl IsolatedWorktree {
                 created_at_ms,
                 dispatched: false,
                 retained_completed: false,
+                retained_failed_until_ms: None,
                 overlay_uncommitted: false,
                 overlay_source_hashes: BTreeMap::new(),
             };
@@ -425,6 +430,15 @@ impl IsolatedWorktree {
     pub fn mark_retained_completed(&mut self) -> Result<(), PoolError> {
         if let Some(ref mut stamp) = self.stamp {
             stamp.retained_completed = true;
+            write_owner_stamp(&self.parent_dir, stamp)?;
+        }
+        Ok(())
+    }
+
+    /// Mark a failed writer worktree as temporarily retained until `until_ms` for `axon_retry`.
+    pub fn mark_retained_failed(&mut self, until_ms: u64) -> Result<(), PoolError> {
+        if let Some(ref mut stamp) = self.stamp {
+            stamp.retained_failed_until_ms = Some(until_ms);
             write_owner_stamp(&self.parent_dir, stamp)?;
         }
         Ok(())
@@ -522,6 +536,14 @@ impl IsolatedWorktree {
             None
         };
 
+        let diff_brief = Some(crate::diff_brief::compute_worktree_diff_brief(
+            &self.repo_root,
+            &self.base_head,
+            &self.worktree_path,
+            &changed_files,
+            &untracked_files,
+        ));
+
         Ok(WorktreeChangeReport {
             ok: true,
             has_changes: true,
@@ -531,6 +553,7 @@ impl IsolatedWorktree {
             untracked_files,
             overlay_uncommitted: self.overlay_uncommitted,
             diff_preview,
+            diff_brief,
         })
     }
 
@@ -773,7 +796,10 @@ pub fn sweep_abandoned_writer_worktrees(
             Ok(s) => s,
             Err(_) => continue,
         };
-        if stamp.retained_completed || stamp.owner_pid == current_pid {
+        if stamp.retained_completed
+            || stamp.retained_failed_until_ms.is_some_and(|u| u > now_ms)
+            || stamp.owner_pid == current_pid
+        {
             continue;
         }
         if let Some(run_id) = stamp.run_id.as_deref() {

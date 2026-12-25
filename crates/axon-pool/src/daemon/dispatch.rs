@@ -20,6 +20,8 @@ use super::{AdmissionOutcome, AdmissionSender, DaemonJob, DaemonState};
 
 #[path = "dispatch_queue.rs"]
 mod dispatch_queue;
+#[path = "dispatch_race.rs"]
+mod dispatch_race;
 
 use dispatch_queue::{
     QueueAdmissionCtx, acquire_queued_permit, build_async_dispatch_response, finish_failed,
@@ -43,6 +45,10 @@ struct CommonDispatchArgs {
     exclude_slots: Vec<String>,
     exclude_models: Vec<String>,
     exclude_families: Vec<String>,
+    workspace_root: Option<PathBuf>,
+    context_symbols: Vec<String>,
+    context_budget_bytes: usize,
+    race: usize,
     is_async: bool,
     job_id: String,
 }
@@ -51,6 +57,7 @@ struct WriterTaskConfig {
     repo_root: PathBuf,
     owned_files: Vec<String>,
     keep_worktree: bool,
+    keep_failed_worktree: Option<bool>,
     verify_command: Option<String>,
     max_turns: Option<usize>,
     overlay_uncommitted: bool,
@@ -60,6 +67,9 @@ struct WriterRunCtx {
     writer_req: WriterDispatchRequest,
     repo_root: PathBuf,
     keep_worktree: bool,
+    keep_failed_worktree: Option<bool>,
+    retry_from_worktree: Option<PathBuf>,
+    context_pack_bytes: Option<usize>,
     enqueued_at_ms: u64,
     cancel: Arc<AtomicBool>,
     overlay_uncommitted: bool,
@@ -161,6 +171,27 @@ fn parse_common_dispatch_args(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let timeout_ms = parse_timeout_ms(args)?;
+    let workspace_root = args
+        .get("workspaceKey")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| Path::new(s).canonicalize().ok());
+    let mut context_symbols = parse_string_array(args, "contextSymbols");
+    context_symbols.truncate(32);
+    let context_budget_bytes = args
+        .get("contextBudgetBytes")
+        .and_then(Value::as_u64)
+        .map_or(crate::context_pack::DEFAULT_CONTEXT_BUDGET_BYTES, |v| {
+            crate::context_pack::clamp_context_budget_bytes(v as usize)
+        });
+    let race = match args.get("race") {
+        None | Some(Value::Null) => 1usize,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| "invalid race: expected integer in 1..=3".to_string())?,
+    };
+    dispatch_race::validate_race_args(race, requested_tier, &role, slot_id.as_deref())?;
     let is_async = args.get("async").and_then(Value::as_bool).unwrap_or(true);
     let job_id = format!("job_{}", &Uuid::new_v4().simple().to_string()[..16]);
 
@@ -178,6 +209,10 @@ fn parse_common_dispatch_args(
         exclude_slots: parse_string_array(args, "excludeSlots"),
         exclude_models: parse_string_array(args, "excludeModels"),
         exclude_families: parse_string_array(args, "excludeFamilies"),
+        workspace_root,
+        context_symbols,
+        context_budget_bytes,
+        race,
         is_async,
         job_id,
     })
@@ -250,10 +285,12 @@ fn parse_writer_task_config(args: &Value, state: &DaemonState) -> Result<WriterT
         crate::file_budget::validate_referee_protection(&owned_files).map_err(|e| e.to_string())?;
     }
 
+    let keep_failed_worktree = args.get("keepFailedWorktree").and_then(Value::as_bool);
     Ok(WriterTaskConfig {
         repo_root,
         owned_files,
         keep_worktree,
+        keep_failed_worktree,
         verify_command,
         max_turns,
         overlay_uncommitted,
@@ -329,7 +366,21 @@ fn dispatch_readonly(
         ));
     }
 
-    let mut req = DispatchRequest::simple(common.prompt, common.requested_tier);
+    let prompt_with_ctx = if !common.context_symbols.is_empty()
+        && let Some(ref ws) = common.workspace_root
+    {
+        let packed = crate::context_pack::resolve_packed_context(
+            &state.hooks,
+            ws,
+            &[],
+            &common.context_symbols,
+            common.context_budget_bytes,
+        );
+        crate::context_pack::append_packed_context_to_prompt(&common.prompt, &packed)
+    } else {
+        common.prompt
+    };
+    let mut req = DispatchRequest::simple(prompt_with_ctx, common.requested_tier);
     req.request_id = job_id.clone();
     req.model = common.model;
     req.family = common.family;
@@ -460,46 +511,75 @@ fn record_readonly_outcome(
     state.job_events.notify_all();
 }
 
+fn build_writer_retry_meta(
+    common: &CommonDispatchArgs,
+    cfg: &WriterTaskConfig,
+) -> super::retry::WriterRetryMeta {
+    super::retry::WriterRetryMeta {
+        prompt: common.prompt.clone(),
+        repo_root: cfg.repo_root.clone(),
+        owned_files: cfg.owned_files.clone(),
+        max_cost_tier: common.requested_tier,
+        model: common.model.clone(),
+        family: common.family.clone(),
+        max_tokens: common.max_tokens,
+        min_output_tokens: common.min_output_tokens,
+        timeout_ms: common.timeout_ms,
+        verify_command: cfg.verify_command.clone(),
+        max_turns: cfg.max_turns,
+        overlay_uncommitted: cfg.overlay_uncommitted,
+        keep_worktree: cfg.keep_worktree,
+        keep_failed_worktree: cfg.keep_failed_worktree,
+        exclude_slots: common.exclude_slots.clone(),
+        exclude_models: common.exclude_models.clone(),
+        exclude_families: common.exclude_families.clone(),
+        context_symbols: common.context_symbols.clone(),
+        context_budget_bytes: common.context_budget_bytes,
+        failed_worktree_path: None,
+        failed_slot_id: None,
+        failure_reason: None,
+        verify_output: None,
+        failed_worktree_expires_ms: None,
+    }
+}
+
 fn dispatch_writer(
     args: &Value,
     common: CommonDispatchArgs,
     state: &Arc<DaemonState>,
 ) -> Result<Value, String> {
     let cfg = parse_writer_task_config(args, state)?;
-    let enqueued_at_ms = wall_now_ms();
-    let title = make_job_title(&common.prompt);
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let job_id = common.job_id;
-    {
-        let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        if jobs.has_active_overlap(&cfg.repo_root, &cfg.owned_files) {
-            return Err("ownedFiles overlap with an active writer job".into());
-        }
-        jobs.insert(new_queued_daemon_job(
-            job_id.clone(),
-            "writer",
-            title,
-            enqueued_at_ms,
-            Arc::clone(&cancel_flag),
-            Some((cfg.repo_root.clone(), cfg.owned_files.clone())),
-        ));
-    }
-
+    let retry_meta = build_writer_retry_meta(&common, &cfg);
+    let packed = if !common.context_symbols.is_empty() {
+        crate::context_pack::resolve_packed_context(
+            &state.hooks,
+            &cfg.repo_root,
+            &cfg.owned_files,
+            &common.context_symbols,
+            common.context_budget_bytes,
+        )
+    } else {
+        String::new()
+    };
+    let context_pack_bytes = (!packed.is_empty()).then_some(packed.len());
+    let effective_prompt =
+        crate::context_pack::append_packed_context_to_prompt(&common.prompt, &packed);
+    let job_id = common.job_id.clone();
     let budget_spec = DispatchBudgetSpec::logical_default(&job_id);
     let logical_task_id = budget_spec.logical_task_id.clone();
     let task_profile = axon_router::infer_writer_task_profile_key(&cfg.owned_files);
     let writer_req = WriterDispatchRequest {
         request_id: job_id.clone(),
-        prompt: common.prompt,
-        owned_files: cfg.owned_files,
+        prompt: effective_prompt,
+        owned_files: cfg.owned_files.clone(),
         max_cost_tier: common.requested_tier,
         model: common.model,
-        family: common.family,
+        family: common.family.clone(),
         max_tokens: common.max_tokens,
         min_output_tokens: common.min_output_tokens,
-        exclude_slots: common.exclude_slots,
+        exclude_slots: common.exclude_slots.clone(),
         exclude_models: common.exclude_models,
-        exclude_families: common.exclude_families,
+        exclude_families: common.exclude_families.clone(),
         timeout_ms: common.timeout_ms,
         verify_command: cfg.verify_command,
         verify_timeout_ms: None,
@@ -509,33 +589,163 @@ fn dispatch_writer(
         budget: Some(budget_spec),
         task_profile_key: Some(task_profile.to_string()),
     };
+    if common.race > 1 {
+        let targets = dispatch_race::select_race_targets(
+            state,
+            common.race,
+            common.family.as_deref(),
+            &common.exclude_slots,
+            &common.exclude_families,
+        );
+        if targets.len() >= 2 {
+            return dispatch_race::run_race_dispatch(
+                state,
+                dispatch_race::RaceLaunchCtx {
+                    parent_job_id: job_id,
+                    base_req: writer_req,
+                    repo_root: cfg.repo_root,
+                    keep_worktree: cfg.keep_worktree,
+                    overlay_uncommitted: cfg.overlay_uncommitted,
+                    targets,
+                    is_async: common.is_async,
+                    context_pack_bytes,
+                },
+            );
+        }
+    }
+    launch_single_writer(
+        state,
+        job_id,
+        writer_req,
+        cfg.repo_root,
+        cfg.keep_worktree,
+        cfg.keep_failed_worktree,
+        cfg.overlay_uncommitted,
+        retry_meta,
+        None,
+        context_pack_bytes,
+        common.is_async,
+    )
+}
 
-    let (admission_tx, admission_rx) = if common.is_async {
+#[allow(clippy::too_many_arguments)]
+fn launch_single_writer(
+    state: &Arc<DaemonState>,
+    job_id: String,
+    writer_req: WriterDispatchRequest,
+    repo_root: PathBuf,
+    keep_worktree: bool,
+    keep_failed_worktree: Option<bool>,
+    overlay_uncommitted: bool,
+    retry_meta: super::retry::WriterRetryMeta,
+    retry_from_worktree: Option<PathBuf>,
+    context_pack_bytes: Option<usize>,
+    is_async: bool,
+) -> Result<Value, String> {
+    let enqueued_at_ms = wall_now_ms();
+    let title = make_job_title(&retry_meta.prompt);
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.has_active_overlap(&repo_root, &writer_req.owned_files) {
+            return Err("ownedFiles overlap with an active writer job".into());
+        }
+        let mut job = new_queued_daemon_job(
+            job_id.clone(),
+            "writer",
+            title,
+            enqueued_at_ms,
+            Arc::clone(&cancel_flag),
+            Some((repo_root.clone(), writer_req.owned_files.clone())),
+        );
+        job.retry_meta = Some(Box::new(retry_meta));
+        jobs.insert(job);
+    }
+    let (admission_tx, admission_rx) = if is_async {
         let (tx, rx) = mpsc::sync_channel::<AdmissionOutcome>(1);
         (Some(tx), Some(rx))
     } else {
         (None, None)
     };
-
     let state_bg = Arc::clone(state);
     let run_ctx = WriterRunCtx {
         writer_req,
-        repo_root: cfg.repo_root,
-        keep_worktree: cfg.keep_worktree,
+        repo_root,
+        keep_worktree,
+        keep_failed_worktree,
+        retry_from_worktree,
+        context_pack_bytes,
         enqueued_at_ms,
         cancel: cancel_flag,
-        overlay_uncommitted: cfg.overlay_uncommitted,
+        overlay_uncommitted,
     };
     let run =
         move || -> Result<(), String> { execute_writer_job(&state_bg, run_ctx, &admission_tx) };
+    run_sync_or_async(state, &job_id, is_async, admission_rx, run)
+}
 
-    run_sync_or_async(state, &job_id, common.is_async, admission_rx, run)
+pub(super) fn dispatch_writer_from_retry(
+    state: &Arc<DaemonState>,
+    mut meta: super::retry::WriterRetryMeta,
+    failed_wt: PathBuf,
+    retry_prompt: String,
+    _folded_error: String,
+    _hint: Option<String>,
+    is_async: bool,
+) -> Result<Value, String> {
+    let job_id = format!("job_{}", &Uuid::new_v4().simple().to_string()[..16]);
+    let budget_spec = DispatchBudgetSpec::logical_default(&job_id);
+    let logical_task_id = budget_spec.logical_task_id.clone();
+    let task_profile = axon_router::infer_writer_task_profile_key(&meta.owned_files);
+    meta.failed_worktree_path = None;
+    meta.failed_slot_id = None;
+    meta.failure_reason = None;
+    meta.verify_output = None;
+    meta.failed_worktree_expires_ms = None;
+    let writer_req = WriterDispatchRequest {
+        request_id: job_id.clone(),
+        prompt: retry_prompt,
+        owned_files: meta.owned_files.clone(),
+        max_cost_tier: meta.max_cost_tier,
+        model: meta.model.clone(),
+        family: meta.family.clone(),
+        max_tokens: meta.max_tokens,
+        min_output_tokens: meta.min_output_tokens,
+        exclude_slots: meta.exclude_slots.clone(),
+        exclude_models: meta.exclude_models.clone(),
+        exclude_families: meta.exclude_families.clone(),
+        timeout_ms: meta.timeout_ms,
+        verify_command: meta.verify_command.clone(),
+        verify_timeout_ms: None,
+        cargo_target_dir: None,
+        max_turns: meta.max_turns,
+        logical_task_id: Some(logical_task_id),
+        budget: Some(budget_spec),
+        task_profile_key: Some(task_profile.to_string()),
+    };
+    let repo_root = meta.repo_root.clone();
+    let keep_wt = meta.keep_worktree;
+    let keep_failed = meta.keep_failed_worktree;
+    let overlay = meta.overlay_uncommitted;
+    launch_single_writer(
+        state,
+        job_id,
+        writer_req,
+        repo_root,
+        keep_wt,
+        keep_failed,
+        overlay,
+        meta,
+        Some(failed_wt),
+        None,
+        is_async,
+    )
 }
 
 fn prepare_writer_worktree(
     state: &DaemonState,
     ctx: &WriterRunCtx,
-) -> Result<(IsolatedWorktree, u64), WriterPrepAbort> {
+) -> Result<(IsolatedWorktree, u64, Vec<String>), WriterPrepAbort> {
     let job_id = ctx.writer_req.request_id.as_str();
     if ctx.cancel.load(Ordering::Acquire) {
         return Err(WriterPrepAbort::Cancelled(None));
@@ -577,10 +787,23 @@ fn prepare_writer_worktree(
     if let Err(e) = wt.assert_clean_fresh() {
         return Err(WriterPrepAbort::Failed(Some(Box::new(wt)), e.to_string()));
     }
+    let seeded_files = if let Some(ref failed_wt) = ctx.retry_from_worktree {
+        match crate::retry_support::seed_retry_worktree_from_failed(
+            failed_wt,
+            &state.worktree_dir,
+            wt.worktree_path(),
+            &ctx.writer_req.owned_files,
+        ) {
+            Ok(files) => files,
+            Err(e) => return Err(WriterPrepAbort::Failed(Some(Box::new(wt)), e.to_string())),
+        }
+    } else {
+        Vec::new()
+    };
     let _ = wt.set_stamp_task_id(budget_spec.task_id.clone());
     let worktree_ms = wt_t0.elapsed().as_millis() as u64;
     let _ = wt.mark_dispatched(None);
-    Ok((wt, worktree_ms))
+    Ok((wt, worktree_ms, seeded_files))
 }
 
 fn abort_writer_prep(state: &DaemonState, job_id: &str, abort: WriterPrepAbort) {
@@ -624,7 +847,7 @@ fn execute_writer_job(
     else {
         return Ok(());
     };
-    let (mut wt, worktree_ms) = match prepare_writer_worktree(state, &ctx) {
+    let (mut wt, worktree_ms, seeded_files) = match prepare_writer_worktree(state, &ctx) {
         Ok(v) => v,
         Err(abort) => {
             drop(permits);
@@ -656,11 +879,17 @@ fn execute_writer_job(
             return Ok(());
         }
         Err(e) => {
-            wt.cleanup();
             if ctx.cancel.load(Ordering::Acquire) {
+                wt.cleanup();
                 finish_cancelled(state, job_id);
             } else {
-                finish_failed(state, job_id, e.to_string());
+                handle_writer_failure(
+                    state,
+                    job_id,
+                    &mut wt,
+                    ctx.keep_failed_worktree,
+                    e.to_string(),
+                );
             }
             return Ok(());
         }
@@ -679,16 +908,62 @@ fn execute_writer_job(
     } else {
         wt.cleanup();
     }
-    record_writer_completion(state, job_id, queue_wait_ms, receipt, report);
+    record_writer_completion(
+        state,
+        job_id,
+        queue_wait_ms,
+        receipt,
+        report,
+        &seeded_files,
+        ctx.context_pack_bytes,
+    );
     Ok(())
 }
 
+fn handle_writer_failure(
+    state: &DaemonState,
+    job_id: &str,
+    wt: &mut IsolatedWorktree,
+    keep_failed_opt: Option<bool>,
+    err_msg: String,
+) {
+    let diag = crate::retry_support::read_writer_failure_diag(wt.worktree_path());
+    let reason = diag
+        .as_ref()
+        .map(|d| d.failure_reason.as_str())
+        .unwrap_or("writer_error");
+    if super::retry::should_retain_failed_worktree(keep_failed_opt, reason) {
+        let expires_ms =
+            wall_now_ms().saturating_add(crate::retry_support::DEFAULT_FAILED_WORKTREE_TTL_MS);
+        let _ = wt.mark_retained_failed(expires_ms);
+        let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(job) = jobs.map.get_mut(job_id)
+            && let Some(ref mut meta) = job.retry_meta
+        {
+            meta.failed_worktree_path = Some(wt.worktree_path().to_path_buf());
+            meta.failed_slot_id = diag
+                .as_ref()
+                .and_then(|d| d.slot_id.clone())
+                .or_else(|| job.slot_id.clone());
+            meta.failure_reason = Some(reason.to_string());
+            meta.verify_output = diag.and_then(|d| d.verify_output);
+            meta.failed_worktree_expires_ms = Some(expires_ms);
+        }
+    } else {
+        wt.cleanup();
+    }
+    finish_failed(state, job_id, err_msg);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn record_writer_completion(
     state: &DaemonState,
     job_id: &str,
     queue_wait_ms: u64,
     receipt: DispatchReceipt,
     report: WorktreeChangeReport,
+    seeded_files: &[String],
+    context_pack_bytes: Option<usize>,
 ) {
     let usage = receipt_usage_json(&receipt);
     let (full_text, total_utf16, truncated, handle) = store_and_truncate(
@@ -733,6 +1008,12 @@ fn record_writer_completion(
     }
     if let Some(vp) = receipt.verify_passed {
         obj["verifyPassed"] = json!(vp);
+    }
+    if !seeded_files.is_empty() {
+        obj["seededFiles"] = json!(seeded_files);
+    }
+    if let Some(bytes) = context_pack_bytes {
+        obj["contextPackBytes"] = json!(bytes);
     }
     job.result = Some(obj);
     state.job_events.notify_all();

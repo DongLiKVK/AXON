@@ -51,7 +51,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib",
       "file_count": 56,
-      "prod_lines": 29549,
+      "prod_lines": 29568,
       "protected_tests": [
         "crates/axon-cli/tests/build_identity.rs",
         "crates/axon-cli/tests/c_line_double_recovery.rs",
@@ -104,14 +104,15 @@
         "axon-bench"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-context --lib",
-      "file_count": 10,
-      "prod_lines": 3228,
+      "file_count": 11,
+      "prod_lines": 3853,
       "protected_tests": [
         "crates/axon-context/tests/cache_invalidation_v017.rs",
         "crates/axon-context/tests/context_tests.rs",
         "crates/axon-context/tests/packing_quality.rs",
         "crates/axon-context/tests/prefix_freeze.rs",
-        "crates/axon-context/tests/rust_self_host.rs"
+        "crates/axon-context/tests/rust_self_host.rs",
+        "crates/axon-context/tests/symbol_pack_tests.rs"
       ],
       "scan_root": "crates"
     },
@@ -216,11 +217,13 @@
         "axon-store"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
-      "file_count": 48,
-      "prod_lines": 30404,
+      "file_count": 55,
+      "prod_lines": 33497,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
         "crates/axon-pool/tests/ai_ergonomics_worktree.rs",
+        "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
+        "crates/axon-pool/tests/ai_superpowers_wave_b.rs",
         "crates/axon-pool/tests/c_line_pool_concurrency.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
         "crates/axon-pool/tests/daemon_suite.rs",
@@ -928,7 +931,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 857,
+      "budget_headroom": 838,
       "crate": "axon-cli",
       "deps": [
         "axon-bench",
@@ -944,7 +947,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib daemon_cmd",
       "invariants": [],
       "path": "crates/axon-cli/src/daemon_cmd.rs",
-      "prod_lines": 343,
+      "prod_lines": 362,
       "protected_tests": [],
       "role": "cli_entry",
       "summary": "Pure-Rust loopback daemon CLI subcommands (`axon daemon serve|start|status|stop`, `axon wait`)."
@@ -2369,7 +2372,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 1166,
+      "budget_headroom": 1162,
       "crate": "axon-context",
       "deps": [
         "axon-bench"
@@ -2377,7 +2380,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-context --lib",
       "invariants": [],
       "path": "crates/axon-context/src/lib.rs",
-      "prod_lines": 34,
+      "prod_lines": 38,
       "protected_tests": [],
       "role": "pure_core",
       "summary": "Tree-sitter incremental index, dependency-pruned context packing with dynamic fallback,"
@@ -2464,6 +2467,21 @@
       "protected_tests": [],
       "role": "pure_core",
       "summary": "Deterministic, zero-external-dependency Rust source indexer and dependency closure builder."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 579,
+      "crate": "axon-context",
+      "deps": [
+        "axon-bench"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-context --lib symbol_pack",
+      "invariants": [],
+      "path": "crates/axon-context/src/symbol_pack.rs",
+      "prod_lines": 621,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Pure-Rust symbol context packer for writer dispatches (`contextSymbols`)."
     },
     {
       "budget_ceiling": 1200,
@@ -2719,6 +2737,25 @@
     },
     {
       "budget_ceiling": 1200,
+      "budget_headroom": 555,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib apply_batch",
+      "invariants": [],
+      "path": "crates/axon-pool/src/apply_batch.rs",
+      "prod_lines": 645,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Disjoint multi-slice batch apply with single combined verification and automatic bisection."
+    },
+    {
+      "budget_ceiling": 1200,
       "budget_headroom": 861,
       "crate": "axon-pool",
       "deps": [
@@ -2779,6 +2816,8 @@
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
         "crates/axon-pool/tests/ai_ergonomics_worktree.rs",
+        "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
+        "crates/axon-pool/tests/ai_superpowers_wave_b.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
         "crates/axon-pool/tests/daemon_suite.rs",
         "crates/axon-pool/tests/host_guard_daemon.rs",
@@ -2799,7 +2838,26 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 591,
+      "budget_headroom": 849,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib context_pack",
+      "invariants": [],
+      "path": "crates/axon-pool/src/context_pack.rs",
+      "prod_lines": 351,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Bounded context packing helpers for daemon-driven prompts."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 567,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2813,9 +2871,11 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/daemon.rs",
-      "prod_lines": 609,
+      "prod_lines": 633,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
+        "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
+        "crates/axon-pool/tests/ai_superpowers_wave_b.rs",
         "crates/axon-pool/tests/daemon_suite.rs",
         "crates/axon-pool/tests/endpoint_admin_daemon.rs",
         "crates/axon-pool/tests/host_guard_daemon.rs",
@@ -2852,7 +2912,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 460,
+      "budget_headroom": 179,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2866,9 +2926,11 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/daemon/dispatch.rs",
-      "prod_lines": 740,
+      "prod_lines": 1021,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
+        "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
+        "crates/axon-pool/tests/ai_superpowers_wave_b.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
         "crates/axon-pool/tests/daemon_suite.rs",
         "crates/axon-pool/tests/endpoint_admin_daemon.rs",
@@ -2882,7 +2944,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 685,
+      "budget_headroom": 684,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2894,10 +2956,29 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib dispatch_queue",
       "invariants": [],
       "path": "crates/axon-pool/src/daemon/dispatch_queue.rs",
-      "prod_lines": 515,
+      "prod_lines": 516,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Rust module dispatch_queue"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 726,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib dispatch_race",
+      "invariants": [],
+      "path": "crates/axon-pool/src/daemon/dispatch_race.rs",
+      "prod_lines": 474,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Free-pool-only multi-family concurrent racing (`race: 1..=3`) for writer dispatches."
     },
     {
       "budget_ceiling": 1200,
@@ -2920,7 +3001,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 100,
+      "budget_headroom": 71,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2932,14 +3013,14 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib jobs_api",
       "invariants": [],
       "path": "crates/axon-pool/src/daemon/jobs_api.rs",
-      "prod_lines": 1100,
+      "prod_lines": 1129,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Slice `text` strictly by UTF-16 code units without ever splitting a surrogate pair."
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 766,
+      "budget_headroom": 758,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2953,9 +3034,11 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/daemon/mcp.rs",
-      "prod_lines": 434,
+      "prod_lines": 442,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
+        "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
+        "crates/axon-pool/tests/ai_superpowers_wave_b.rs",
         "crates/axon-pool/tests/daemon_suite.rs",
         "crates/axon-pool/tests/endpoint_admin_daemon.rs",
         "crates/axon-pool/tests/host_guard_daemon.rs",
@@ -2967,7 +3050,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 835,
+      "budget_headroom": 678,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2979,7 +3062,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib mcp_status_verify",
       "invariants": [],
       "path": "crates/axon-pool/src/daemon/mcp_status_verify.rs",
-      "prod_lines": 365,
+      "prod_lines": 522,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Compact/verbose `axon_status` reporting and transparent `axon_apply_worktree`"
@@ -3024,6 +3107,32 @@
     },
     {
       "budget_ceiling": 1200,
+      "budget_headroom": 949,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib retry",
+      "invariants": [
+        "test_guard"
+      ],
+      "path": "crates/axon-pool/src/daemon/retry.rs",
+      "prod_lines": 251,
+      "protected_tests": [
+        "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
+        "crates/axon-pool/tests/closed_loop_spine.rs",
+        "crates/axon-pool/tests/scheduler_writer_policy.rs",
+        "crates/axon-pool/tests/v41_phase2_staging.rs"
+      ],
+      "role": "io_shell",
+      "summary": "Incremental failed-writer retry support (`axon_retry`) for the daemon MCP server."
+    },
+    {
+      "budget_ceiling": 1200,
       "budget_headroom": 278,
       "crate": "axon-pool",
       "deps": [
@@ -3046,6 +3155,25 @@
       ],
       "role": "pure_core",
       "summary": "Self-contained, offline-only HTML dashboard for the local Axon pool daemon."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 884,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib diff_brief",
+      "invariants": [],
+      "path": "crates/axon-pool/src/diff_brief.rs",
+      "prod_lines": 316,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Compact structured diff review brief for isolated writer worktrees."
     },
     {
       "budget_ceiling": 1200,
@@ -3107,6 +3235,7 @@
       "prod_lines": 863,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_worktree.rs",
+        "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
         "crates/axon-pool/tests/staging_budget_guard.rs",
         "crates/axon-pool/tests/worktree_budget_guard.rs"
       ],
@@ -3151,6 +3280,8 @@
       "prod_lines": 1200,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
+        "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
+        "crates/axon-pool/tests/ai_superpowers_wave_b.rs",
         "crates/axon-pool/tests/c_line_pool_concurrency.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
         "crates/axon-pool/tests/daemon_suite.rs",
@@ -3211,7 +3342,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 430,
+      "budget_headroom": 425,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3223,14 +3354,14 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib http_writer",
       "invariants": [],
       "path": "crates/axon-pool/src/http_writer.rs",
-      "prod_lines": 770,
+      "prod_lines": 775,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Constrained OpenAI Function-Calling writer loop inside an isolated detached Git worktree."
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 540,
+      "budget_headroom": 538,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3242,7 +3373,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib http_writer_tools",
       "invariants": [],
       "path": "crates/axon-pool/src/http_writer_tools.rs",
-      "prod_lines": 660,
+      "prod_lines": 662,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Tool schema definitions, path confinement, and `read_file`/`edit_file`/`run_verify`"
@@ -3285,6 +3416,7 @@
       "prod_lines": 482,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
+        "crates/axon-pool/tests/ai_superpowers_wave_b.rs",
         "crates/axon-pool/tests/c_line_pool_concurrency.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
         "crates/axon-pool/tests/daemon_suite.rs",
@@ -3325,7 +3457,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 993,
+      "budget_headroom": 965,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3339,7 +3471,7 @@
         "public_api_guard"
       ],
       "path": "crates/axon-pool/src/lib.rs",
-      "prod_lines": 207,
+      "prod_lines": 235,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Pure-Rust compute pool foundation for AXON."
@@ -3473,6 +3605,25 @@
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Mission planning, cost/lease gating, checkpoint persistence, and trace helpers."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 888,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib retry_support",
+      "invariants": [],
+      "path": "crates/axon-pool/src/retry_support.rs",
+      "prod_lines": 312,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Failed-worktree diagnostics, lossless failure folding fallback, incremental retry seeding,"
     },
     {
       "budget_ceiling": 1312,
@@ -3651,7 +3802,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 852,
+      "budget_headroom": 843,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3663,7 +3814,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib scheduler_writer_http",
       "invariants": [],
       "path": "crates/axon-pool/src/scheduler_writer_http.rs",
-      "prod_lines": 348,
+      "prod_lines": 357,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "HTTP tool-calling writer execution shell for PoolScheduler."
@@ -3718,6 +3869,25 @@
     },
     {
       "budget_ceiling": 1200,
+      "budget_headroom": 1026,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib slot_profile",
+      "invariants": [],
+      "path": "crates/axon-pool/src/slot_profile.rs",
+      "prod_lines": 174,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "Rolling per-`(slot_id, task_profile)` capability profiles over dispatch ledger rows."
+    },
+    {
+      "budget_ceiling": 1200,
       "budget_headroom": 696,
       "crate": "axon-pool",
       "deps": [
@@ -3765,7 +3935,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 102,
+      "budget_headroom": 76,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3779,9 +3949,11 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/worktree.rs",
-      "prod_lines": 1098,
+      "prod_lines": 1124,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
+        "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
+        "crates/axon-pool/tests/ai_superpowers_wave_b.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
         "crates/axon-pool/tests/daemon_suite.rs",
         "crates/axon-pool/tests/dashboard_quota.rs",

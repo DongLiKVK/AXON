@@ -57,6 +57,8 @@ pub(super) fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Optio
                 "axon_wait" => tool_wait(args, state),
                 "axon_read_output" => tool_read_output(args, state),
                 "axon_apply_worktree" => tool_apply_worktree(args, state),
+                "axon_retry" => super::retry::tool_retry(args, state),
+                "axon_apply_batch" => status_verify::tool_apply_batch(args, state),
                 "axon_mission" => super::mission_mcp::tool_mission(args, state),
                 "axon_mission_watch" => super::mission_mcp::tool_mission_watch(args, state),
                 _ => Err(format!("unknown tool `{name}`")),
@@ -144,7 +146,11 @@ fn dispatch_tool_spec() -> Value {
                     "type": "boolean",
                     "default": false,
                     "description": "Allow writer dispatch over uncommitted/untracked ownedFiles by snapshotting them into the isolated worktree base (blocks referee-protected paths)."
-                }
+                },
+                "keepFailedWorktree": { "type": "boolean", "description": "Retain failed writer worktree snapshot for axon_retry (defaults to auto-retaining verify_failed and max_turns_exceeded)." },
+                "contextSymbols": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "description": "Optional Rust symbol names to auto-pack in the background (definition, caller signatures, minimal tests) into the prompt." },
+                "contextBudgetBytes": { "type": "integer", "minimum": 256, "maximum": 65536, "default": 16384, "description": "Optional byte budget cap for auto-packed contextSymbols." },
+                "race": { "type": "integer", "minimum": 1, "maximum": 3, "default": 1, "description": "Free-pool-only multi-family concurrent racing count (1..=3). Hard-rejected for any paid maxCostTier." }
             },
             "required": ["prompt"]
         },
@@ -269,6 +275,8 @@ fn daemon_tools_list() -> Vec<Value> {
             }
         }),
         status_verify::apply_worktree_tool_spec(),
+        super::retry::retry_tool_spec(),
+        status_verify::apply_batch_tool_spec(),
     ];
     tools.extend(super::mission_mcp::mission_tools_list());
     tools

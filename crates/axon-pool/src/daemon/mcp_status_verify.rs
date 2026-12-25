@@ -44,6 +44,7 @@ pub(super) fn daemon_status_output_schema() -> Value {
                     "readySlots": { "type": "object" },
                     "degradedSlots": { "type": "array" },
                     "activeJobs": { "type": "array" },
+                    "slotProfiles": { "type": "array" },
                     "hostGuard": { "type": ["object", "null"] },
                     "endpoints": { "type": "array" },
                     "cliAccounts": { "type": "array" },
@@ -280,6 +281,36 @@ pub(super) fn tool_status(args: &Value, state: &DaemonState) -> Result<Value, St
         "degradedSlots": degraded_slots,
         "activeJobs": active_jobs,
     });
+    let raw_profiles = sched
+        .ledger
+        .lock()
+        .ok()
+        .and_then(|l| {
+            l.recent_dispatches(crate::slot_profile::DEFAULT_PROFILE_MAX_ROWS)
+                .ok()
+        })
+        .map(|rows| {
+            crate::slot_profile::aggregate_slot_profiles(
+                &rows,
+                now_ms,
+                crate::slot_profile::DEFAULT_PROFILE_WINDOW_MS,
+                crate::slot_profile::DEFAULT_PROFILE_MAX_ROWS,
+            )
+        })
+        .unwrap_or_default();
+    if verbose {
+        pool_obj["slotProfiles"] = json!(raw_profiles);
+    } else {
+        let base_bytes = serde_json::to_vec(&json!({ "ok": true, "pool": &pool_obj }))
+            .map(|b| b.len())
+            .unwrap_or(0);
+        let budget = 3072usize.saturating_sub(base_bytes.saturating_add(48));
+        pool_obj["slotProfiles"] = json!(crate::slot_profile::truncate_profiles_to_budget(
+            raw_profiles,
+            crate::slot_profile::DEFAULT_COMPACT_MAX_PROFILES,
+            budget,
+        ));
+    }
     if verbose {
         pool_obj["hostGuard"] = json!(pool.host_guard);
         pool_obj["endpoints"] = json!(pool.endpoints);
@@ -362,4 +393,130 @@ pub(super) fn run_post_apply_verification(
         "passed".into(),
         format!("verifyCommand passed in {total_ms}ms (exit=0)"),
     )
+}
+
+pub(super) fn apply_batch_tool_spec() -> Value {
+    json!({
+        "name": "axon_apply_batch",
+        "description": "Batch-apply multiple disjoint isolated writer worktrees with one combined verification command and automatic bisection to isolate any failing slice.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["workspaceKey", "items"],
+            "properties": {
+                "workspaceKey": { "type": "string", "minLength": 1 },
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "items": {
+                        "type": "object",
+                        "required": ["worktreePath", "ownedFiles"],
+                        "properties": {
+                            "worktreePath": { "type": "string", "minLength": 1 },
+                            "ownedFiles": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 },
+                            "jobId": { "type": "string" }
+                        }
+                    }
+                },
+                "expectedRepoHead": { "type": "string", "minLength": 7 },
+                "cleanupWorktrees": { "type": "boolean", "default": true },
+                "verifyCommand": { "type": "string" },
+                "postMergeVerifyCommand": { "type": "string" },
+                "verifyTimeoutMs": { "type": "integer", "minimum": 100, "maximum": 600000, "default": 120000 }
+            }
+        },
+        "outputSchema": {
+            "type": "object",
+            "required": ["ok", "workspaceKey", "repoHead", "appliedItems", "rejectedItems", "verifyInvocations", "bisected", "verified", "verifyStatus", "verifyDetail"],
+            "properties": {
+                "ok": { "type": "boolean" },
+                "workspaceKey": { "type": "string" },
+                "repoHead": { "type": "string" },
+                "appliedItems": { "type": "array" },
+                "rejectedItems": { "type": "array" },
+                "verifyInvocations": { "type": "integer" },
+                "bisected": { "type": "boolean" },
+                "verified": { "type": "boolean" },
+                "verifyStatus": { "type": "string" },
+                "verifyDetail": { "type": "string" }
+            }
+        },
+        "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+    })
+}
+
+pub(super) fn tool_apply_batch(args: &Value, state: &DaemonState) -> Result<Value, String> {
+    if !state.writer_enabled {
+        return Err("writer lane is disabled on this daemon".into());
+    }
+    let workspace_raw = args
+        .get("workspaceKey")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "axon_apply_batch requires workspaceKey".to_string())?;
+    let raw_items = args
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "axon_apply_batch requires items array".to_string())?;
+    let mut items = Vec::with_capacity(raw_items.len());
+    for (idx, item) in raw_items.iter().enumerate() {
+        let wt = item
+            .get("worktreePath")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("items[{idx}] requires worktreePath"))?;
+        let owned_raw: Vec<String> = item
+            .get("ownedFiles")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let owned_files =
+            crate::worktree::validate_owned_files(&owned_raw).map_err(|e| e.to_string())?;
+        items.push(crate::apply_batch::BatchApplyItemInput {
+            worktree_path: wt.to_string(),
+            owned_files,
+            job_id: item
+                .get("jobId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        });
+    }
+    let repo_root = Path::new(workspace_raw)
+        .canonicalize()
+        .map_err(|_| "cannot resolve workspaceKey".to_string())?;
+    {
+        let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for item in &items {
+            if jobs.has_active_overlap(&repo_root, &item.owned_files) {
+                return Err("ownedFiles overlap with an active writer job".into());
+            }
+        }
+    }
+    let expected_repo_head = args
+        .get("expectedRepoHead")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cleanup_worktrees = args
+        .get("cleanupWorktrees")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let (verify_cmds, verify_timeout_ms) = collect_apply_verify_commands(args)?;
+    let report = crate::apply_batch::apply_candidate_batch(
+        &repo_root,
+        &state.worktree_dir,
+        &items,
+        expected_repo_head,
+        cleanup_worktrees,
+        &verify_cmds,
+        verify_timeout_ms,
+        &state.shutdown,
+    )
+    .map_err(|e| e.to_string())?;
+    serde_json::to_value(report).map_err(|e| e.to_string())
 }

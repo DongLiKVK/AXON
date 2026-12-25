@@ -758,7 +758,7 @@ fn daemon_mcp_streamable_http_handshake_and_schemas() {
     assert_eq!(list_code, 200);
     let list_json: Value = serde_json::from_slice(&list_body).unwrap();
     let tools = list_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 10);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
@@ -769,6 +769,8 @@ fn daemon_mcp_streamable_http_handshake_and_schemas() {
             "axon_wait",
             "axon_read_output",
             "axon_apply_worktree",
+            "axon_retry",
+            "axon_apply_batch",
             "axon_mission",
             "axon_mission_watch"
         ]
@@ -803,13 +805,13 @@ fn daemon_mcp_streamable_http_handshake_and_schemas() {
                 assert_eq!(ann["idempotentHint"], true, "{name}");
                 assert_eq!(ann["openWorldHint"], false, "{name}");
             }
-            "axon_dispatch" | "axon_mission" => {
+            "axon_dispatch" | "axon_retry" | "axon_mission" => {
                 assert_eq!(ann["readOnlyHint"], false, "{name}");
                 assert_eq!(ann["destructiveHint"], false, "{name}");
                 assert_eq!(ann["idempotentHint"], false, "{name}");
                 assert_eq!(ann["openWorldHint"], true, "{name}");
             }
-            "axon_apply_worktree" => {
+            "axon_apply_worktree" | "axon_apply_batch" => {
                 assert_eq!(ann["readOnlyHint"], false, "{name}");
                 assert_eq!(ann["destructiveHint"], false, "{name}");
                 assert_eq!(ann["idempotentHint"], false, "{name}");
@@ -2192,7 +2194,7 @@ fn daemon_mcp_structured_content_matches_output_schema() {
         assert!(!req.is_empty(), "{name} outputSchema.required empty");
         required_by_tool.insert(name, req);
     }
-    assert_eq!(required_by_tool.len(), 8);
+    assert_eq!(required_by_tool.len(), 10);
 
     let assert_structured_ok = |tool: &str, env: &Value| -> Value {
         let result = &env["result"];

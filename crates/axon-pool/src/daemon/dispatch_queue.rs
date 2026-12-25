@@ -130,6 +130,7 @@ pub(super) fn new_queued_daemon_job(
         last_event: None,
         cancel_flag,
         cancel_requested_at_ms: None,
+        retry_meta: None,
     }
 }
 

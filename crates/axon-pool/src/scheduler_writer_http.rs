@@ -257,6 +257,15 @@ impl PoolScheduler {
         finish_ms: u64,
         werr: HttpWriterError,
     ) -> CandidateOutcome {
+        let _ = crate::retry_support::write_writer_failure_diag(
+            ctx.worktree_path,
+            &crate::retry_support::WriterFailureDiag {
+                slot_id: Some(ep.id.clone()),
+                failure_reason: werr.failure_reason.to_string(),
+                failure_signature: werr.failure_signature.clone(),
+                verify_output: werr.verify_output.clone(),
+            },
+        );
         let (cost_known, cost_unit, cost_amount) = extract_cost_visibility(&werr.usage);
         let redaction_cats_csv =
             (!werr.redaction_categories.is_empty()).then(|| werr.redaction_categories.join(","));

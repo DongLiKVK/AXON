@@ -268,12 +268,14 @@ pub(super) fn dispatch_tool_call(
             state.dirty_since_last_verify = false;
             if out.ok {
                 state.last_verify_signature = None;
+                state.last_verify_output = None;
             } else {
                 state.last_verify_signature = Some(first_error_signature(
                     &out.redacted_output,
                     out.exit_code,
                     out.timed_out,
                 ));
+                state.last_verify_output = Some(out.redacted_output.clone());
             }
             Ok(json!({
                 "ok": out.ok,

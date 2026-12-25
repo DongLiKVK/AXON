@@ -40,6 +40,9 @@ pub(super) struct JobSnapshot {
     cancel_requested_at_ms: Option<u64>,
     result: Option<Value>,
     error: Option<String>,
+    retryable: bool,
+    failed_worktree_path: Option<String>,
+    failed_slot_id: Option<String>,
 }
 
 impl JobSnapshot {
@@ -61,6 +64,20 @@ impl JobSnapshot {
             cancel_requested_at_ms: job.cancel_requested_at_ms,
             result: job.result.clone(),
             error: job.error.clone(),
+            retryable: job.status == "failed"
+                && job
+                    .retry_meta
+                    .as_ref()
+                    .is_some_and(|m| m.failed_worktree_path.is_some()),
+            failed_worktree_path: job
+                .retry_meta
+                .as_ref()
+                .and_then(|m| m.failed_worktree_path.as_ref())
+                .map(|p| p.display().to_string()),
+            failed_slot_id: job
+                .retry_meta
+                .as_ref()
+                .and_then(|m| m.failed_slot_id.clone()),
         }
     }
 }
@@ -118,11 +135,23 @@ pub(super) fn snapshot_job_for_json(state: &DaemonState, snap: JobSnapshot) -> V
             "status": "cancelled",
             "error": snap.error.unwrap_or_else(|| "cancelled by user".into()),
         }),
-        _ => json!({
-            "jobId": snap.job_id,
-            "status": "failed",
-            "error": snap.error.unwrap_or_else(|| "job failed".into()),
-        }),
+        _ => {
+            let mut obj = json!({
+                "jobId": snap.job_id,
+                "status": "failed",
+                "error": snap.error.unwrap_or_else(|| "job failed".into()),
+            });
+            if snap.retryable {
+                obj["retryable"] = json!(true);
+                if let Some(p) = snap.failed_worktree_path {
+                    obj["failedWorktreePath"] = json!(p);
+                }
+                if let Some(s) = snap.failed_slot_id {
+                    obj["failedSlotId"] = json!(s);
+                }
+            }
+            obj
+        }
     }
 }
 

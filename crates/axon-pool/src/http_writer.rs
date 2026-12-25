@@ -99,6 +99,7 @@ pub struct HttpWriterError {
     pub error: PoolError,
     pub mutated_worktree: bool,
     pub failure_signature: Option<String>,
+    pub verify_output: Option<String>,
     pub failure_reason: &'static str,
     pub usage: UsageReport,
     pub turns_used: usize,
@@ -119,6 +120,7 @@ pub(super) struct WriterState {
     pub(super) mutated_worktree: bool,
     pub(super) dirty_since_last_verify: bool,
     pub(super) last_verify_signature: Option<String>,
+    pub(super) last_verify_output: Option<String>,
     pub(super) redaction_hits: u32,
     pub(super) redaction_categories: Vec<String>,
 }
@@ -136,6 +138,7 @@ impl WriterState {
             mutated_worktree: false,
             dirty_since_last_verify: false,
             last_verify_signature: None,
+            last_verify_output: None,
             redaction_hits: 0,
             redaction_categories: Vec::new(),
         }
@@ -230,6 +233,7 @@ fn build_writer_error(
         error,
         mutated_worktree: state.mutated_worktree,
         failure_signature,
+        verify_output: state.last_verify_output.clone(),
         failure_reason,
         usage: state.total_usage.clone(),
         turns_used: state.turns_used,
@@ -605,6 +609,7 @@ fn run_final_verify(
     if !out.ok {
         let sig = first_error_signature(&out.redacted_output, out.exit_code, out.timed_out);
         state.last_verify_signature = Some(sig.clone());
+        state.last_verify_output = Some(out.redacted_output.clone());
         if turn < session.max_turns && Instant::now() < session.deadline {
             session.messages.push(ToolChatMessage::user(format!(
                 "Verification failed (exit_code={:?}, timed_out={}). Fix the issue in ownedFiles and re-verify:\n{}",

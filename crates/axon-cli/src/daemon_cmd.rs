@@ -11,7 +11,7 @@ use axon_cli::hook_cmd;
 use axon_pool::{
     DEFAULT_DAEMON_PORT, DaemonOptions, PoolConfig, PoolLedger, PoolScheduler, default_config_path,
     default_ledger_path, load_config, query_daemon_health, query_daemon_status,
-    request_daemon_shutdown, serve_daemon, wait_daemon_jobs,
+    request_daemon_shutdown, wait_daemon_jobs,
 };
 use clap::Subcommand;
 
@@ -78,6 +78,25 @@ pub(crate) enum DaemonAction {
     },
 }
 
+fn serve_with_hooks(opts: DaemonOptions, scheduler: Arc<PoolScheduler>) -> Result<(), String> {
+    let hooks = axon_pool::DaemonHooks {
+        context_packer: Some(Arc::new(|repo_root, owned_files, symbols, max_bytes| {
+            axon_context::symbol_pack::pack_rust_symbols(repo_root, owned_files, symbols, max_bytes)
+                .text
+        })),
+        output_folder: Some(Arc::new(|raw, hint| {
+            axon_context::output_fold::fold_cli_output(
+                raw,
+                axon_context::output_fold::OutputFoldProfile::Auto,
+                hint,
+                false,
+            )
+            .text
+        })),
+    };
+    axon_pool::serve_daemon_with_hooks(opts, scheduler, hooks).map_err(|e| e.to_string())
+}
+
 pub(crate) fn run(action: DaemonAction) -> Result<bool, String> {
     match action {
         DaemonAction::Serve {
@@ -124,7 +143,7 @@ pub(crate) fn run(action: DaemonAction) -> Result<bool, String> {
                 inline_utf16_limit: axon_pool::daemon::DEFAULT_INLINE_UTF16_LIMIT,
                 mcp_token: None,
             };
-            serve_daemon(opts, scheduler).map_err(|e| e.to_string())?;
+            serve_with_hooks(opts, scheduler)?;
             Ok(true)
         }
         DaemonAction::Start {

@@ -6,11 +6,14 @@
 //! SQLite WAL dispatch/health ledger, cost-capped circuit-breaking scheduler, and a loopback
 //! `axon daemon` speaking JSON-RPC 2.0 on `/mcp`.
 
+pub mod apply_batch;
 pub mod build_cache;
 pub mod cli_driver;
 pub mod config;
+pub mod context_pack;
 pub mod daemon;
 pub mod dashboard;
+pub mod diff_brief;
 pub mod endpoint_admin;
 pub mod fast_path;
 pub mod file_budget;
@@ -23,14 +26,20 @@ pub mod merge_queue;
 pub mod mission;
 pub mod mission_audit;
 pub mod mission_exec;
+pub mod retry_support;
 pub mod scheduler;
 mod scheduler_writer;
 pub mod scheduler_writer_policy;
 pub mod secrets;
+pub mod slot_profile;
 pub mod staging;
 pub mod test_guard;
 pub mod worktree;
 
+pub use apply_batch::{
+    BatchAppliedItem, BatchApplyItemInput, BatchApplyReport, BatchRejectedItem,
+    apply_candidate_batch,
+};
 pub use axon_store::{MissionCheckpointRow, WaveLeaseAcquisition, WaveLeaseRecord};
 pub use build_cache::{
     BUILD_CACHE_DIR_NAME, BuildCachePool, BuildCacheSlotGuard, attach_readonly_node_modules,
@@ -47,10 +56,20 @@ pub use config::{
     CliAccountConfig, CostTier, EndpointConfig, HARD_MAX_BEST_OF_N, PoolConfig, PoolPolicy,
     default_config_path, default_ledger_path, load_config, save_config,
 };
+pub use context_pack::{
+    ContextPackFn, DEFAULT_CONTEXT_BUDGET_BYTES, DaemonHooks, OutputFoldFn,
+    append_packed_context_to_prompt, clamp_context_budget_bytes, pack_context_symbols_fallback,
+    resolve_packed_context,
+};
 pub use daemon::{
     DEFAULT_DAEMON_PORT, DEFAULT_INLINE_UTF16_LIMIT, DaemonHandle, DaemonOptions,
     DaemonRuntimeMeta, query_daemon_health, query_daemon_status, request_daemon_shutdown,
-    runtime_meta_path, serve_daemon, slice_utf16, spawn_daemon, wait_daemon_jobs,
+    runtime_meta_path, serve_daemon, serve_daemon_with_hooks, slice_utf16, spawn_daemon,
+    spawn_daemon_with_hooks, wait_daemon_jobs,
+};
+pub use diff_brief::{
+    DiffBrief, DiffBriefBudgetWarning, DiffBriefFileEntry, MAX_DIFF_BRIEF_BYTES,
+    build_diff_brief_from_unified_diff, compute_worktree_diff_brief,
 };
 pub use fast_path::{
     FastPathDecision, PublicApiGuard, SeedPatchHandoff, evaluate_direct_fast_path,
@@ -103,6 +122,11 @@ pub use mission_exec::{
     MissionRunInput, MissionRuntime, cancel_mission, pause_mission, resume_mission, rework_mission,
     start_mission, steer_mission, undo_mission,
 };
+pub use retry_support::{
+    DEFAULT_FAILED_WORKTREE_TTL_MS, MAX_FOLDED_FAILURE_BYTES, WRITER_FAILURE_DIAG_FILE,
+    WriterFailureDiag, build_retry_prompt, fold_failure_output_fallback, read_writer_failure_diag,
+    seed_retry_worktree_from_failed, sweep_expired_failed_worktrees, write_writer_failure_diag,
+};
 pub use scheduler::{
     AdmissionCheck, BestOfNAttemptSummary, BestOfNCandidateOutcome, BestOfNPlan, BestOfNResult,
     CliSlotStatus, DispatchBudgetSpec, DispatchLiveCallback, DispatchLiveEvent, DispatchReceipt,
@@ -111,6 +135,10 @@ pub use scheduler::{
 };
 pub use secrets::{
     SECRET_STORE_SCHEMA_VERSION, SecretStore, secrets_path_for_config, secrets_path_for_state_dir,
+};
+pub use slot_profile::{
+    DEFAULT_COMPACT_MAX_PROFILES, DEFAULT_PROFILE_MAX_ROWS, DEFAULT_PROFILE_WINDOW_MS,
+    SlotCapabilityProfile, aggregate_slot_profiles, truncate_profiles_to_budget,
 };
 pub use staging::{
     ARCHIVE_REF_PREFIX, MISSION_BRANCH_PREFIX, STAGING_REF_PREFIX, UNDO_BRANCH_PREFIX,
