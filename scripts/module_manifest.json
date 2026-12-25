@@ -50,8 +50,8 @@
         "axon-swarm"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib",
-      "file_count": 38,
-      "prod_lines": 26733,
+      "file_count": 43,
+      "prod_lines": 27820,
       "protected_tests": [
         "crates/axon-cli/tests/build_identity.rs",
         "crates/axon-cli/tests/c_line_double_recovery.rs",
@@ -1212,8 +1212,8 @@
       "summary": "AXON CLI binary (`axon`)."
     },
     {
-      "budget_ceiling": 1762,
-      "budget_headroom": 0,
+      "budget_ceiling": 1200,
+      "budget_headroom": 755,
       "crate": "axon-cli",
       "deps": [
         "axon-bench",
@@ -1231,7 +1231,7 @@
         "test_guard"
       ],
       "path": "crates/axon-cli/src/pipeline.rs",
-      "prod_lines": 1762,
+      "prod_lines": 445,
       "protected_tests": [
         "crates/axon-cli/tests/cargo_verifier.rs",
         "crates/axon-cli/tests/closed_loop_v2.rs",
@@ -1243,6 +1243,75 @@
       ],
       "role": "io_shell",
       "summary": "Complete offline task execution pipeline (`axon run`)."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 249,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib attempt_exec",
+      "invariants": [],
+      "path": "crates/axon-cli/src/pipeline/attempt_exec.rs",
+      "prod_lines": 951,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Per-attempt execution loop: worktree prep, provider invocation, candidate preflight,"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 713,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib merge_finalize",
+      "invariants": [],
+      "path": "crates/axon-cli/src/pipeline/merge_finalize.rs",
+      "prod_lines": 487,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Pre-merge budget gate, baseline drift check, CAS merge dispatch, and rejected-merge handling."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 631,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib merge_post",
+      "invariants": [],
+      "path": "crates/axon-cli/src/pipeline/merge_post.rs",
+      "prod_lines": 569,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "Post-merge verification, non-destructive rollback, settlement, and delivery recording."
     },
     {
       "budget_ceiling": 1200,
@@ -1429,8 +1498,8 @@
       "summary": "Strict read-only replay command implementation."
     },
     {
-      "budget_ceiling": 1404,
-      "budget_headroom": 0,
+      "budget_ceiling": 1200,
+      "budget_headroom": 849,
       "crate": "axon-cli",
       "deps": [
         "axon-bench",
@@ -1446,10 +1515,56 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib route_cmd",
       "invariants": [],
       "path": "crates/axon-cli/src/route_cmd.rs",
-      "prod_lines": 1404,
+      "prod_lines": 351,
       "protected_tests": [],
       "role": "cli_entry",
       "summary": "Routed offline execution pipeline (`axon route run`)."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 474,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib attempt_exec",
+      "invariants": [],
+      "path": "crates/axon-cli/src/route_cmd/attempt_exec.rs",
+      "prod_lines": 726,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Per-attempt execution, provider invocation, candidate validation, and verification"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 476,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib merge_finalize",
+      "invariants": [],
+      "path": "crates/axon-cli/src/route_cmd/merge_finalize.rs",
+      "prod_lines": 724,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Post-verification merge, rollback, settlement, and delivery helpers for `axon route run`."
     },
     {
       "budget_ceiling": 1200,

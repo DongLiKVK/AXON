@@ -11,7 +11,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-bench` | `crates` | 6 | 1852 | security | `-p axon-bench --lib` |
 | `axon-budget` | `acf` | 2 | 540 | protocol | `acf -p axon-budget --lib` |
 | `axon-cache` | `acf` | 2 | 626 | protocol | `acf -p axon-cache --lib` |
-| `axon-cli` | `crates` | 38 | 26733 | bench, context, core, pool, provider, router, security, store, swarm | `-p axon-cli --lib` |
+| `axon-cli` | `crates` | 43 | 27820 | bench, context, core, pool, provider, router, security, store, swarm | `-p axon-cli --lib` |
 | `axon-context` | `crates` | 10 | 3144 | bench | `-p axon-context --lib` |
 | `axon-core` | `crates` | 8 | 4406 | - | `-p axon-core --lib` |
 | `axon-monty` | `crates` | 3 | 839 | security | `-p axon-monty --lib` |
@@ -26,18 +26,16 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-store` | `crates` | 10 | 6702 | core | `-p axon-store --lib` |
 | `axon-swarm` | `crates` | 12 | 5733 | bench, core, security, store | `-p axon-swarm --lib` |
 
-## Hotspots & Protected Modules (47)
+## Hotspots & Protected Modules (46)
 | Path | ProdL | Role | Invariants |
 | --- | ---: | --- | --- |
 | `crates/axon-core/src/state.rs` | 2178 | `pure_core` | kani, lean4, protocol_model_check, test_guard |
 | `crates/axon-cli/src/harness/phase.rs` | 2074 | `io_shell` | test_guard |
 | `crates/axon-cli/src/soak.rs` | 1849 | `io_shell` | test_guard |
-| `crates/axon-cli/src/pipeline.rs` | 1762 | `io_shell` | test_guard |
 | `crates/axon-cli/src/git_ops.rs` | 1550 | `io_shell` | test_guard |
 | `crates/axon-cli/src/setup/hosts.rs` | 1512 | `io_shell` | - |
 | `crates/axon-cli/src/harness/pool.rs` | 1473 | `pure_core` | test_guard |
 | `crates/axon-cli/src/hook_cmd.rs` | 1438 | `cli_entry` | - |
-| `crates/axon-cli/src/route_cmd.rs` | 1404 | `cli_entry` | - |
 | `crates/axon-security/src/l0_preflight.rs` | 1391 | `io_shell` | - |
 | `crates/axon-store/src/pool_ledger.rs` | 1363 | `io_shell` | - |
 | `crates/axon-pool/src/scheduler.rs` | 1344 | `io_shell` | test_guard |
@@ -60,6 +58,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `crates/axon-core/src/kani_proofs.rs` | 1005 | `test_helper` | kani, referee_protected, test_guard |
 | `crates/axon-pool/src/scheduler/routing.rs` | 977 | `pure_core` | test_guard |
 | `crates/axon-router/src/online.rs` | 976 | `pure_core` | test_guard |
+| `crates/axon-cli/src/pipeline/attempt_exec.rs` | 951 | `io_shell` | - |
 | `crates/axon-store/src/store.rs` | 931 | `io_shell` | lean4, protocol_model_check, test_guard |
 | `crates/axon-pool/src/dashboard.rs` | 922 | `pure_core` | test_guard |
 | `crates/axon-pool/src/mission_exec.rs` | 908 | `pure_core` | public_api_guard, test_guard |

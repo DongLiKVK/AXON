@@ -160,10 +160,6 @@
       "count": 1,
       "max_lines": 742
     },
-    "crates/axon-cli/src/pipeline.rs": {
-      "count": 1,
-      "max_lines": 1699
-    },
     "crates/axon-cli/src/pool_cmd.rs": {
       "count": 1,
       "max_lines": 192
@@ -171,10 +167,6 @@
     "crates/axon-cli/src/recovery.rs": {
       "count": 3,
       "max_lines": 218
-    },
-    "crates/axon-cli/src/route_cmd.rs": {
-      "count": 1,
-      "max_lines": 1265
     },
     "crates/axon-cli/src/setup.rs": {
       "count": 2,
@@ -311,8 +303,6 @@
     "crates/axon-cli/src/harness/pool.rs": 1473,
     "crates/axon-cli/src/hook_cmd.rs": 1438,
     "crates/axon-cli/src/hook_cmd/source_guard.rs": 1281,
-    "crates/axon-cli/src/pipeline.rs": 1762,
-    "crates/axon-cli/src/route_cmd.rs": 1404,
     "crates/axon-cli/src/setup/hosts.rs": 1512,
     "crates/axon-cli/src/soak.rs": 1849,
     "crates/axon-core/src/state.rs": 2178,
