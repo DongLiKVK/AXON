@@ -275,7 +275,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-swarm --lib",
       "file_count": 14,
-      "prod_lines": 6024,
+      "prod_lines": 6049,
       "protected_tests": [
         "crates/axon-swarm/tests/c_line_concurrency_bench.rs",
         "crates/axon-swarm/tests/c_line_fault_recovery.rs",
@@ -3906,10 +3906,14 @@
         "axon-store"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-swarm --lib guard",
-      "invariants": [],
+      "invariants": [
+        "test_guard"
+      ],
       "path": "crates/axon-swarm/src/guard.rs",
       "prod_lines": 103,
-      "protected_tests": [],
+      "protected_tests": [
+        "crates/axon-swarm/tests/c_line_fault_recovery.rs"
+      ],
       "role": "pure_core",
       "summary": "Host-side checks run before the first write, even for trusted library callers."
     },
@@ -3933,7 +3937,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 460,
+      "budget_headroom": 435,
       "crate": "axon-swarm",
       "deps": [
         "axon-bench",
@@ -3946,7 +3950,7 @@
         "test_guard"
       ],
       "path": "crates/axon-swarm/src/orchestrator.rs",
-      "prod_lines": 740,
+      "prod_lines": 765,
       "protected_tests": [
         "crates/axon-swarm/tests/c_line_fault_recovery.rs",
         "crates/axon-swarm/tests/e_line_dispatch_policy.rs"

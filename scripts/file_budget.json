@@ -261,7 +261,7 @@
     },
     "crates/axon-swarm/src/orchestrator.rs": {
       "count": 2,
-      "max_lines": 155
+      "max_lines": 150
     },
     "crates/axon-swarm/src/worktree.rs": {
       "count": 2,

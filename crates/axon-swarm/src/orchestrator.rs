@@ -226,6 +226,42 @@ pub(super) fn cleanup_worktrees(
     }
 }
 
+type WorkerThread<'scope> = (
+    usize,
+    thread::ScopedJoinHandle<'scope, Result<PreparedWorker, SwarmError>>,
+);
+
+fn drain_finished_workers(
+    threads: &mut Vec<WorkerThread<'_>>,
+    outcomes: &mut [Option<Result<PreparedWorker, String>>],
+    abort_err: &mut Option<SwarmError>,
+    completed: &mut usize,
+    control: &dyn SwarmControl,
+) -> bool {
+    let mut drained = false;
+    while let Some(i) = threads.iter().position(|(_, h)| h.is_finished()) {
+        drained = true;
+        let (idx, h) = threads.swap_remove(i);
+        let joined = h
+            .join()
+            .unwrap_or_else(|_| Err(SwarmError::Invariant("worker panicked".into())));
+        if abort_err.is_none()
+            && let Err(err) = control.activity(threads.len(), 0)
+        {
+            abort_err.get_or_insert(err);
+        }
+        match joined {
+            Ok(prepared) => outcomes[idx] = Some(Ok(prepared)),
+            Err(err) => {
+                outcomes[idx] = Some(Err(err.to_string()));
+                abort_err.get_or_insert(err);
+            }
+        }
+        *completed += 1;
+    }
+    drained
+}
+
 /// Operations that run only after the whole wave has been reserved.
 /// A single wave and a DAG wave use different branch names and event keys.
 pub(super) struct ReservedWave<'a> {
@@ -578,25 +614,14 @@ impl ReservedWave<'_> {
                         }
                     }
                 }
-                if let Some(i) = threads.iter().position(|(_, h)| h.is_finished()) {
-                    let (idx, h) = threads.swap_remove(i);
-                    let joined = h
-                        .join()
-                        .unwrap_or_else(|_| Err(SwarmError::Invariant("worker panicked".into())));
-                    if abort_err.is_none()
-                        && let Err(err) = control.activity(threads.len(), 0)
-                    {
-                        abort_err.get_or_insert(err);
-                    }
-                    match joined {
-                        Ok(prepared) => outcomes[idx] = Some(Ok(prepared)),
-                        Err(err) => {
-                            outcomes[idx] = Some(Err(err.to_string()));
-                            abort_err.get_or_insert(err);
-                        }
-                    }
-                    completed += 1;
-                } else if !threads.is_empty() {
+                let drained = drain_finished_workers(
+                    &mut threads,
+                    &mut outcomes,
+                    &mut abort_err,
+                    &mut completed,
+                    control,
+                );
+                if !drained && !threads.is_empty() {
                     thread::sleep(std::time::Duration::from_millis(15));
                 }
             }

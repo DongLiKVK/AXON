@@ -21,8 +21,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Barrier, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -280,11 +280,22 @@ fn fault_timeout_default_control_kills_hanging_node_and_preserves_user_files() {
 #[test]
 fn fault_timeout_control_err_reconciles_ledger_without_stranding_active_holds() {
     struct HostTimeoutErr {
-        hang_done: std::sync::atomic::AtomicBool,
+        sync: (Mutex<(bool, bool)>, Condvar),
     }
     impl SwarmControl for HostTimeoutErr {
         fn parallelism(&self) -> Result<usize, SwarmError> {
             Ok(2)
+        }
+        fn activity(&self, _active: usize, started: usize) -> Result<(), SwarmError> {
+            if started == 0 {
+                let (lock, cvar) = &self.sync;
+                let mut state = lock.lock().unwrap();
+                if state.0 {
+                    state.1 = true;
+                    cvar.notify_all();
+                }
+            }
+            Ok(())
         }
         fn verify(
             &self,
@@ -295,7 +306,7 @@ fn fault_timeout_control_err_reconciles_ledger_without_stranding_active_holds() 
         ) -> Result<RunOutcome, SwarmError> {
             if stage == "w1-hang" {
                 let out = run_sandbox_tests(repo, tests, 400);
-                self.hang_done.store(true, Ordering::Release);
+                self.sync.0.lock().unwrap().0 = true;
                 if out.infra_error == Some(InfraErrorKind::Timeout) {
                     return Err(SwarmError::Invariant(
                         "verification infrastructure failed at w1-hang: Some(Timeout)".into(),
@@ -303,11 +314,11 @@ fn fault_timeout_control_err_reconciles_ledger_without_stranding_active_holds() 
                 }
                 return Ok(out);
             }
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while !self.hang_done.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
-            thread::sleep(Duration::from_millis(100));
+            let (lock, cvar) = &self.sync;
+            let guard = lock.lock().unwrap();
+            let _ = cvar
+                .wait_timeout_while(guard, Duration::from_secs(30), |s| !s.1)
+                .unwrap();
             Ok(RunOutcome {
                 passed: true,
                 exit_code: Some(0),
@@ -363,7 +374,7 @@ fn fault_timeout_control_err_reconciles_ledger_without_stranding_active_holds() 
     ];
     let db = tmp.path().join("to_err.db");
     let ctrl = HostTimeoutErr {
-        hang_done: std::sync::atomic::AtomicBool::new(false),
+        sync: (Mutex::new((false, false)), Condvar::new()),
     };
     let err = run_controlled_dag(
         &repo,
@@ -1112,4 +1123,120 @@ fn fault_wave_post_merge_failure_honest_rollback_refusal_keeps_user_bytes() {
         b"user-late-during-pm\n"
     );
     assert_user_files_exact(&repo);
+}
+
+#[test]
+fn fault_simultaneous_peer_ok_and_error_does_not_admit_later_worker() {
+    struct SimultaneousPeerErr {
+        barrier: Barrier,
+    }
+    impl SwarmControl for SimultaneousPeerErr {
+        fn parallelism(&self) -> Result<usize, SwarmError> {
+            Ok(2)
+        }
+        fn verify(
+            &self,
+            stage: &str,
+            _repo: &Path,
+            _tests: &[String],
+            _cfg: &BenchConfig,
+        ) -> Result<RunOutcome, SwarmError> {
+            if stage == "w0-ok" || stage == "w1-err" {
+                self.barrier.wait();
+            }
+            if stage == "w1-err" {
+                return Err(SwarmError::Invariant("simulated peer timeout".into()));
+            }
+            Ok(RunOutcome {
+                passed: true,
+                exit_code: Some(0),
+                tests_run: 1,
+                tests_passed: 1,
+                tests_failed: 0,
+                ..RunOutcome::default()
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let base = init_repo_with_user_files(&repo);
+    let workers = vec![
+        worker_for(
+            "w0-ok",
+            &[],
+            "src/f0.mjs",
+            "export const f0 = 1;\n",
+            "test/f0.test.mjs",
+        ),
+        worker_for(
+            "w1-err",
+            &[],
+            "src/f1.mjs",
+            "export const f1 = 2;\n",
+            "test/f1.test.mjs",
+        ),
+        worker_for(
+            "w2-later",
+            &[],
+            "src/f2.mjs",
+            "export const f2 = 3;\n",
+            "test/f2.test.mjs",
+        ),
+    ];
+    let db = tmp.path().join("sim_peer_err.db");
+    let ctrl = SimultaneousPeerErr {
+        barrier: Barrier::new(2),
+    };
+    let err = run_controlled_dag(
+        &repo,
+        &tmp.path().join("patches"),
+        &db,
+        200,
+        "units",
+        &workers,
+        &["test/joint.test.mjs".into()],
+        None,
+        None,
+        &ctrl,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("simulated peer timeout"),
+        "err={err}"
+    );
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), base);
+    assert_eq!(count_worktrees(&repo), 1);
+    assert_user_files_exact(&repo);
+
+    let run_id = query_only_run_id(&db);
+    let ro = SqliteStore::open_read_only(&db).unwrap();
+    let rv = ro.replay_verify(&run_id).unwrap();
+    assert!(rv.ok && rv.conservation_ok, "rv={rv:?}");
+    let evs = ro.load_events(&run_id, 0).unwrap();
+    let st = axon_core::replay_events(None, &evs).unwrap();
+    assert!(
+        matches!(
+            st.reservations["res-w0-ok"].status,
+            ReservationStatus::Settled { actual: 5, .. }
+        ),
+        "res-w0-ok must settle: {:?}",
+        st.reservations["res-w0-ok"].status
+    );
+    assert!(
+        matches!(
+            st.reservations["res-w1-err"].status,
+            ReservationStatus::UnknownPending { held: 20, .. }
+        ),
+        "res-w1-err must stay UnknownPending: {:?}",
+        st.reservations["res-w1-err"].status
+    );
+    assert!(
+        matches!(
+            st.reservations["res-w2-later"].status,
+            ReservationStatus::Released { amount: 20 }
+        ),
+        "res-w2-later must be Released: {:?}",
+        st.reservations["res-w2-later"].status
+    );
 }

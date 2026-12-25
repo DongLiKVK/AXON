@@ -24,7 +24,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-security` | `crates` | 4 | 2770 | core | `-p axon-security --lib` |
 | `axon-session` | `acf` | 3 | 1113 | protocol | `acf -p axon-session --lib` |
 | `axon-store` | `crates` | 10 | 6702 | core | `-p axon-store --lib` |
-| `axon-swarm` | `crates` | 14 | 6024 | bench, core, security, store | `-p axon-swarm --lib` |
+| `axon-swarm` | `crates` | 14 | 6049 | bench, core, security, store | `-p axon-swarm --lib` |
 
 ## Hotspots & Protected Modules (42)
 | Path | ProdL | Role | Invariants |
