@@ -28,6 +28,8 @@ pub(crate) fn run_git_in_wt(dir: &Path, label: &str, args: &[&str]) -> Result<St
     git_out(dir, label, args)
 }
 
+#[path = "worktree_add_guard.rs"]
+mod worktree_add_guard;
 #[path = "worktree_hygiene.rs"]
 mod worktree_hygiene;
 use worktree_hygiene::{
@@ -339,13 +341,9 @@ impl IsolatedWorktree {
         fs::create_dir(&parent_dir)?;
 
         let dos_wt = dos_git_path(&worktree_path)?;
-        if let Err(err) = git_out(
-            &canonical_repo,
-            "worktree add",
-            &[
-                "worktree", "add", "--detach", "--quiet", &dos_wt, &base_head,
-            ],
-        ) {
+        if let Err(err) =
+            worktree_add_guard::git_worktree_add_with_retry(&canonical_repo, &dos_wt, &base_head)
+        {
             let _ = fs::remove_dir_all(&parent_dir);
             return Err(err);
         }

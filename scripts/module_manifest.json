@@ -217,8 +217,8 @@
         "axon-store"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
-      "file_count": 62,
-      "prod_lines": 37053,
+      "file_count": 63,
+      "prod_lines": 37117,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
         "crates/axon-pool/tests/ai_ergonomics_worktree.rs",
@@ -248,7 +248,8 @@
         "crates/axon-pool/tests/v41_phase1_pool.rs",
         "crates/axon-pool/tests/v41_phase2_staging.rs",
         "crates/axon-pool/tests/v41_phase3_mission.rs",
-        "crates/axon-pool/tests/worktree_budget_guard.rs"
+        "crates/axon-pool/tests/worktree_budget_guard.rs",
+        "crates/axon-pool/tests/worktree_concurrent.rs"
       ],
       "scan_root": "crates"
     },
@@ -2864,7 +2865,8 @@
         "crates/axon-pool/tests/v41_phase1_pool.rs",
         "crates/axon-pool/tests/v41_phase2_staging.rs",
         "crates/axon-pool/tests/v41_phase3_mission.rs",
-        "crates/axon-pool/tests/worktree_budget_guard.rs"
+        "crates/axon-pool/tests/worktree_budget_guard.rs",
+        "crates/axon-pool/tests/worktree_concurrent.rs"
       ],
       "role": "io_shell",
       "summary": "Strict, secret-free TOML configuration for the pure-Rust AXON compute pool."
@@ -3924,7 +3926,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 442,
+      "budget_headroom": 434,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3936,7 +3938,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib scheduler_writer",
       "invariants": [],
       "path": "crates/axon-pool/src/scheduler_writer.rs",
-      "prod_lines": 758,
+      "prod_lines": 766,
       "protected_tests": [],
       "role": "pure_core",
       "summary": "Unified constrained writer dispatch across HTTP tool-calling endpoints and CLI accounts."
@@ -4101,7 +4103,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 5,
+      "budget_headroom": 7,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -4115,7 +4117,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/worktree.rs",
-      "prod_lines": 1195,
+      "prod_lines": 1193,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
         "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
@@ -4134,10 +4136,30 @@
         "crates/axon-pool/tests/turbo_throughput.rs",
         "crates/axon-pool/tests/v41_merge_queue_scale.rs",
         "crates/axon-pool/tests/v41_phase2_staging.rs",
-        "crates/axon-pool/tests/worktree_budget_guard.rs"
+        "crates/axon-pool/tests/worktree_budget_guard.rs",
+        "crates/axon-pool/tests/worktree_concurrent.rs"
       ],
       "role": "io_shell",
       "summary": "Isolated Git worktree creation, ownership stamping, strict `ownedFiles` scope verification,"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 1142,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib worktree_add_guard",
+      "invariants": [],
+      "path": "crates/axon-pool/src/worktree_add_guard.rs",
+      "prod_lines": 58,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Per-repository serialization and transient retry guard for `git worktree add`."
     },
     {
       "budget_ceiling": 1200,

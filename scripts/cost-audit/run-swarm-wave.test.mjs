@@ -9,6 +9,7 @@ import {
   PRIMARY_MODEL,
   ESCALATION_MODEL,
   buildPrompt,
+  buildEscalationHandoff,
   estimateCostCny,
   detectCircuitBreakerSignal,
   evaluateFastPath,
@@ -252,6 +253,151 @@ test('runSwarmWave waits through axon_wait timedOut envelopes and reads nested r
     assert.equal(summary.metrics.batchVerifyInvocations, 1);
     assert.equal(summary.tasks[0].attempts[0].diagnostic, 'all_public_and_hidden_ok');
     assert.equal(waitCalls, 2);
+  });
+});
+
+test('buildEscalationHandoff bounds length, stays actionable, and never echoes hidden-test detail', () => {
+  const publicFail = buildEscalationHandoff({
+    publicPassed: false,
+    hiddenPassed: false,
+    detail: `AssertionError: expected 1 to equal 2 ${'x'.repeat(900)}`,
+  });
+  assert.ok(publicFail.startsWith('Prior attempt failed public verification: '));
+  assert.ok(publicFail.length <= 500);
+
+  const hiddenFail = buildEscalationHandoff({
+    publicPassed: true,
+    hiddenPassed: false,
+    detail: 'assert SECRET_HIDDEN_ASSERTION(empty_input) == 0',
+  });
+  assert.equal(
+    hiddenFail,
+    'Prior attempt passed public tests, but failed hidden contract edge cases. Re-read the full contract and double-check all boundary conditions, empty/invalid inputs, sorting, and rounding.',
+  );
+  assert.ok(hiddenFail.length <= 500);
+  assert.ok(!hiddenFail.includes('SECRET_HIDDEN_ASSERTION'));
+
+  const other = buildEscalationHandoff({ publicPassed: true, hiddenPassed: true, detail: `no worktree ${'y'.repeat(600)}` });
+  assert.ok(other.length <= 500);
+  assert.ok(!other.includes('SECRET'));
+});
+
+test('runSwarmWave forwards capped referenceFiles on axon_dispatch and keeps the inline read-only section out of prompts', async () => {
+  await withTempOut(async outDir => {
+    const depFiles = ['ref/d1.rs', 'ref/d2.rs', 'ref/d3.rs', 'ref/d4.rs', 'ref/d5.rs', 'ref/d6.rs', 'ref/d7.rs'];
+    const tasks = [
+      {
+        id: 't1',
+        stage: 1,
+        ownedFiles: ['src/owned.rs'],
+        publicTestFiles: ['tests/pub1.test.ts', 'tests/pub2.test.ts', 'tests/pub3.test.ts', 'tests/pub4.test.ts'],
+        dependsOn: ['t0'],
+        hiddenTests: { 'tests/hidden.test.ts': 'SECRET_HIDDEN' },
+        prompt: 'Fix it',
+      },
+      { id: 't0', stage: 2, ownedFiles: depFiles, prompt: 'Later stage fix' },
+    ];
+    const dispatches = [];
+    const deps = makeBaseDeps(tasks, {
+      mcpCall: async (name, args) => {
+        if (name === 'axon_dispatch') {
+          dispatches.push(args);
+          return { status: 'succeeded', worktreePath: `/wt/${args.ownedFiles[0].replace(/\W+/g, '_')}` };
+        }
+        if (name === 'axon_apply_batch') return { verifyInvocations: 1, bisected: false, rejectedItems: [] };
+        throw new Error(`Unexpected tool: ${name}`);
+      },
+      verifyWaveTask: async () => ({ passed: true, publicPassed: true, hiddenPassed: true, summary: 'ok' }),
+    });
+
+    const summary = await runSwarmWave({ wave: 'test-wave', confirmPaidRun: true, maxPaidCalls: 10, outDir }, deps);
+    assert.equal(summary.metrics.qualifiedCount, 2);
+
+    const primaryArgs = dispatches.find(args => args.ownedFiles.includes('src/owned.rs'));
+    assert.ok(primaryArgs, 'expected a primary dispatch for the t1 task');
+    assert.equal(primaryArgs.slotId, PRIMARY_SLOT);
+    assert.deepEqual(primaryArgs.referenceFiles, [
+      'tests/pub1.test.ts',
+      'tests/pub2.test.ts',
+      'tests/pub3.test.ts',
+      'tests/pub4.test.ts',
+      'ref/d1.rs',
+      'ref/d2.rs',
+      'ref/d3.rs',
+      'ref/d4.rs',
+    ]);
+    assert.equal(primaryArgs.referenceFiles.length, 8, 'referenceFiles must be capped at 8 paths');
+    assert.ok(!primaryArgs.referenceFiles.includes('src/owned.rs'), 'owned files must never be reference files');
+    assert.ok(!primaryArgs.referenceFiles.includes('tests/hidden.test.ts'), 'hidden tests must never be reference files');
+    assert.ok(!primaryArgs.referenceFiles.includes('ref/d5.rs'), 'referenceFiles must be capped at 8 paths');
+    assert.ok(
+      !primaryArgs.prompt.includes('## Read-Only Reference Context'),
+      'packed read-only context must not be inlined when native referenceFiles are used',
+    );
+    assert.ok(!primaryArgs.prompt.includes('SECRET_HIDDEN'), 'hidden tests must never leak into the prompt');
+
+    const laterArgs = dispatches.find(args => args.ownedFiles.includes('ref/d1.rs'));
+    assert.ok(laterArgs, 'expected a dispatch for the stage 2 task');
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(laterArgs, 'referenceFiles'),
+      false,
+      'referenceFiles must be omitted when there is nothing to reference',
+    );
+  });
+});
+
+test('escalation axon_dispatch includes a bounded Previous Attempt Note without leaking hidden test details', async () => {
+  await withTempOut(async outDir => {
+    const tasks = [
+      {
+        id: 't1',
+        stage: 1,
+        ownedFiles: ['src/round.rs'],
+        publicTestFiles: ['tests/pub.test.ts'],
+        hiddenTests: { 'tests/hidden.test.ts': 'assert SECRET_HIDDEN_ASSERTION(0) == 42' },
+        prompt: 'Fix rounding',
+      },
+    ];
+    const dispatches = [];
+    let verifyCalls = 0;
+    const deps = makeBaseDeps(tasks, {
+      mcpCall: async (name, args) => {
+        if (name === 'axon_dispatch') {
+          dispatches.push(args);
+          return { status: 'succeeded', worktreePath: args.slotId === PRIMARY_SLOT ? '/wt/primary' : '/wt/escalated' };
+        }
+        if (name === 'axon_apply_batch') return { verifyInvocations: 1, bisected: false, rejectedItems: [] };
+        throw new Error(`Unexpected tool: ${name}`);
+      },
+      verifyWaveTask: async () => {
+        verifyCalls += 1;
+        if (verifyCalls === 1) {
+          return {
+            passed: false,
+            publicPassed: true,
+            hiddenPassed: false,
+            summary: 'hidden tests failed (status 1) SECRET_HIDDEN_ASSERTION(0) == 42',
+          };
+        }
+        return { passed: true, publicPassed: true, hiddenPassed: true, summary: 'ok' };
+      },
+    });
+
+    const summary = await runSwarmWave({ wave: 'test-wave', confirmPaidRun: true, outDir }, deps);
+    assert.equal(dispatches.length, 2, 'expected primary dispatch plus a non-retry escalation dispatch');
+    const escalatedArgs = dispatches[1];
+    assert.equal(escalatedArgs.slotId, ESCALATION_SLOT);
+    assert.deepEqual(escalatedArgs.referenceFiles, ['tests/pub.test.ts']);
+
+    const marker = '\n\n## Previous Attempt Note\n';
+    const markerIndex = escalatedArgs.prompt.indexOf(marker);
+    assert.notEqual(markerIndex, -1, 'escalation prompt must carry a Previous Attempt Note section');
+    const handoff = escalatedArgs.prompt.slice(markerIndex + marker.length);
+    assert.ok(handoff.length > 0 && handoff.length <= 500, `handoff must be bounded, got ${handoff.length} chars`);
+    assert.ok(!handoff.includes('SECRET_HIDDEN_ASSERTION'), 'handoff must never leak hidden test assertions');
+    assert.ok(!handoff.includes('hidden.test.ts'), 'handoff must never leak hidden test paths');
+    assert.equal(summary.metrics.escalationCount, 1);
+    assert.equal(summary.metrics.qualifiedCount, 1);
   });
 });
 

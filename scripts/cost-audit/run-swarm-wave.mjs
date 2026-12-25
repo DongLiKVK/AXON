@@ -128,6 +128,37 @@ export function sanitizeDiag(text, limit = 1200) {
   return cleaned.length > limit ? `${cleaned.slice(0, limit)}…` : cleaned;
 }
 
+const HANDOFF_MAX_CHARS = 500;
+const HANDOFF_DETAIL_MAX_CHARS = 360;
+const HIDDEN_FAILURE_NOTE =
+  'Prior attempt passed public tests, but failed hidden contract edge cases. Re-read the full contract and double-check all boundary conditions, empty/invalid inputs, sorting, and rounding.';
+
+/**
+ * Bounded, sanitized note handed to an escalation attempt. Never echoes hidden
+ * test names, assertions or bodies: a hidden-contract failure degrades to a
+ * generic, actionable instruction instead of verification detail.
+ */
+export function buildEscalationHandoff(verification) {
+  const v = verification && typeof verification === 'object' ? verification : {};
+  const detailOf = limit =>
+    sanitizeDiag(typeof v.detail === 'string' ? v.detail : '', limit)
+      .replace(/\s+/g, ' ')
+      .trim();
+  if (v.publicPassed !== true) {
+    const detail = detailOf(HANDOFF_DETAIL_MAX_CHARS);
+    const note = detail
+      ? `Prior attempt failed public verification: ${detail}.`
+      : 'Prior attempt failed public verification.';
+    return note.slice(0, HANDOFF_MAX_CHARS);
+  }
+  if (v.hiddenPassed !== true) return HIDDEN_FAILURE_NOTE;
+  const detail = detailOf(HANDOFF_MAX_CHARS - 60);
+  return (detail ? `Prior attempt finished verification: ${detail}` : 'Prior attempt finished verification.').slice(
+    0,
+    HANDOFF_MAX_CHARS,
+  );
+}
+
 /* -------------------------------------------------------------- CLI parsing */
 
 function intFlag(flag, value, min = 0) {
@@ -337,12 +368,16 @@ const stageOf = task => (Number.isFinite(Number(task?.stage)) ? Number(task.stag
 
 const CONTEXT_MAX_FILE_BYTES = 4096;
 const CONTEXT_MAX_TOTAL_BYTES = 10240;
+const REFERENCE_FILES_MAX = 8;
 
-function readOnlyContextPaths(task, tasksById) {
+/** Paths that a writer may read but must never modify, ordered and deduplicated. */
+export function readOnlyContextPaths(task, tasksById) {
   const paths = [];
   const seen = new Set();
   const excluded = new Set();
-  for (const rel of Array.isArray(task?.hiddenTests) ? task.hiddenTests : []) {
+  const hidden = task?.hiddenTests;
+  const hiddenPaths = Array.isArray(hidden) ? hidden : hidden && typeof hidden === 'object' ? Object.keys(hidden) : [];
+  for (const rel of hiddenPaths) {
     if (typeof rel === 'string') excluded.add(rel);
   }
   for (const rel of Array.isArray(task?.ownedFiles) ? task.ownedFiles : []) {
@@ -601,7 +636,9 @@ export async function runSwarmWave(options = {}, deps = {}) {
 
   const runTask = async ({ task, record }) => {
     const tasksById = new Map(tasks.map(item => [taskIdOf(item), item]));
-    const prompt = buildPrompt(task, repoDir, tasksById);
+    // Native zero-read snapshots: paths only, contents are resolved server-side.
+    const referenceFiles = readOnlyContextPaths(task, tasksById).slice(0, REFERENCE_FILES_MAX);
+    const prompt = buildPrompt(task);
     const primary = await callAndWait('axon_dispatch', {
       role: 'writer',
       isolation: 'worktree',
@@ -611,6 +648,7 @@ export async function runSwarmWave(options = {}, deps = {}) {
       maxCostTier: 'paid_low',
       workspaceKey: repoDir,
       ownedFiles: task.ownedFiles,
+      ...(referenceFiles.length ? { referenceFiles } : {}),
       verifyCommand: task.publicVerifyCmd,
       timeoutMs: opts.timeoutMs,
       maxTurns: opts.maxTurns,
@@ -643,6 +681,7 @@ export async function runSwarmWave(options = {}, deps = {}) {
     record.reworkCount += 1;
     record.escalated = true;
     const diagnostic = sanitizeDiag(verification.detail || jobErrorText(job) || 'attempt 1 failed independent verification', 800);
+    const handoff = buildEscalationHandoff(verification);
     const failedWorktree = job?.failedWorktreePath ?? job?.result?.failedWorktreePath ?? null;
     const useRetry = job?.retryable === true && Boolean(failedWorktree);
     const escalation = useRetry
@@ -654,6 +693,7 @@ export async function runSwarmWave(options = {}, deps = {}) {
         maxTurns: opts.escalationMaxTurns,
         timeoutMs: opts.timeoutMs,
         hint: diagnostic,
+        diagnostic: handoff,
       }, ESCALATION_SLOT, record)
       : await callAndWait('axon_dispatch', {
         role: 'writer',
@@ -663,10 +703,11 @@ export async function runSwarmWave(options = {}, deps = {}) {
         maxCostTier: 'paid_low',
         workspaceKey: repoDir,
         ownedFiles: task.ownedFiles,
+        ...(referenceFiles.length ? { referenceFiles } : {}),
         verifyCommand: task.publicVerifyCmd,
         timeoutMs: opts.timeoutMs,
         maxTurns: opts.escalationMaxTurns,
-        prompt: `${prompt}\n\n## Attempt 1 failed independent verification (sanitized)\n${diagnostic}`,
+        prompt: `${prompt}\n\n## Previous Attempt Note\n${handoff}`,
       }, ESCALATION_SLOT, record);
     if (escalation.skipped) {
       record.skippedReason = escalation.reason;

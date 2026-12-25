@@ -9,8 +9,9 @@ use std::thread;
 use std::time::Duration;
 
 use axon_pool::{
-    BatchApplyItemInput, CostTier, DEFAULT_INLINE_UTF16_LIMIT, DaemonOptions, EndpointConfig,
-    IsolatedWorktree, PoolConfig, PoolLedger, PoolScheduler, apply_candidate_batch, spawn_daemon,
+    BatchApplyItemInput, CliAccountConfig, CostTier, DEFAULT_INLINE_UTF16_LIMIT, DaemonOptions,
+    EndpointConfig, IsolatedWorktree, PoolConfig, PoolLedger, PoolScheduler, apply_candidate_batch,
+    spawn_daemon,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -751,4 +752,79 @@ fn writer_dispatch_honors_pinned_paid_low_slot() {
     stop.store(true, Ordering::Release);
     daemon.stop();
     let _ = h_paid.join();
+}
+
+#[test]
+fn writer_dispatch_pinned_non_cli_slot_skips_cold_cli_probe() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (p_http, h_http) = spawn_scripted_writer("ctx", Arc::clone(&seen), Arc::clone(&stop));
+
+    let probe_marker = tmp.path().join("cli_probe_invoked.marker");
+    let cli_script = tmp.path().join("fake_cli_driver.mjs");
+    fs::write(
+        &cli_script,
+        format!(
+            "import fs from 'node:fs';\nfs.writeFileSync({}, 'probed');\nprocess.exit(1);\n",
+            serde_json::to_string(&probe_marker.to_string_lossy().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let mut cfg = PoolConfig::default();
+    cfg.policy.max_cost_tier = CostTier::FreePool;
+    cfg.policy.allow_external_writer = true;
+    cfg.cli_dispatch_script = Some(cli_script.to_string_lossy().into_owned());
+    cfg.cli_accounts.push(CliAccountConfig {
+        account: "slow-cli".into(),
+        display_name: "Slow CLI".into(),
+        enabled: true,
+        model: "gpt-5".into(),
+        rank: 1,
+        ..CliAccountConfig::default()
+    });
+    cfg.endpoints.push(EndpointConfig {
+        id: "slot-http-pinned".into(),
+        enabled: true,
+        rank: 10,
+        family: "openai".into(),
+        base_url: format!("http://127.0.0.1:{p_http}/v1"),
+        model: "mock".into(),
+        cost_tier: CostTier::FreePool,
+        supports_tools: true,
+        max_concurrency: 1,
+        ..EndpointConfig::default()
+    });
+
+    let sched = Arc::new(PoolScheduler::new(cfg, PoolLedger::open_in_memory().unwrap()).unwrap());
+    let daemon = spawn_daemon(make_opts(tmp.path(), true), sched).unwrap();
+
+    let (is_err, res) = mcp_call(
+        daemon.port(),
+        "axon_dispatch",
+        json!({
+            "role": "writer",
+            "async": false,
+            "slotId": "slot-http-pinned",
+            "workspaceKey": repo.to_string_lossy(),
+            "ownedFiles": ["src/a.txt"],
+            "maxCostTier": "free_pool",
+            "prompt": "Update a.txt"
+        }),
+    );
+    assert!(!is_err, "dispatch rpc error: {res}");
+    assert_eq!(res["job"]["status"], "completed", "{res}");
+    assert_eq!(res["job"]["result"]["slotId"], "slot-http-pinned", "{res}");
+    assert!(
+        !probe_marker.exists(),
+        "cold CLI probe should be skipped when writer dispatch is pinned to a non-CLI HTTP slot"
+    );
+
+    stop.store(true, Ordering::Release);
+    daemon.stop();
+    let _ = h_http.join();
 }

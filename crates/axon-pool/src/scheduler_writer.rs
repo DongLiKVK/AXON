@@ -240,7 +240,15 @@ impl PoolScheduler {
         };
         ctx.emit_stage("probing_slots");
         let cli_family_allowed = is_cli_family_allowed(req.family.as_deref());
-        if self.cli_driver.is_available() && cli_family_allowed && !self.has_warm_cli_probes() {
+        let pinned_non_cli = req
+            .slot_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && !s.trim().starts_with("cli:"));
+        if self.cli_driver.is_available()
+            && cli_family_allowed
+            && !pinned_non_cli
+            && !self.has_warm_cli_probes()
+        {
             let _ = self.probe_cli_if_needed(false, cancel);
         }
 
