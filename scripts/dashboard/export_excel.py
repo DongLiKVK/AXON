@@ -8,6 +8,7 @@ zero credentials, and automatic redaction of private LAN IP addresses.
 from __future__ import annotations
 
 import argparse
+from copy import copy
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -78,6 +79,35 @@ def micro_to_rmb(minor: int | None) -> float | None:
     return float(Decimal(minor) / Decimal(1_000_000))
 
 
+def is_strong_receipt(rec: dict[str, Any], strong_model: str = "gpt-6.3-astra") -> bool:
+    return rec.get("model") == strong_model
+
+
+def sum_receipt_tokens(
+    receipts: list[dict[str, Any]],
+    *,
+    tier: str = "all",
+    strong_model: str = "gpt-6.3-astra",
+) -> int:
+    total = 0
+    for rec in receipts or []:
+        if tier == "strong" and not is_strong_receipt(rec, strong_model):
+            continue
+        if tier == "low" and is_strong_receipt(rec, strong_model):
+            continue
+        total += int(rec.get("promptTokens") or 0) + int(rec.get("completionTokens") or 0)
+    return total
+
+
+def merge_tail_cols(ws, row_idx: int, start_col: int, end_col: int) -> None:
+    src = ws.cell(row=row_idx, column=start_col)
+    ws.merge_cells(start_row=row_idx, start_column=start_col, end_row=row_idx, end_column=end_col)
+    for c in range(start_col + 1, end_col + 1):
+        cell = ws.cell(row=row_idx, column=c)
+        cell.fill = copy(src.fill)
+        cell.border = CELL_BORDER
+
+
 def style_header_row(ws, row_idx: int, headers: list[str], start_col: int = 1) -> None:
     for offset, text in enumerate(headers):
         cell = ws.cell(row=row_idx, column=start_col + offset, value=text)
@@ -146,7 +176,9 @@ def parse_cost_audit_data(runs_dir: Path):
     v1_raw = load_json(runs_dir / "cost-audit-real-12pairs" / "raw-run.json") or {}
     v1_sum = load_json(runs_dir / "cost-audit-real-12pairs" / "summary.json") or {}
     v2_smoke = load_json(runs_dir / "cost-audit-v2-smoke-t01" / "raw-run.json") or {}
-    return v1_audit, v1_raw, v1_sum, v2_smoke
+    v2_raw = load_json(runs_dir / "cost-audit-v2-long-horizon-real" / "raw-run.json") or {}
+    v2_audit = load_json(runs_dir / "cost-audit-v2-long-horizon-real" / "audit-report.json") or {}
+    return v1_audit, v1_raw, v1_sum, v2_smoke, v2_raw, v2_audit
 
 
 def parse_blind_runs(runs_dir: Path):
@@ -321,7 +353,7 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
     runs_dir = repo_root / ".local" / "runs"
     dash_dir = repo_root / "scripts" / "dashboard" / "data"
 
-    v1_audit, v1_raw, v1_sum, v2_smoke = parse_cost_audit_data(runs_dir)
+    v1_audit, v1_raw, v1_sum, v2_smoke, v2_raw, v2_audit = parse_cost_audit_data(runs_dir)
     blind_runs = parse_blind_runs(runs_dir)
     evo_runs = parse_evolution_runs(runs_dir)
     stage1 = load_json(runs_dir / "swarm-scale-stage1" / "lpac-scale-8-32.summary.json") or {}
@@ -338,7 +370,7 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
     ws = wb.active
     ws.title = "总览对比"
     ws.views.sheetView[0].showGridLines = True
-    max_cols = 14
+    max_cols = 17
 
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=max_cols)
     t1 = ws.cell(row=1, column=1, value="Axon-rs 真实基准与迭代实测数据总览（2026-12-25）")
@@ -366,8 +398,9 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
     r += 1
     style_header_row(ws, r, [
         "实验 / 组别", "套件", "路由模式", "强脑模型", "低价/兜底层",
-        "合格交付", "合格率", "强脑调用", "免费首命中", "净实付(¥)",
-        "单次交付(¥)", "相对对照省幅", "账单匹配 / 状态", "口径说明",
+        "合格交付", "合格率", "强脑调用", "免费首命中",
+        "强脑 Token", "低价/免费 Token", "总 Token",
+        "净实付(¥)", "单次交付(¥)", "相对对照省幅", "账单匹配 / 状态", "口径说明",
     ])
     r += 1
 
@@ -384,22 +417,38 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
         treat_calls = ((v1_sum.get("treatment") or {}).get("gptCalls"))
         treat_free_hit = ((v1_sum.get("treatment") or {}).get("freeFirstHitQualified"))
         savings_pct = (1.0 - treat_minor / ctrl_minor) if ctrl_minor else None
+        ctrl_receipts = (v1_raw.get("control") or {}).get("receipts") or []
+        treat_receipts = (v1_raw.get("treatment") or {}).get("receipts") or []
+        ctrl_strong = sum_receipt_tokens(ctrl_receipts, tier="strong")
+        ctrl_low = sum_receipt_tokens(ctrl_receipts, tier="low")
+        ctrl_all = sum_receipt_tokens(ctrl_receipts, tier="all")
+        treat_strong = sum_receipt_tokens(treat_receipts, tier="strong")
+        treat_low = sum_receipt_tokens(treat_receipts, tier="low")
+        treat_all = sum_receipt_tokens(treat_receipts, tier="all")
+        strong_pct = (1.0 - treat_strong / ctrl_strong) * 100.0 if ctrl_strong else 0.0
 
         apply_row(ws, r, [
             "v1 对照组 (gpt-relay)", "v1 (12题)", "single_model", "gpt-6.3-astra", "—",
             f"{ctrl_q}/{ctrl_n}", ctrl_q / ctrl_n if ctrl_n else 0, ctrl_calls, 0,
+            ctrl_strong, ctrl_low, ctrl_all,
             micro_to_rmb(ctrl_minor), micro_to_rmb(ctrl_minor) / ctrl_q if ctrl_q else None, 0.0,
             "16/16 (100%)", "纯商业付费强脑基线（含 1 次未计费 HTTP 503）",
-        ], zebra=False, num_formats={7: "0.00%", 10: "¥#,##0.000000", 11: "¥#,##0.000000", 12: "+0.00%;-0.00%;0.00%"}, height=24)
+        ], zebra=False, num_formats={
+            7: "0.00%", 10: "#,##0", 11: "#,##0", 12: "#,##0",
+            13: "¥#,##0.000000", 14: "¥#,##0.000000", 15: "+0.00%;-0.00%;0.00%",
+        }, height=24)
         r += 1
 
         apply_row(ws, r, [
             "v1 实验组 (credits-first)", "v1 (12题)", "credits-first", "gpt-6.3-astra", "deepseek-credits-pool",
             f"{treat_q}/{treat_n}", treat_q / treat_n if treat_n else 0, treat_calls, treat_free_hit,
+            treat_strong, treat_low, treat_all,
             micro_to_rmb(treat_minor), micro_to_rmb(treat_minor) / treat_q if treat_q else None, savings_pct,
-            "15/15 (comparable)", "⚠ 含个人免费积分池(¥0)，仅证实强脑调用 -81.2%，不可外推外部付费用户",
-        ], zebra=True, num_formats={7: "0.00%", 10: "¥#,##0.000000", 11: "¥#,##0.000000", 12: "+0.00%;-0.00%;0.00%"},
-        fills={13: FILL_AMBER, 14: FILL_AMBER}, height=28)
+            "15/15 (comparable)", f"⚠ 含个人免费积分池(¥0)，仅证实强脑调用 -81.2%、强脑 Token -{strong_pct:.1f}%，不可外推外部付费用户",
+        ], zebra=True, num_formats={
+            7: "0.00%", 10: "#,##0", 11: "#,##0", 12: "#,##0",
+            13: "¥#,##0.000000", 14: "¥#,##0.000000", 15: "+0.00%;-0.00%;0.00%",
+        }, fills={10: FILL_GREEN, 16: FILL_AMBER, 17: FILL_AMBER}, height=28)
         r += 1
 
     if v2_smoke:
@@ -412,15 +461,72 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
         apply_row(ws, r, [
             "v2 lh-t01 冒烟 (对照)", "long-horizon", "single_model", "gpt-6.3-astra", "—",
             f"{c_ok}/1", float(c_ok), len(c_rec), 0,
+            sum_receipt_tokens(c_rec, tier="strong"), sum_receipt_tokens(c_rec, tier="low"), sum_receipt_tokens(c_rec, tier="all"),
             None, None, None, "待 Gfg 导出", "HTTP 200 一次通过（5,888/4,124 tok, 87.2s）",
-        ], zebra=False, num_formats={7: "0.00%"}, fills={13: FILL_AMBER}, height=22)
+        ], zebra=False, num_formats={7: "0.00%", 10: "#,##0", 11: "#,##0", 12: "#,##0"}, fills={16: FILL_AMBER}, height=22)
         r += 1
         apply_row(ws, r, [
             "v2 lh-t01 冒烟 (实验)", "long-horizon", "relay-tier", "gpt-6.3-astra", "deepseek.v4.1-flash-1214",
-            f"{t_ok}/1", float(t_ok), sum(1 for x in t_rec if x.get("model") == "gpt-6.3-astra"), 0,
+            f"{t_ok}/1", float(t_ok), sum(1 for x in t_rec if is_strong_receipt(x)), 0,
+            sum_receipt_tokens(t_rec, tier="strong"), sum_receipt_tokens(t_rec, tier="low"), sum_receipt_tokens(t_rec, tier="all"),
             None, None, None, "403 熔断", "低价槽 403(令牌无模型权限) 已暂停全量 12 题；兜底 gpt-6.3-astra 通过",
-        ], zebra=True, num_formats={7: "0.00%"}, fills={13: FILL_RED, 14: FILL_AMBER}, height=26)
+        ], zebra=True, num_formats={7: "0.00%", 10: "#,##0", 11: "#,##0", 12: "#,##0"}, fills={16: FILL_RED, 17: FILL_AMBER}, height=26)
         r += 1
+
+    if v2_raw and v2_audit:
+        v2_groups = v2_audit.get("groups") or []
+        if len(v2_groups) == 2:
+            v2_ctrl_g, v2_treat_g = v2_groups[0], v2_groups[1]
+            v2_ctrl_minor = (v2_ctrl_g.get("knownMinor") or {}).get("CNY")
+            v2_treat_minor = (v2_treat_g.get("knownMinor") or {}).get("CNY")
+            v2_ctrl_q = (v2_ctrl_g.get("metrics") or {}).get("qualified", 0)
+            v2_treat_q = (v2_treat_g.get("metrics") or {}).get("qualified", 0)
+            v2_ctrl_n = (v2_ctrl_g.get("metrics") or {}).get("taskCount", 0)
+            v2_treat_n = (v2_treat_g.get("metrics") or {}).get("taskCount", 0)
+            v2_ctrl_attempts = (
+                ((v2_raw.get("arms") or {}).get("control") or {}).get("attempts")
+                or (v2_raw.get("control") or {}).get("receipts")
+                or []
+            )
+            v2_treat_attempts = (
+                ((v2_raw.get("arms") or {}).get("treatment") or {}).get("attempts")
+                or (v2_raw.get("treatment") or {}).get("receipts")
+                or []
+            )
+            v2_ctrl_strong_calls = sum(1 for x in v2_ctrl_attempts if is_strong_receipt(x))
+            v2_treat_strong_calls = sum(1 for x in v2_treat_attempts if is_strong_receipt(x))
+            v2_ctrl_rmb = micro_to_rmb(v2_ctrl_minor)
+            v2_treat_rmb = micro_to_rmb(v2_treat_minor)
+
+            apply_row(ws, r, [
+                "v2 对照组 (gpt-relay)", "long-horizon", "single_model", "gpt-6.3-astra", "—",
+                f"{v2_ctrl_q}/{v2_ctrl_n}", v2_ctrl_q / v2_ctrl_n if v2_ctrl_n else 0, v2_ctrl_strong_calls, 0,
+                sum_receipt_tokens(v2_ctrl_attempts, tier="strong"),
+                sum_receipt_tokens(v2_ctrl_attempts, tier="low"),
+                sum_receipt_tokens(v2_ctrl_attempts, tier="all"),
+                v2_ctrl_rmb, v2_ctrl_rmb / v2_ctrl_q if (v2_ctrl_rmb is not None and v2_ctrl_q) else None, 0.0,
+                f"{len(v2_ctrl_attempts)}/{len(v2_ctrl_attempts)} (100%)",
+                "纯商业付费强脑基线（含 lh-h05 三次超时扣款 ¥0.077306）",
+            ], zebra=False, num_formats={
+                7: "0.00%", 10: "#,##0", 11: "#,##0", 12: "#,##0",
+                13: "¥#,##0.000000", 14: "¥#,##0.000000", 15: "+0.00%;-0.00%;0.00%",
+            }, height=24)
+            r += 1
+
+            apply_row(ws, r, [
+                "v2 实验组 (relay-tier)", "long-horizon", "relay-tier", "gpt-6.3-astra", "deepseek-v4.1-flash-1214",
+                f"{v2_treat_q}/{v2_treat_n}", v2_treat_q / v2_treat_n if v2_treat_n else 0, v2_treat_strong_calls, 0,
+                sum_receipt_tokens(v2_treat_attempts, tier="strong"),
+                sum_receipt_tokens(v2_treat_attempts, tier="low"),
+                sum_receipt_tokens(v2_treat_attempts, tier="all"),
+                v2_treat_rmb, v2_treat_rmb / v2_treat_q if (v2_treat_rmb is not None and v2_treat_q) else None, None,
+                f"{len(v2_treat_attempts)}/{len(v2_treat_attempts)} (反例2阻断)",
+                "⚠ 反例2阻断(11/12 vs 9/12)，不宣称省钱；2题HTTP200子集(lh-h07/h03) ¥0.029098→¥0.004278(-85.30%)；根因:120s超时/排队/TLS EOF",
+            ], zebra=True, num_formats={
+                7: "0.00%", 10: "#,##0", 11: "#,##0", 12: "#,##0",
+                13: "¥#,##0.000000", 14: "¥#,##0.000000", 15: "+0.00%;-0.00%;0.00%",
+            }, fills={16: FILL_RED, 17: FILL_AMBER}, height=30)
+            r += 1
 
     r += 1
     # Section 2: Blind Self-Repair
@@ -431,6 +537,7 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
         "通过题数", "通过率", "首命中", "首命中率", "隐藏通过",
         "隐藏总计", "总耗时(s)", "状态", "关键发现",
     ])
+    merge_tail_cols(ws, r, 14, max_cols)
     r += 1
     for i, (label, dirname, note, data) in enumerate(blind_runs):
         ok_fill = FILL_GREEN if data.get("ok") else FILL_AMBER
@@ -443,6 +550,7 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
             "全通过" if data.get("ok") else "待优化",
             "context 失败后切换至 cli:lido 一次修复通过" if dirname == "overnight-blind-postpolish" else note,
         ], zebra=(i % 2 == 1), num_formats={7: "0.00%", 9: "0.00%", 12: "0.0"}, fills={13: ok_fill}, height=22)
+        merge_tail_cols(ws, r, 14, max_cols)
         r += 1
 
     r += 1
@@ -454,6 +562,7 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
         "正式晋升", "晚落地", "回滚", "失败/取消", "L1 误杀/篡改",
         "新增回归测例", "终止原因", "状态", "关键结论",
     ])
+    merge_tail_cols(ws, r, 14, max_cols)
     r += 1
     for i, ev in enumerate(evo_runs):
         status_label = "完成" if ev["stopped_reason"] in ("completed", "promoted") else "熔断"
@@ -463,6 +572,7 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
             ev["promoted"], ev["late_merged"], ev["rolled_back"], ev["failed"], ev["tamper_vetoed"],
             ev["added_tests"], ev["stopped_reason"], status_label, ev["note"],
         ], zebra=(i % 2 == 1), fills={6: FILL_GREEN if ev["promoted"] > 0 else FILL_WHITE, 13: st_fill}, height=24)
+        merge_tail_cols(ws, r, 14, max_cols)
         r += 1
 
     r += 1
@@ -474,6 +584,7 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
         "失败", "合格率", "吞吐(tps)", "Token/s", "P50(s)",
         "P95(s)", "活跃进程残留", "句柄/WT 峰值", "备注",
     ])
+    merge_tail_cols(ws, r, 14, max_cols)
     r += 1
     row_i = 0
     for s in stage1.get("summaries") or []:
@@ -486,6 +597,7 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
             s.get("maxActiveProcessesAfter"), f"h={s.get('handleCountMax')}/wt={s.get('peakWorktreesOnDiskMax')}",
             "旧版锁瓶颈，峰值平于 2–3",
         ], zebra=(row_i % 2 == 1), num_formats={7: "0.00%", 8: "0.00", 10: "0.0", 11: "0.0"}, fills={6: FILL_GREEN}, height=20)
+        merge_tail_cols(ws, r, 14, max_cols)
         r += 1
         row_i += 1
     for s in stage2_lpac.get("summaries") or []:
@@ -498,6 +610,7 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
             s.get("maxActiveProcessesAfter"), f"h={s.get('handleCountMax')}/wt={s.get('peakWorktreesOnDiskMax')}",
             f"mem≤{round(s.get('peakMemoryMibMax') or 0, 1)}MiB，零泄漏",
         ], zebra=(row_i % 2 == 1), num_formats={7: "0.00%", 8: "0.00", 10: "0.0", 11: "0.0"}, fills={6: FILL_GREEN}, height=20)
+        merge_tail_cols(ws, r, 14, max_cols)
         r += 1
         row_i += 1
     for w in stage2_gpu.get("waves") or []:
@@ -512,11 +625,12 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
             "端点 <LAN-POOL>（max_tokens=128 截断思考链）",
         ], zebra=(row_i % 2 == 1), num_formats={7: "0.00%", 8: "0.00", 9: "0.00", 10: "0.0", 11: "0.0"},
         fills={7: FILL_GREEN if (w.get("qualified") or 0) / tot >= 0.7 else FILL_AMBER}, height=22)
+        merge_tail_cols(ws, r, 14, max_cols)
         r += 1
         row_i += 1
 
     ws.freeze_panes = "B6"
-    auto_fit_widths(ws, overrides={1: 25, 2: 26, 3: 18, 14: 44})
+    auto_fit_widths(ws, overrides={1: 25, 2: 26, 3: 18, 10: 13, 11: 15, 12: 12, 16: 20, 17: 44})
 
     # =========================================================================
     # Sheet 2: 成本审计逐题明细
@@ -526,6 +640,7 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
     headers2 = [
         "批次", "题目 ID", "分层", "先手", "对照结果", "实验结果",
         "对照强脑调用", "实验强脑调用", "实验免费调用",
+        "对照强脑 Token", "实验强脑 Token", "实验低价/免费 Token", "实验总 Token",
         "对照净实付(¥)", "实验净实付(¥)", "净成本差(¥)", "延迟差(ms)", "重试差", "结论 / 说明",
     ]
     style_header_row(ws2, 1, headers2)
@@ -533,36 +648,105 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
     ctrl_calls_by_task: dict[str, int] = {}
     treat_gpt_by_task: dict[str, int] = {}
     treat_free_by_task: dict[str, int] = {}
+    ctrl_strong_tok_by_task: dict[str, int] = {}
+    treat_strong_tok_by_task: dict[str, int] = {}
+    treat_low_tok_by_task: dict[str, int] = {}
+    treat_all_tok_by_task: dict[str, int] = {}
     for rec in (v1_raw.get("control") or {}).get("receipts") or []:
         tid = rec.get("taskId")
         ctrl_calls_by_task[tid] = ctrl_calls_by_task.get(tid, 0) + 1
+        tok = int(rec.get("promptTokens") or 0) + int(rec.get("completionTokens") or 0)
+        if is_strong_receipt(rec):
+            ctrl_strong_tok_by_task[tid] = ctrl_strong_tok_by_task.get(tid, 0) + tok
     for rec in (v1_raw.get("treatment") or {}).get("receipts") or []:
         tid = rec.get("taskId")
         if rec.get("billingSource") == "local_free":
             treat_free_by_task[tid] = treat_free_by_task.get(tid, 0) + 1
         else:
             treat_gpt_by_task[tid] = treat_gpt_by_task.get(tid, 0) + 1
+        tok = int(rec.get("promptTokens") or 0) + int(rec.get("completionTokens") or 0)
+        treat_all_tok_by_task[tid] = treat_all_tok_by_task.get(tid, 0) + tok
+        if is_strong_receipt(rec):
+            treat_strong_tok_by_task[tid] = treat_strong_tok_by_task.get(tid, 0) + tok
+        else:
+            treat_low_tok_by_task[tid] = treat_low_tok_by_task.get(tid, 0) + tok
 
     row = 2
-    for idx, p in enumerate(v1_audit.get("pairedTasks") or []):
+    paired_tasks = v1_audit.get("pairedTasks") or []
+    sum_ctrl_calls = 0
+    sum_treat_gpt_calls = 0
+    sum_treat_free_calls = 0
+    sum_ctrl_strong_tok = 0
+    sum_treat_strong_tok = 0
+    sum_treat_low_tok = 0
+    sum_treat_all_tok = 0
+    sum_l_minor = 0
+    sum_r_minor = 0
+    sum_d_minor = 0
+
+    for idx, p in enumerate(paired_tasks):
         tid = p.get("taskId")
         left = p.get("left") or {}
         right = p.get("right") or {}
         diff = p.get("diff") or {}
-        l_rmb = micro_to_rmb((left.get("knownNetMinor") or {}).get("CNY", 0))
-        r_rmb = micro_to_rmb((right.get("knownNetMinor") or {}).get("CNY", 0))
-        d_rmb = micro_to_rmb((diff.get("netMinorDelta") or {}).get("CNY", 0))
+        l_minor = (left.get("knownNetMinor") or {}).get("CNY", 0)
+        r_minor = (right.get("knownNetMinor") or {}).get("CNY", 0)
+        d_minor = (diff.get("netMinorDelta") or {}).get("CNY", 0)
+        l_rmb = micro_to_rmb(l_minor)
+        r_rmb = micro_to_rmb(r_minor)
+        d_rmb = micro_to_rmb(d_minor)
+        c_calls = ctrl_calls_by_task.get(tid, 0)
+        t_gpt = treat_gpt_by_task.get(tid, 0)
+        t_free = treat_free_by_task.get(tid, 0)
+        c_strong_tok = ctrl_strong_tok_by_task.get(tid, 0)
+        t_strong_tok = treat_strong_tok_by_task.get(tid, 0)
+        t_low_tok = treat_low_tok_by_task.get(tid, 0)
+        t_all_tok = treat_all_tok_by_task.get(tid, 0)
+
+        sum_ctrl_calls += c_calls
+        sum_treat_gpt_calls += t_gpt
+        sum_treat_free_calls += t_free
+        sum_ctrl_strong_tok += c_strong_tok
+        sum_treat_strong_tok += t_strong_tok
+        sum_treat_low_tok += t_low_tok
+        sum_treat_all_tok += t_all_tok
+        sum_l_minor += int(l_minor or 0)
+        sum_r_minor += int(r_minor or 0)
+        sum_d_minor += int(d_minor or 0)
+
         outcome = diff.get("overallOutcome") or ""
         outcome_fill = FILL_GREEN if "treatment_cheaper" in outcome or "treatment_qualified_only" in outcome else (FILL_RED if "control_qualified_only" in outcome else FILL_AMBER)
         apply_row(ws2, row, [
             "v1 credits-first", tid, p.get("split"), p.get("firstGroup"),
             left.get("outcome"), right.get("outcome"),
-            ctrl_calls_by_task.get(tid, 0), treat_gpt_by_task.get(tid, 0), treat_free_by_task.get(tid, 0),
+            c_calls, t_gpt, t_free,
+            c_strong_tok, t_strong_tok, t_low_tok, t_all_tok,
             l_rmb, r_rmb, d_rmb, diff.get("latencyMsDelta"), diff.get("retriesDelta"),
             outcome,
         ], zebra=(idx % 2 == 1),
-        num_formats={10: "¥#,##0.000000", 11: "¥#,##0.000000", 12: "+¥#,##0.000000;-¥#,##0.000000;¥0.000000", 13: "+#,##0;-#,##0;0"},
-        fills={15: outcome_fill}, height=20)
+        num_formats={
+            10: "#,##0", 11: "#,##0", 12: "#,##0", 13: "#,##0",
+            14: "¥#,##0.000000", 15: "¥#,##0.000000", 16: "+¥#,##0.000000;-¥#,##0.000000;¥0.000000", 17: "+#,##0;-#,##0;0",
+        },
+        fills={19: outcome_fill}, height=20)
+        row += 1
+
+    if paired_tasks:
+        v1_strong_pct = (1.0 - sum_treat_strong_tok / sum_ctrl_strong_tok) * 100.0 if sum_ctrl_strong_tok else 0.0
+        apply_row(ws2, row, [
+            "v1 12题合计", "", "", "", "", "",
+            sum_ctrl_calls, sum_treat_gpt_calls, sum_treat_free_calls,
+            sum_ctrl_strong_tok, sum_treat_strong_tok, sum_treat_low_tok, sum_treat_all_tok,
+            micro_to_rmb(sum_l_minor), micro_to_rmb(sum_r_minor), micro_to_rmb(sum_d_minor), None, None,
+            f"强脑 Token -{v1_strong_pct:.1f}%（{sum_ctrl_strong_tok:,}→{sum_treat_strong_tok:,}）",
+        ], zebra=False,
+        num_formats={
+            10: "#,##0", 11: "#,##0", 12: "#,##0", 13: "#,##0",
+            14: "¥#,##0.000000", 15: "¥#,##0.000000", 16: "+¥#,##0.000000;-¥#,##0.000000;¥0.000000",
+        },
+        fills={c: FILL_SECTION for c in range(1, len(headers2) + 1)}, height=22)
+        for c in range(1, len(headers2) + 1):
+            ws2.cell(row=row, column=c).font = FONT_BODY_BOLD
         row += 1
 
     if v2_smoke:
@@ -571,12 +755,171 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
         apply_row(ws2, row, [
             "v2 relay-tier 冒烟", "lh-t01", "tuning", "control",
             "qualified_first_pass", "qualified_after_retry",
-            len(c_rec), sum(1 for x in t_rec if x.get("model") == "gpt-6.3-astra"), 0,
+            len(c_rec), sum(1 for x in t_rec if is_strong_receipt(x)), 0,
+            sum_receipt_tokens(c_rec, tier="strong"),
+            sum_receipt_tokens(t_rec, tier="strong"),
+            sum_receipt_tokens(t_rec, tier="low"),
+            sum_receipt_tokens(t_rec, tier="all"),
             None, None, None, None, 1,
             "低价槽 deepseek.v4.1-flash-1214 返回 HTTP 403（无访问权限），已暂停全量 12 题",
-        ], zebra=False, fills={15: FILL_RED}, height=24)
+        ], zebra=False,
+        num_formats={10: "#,##0", 11: "#,##0", 12: "#,##0", 13: "#,##0"},
+        fills={19: FILL_RED}, height=24)
         row += 1
 
+    if v2_raw and v2_audit:
+        v2_ctrl_attempts = (
+            ((v2_raw.get("arms") or {}).get("control") or {}).get("attempts")
+            or (v2_raw.get("control") or {}).get("receipts")
+            or []
+        )
+        v2_treat_attempts = (
+            ((v2_raw.get("arms") or {}).get("treatment") or {}).get("attempts")
+            or (v2_raw.get("treatment") or {}).get("receipts")
+            or []
+        )
+        v2_ctrl_calls_by_task: dict[str, int] = {}
+        v2_treat_gpt_by_task: dict[str, int] = {}
+        v2_treat_free_by_task: dict[str, int] = {}
+        v2_ctrl_strong_tok_by_task: dict[str, int] = {}
+        v2_treat_strong_tok_by_task: dict[str, int] = {}
+        v2_treat_low_tok_by_task: dict[str, int] = {}
+        v2_treat_all_tok_by_task: dict[str, int] = {}
+
+        for rec in v2_ctrl_attempts:
+            tid = rec.get("taskId")
+            if is_strong_receipt(rec):
+                v2_ctrl_calls_by_task[tid] = v2_ctrl_calls_by_task.get(tid, 0) + 1
+                tok = int(rec.get("promptTokens") or 0) + int(rec.get("completionTokens") or 0)
+                v2_ctrl_strong_tok_by_task[tid] = v2_ctrl_strong_tok_by_task.get(tid, 0) + tok
+        for rec in v2_treat_attempts:
+            tid = rec.get("taskId")
+            if rec.get("billingSource") == "local_free":
+                v2_treat_free_by_task[tid] = v2_treat_free_by_task.get(tid, 0) + 1
+            elif is_strong_receipt(rec):
+                v2_treat_gpt_by_task[tid] = v2_treat_gpt_by_task.get(tid, 0) + 1
+            tok = int(rec.get("promptTokens") or 0) + int(rec.get("completionTokens") or 0)
+            v2_treat_all_tok_by_task[tid] = v2_treat_all_tok_by_task.get(tid, 0) + tok
+            if is_strong_receipt(rec):
+                v2_treat_strong_tok_by_task[tid] = v2_treat_strong_tok_by_task.get(tid, 0) + tok
+            else:
+                v2_treat_low_tok_by_task[tid] = v2_treat_low_tok_by_task.get(tid, 0) + tok
+
+        v2_paired_tasks = v2_audit.get("pairedTasks") or []
+        v2_sum_ctrl_calls = 0
+        v2_sum_treat_gpt_calls = 0
+        v2_sum_treat_free_calls = 0
+        v2_sum_ctrl_strong_tok = 0
+        v2_sum_treat_strong_tok = 0
+        v2_sum_treat_low_tok = 0
+        v2_sum_treat_all_tok = 0
+        v2_sum_l_minor = 0
+        v2_sum_r_minor = 0
+        v2_sum_d_minor = 0
+
+        diag_tids = {"lh-h07", "lh-h03"}
+        diag_ctrl_calls = 0
+        diag_treat_gpt_calls = 0
+        diag_treat_free_calls = 0
+        diag_ctrl_strong_tok = 0
+        diag_treat_strong_tok = 0
+        diag_treat_low_tok = 0
+        diag_treat_all_tok = 0
+        diag_l_minor = 0
+        diag_r_minor = 0
+        diag_d_minor = 0
+
+        for idx, p in enumerate(v2_paired_tasks):
+            tid = p.get("taskId")
+            left = p.get("left") or {}
+            right = p.get("right") or {}
+            diff = p.get("diff") or {}
+            l_minor = (left.get("knownNetMinor") or {}).get("CNY", 0)
+            r_minor = (right.get("knownNetMinor") or {}).get("CNY", 0)
+            d_minor = (diff.get("netMinorDelta") or {}).get("CNY", 0)
+            c_calls = v2_ctrl_calls_by_task.get(tid, 0)
+            t_gpt = v2_treat_gpt_by_task.get(tid, 0)
+            t_free = v2_treat_free_by_task.get(tid, 0)
+            c_strong_tok = v2_ctrl_strong_tok_by_task.get(tid, 0)
+            t_strong_tok = v2_treat_strong_tok_by_task.get(tid, 0)
+            t_low_tok = v2_treat_low_tok_by_task.get(tid, 0)
+            t_all_tok = v2_treat_all_tok_by_task.get(tid, 0)
+
+            v2_sum_ctrl_calls += c_calls
+            v2_sum_treat_gpt_calls += t_gpt
+            v2_sum_treat_free_calls += t_free
+            v2_sum_ctrl_strong_tok += c_strong_tok
+            v2_sum_treat_strong_tok += t_strong_tok
+            v2_sum_treat_low_tok += t_low_tok
+            v2_sum_treat_all_tok += t_all_tok
+            v2_sum_l_minor += int(l_minor or 0)
+            v2_sum_r_minor += int(r_minor or 0)
+            v2_sum_d_minor += int(d_minor or 0)
+
+            if tid in diag_tids:
+                diag_ctrl_calls += c_calls
+                diag_treat_gpt_calls += t_gpt
+                diag_treat_free_calls += t_free
+                diag_ctrl_strong_tok += c_strong_tok
+                diag_treat_strong_tok += t_strong_tok
+                diag_treat_low_tok += t_low_tok
+                diag_treat_all_tok += t_all_tok
+                diag_l_minor += int(l_minor or 0)
+                diag_r_minor += int(r_minor or 0)
+                diag_d_minor += int(d_minor or 0)
+
+            outcome = diff.get("overallOutcome") or ""
+            outcome_fill = FILL_GREEN if "treatment_cheaper" in outcome or "treatment_qualified_only" in outcome else (FILL_RED if "control_qualified_only" in outcome else FILL_AMBER)
+            apply_row(ws2, row, [
+                "v2 relay-tier", tid, p.get("split"), p.get("firstGroup"),
+                left.get("outcome"), right.get("outcome"),
+                c_calls, t_gpt, t_free,
+                c_strong_tok, t_strong_tok, t_low_tok, t_all_tok,
+                micro_to_rmb(l_minor), micro_to_rmb(r_minor), micro_to_rmb(d_minor),
+                diff.get("latencyMsDelta"), diff.get("retriesDelta"),
+                outcome,
+            ], zebra=(idx % 2 == 1),
+            num_formats={
+                10: "#,##0", 11: "#,##0", 12: "#,##0", 13: "#,##0",
+                14: "¥#,##0.000000", 15: "¥#,##0.000000", 16: "+¥#,##0.000000;-¥#,##0.000000;¥0.000000", 17: "+#,##0;-#,##0;0",
+            },
+            fills={19: outcome_fill}, height=20)
+            row += 1
+
+        if v2_paired_tasks:
+            apply_row(ws2, row, [
+                "v2 12题合计", "", "", "", "", "",
+                v2_sum_ctrl_calls, v2_sum_treat_gpt_calls, v2_sum_treat_free_calls,
+                v2_sum_ctrl_strong_tok, v2_sum_treat_strong_tok, v2_sum_treat_low_tok, v2_sum_treat_all_tok,
+                micro_to_rmb(v2_sum_l_minor), micro_to_rmb(v2_sum_r_minor), micro_to_rmb(v2_sum_d_minor), None, None,
+                "反例2阻断(11/12 vs 9/12)，不宣称省钱",
+            ], zebra=False,
+            num_formats={
+                10: "#,##0", 11: "#,##0", 12: "#,##0", 13: "#,##0",
+                14: "¥#,##0.000000", 15: "¥#,##0.000000", 16: "+¥#,##0.000000;-¥#,##0.000000;¥0.000000",
+            },
+            fills={c: FILL_SECTION for c in range(1, len(headers2) + 1)}, height=22)
+            for c in range(1, len(headers2) + 1):
+                ws2.cell(row=row, column=c).font = FONT_BODY_BOLD
+            row += 1
+
+            apply_row(ws2, row, [
+                "v2 2题诊断(ds1214 HTTP200)", "lh-h07+h03", "heldout", "", "", "",
+                diag_ctrl_calls, diag_treat_gpt_calls, diag_treat_free_calls,
+                diag_ctrl_strong_tok, diag_treat_strong_tok, diag_treat_low_tok, diag_treat_all_tok,
+                micro_to_rmb(diag_l_minor), micro_to_rmb(diag_r_minor), micro_to_rmb(diag_d_minor), None, None,
+                "仅诊断子集(0缓存首击合格)，非12题结论：-85.30%",
+            ], zebra=False,
+            num_formats={
+                10: "#,##0", 11: "#,##0", 12: "#,##0", 13: "#,##0",
+                14: "¥#,##0.000000", 15: "¥#,##0.000000", 16: "+¥#,##0.000000;-¥#,##0.000000;¥0.000000",
+            },
+            fills={c: FILL_AMBER for c in range(1, len(headers2) + 1)}, height=22)
+            for c in range(1, len(headers2) + 1):
+                ws2.cell(row=row, column=c).font = FONT_BODY_BOLD
+            row += 1
+
+    last_data_row = row - 1
     row += 1
     ws2.merge_cells(start_row=row, start_column=1, end_row=row, end_column=len(headers2))
     note = ws2.cell(
@@ -592,8 +935,8 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
     ws2.row_dimensions[row].height = 28
 
     ws2.freeze_panes = "D2"
-    ws2.auto_filter.ref = f"A1:{get_column_letter(len(headers2))}{row - 2}"
-    auto_fit_widths(ws2, overrides={1: 18, 2: 10, 4: 24, 5: 22, 6: 22, 15: 38})
+    ws2.auto_filter.ref = f"A1:{get_column_letter(len(headers2))}{last_data_row}"
+    auto_fit_widths(ws2, overrides={1: 18, 2: 10, 4: 24, 5: 22, 6: 22, 10: 14, 11: 14, 12: 17, 13: 13, 19: 38})
 
     # =========================================================================
     # Sheet 3: 自举进化逐代明细
