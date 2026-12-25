@@ -540,6 +540,7 @@ pub struct PoolScheduler {
     pub(crate) online_policy: OnlineRoutingPolicy,
     pub(crate) host_guard: Mutex<HostGuard>,
     pub(super) admission_lock: Mutex<()>,
+    pub(crate) adaptive_admission: crate::adaptive_admission::AdaptiveAdmissionController,
     pub(super) slot_notify_epoch: Mutex<u64>,
     pub(super) slot_notify_cv: Condvar,
 }
@@ -634,6 +635,7 @@ impl PoolScheduler {
             },
             host_guard,
             admission_lock: Mutex::new(()),
+            adaptive_admission: crate::adaptive_admission::AdaptiveAdmissionController::new(),
             slot_notify_epoch: Mutex::new(0),
             slot_notify_cv: Condvar::new(),
         })
@@ -1210,6 +1212,39 @@ impl PoolScheduler {
             cli_global_permit: Some(cli_global_permit),
             _notify: SlotNotifyGuard(self),
         })
+    }
+
+    /// Register a pending verification phase (exempt from dispatch permits).
+    pub fn enter_pending_verify(&self) -> crate::adaptive_admission::PendingVerifyGuard<'_> {
+        self.adaptive_admission.enter_pending_verify()
+    }
+
+    /// Register a coordinator wait (exempt from dispatch permits; never touches backpressure).
+    pub fn enter_coordinator_wait(&self) -> crate::adaptive_admission::CoordinatorWaitGuard<'_> {
+        self.adaptive_admission.enter_coordinator_wait()
+    }
+
+    pub fn pending_verify_count(&self) -> usize {
+        self.adaptive_admission.pending_verify_count()
+    }
+
+    pub fn coordinator_waiting_count(&self) -> usize {
+        self.adaptive_admission.coordinator_waiting_count()
+    }
+
+    /// Effective dispatch width for `mode`, using the configured global cap and live in-flight count.
+    pub fn adaptive_dispatch_width(
+        &self,
+        mode: crate::adaptive_admission::PoolConcurrencyMode,
+        queued_depth: usize,
+    ) -> usize {
+        let hg = self.host_guard_status();
+        self.adaptive_admission.effective_dispatch_width(
+            mode,
+            hg.effective_global_concurrency,
+            queued_depth,
+            self.global_limiter.in_flight(),
+        )
     }
 
     /// Refresh CLI account quota/health cache via `dispatch.mjs report` when missing or stale.

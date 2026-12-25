@@ -3,6 +3,12 @@
 #[cfg(all(target_env = "gnu", target_arch = "x86_64"))]
 mod cargo_tools;
 pub mod platform;
+pub mod probe;
+pub use probe::{
+    SandboxCleanupState, SandboxProbeReport, evaluate_probe_outcome, probe_native_sandbox_cached,
+    probe_native_sandbox_fresh, reset_sandbox_probe_cache,
+};
+
 mod windows;
 pub use windows::{
     AclGrantMetrics, Child, DEFAULT_ACL_PRECHECK_MAX_ENTRIES, Usage, bind_fleet, bind_swarm,

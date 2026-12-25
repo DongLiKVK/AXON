@@ -3,6 +3,7 @@
 
 pub mod http_client;
 pub mod legacy;
+pub mod mockllm;
 pub mod replay;
 pub mod resilience;
 pub mod types;

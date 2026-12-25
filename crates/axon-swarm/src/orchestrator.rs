@@ -1,11 +1,14 @@
 //! Concurrent multi-worker DAG orchestrator backed by `SqliteStore` and real `node --test`.
 
 use crate::dag::{DagTaskSpec, SwarmError, verify_diff_within_ownership};
+#[cfg(test)]
+use crate::dispatch_policy::decide_dispatch_admission;
 use crate::dispatch_policy::{
-    DispatchCapAction, SingleSettlementAction, WaveCostDecision, WorkerAbortInput,
-    WorkerBudgetSpec, decide_dispatch_admission, decide_single_settlement, evaluate_wave_cost,
-    plan_aborted_wave_reconciliation,
+    AdaptiveAdmissionInput, DispatchCapAction, SingleSettlementAction, WaveCostDecision,
+    WorkerAbortInput, WorkerBudgetSpec, decide_adaptive_dispatch_admission,
+    decide_single_settlement, evaluate_wave_cost, plan_aborted_wave_reconciliation,
 };
+use crate::spin_breaker::{DEFAULT_ZERO_PROGRESS_ROUNDS, SpinBreakerDecision, SpinCircuitBreaker};
 use crate::worktree::{
     SwarmWorktreeOwnership, capture_changed_files, commit_all, create_owned_worktree,
     is_dirty_tracked, preserve_patch, remove_owned_worktree,
@@ -33,6 +36,31 @@ pub trait SwarmControl: Sync {
         cfg: &BenchConfig,
     ) -> Result<RunOutcome, SwarmError> {
         run_repo_tests(repo, tests, cfg)
+    }
+    fn integration_depends(&self, _task_id: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn concurrency_mode(&self) -> crate::dispatch_policy::ConcurrencyMode {
+        crate::dispatch_policy::ConcurrencyMode::Fixed
+    }
+    fn pending_verify_count(&self) -> usize {
+        0
+    }
+    fn queued_depth(&self) -> usize {
+        0
+    }
+    fn observe_progress(
+        &self,
+        _active: usize,
+        _completed: usize,
+    ) -> Option<crate::spin_breaker::ProgressObservation> {
+        None
+    }
+    fn acceptance_receipt_override(
+        &self,
+        _task_id: &str,
+    ) -> Option<crate::acceptance::AcceptanceReceipt> {
+        None
     }
 }
 
@@ -138,6 +166,10 @@ pub(super) struct PreparedWorker {
     pub(super) changed_files: Vec<String>,
     pub(super) verify_outcome: RunOutcome,
     pub(super) candidate_err: Option<String>,
+    #[allow(dead_code)]
+    pub(super) candidate_tree_digest: String,
+    #[allow(dead_code)]
+    pub(super) generation: u64,
 }
 
 pub(super) fn outcome_passed(outcome: &RunOutcome) -> bool {
@@ -519,6 +551,9 @@ impl ReservedWave<'_> {
             };
             commit_all(dir, &message)?;
         }
+        let candidate_tree_digest =
+            crate::worktree::git(dir, &["rev-parse", "--verify", "HEAD^{tree}"])?;
+        let generation = self.index.map_or(1, |i| (i as u64) + 1);
         let changed_files = capture_changed_files(dir, self.baseline, "HEAD")?;
         // Reject through the normal failed-attempt path so dispatched holds settle.
         let candidate_err = if changed_files.is_empty() && !w.task.owned_files.is_empty() {
@@ -538,6 +573,8 @@ impl ReservedWave<'_> {
             changed_files,
             verify_outcome,
             candidate_err,
+            candidate_tree_digest,
+            generation,
         })
     }
 
@@ -775,6 +812,54 @@ impl ReservedWave<'_> {
         }
     }
 
+    fn poll_dispatch_action(
+        control: &dyn SwarmControl,
+        next: usize,
+        total_workers: usize,
+        in_flight: usize,
+        aborted: bool,
+    ) -> Result<DispatchCapAction, SwarmError> {
+        let cap = control.parallelism()?;
+        Ok(decide_adaptive_dispatch_admission(AdaptiveAdmissionInput {
+            mode: control.concurrency_mode(),
+            fixed_cap: cap,
+            next_idx: next,
+            total_workers,
+            in_flight,
+            pending_verify: control.pending_verify_count(),
+            queued_depth: control.queued_depth(),
+            coordinator_waiting: true,
+            aborted,
+        }))
+    }
+
+    fn maybe_trip_spin(
+        spin_breaker: &mut SpinCircuitBreaker,
+        spin_tripped: &mut bool,
+        control: &dyn SwarmControl,
+        repo: &Path,
+        cfg: &BenchConfig,
+        active: usize,
+        completed: usize,
+    ) -> Option<SwarmError> {
+        if *spin_tripped {
+            return None;
+        }
+        let obs = control.observe_progress(active, completed)?;
+        if matches!(
+            spin_breaker.observe(&obs),
+            SpinBreakerDecision::TripToIndependentVerify { .. }
+        ) {
+            *spin_tripped = true;
+            let _ = control.verify("independent-spin-break", repo, &[], cfg);
+            return Some(SwarmError::Invariant(
+                "spin breaker tripped after 4 zero-progress rounds; routed to independent verification"
+                    .into(),
+            ));
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_and_dispatch(
         &self,
@@ -797,52 +882,54 @@ impl ReservedWave<'_> {
         let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
         let mut next = 0usize;
         let mut completed = 0usize;
+        let mut spin_breaker = SpinCircuitBreaker::new(DEFAULT_ZERO_PROGRESS_ROUNDS);
+        let mut spin_tripped = false;
 
         thread::scope(|scope| {
             let mut threads: Vec<WorkerThread<'_>> = Vec::new();
             while (abort_err.is_none() && completed < n) || !threads.is_empty() {
+                if abort_err.is_none()
+                    && let Some(err) = Self::maybe_trip_spin(
+                        &mut spin_breaker,
+                        &mut spin_tripped,
+                        control,
+                        repo,
+                        cfg,
+                        threads.len(),
+                        completed,
+                    )
+                {
+                    abort_err = Some(err);
+                }
                 if abort_err.is_none() {
-                    match control.parallelism() {
-                        Ok(cap) => match decide_dispatch_admission(
-                            cap,
-                            next,
-                            n,
-                            threads.len(),
-                            abort_err.is_some(),
-                        ) {
-                            DispatchCapAction::AdmitRange(range) => {
-                                match self.prepare_batch_worktrees(repo, parent, range) {
-                                    Ok(batch) => self.admit_prepared_batch(
-                                        scope,
-                                        repo,
-                                        batch,
-                                        store,
-                                        current_state,
-                                        next_ts,
-                                        &done_tx,
-                                        control,
-                                        cfg,
-                                        &mut dispatched,
-                                        &mut next,
-                                        &mut threads,
-                                        &mut pending_cleanup,
-                                        &mut outcomes,
-                                        &mut abort_err,
-                                    ),
-                                    Err(err) => {
-                                        abort_err = Some(err);
-                                    }
-                                }
+                    match Self::poll_dispatch_action(control, next, n, threads.len(), false) {
+                        Ok(DispatchCapAction::AdmitRange(range)) => {
+                            match self.prepare_batch_worktrees(repo, parent, range) {
+                                Ok(batch) => self.admit_prepared_batch(
+                                    scope,
+                                    repo,
+                                    batch,
+                                    store,
+                                    current_state,
+                                    next_ts,
+                                    &done_tx,
+                                    control,
+                                    cfg,
+                                    &mut dispatched,
+                                    &mut next,
+                                    &mut threads,
+                                    &mut pending_cleanup,
+                                    &mut outcomes,
+                                    &mut abort_err,
+                                ),
+                                Err(err) => abort_err = Some(err),
                             }
-                            DispatchCapAction::InvalidCap(_) => {
-                                abort_err =
-                                    Some(SwarmError::Invariant("invalid worker cap".into()));
-                            }
-                            DispatchCapAction::DrainOnly => {}
-                        },
-                        Err(err) => {
-                            abort_err = Some(err);
                         }
+                        Ok(DispatchCapAction::InvalidCap(_)) => {
+                            abort_err = Some(SwarmError::Invariant("invalid worker cap".into()));
+                        }
+                        Ok(DispatchCapAction::DrainOnly) => {}
+                        Err(err) => abort_err = Some(err),
                     }
                 }
                 let drained = drain_finished_workers(

@@ -73,7 +73,7 @@ pub(super) fn execute_wave(
         ready,
     };
     let wt_parent = TempDir::new()?;
-    let (prepared, cost) = dispatch_wave_workers(&wctx, wt_parent.path(), ctx, state)?;
+    let (mut prepared, cost) = dispatch_wave_workers(&wctx, wt_parent.path(), ctx, state)?;
 
     if cost.is_overrun() {
         handle_wave_overrun(&wctx, &prepared, &cost, ctx, state, &mut wave_outcomes)?;
@@ -82,6 +82,8 @@ pub(super) fn execute_wave(
         push_skipped_wave_report(wave_idx, task_ids, wave_start_head, wave_outcomes, state);
         return Ok(WaveControlFlow::EarlySkipped);
     }
+
+    sort_prepared_by_integration_order(&mut prepared, &wctx, &state.integration_order);
 
     let mut mstate = WaveMergeState {
         applied: Vec::new(),
@@ -93,6 +95,9 @@ pub(super) fn execute_wave(
     };
 
     for p in &prepared {
+        if skip_if_integration_dep_failed(p, &wctx, &mut mstate, ctx, state)? {
+            continue;
+        }
         if !record_prepared_worker(p, &wctx, &mut mstate, ctx, state)? {
             continue;
         }
@@ -546,4 +551,119 @@ fn handle_worktree_verify_failure(
         settled: settled_amt,
     });
     Ok(())
+}
+
+fn sort_prepared_by_integration_order(
+    prepared: &mut [PreparedWorker],
+    wctx: &WaveContext<'_>,
+    integration_order: &[String],
+) {
+    let rank: BTreeMap<&str, usize> = integration_order
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    prepared.sort_by_key(|p| {
+        let tid = wctx.ready[p.idx].task.task_id.as_str();
+        (rank.get(tid).copied().unwrap_or(usize::MAX), p.idx)
+    });
+}
+
+fn skip_if_integration_dep_failed(
+    p: &PreparedWorker,
+    wctx: &WaveContext<'_>,
+    mstate: &mut WaveMergeState,
+    ctx: &DagRunCtx<'_>,
+    state: &mut DagRunState,
+) -> Result<bool, SwarmError> {
+    let w = wctx.ready[p.idx];
+    let tid = &w.task.task_id;
+    let blocked_by: Vec<String> = state
+        .integration_depends
+        .get(tid)
+        .map(|deps| {
+            deps.iter()
+                .filter(|d| state.failed_or_blocked_ids.contains(d.as_str()))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if blocked_by.is_empty() {
+        return Ok(false);
+    }
+
+    let wave_idx = wctx.wave_idx;
+    let aid = format!("att-{tid}");
+    let res_id = format!("res-{tid}");
+    let diag = format!("blocked by failed integration dependency: {blocked_by:?}");
+
+    mstate.wave_had_failure = true;
+    state.any_problem = true;
+    state.failed_or_blocked_ids.insert(tid.clone());
+
+    let patch_path = ctx
+        .patch_dir
+        .join(format!("w{wave_idx}-{tid}-integration-skipped.patch"));
+    let _ = preserve_patch(ctx.repo_dir, &wctx.wave_start_head, &p.branch, &patch_path);
+    let diag_path = ctx
+        .patch_dir
+        .join(format!("w{wave_idx}-{tid}-integration-skipped.diag.txt"));
+    let _ = fs::write(&diag_path, &diag);
+    state.artifacts.push(patch_path.display().to_string());
+    state.artifacts.push(diag_path.display().to_string());
+
+    let exec_status = if p.candidate_err.is_some() {
+        ExecutionStatus::Failed
+    } else {
+        ExecutionStatus::Succeeded
+    };
+    state.exec_cmd(
+        Some(&format!("fin-{tid}")),
+        Command::FinishExecution {
+            task_id: tid.clone(),
+            attempt_id: aid.clone(),
+            status: exec_status,
+            summary: p.candidate_err.clone().unwrap_or_else(|| diag.clone()),
+        },
+    )?;
+    if exec_status == ExecutionStatus::Succeeded {
+        let pre_ok = outcome_passed(&p.verify_outcome);
+        state.exec_cmd(
+            Some(&format!("ver-{tid}")),
+            Command::RecordVerification {
+                task_id: tid.clone(),
+                attempt_id: aid,
+                status: if pre_ok {
+                    VerificationStatus::Passed
+                } else {
+                    VerificationStatus::Failed
+                },
+                exit_code: p.verify_outcome.exit_code,
+                tests_run: p.verify_outcome.tests_run,
+                tests_failed: p.verify_outcome.tests_failed,
+                summary:
+                    "dag worktree node --test (not merged due to integration dependency failure)"
+                        .into(),
+            },
+        )?;
+    }
+    let (settled_amt, _, _) = state.settle_worker(
+        ctx,
+        &res_id,
+        w.task.reserve_amount,
+        w.actual_cost,
+        "skipped due to failed integration dependency",
+    )?;
+    mstate.wave_outcomes.push(DagWorkerOutcome {
+        task_id: tid.clone(),
+        wave_index: wave_idx,
+        status: DagWorkerStatus::SkippedUpstreamFailed,
+        owned_files: w.task.owned_files.iter().cloned().collect(),
+        delivery_status: DeliveryStatus::Blocked,
+        merge_status: MergeStatus::NotApplicable,
+        patch_path: Some(patch_path.display().to_string()),
+        diagnostic: Some(diag),
+        settled: settled_amt,
+    });
+    Ok(true)
 }

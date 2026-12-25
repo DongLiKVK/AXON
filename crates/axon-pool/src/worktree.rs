@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::PoolError;
+pub use crate::worktree_conflict_cache as conflict_cache;
 
 pub(crate) use worktree_hygiene::overlay_owned_files_into_worktree as overlay_owned_into_worktree;
 pub(crate) fn write_stamp_file(

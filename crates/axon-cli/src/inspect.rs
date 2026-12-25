@@ -1,6 +1,13 @@
 //! Strictly read-only run diagnostics, timeline reconstruction, secret redaction,
 //! and JSON/text/HTML rendering (`axon inspect`).
 
+#[path = "inspect_mcp.rs"]
+mod inspect_mcp;
+pub use inspect_mcp::{
+    HostMcpCheck, McpHandshakeProbe, MultiHostInspectReport, inspect_multi_host_setup,
+    probe_http_mcp_handshake, render_multi_host_text,
+};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;

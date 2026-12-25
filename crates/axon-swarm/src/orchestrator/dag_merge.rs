@@ -1,3 +1,4 @@
+use crate::acceptance::{AcceptanceBinding, AcceptanceReceipt, resolve_tree_digest};
 use crate::dag::SwarmError;
 use crate::dispatch_policy::order_settlement_indices;
 use crate::worktree::{
@@ -41,6 +42,21 @@ pub(super) fn merge_verified_worker(
             reason: None,
         },
     )?;
+
+    if let Some(diag) = authorize_worker_merge(p, tid, &aid, ctx, state)? {
+        let _ = preserve_patch(ctx.repo_dir, &wctx.wave_start_head, &p.branch, &patch_path);
+        let pp = patch_path.display().to_string();
+        handle_merge_failure(
+            w,
+            wave_idx,
+            MergeFailureKind::Conflict,
+            (pp, diag),
+            mstate,
+            ctx,
+            state,
+        )?;
+        return Ok(());
+    }
 
     match merge_branch_safely_with_identity(
         ctx.repo_dir,
@@ -103,6 +119,42 @@ pub(super) fn merge_verified_worker(
         }
     }
     Ok(())
+}
+
+fn authorize_worker_merge(
+    p: &PreparedWorker,
+    tid: &str,
+    aid: &str,
+    ctx: &DagRunCtx<'_>,
+    state: &mut DagRunState,
+) -> Result<Option<String>, SwarmError> {
+    let live_tree = resolve_tree_digest(ctx.repo_dir, &p.branch)?;
+    let binding = AcceptanceBinding {
+        run_id: state.run_id.clone(),
+        task_id: tid.to_owned(),
+        attempt_id: aid.to_owned(),
+        expected_tree_digest: live_tree,
+        expected_generation: p.generation,
+    };
+    let receipt = ctx
+        .control
+        .acceptance_receipt_override(tid)
+        .unwrap_or_else(|| AcceptanceReceipt {
+            run_id: state.run_id.clone(),
+            task_id: tid.to_owned(),
+            attempt_id: aid.to_owned(),
+            candidate_tree_digest: p.candidate_tree_digest.clone(),
+            generation: p.generation,
+            verifier_passed: true,
+            issued_at_ms: state.ts,
+        });
+    match state
+        .acceptance_registry
+        .authorize_merge(&receipt, &binding)
+    {
+        Ok(()) => Ok(None),
+        Err(rej) => Ok(Some(format!("acceptance receipt rejected: {rej}"))),
+    }
 }
 
 fn handle_baseline_drift(

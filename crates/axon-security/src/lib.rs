@@ -3,10 +3,59 @@
 pub mod l0_command;
 pub mod l0_preflight;
 pub mod l0_redact;
+pub mod scope_projection;
 
 pub use l0_command::{
     CommandGuardDecision, CommandGuardSelfCheck, check_git_args, check_shell_command,
 };
+pub use scope_projection::{
+    ScopePolicyProjection, ScopeViolation, compile_scope_projection, normalize_restricted_scopes,
+};
+
+#[cfg(windows)]
+pub use axon_sandbox::{
+    SandboxCleanupState, SandboxProbeReport, probe_native_sandbox_cached,
+    probe_native_sandbox_fresh, reset_sandbox_probe_cache,
+};
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxCleanupState {
+    Clean,
+    Unknown(String),
+    Failed(String),
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxProbeReport {
+    pub ok: bool,
+    pub cleanup_state: SandboxCleanupState,
+    pub probe_duration_ms: u64,
+    pub reason: Option<String>,
+    pub cached: bool,
+}
+
+#[cfg(not(windows))]
+pub fn probe_native_sandbox_fresh() -> SandboxProbeReport {
+    SandboxProbeReport {
+        ok: false,
+        cleanup_state: SandboxCleanupState::Unknown(
+            "native Windows LPAC probe unavailable on this OS".into(),
+        ),
+        probe_duration_ms: 0,
+        reason: Some("native Windows LPAC probe unavailable on this OS".into()),
+        cached: false,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn probe_native_sandbox_cached() -> SandboxProbeReport {
+    probe_native_sandbox_fresh()
+}
+
+#[cfg(not(windows))]
+pub fn reset_sandbox_probe_cache() {}
 
 use serde::{Deserialize, Serialize};
 use std::{io, str::FromStr};

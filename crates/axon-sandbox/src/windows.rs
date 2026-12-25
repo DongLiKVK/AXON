@@ -73,19 +73,13 @@ use windows_sys::Win32::{
 };
 
 fn check(ok: i32) -> io::Result<()> {
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    (ok != 0).then_some(()).ok_or_else(io::Error::last_os_error)
 }
 
 fn winerr(status: u32) -> io::Result<()> {
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::from_raw_os_error(status as i32))
-    }
+    (status == 0)
+        .then_some(())
+        .ok_or_else(|| io::Error::from_raw_os_error(status as i32))
 }
 
 fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
@@ -99,6 +93,7 @@ fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
 
 // A share-denied file is a kernel lease. If the host is killed mid-run Windows
 // releases it. The next launcher reclaims only profiles it can exclusively claim.
+#[derive(Default)]
 struct Profile {
     name: Vec<u16>,
     path: std::path::PathBuf,
@@ -147,18 +142,67 @@ impl Profile {
     }
 }
 
-impl Drop for Profile {
-    fn drop(&mut self) {
+use crate::probe::SandboxCleanupState;
+
+impl Profile {
+    pub(crate) fn close_checked(mut self) -> SandboxCleanupState {
+        self.cleanup()
+    }
+
+    fn cleanup(&mut self) -> SandboxCleanupState {
         // SAFETY: the NUL-terminated UUID belongs to a profile whose lease we hold.
         let hr = unsafe { DeleteAppContainerProfile(self.name.as_ptr()) };
         drop(self.lease.take());
-        if hr >= 0 || hr as u32 == 0x80070002 {
+        let deleted = hr >= 0 || hr as u32 == 0x80070002;
+        if deleted {
             let _ = std::fs::remove_file(&self.path);
+        }
+        let lease = self.path.try_exists().map_err(|e| e.kind());
+        if deleted && lease == Ok(false) {
+            SandboxCleanupState::Clean
+        } else {
+            let status = format!("profile HRESULT {hr:#010x}, lease exists: {lease:?}");
+            SandboxCleanupState::Unknown(status)
+        }
+    }
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        if self.lease.is_some() {
+            self.cleanup();
         }
     }
 }
 
 pub(crate) struct Identity(PSID, Profile);
+impl Identity {
+    pub(crate) fn close_checked(mut self) -> SandboxCleanupState {
+        let profile = std::mem::take(&mut self.1);
+        drop(self);
+        profile.close_checked()
+    }
+}
+
+impl Child {
+    pub(crate) fn wait_for_exit(
+        mut self,
+        timeout: std::time::Duration,
+    ) -> io::Result<std::process::ExitStatus> {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                let _ = self.kill();
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+        }
+    }
+}
 impl Drop for Identity {
     fn drop(&mut self) {
         // SAFETY: CreateAppContainerProfile allocated this SID for the caller.
@@ -190,17 +234,9 @@ impl Identity {
         let profile = Profile::reserve()?;
         let name = &profile.name;
         let mut sid = null_mut();
+        let label = name.as_ptr();
         // SAFETY: name is NUL terminated and sid is a valid out pointer.
-        let hr = unsafe {
-            CreateAppContainerProfile(
-                name.as_ptr(),
-                name.as_ptr(),
-                name.as_ptr(),
-                null(),
-                0,
-                &mut sid,
-            )
-        };
+        let hr = unsafe { CreateAppContainerProfile(label, label, label, null(), 0, &mut sid) };
         if hr < 0 || sid.is_null() {
             return Err(io::Error::other(format!(
                 "AppContainer SID HRESULT {hr:#x}"

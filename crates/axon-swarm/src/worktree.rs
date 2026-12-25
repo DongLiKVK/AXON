@@ -397,6 +397,59 @@ pub fn merge_branch_safely_with_identity(
     )
 }
 
+fn precheck_conflict_cache(
+    repo_dir: &Path,
+    expected_sha: &str,
+    branch_sha: &str,
+) -> Option<String> {
+    use crate::worktree_conflict_cache::{ConflictProbeOutcome, WorktreeConflictCache};
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<WorktreeConflictCache> = OnceLock::new();
+    match CACHE
+        .get_or_init(WorktreeConflictCache::new)
+        .probe_conflict(repo_dir, expected_sha, branch_sha)
+    {
+        Ok(ConflictProbeOutcome::Conflict { diagnostic, .. }) => Some(diagnostic),
+        _ => None,
+    }
+}
+
+type MergeTreePlan = (String, Vec<(char, String)>);
+
+fn resolve_merge_tree_and_changes(
+    repo_dir: &Path,
+    expected_sha: &str,
+    branch_sha: &str,
+) -> Result<Result<MergeTreePlan, String>, SwarmError> {
+    if let Some(diagnostic) = precheck_conflict_cache(repo_dir, expected_sha, branch_sha) {
+        return Ok(Err(diagnostic));
+    }
+    let out = Command::new("git")
+        .args(["merge-tree", "--write-tree", expected_sha, branch_sha])
+        .current_dir(repo_dir)
+        .output()?;
+    if !out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Ok(Err(format!("{stdout} {stderr}").trim().to_string()));
+    }
+    let tree_oid = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let changes = list_commit_changes(repo_dir, expected_sha, &tree_oid)?;
+    let overlapping =
+        verify_target_paths_clean_for_commit(repo_dir, expected_sha, &changes, false)?;
+    if !overlapping.is_empty() {
+        return Ok(Err(format!(
+            "user edits overlap swarm merge paths: {overlapping:?}"
+        )));
+    }
+    Ok(Ok((tree_oid, changes)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn merge_branch_safely_inner(
     repo_dir: &Path,
@@ -456,39 +509,18 @@ fn merge_branch_safely_inner(
         });
     }
 
-    let merge_tree_out = Command::new("git")
-        .args(["merge-tree", "--write-tree", &expected_sha, &branch_sha])
-        .current_dir(repo_dir)
-        .output()?;
-    if !merge_tree_out.status.success() {
-        let stdout = String::from_utf8_lossy(&merge_tree_out.stdout)
-            .trim()
-            .to_string();
-        let stderr = String::from_utf8_lossy(&merge_tree_out.stderr)
-            .trim()
-            .to_string();
-        let saved = save_refusal_patch()?;
-        return Ok(SwarmMergeOutcome::Conflict {
-            patch_path: saved.display().to_string(),
-            diagnostic: format!("{stdout} {stderr}").trim().to_string(),
-        });
-    }
-    let tree_oid = String::from_utf8_lossy(&merge_tree_out.stdout)
-        .lines()
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let changes = list_commit_changes(repo_dir, &expected_sha, &tree_oid)?;
-    let overlapping =
-        verify_target_paths_clean_for_commit(repo_dir, &expected_sha, &changes, false)?;
-    if !overlapping.is_empty() {
-        let saved = save_refusal_patch()?;
-        return Ok(SwarmMergeOutcome::Conflict {
-            patch_path: saved.display().to_string(),
-            diagnostic: format!("user edits overlap swarm merge paths: {overlapping:?}"),
-        });
-    }
+    // Only positive evidence can short-circuit the authoritative Git merge check.
+    let (tree_oid, changes) =
+        match resolve_merge_tree_and_changes(repo_dir, &expected_sha, &branch_sha)? {
+            Ok(pair) => pair,
+            Err(diagnostic) => {
+                let saved = save_refusal_patch()?;
+                return Ok(SwarmMergeOutcome::Conflict {
+                    patch_path: saved.display().to_string(),
+                    diagnostic,
+                });
+            }
+        };
 
     let merged_commit = git(
         repo_dir,

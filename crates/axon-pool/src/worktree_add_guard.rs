@@ -38,21 +38,22 @@ pub(super) fn git_worktree_add_with_retry(
     let repo_lock = repo_worktree_lock(canonical_repo);
     let _guard = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    for attempt in 0..=RETRY_DELAYS_MS.len() {
+    let mut delays = RETRY_DELAYS_MS.iter().copied();
+    loop {
         match super::git_out(
             canonical_repo,
             "worktree add",
             &["worktree", "add", "--detach", "--quiet", dos_wt, base_head],
         ) {
             Ok(_) => return Ok(()),
-            Err(err)
-                if attempt < RETRY_DELAYS_MS.len()
-                    && is_transient_worktree_add_error(&err, dos_wt) =>
-            {
-                thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+            Err(err) if is_transient_worktree_add_error(&err, dos_wt) => {
+                if let Some(ms) = delays.next() {
+                    thread::sleep(Duration::from_millis(ms));
+                } else {
+                    return Err(err);
+                }
             }
             Err(err) => return Err(err),
         }
     }
-    unreachable!("retry loop always returns on the final attempt")
 }

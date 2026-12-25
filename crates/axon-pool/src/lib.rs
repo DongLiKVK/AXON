@@ -6,6 +6,7 @@
 //! SQLite WAL dispatch/health ledger, cost-capped circuit-breaking scheduler, and a loopback
 //! `axon daemon` speaking JSON-RPC 2.0 on `/mcp`.
 
+pub mod adaptive_admission;
 pub mod apply_batch;
 pub mod build_cache;
 pub mod burst_rotation;
@@ -38,8 +39,12 @@ pub mod slot_profile;
 pub mod staging;
 pub mod test_guard;
 pub mod worktree;
+pub mod worktree_conflict_cache;
 pub mod worktree_pool;
 
+pub use adaptive_admission::{
+    AdaptiveAdmissionController, CoordinatorWaitGuard, PendingVerifyGuard, PoolConcurrencyMode,
+};
 pub use apply_batch::{
     BatchAppliedItem, BatchApplyItemInput, BatchApplyReport, BatchRejectedItem,
     apply_candidate_batch,

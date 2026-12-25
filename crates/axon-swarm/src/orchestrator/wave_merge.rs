@@ -1,3 +1,6 @@
+use crate::acceptance::{
+    AcceptanceBinding, AcceptanceReceipt, AcceptanceRegistry, resolve_tree_digest,
+};
 use crate::dag::SwarmError;
 use crate::dispatch_policy::order_settlement_indices;
 use crate::worktree::{
@@ -20,6 +23,7 @@ pub(super) struct MergePhaseState {
     pub(super) last_merged_commit: String,
     pub(super) expected_ws: WorkspaceIdentity,
     pub(super) any_failed_or_blocked: bool,
+    pub(super) acceptance_registry: AcceptanceRegistry,
 }
 
 struct PostMergeRollbackInfo<'a> {
@@ -94,6 +98,7 @@ pub(super) fn apply_prepared_workers(
         last_merged_commit: state.pre_swarm_head.clone(),
         expected_ws: state.baseline_ws.clone(),
         any_failed_or_blocked: false,
+        acceptance_registry: AcceptanceRegistry::default(),
     };
 
     for p in prepared {
@@ -288,6 +293,40 @@ fn record_baseline_drift(
     Ok(())
 }
 
+fn authorize_worker_merge(
+    ctx: &WaveRunCtx<'_>,
+    state: &WaveRunState,
+    merge: &mut MergePhaseState,
+    p: &PreparedWorker,
+    aid: &str,
+) -> Result<Option<String>, SwarmError> {
+    let tid = &ctx.workers[p.idx].task.task_id;
+    let live_tree = resolve_tree_digest(ctx.repo_dir, &p.branch)?;
+    let binding = AcceptanceBinding {
+        run_id: state.run_id.clone(),
+        task_id: tid.clone(),
+        attempt_id: aid.to_owned(),
+        expected_tree_digest: live_tree,
+        expected_generation: p.generation,
+    };
+    let receipt = AcceptanceReceipt {
+        run_id: state.run_id.clone(),
+        task_id: tid.clone(),
+        attempt_id: aid.to_owned(),
+        candidate_tree_digest: p.candidate_tree_digest.clone(),
+        generation: p.generation,
+        verifier_passed: true,
+        issued_at_ms: state.ts,
+    };
+    match merge
+        .acceptance_registry
+        .authorize_merge(&receipt, &binding)
+    {
+        Ok(()) => Ok(None),
+        Err(rej) => Ok(Some(format!("acceptance receipt rejected: {rej}"))),
+    }
+}
+
 fn merge_verified_worker(
     ctx: &WaveRunCtx<'_>,
     state: &mut WaveRunState,
@@ -296,7 +335,20 @@ fn merge_verified_worker(
 ) -> Result<(), SwarmError> {
     let w = &ctx.workers[p.idx];
     let tid = &w.task.task_id;
+    let aid = format!("att-{tid}");
     let patch_path = ctx.patch_dir.join(format!("{tid}.patch"));
+    if let Some(diag) = authorize_worker_merge(ctx, state, merge, p, &aid)? {
+        preserve_patch(ctx.repo_dir, &state.pre_swarm_head, &p.branch, &patch_path)?;
+        let pp = patch_path.display().to_string();
+        return record_merge_blocked(
+            ctx,
+            state,
+            merge,
+            p.idx,
+            MergeStatus::Conflict,
+            (pp, diag, "acceptance receipt rejected"),
+        );
+    }
     match merge_branch_safely_with_identity(
         ctx.repo_dir,
         &state.pre_swarm_head,
@@ -311,7 +363,7 @@ fn merge_verified_worker(
                 &format!("merge-{tid}"),
                 Command::RecordMerge {
                     task_id: tid.clone(),
-                    attempt_id: format!("att-{tid}"),
+                    attempt_id: aid,
                     status: MergeStatus::Applied,
                     merged_commit: Some(merged_commit.clone()),
                     patch_path: None,

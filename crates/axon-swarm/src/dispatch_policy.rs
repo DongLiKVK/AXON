@@ -57,6 +57,36 @@ pub enum DispatchCapAction {
     InvalidCap(usize),
 }
 
+/// Configuration for adaptive concurrency admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptiveConcurrencyConfig {
+    pub min_cap: usize,
+    pub max_cap: usize,
+    pub target_parallelism: usize,
+}
+
+/// Concurrency control mode for wave dispatch admission.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ConcurrencyMode {
+    #[default]
+    Fixed,
+    Adaptive(AdaptiveConcurrencyConfig),
+}
+
+/// Inputs to adaptive dispatch admission evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptiveAdmissionInput {
+    pub mode: ConcurrencyMode,
+    pub fixed_cap: usize,
+    pub next_idx: usize,
+    pub total_workers: usize,
+    pub in_flight: usize,
+    pub pending_verify: usize,
+    pub queued_depth: usize,
+    pub coordinator_waiting: bool,
+    pub aborted: bool,
+}
+
 /// Decide which worker indices may be dispatched next under the active concurrency cap.
 pub fn decide_dispatch_admission(
     cap: usize,
@@ -76,6 +106,53 @@ pub fn decide_dispatch_admission(
         DispatchCapAction::AdmitRange(next_idx..end)
     } else {
         DispatchCapAction::DrainOnly
+    }
+}
+
+/// Decide which worker indices may be dispatched next under either fixed or adaptive concurrency.
+pub fn decide_adaptive_dispatch_admission(input: AdaptiveAdmissionInput) -> DispatchCapAction {
+    if input.aborted {
+        return DispatchCapAction::DrainOnly;
+    }
+    match input.mode {
+        ConcurrencyMode::Fixed => decide_dispatch_admission(
+            input.fixed_cap,
+            input.next_idx,
+            input.total_workers,
+            input.in_flight,
+            false,
+        ),
+        ConcurrencyMode::Adaptive(cfg) => {
+            if cfg.min_cap < MIN_WORKER_CAP
+                || cfg.max_cap > MAX_WORKER_CAP
+                || cfg.min_cap > cfg.max_cap
+                || cfg.target_parallelism < 1
+            {
+                return DispatchCapAction::InvalidCap(cfg.target_parallelism);
+            }
+            // A waiting coordinator never consumes an `in_flight` worker permit.
+            let _ = input.coordinator_waiting;
+
+            let verify_limit = cfg.target_parallelism.saturating_add(1);
+            let verify_headroom = verify_limit.saturating_sub(input.pending_verify);
+            if verify_headroom == 0 {
+                return DispatchCapAction::DrainOnly;
+            }
+
+            let base = cfg.target_parallelism.clamp(cfg.min_cap, cfg.max_cap);
+            let queue_penalty = input.queued_depth / cfg.target_parallelism.max(1);
+            let effective_cap = base.saturating_sub(queue_penalty).max(cfg.min_cap);
+
+            if input.next_idx >= input.total_workers || input.in_flight >= effective_cap {
+                return DispatchCapAction::DrainOnly;
+            }
+            let slot_headroom = effective_cap - input.in_flight;
+            let admit = slot_headroom.min(verify_headroom);
+            let end = input
+                .total_workers
+                .min(input.next_idx.saturating_add(admit));
+            DispatchCapAction::AdmitRange(input.next_idx..end)
+        }
     }
 }
 

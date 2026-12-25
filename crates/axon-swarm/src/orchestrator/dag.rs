@@ -3,6 +3,7 @@ mod dag_merge;
 #[path = "dag_wave.rs"]
 mod dag_wave;
 
+use crate::acceptance::AcceptanceRegistry;
 use crate::dag::{SwarmDag, SwarmError};
 use crate::worktree::{
     WorkspaceIdentity, capture_workspace_identity, check_no_user_edit_overlap, head_commit,
@@ -106,6 +107,9 @@ pub(super) struct DagRunState {
     pub(super) any_rolled_back: bool,
     pub(super) any_problem: bool,
     pub(super) interrupted_wave_out: Option<usize>,
+    pub(super) integration_depends: BTreeMap<String, Vec<String>>,
+    pub(super) integration_order: Vec<String>,
+    pub(super) acceptance_registry: AcceptanceRegistry,
 }
 
 impl DagRunState {
@@ -132,6 +136,9 @@ impl DagRunState {
             any_rolled_back: false,
             any_problem: false,
             interrupted_wave_out: None,
+            integration_depends: BTreeMap::new(),
+            integration_order: Vec::new(),
+            acceptance_registry: AcceptanceRegistry::default(),
         }
     }
 
@@ -304,7 +311,15 @@ pub fn run_controlled_dag(
     let dag = SwarmDag {
         tasks: workers.iter().map(|w| w.task.clone()).collect(),
     };
-    let wave_plan = dag.validate()?;
+    let integration_map: BTreeMap<String, Vec<String>> = workers
+        .iter()
+        .filter_map(|w| {
+            let deps = control.integration_depends(&w.task.task_id);
+            (!deps.is_empty()).then(|| (w.task.task_id.clone(), deps))
+        })
+        .collect();
+    let dual_plan = dag.validate_with_integration(&integration_map)?;
+    let wave_plan = dual_plan.execution_waves;
     crate::guard::validate_writes(workers, post_merge_tests)?;
 
     let mut worker_by_id = BTreeMap::new();
@@ -347,6 +362,8 @@ pub fn run_controlled_dag(
         current_state,
         ts,
     );
+    state.integration_depends = dual_plan.integration_depends;
+    state.integration_order = dual_plan.integration_order;
 
     for (wave_idx, task_ids) in wave_plan.iter().enumerate() {
         match dag_wave::execute_wave(wave_idx, task_ids, &worker_by_id, &ctx, &mut state)? {
