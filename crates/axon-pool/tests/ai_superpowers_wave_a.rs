@@ -701,3 +701,54 @@ fn axon_retry_accepts_escalation_slot_id_and_preserves_failed_usage() {
     let _ = h_mid.join();
     let _ = h_esc.join();
 }
+
+#[test]
+fn writer_dispatch_honors_pinned_paid_low_slot() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (p_paid, h_paid) = spawn_scripted_writer("ctx", Arc::clone(&seen), Arc::clone(&stop));
+
+    let mut cfg = PoolConfig::default();
+    cfg.policy.max_cost_tier = CostTier::PaidLow;
+    cfg.policy.allow_external_writer = true;
+    cfg.endpoints.push(EndpointConfig {
+        id: "slot-paid".into(),
+        enabled: true,
+        rank: 10,
+        family: "openai".into(),
+        base_url: format!("http://127.0.0.1:{p_paid}/v1"),
+        model: "mock".into(),
+        cost_tier: CostTier::PaidLow,
+        supports_tools: true,
+        max_concurrency: 1,
+        ..EndpointConfig::default()
+    });
+
+    let sched = Arc::new(PoolScheduler::new(cfg, PoolLedger::open_in_memory().unwrap()).unwrap());
+    let daemon = spawn_daemon(make_opts(tmp.path(), true), sched).unwrap();
+
+    let (is_err, res) = mcp_call(
+        daemon.port(),
+        "axon_dispatch",
+        json!({
+            "role": "writer",
+            "async": false,
+            "slotId": "slot-paid",
+            "workspaceKey": repo.to_string_lossy(),
+            "ownedFiles": ["src/a.txt"],
+            "maxCostTier": "paid_low",
+            "prompt": "Update a.txt"
+        }),
+    );
+    assert!(!is_err, "dispatch rpc error: {res}");
+    assert_eq!(res["job"]["status"], "completed", "{res}");
+    assert_eq!(res["job"]["result"]["slotId"], "slot-paid", "{res}");
+
+    stop.store(true, Ordering::Release);
+    daemon.stop();
+    let _ = h_paid.join();
+}

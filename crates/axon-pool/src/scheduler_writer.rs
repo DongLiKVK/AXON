@@ -394,8 +394,15 @@ impl PoolScheduler {
         }
 
         static_candidates.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
-        let decision_opt =
-            (self.scheduling_mode == PoolSchedulingMode::OnlineFeedback).then(|| {
+        let has_slot_pin = ctx
+            .req
+            .slot_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let decision_opt = (self.scheduling_mode == PoolSchedulingMode::OnlineFeedback
+            && !has_slot_pin)
+            .then(|| {
                 rank_online_slots(
                     &cands,
                     to_online_tier(ctx.req.max_cost_tier),
