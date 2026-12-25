@@ -11,7 +11,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-bench` | `crates` | 6 | 1852 | security | `-p axon-bench --lib` |
 | `axon-budget` | `acf` | 2 | 540 | protocol | `acf -p axon-budget --lib` |
 | `axon-cache` | `acf` | 2 | 626 | protocol | `acf -p axon-cache --lib` |
-| `axon-cli` | `crates` | 43 | 27924 | bench, context, core, pool, provider, router, security, store, swarm | `-p axon-cli --lib` |
+| `axon-cli` | `crates` | 55 | 29541 | bench, context, core, pool, provider, router, security, store, swarm | `-p axon-cli --lib` |
 | `axon-context` | `crates` | 10 | 3144 | bench | `-p axon-context --lib` |
 | `axon-core` | `crates` | 11 | 4741 | - | `-p axon-core --lib` |
 | `axon-monty` | `crates` | 3 | 839 | security | `-p axon-monty --lib` |
@@ -26,12 +26,9 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-store` | `crates` | 10 | 6702 | core | `-p axon-store --lib` |
 | `axon-swarm` | `crates` | 14 | 6024 | bench, core, security, store | `-p axon-swarm --lib` |
 
-## Hotspots & Protected Modules (45)
+## Hotspots & Protected Modules (42)
 | Path | ProdL | Role | Invariants |
 | --- | ---: | --- | --- |
-| `crates/axon-cli/src/harness/phase.rs` | 2074 | `io_shell` | test_guard |
-| `crates/axon-cli/src/soak.rs` | 1849 | `io_shell` | test_guard |
-| `crates/axon-cli/src/git_ops.rs` | 1550 | `io_shell` | test_guard |
 | `crates/axon-cli/src/setup/hosts.rs` | 1512 | `io_shell` | - |
 | `crates/axon-cli/src/harness/pool.rs` | 1473 | `pure_core` | test_guard |
 | `crates/axon-cli/src/hook_cmd.rs` | 1430 | `cli_entry` | - |

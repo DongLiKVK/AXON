@@ -50,8 +50,8 @@
         "axon-swarm"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib",
-      "file_count": 43,
-      "prod_lines": 27924,
+      "file_count": 55,
+      "prod_lines": 29541,
       "protected_tests": [
         "crates/axon-cli/tests/build_identity.rs",
         "crates/axon-cli/tests/c_line_double_recovery.rs",
@@ -648,8 +648,8 @@
       "summary": "Offline real-Git demo executing retry, verification, merge, post-merge re-verify,"
     },
     {
-      "budget_ceiling": 1550,
-      "budget_headroom": 0,
+      "budget_ceiling": 1200,
+      "budget_headroom": 927,
       "crate": "axon-cli",
       "deps": [
         "axon-bench",
@@ -667,7 +667,7 @@
         "test_guard"
       ],
       "path": "crates/axon-cli/src/git_ops.rs",
-      "prod_lines": 1550,
+      "prod_lines": 273,
       "protected_tests": [
         "crates/axon-cli/tests/cargo_verifier.rs",
         "crates/axon-cli/tests/closed_loop_v2.rs",
@@ -680,6 +680,75 @@
       ],
       "role": "io_shell",
       "summary": "Real Git worktree, atomic CAS baseline-drift protection, conflict preservation,"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 775,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib git_ops_merge",
+      "invariants": [],
+      "path": "crates/axon-cli/src/git_ops_merge.rs",
+      "prod_lines": 425,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Patch preservation and atomic compare-and-swap branch merge helpers"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 731,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib git_ops_rollback",
+      "invariants": [],
+      "path": "crates/axon-cli/src/git_ops_rollback.rs",
+      "prod_lines": 469,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Non-destructive targeted post-merge rollback helpers with workspace identity,"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 628,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib git_ops_worktree",
+      "invariants": [],
+      "path": "crates/axon-cli/src/git_ops_worktree.rs",
+      "prod_lines": 572,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Ownership-stamped Git worktree creation, porcelain inspection, RAII cleanup guards,"
     },
     {
       "budget_ceiling": 1200,
@@ -858,8 +927,8 @@
       "summary": "Candidates only. Git runs against a trusted, stable local repository, never model arguments."
     },
     {
-      "budget_ceiling": 2074,
-      "budget_headroom": 0,
+      "budget_ceiling": 1200,
+      "budget_headroom": 527,
       "crate": "axon-cli",
       "deps": [
         "axon-bench",
@@ -877,15 +946,130 @@
         "test_guard"
       ],
       "path": "crates/axon-cli/src/harness/phase.rs",
-      "prod_lines": 2074,
+      "prod_lines": 673,
       "protected_tests": [
         "crates/axon-cli/tests/daemon_mcp_bridge.rs",
         "crates/axon-cli/tests/harness_pool.rs",
         "crates/axon-cli/tests/hook_and_setup.rs",
         "crates/axon-cli/tests/native_pool.rs"
       ],
-      "role": "io_shell",
+      "role": "pure_core",
       "summary": "Validated, bounded execution of a complete dependency-ordered task phase."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 572,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib phase_loop",
+      "invariants": [],
+      "path": "crates/axon-cli/src/harness/phase_loop.rs",
+      "prod_lines": 628,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Bounded, L0-gated worker -> independent readonly reviewer loop execution."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 834,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib phase_loop_tests",
+      "invariants": [],
+      "path": "crates/axon-cli/src/harness/phase_loop_tests.rs",
+      "prod_lines": 366,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Rust module phase_loop_tests"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 574,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib phase_plan",
+      "invariants": [],
+      "path": "crates/axon-cli/src/harness/phase_plan.rs",
+      "prod_lines": 626,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "Request parsing, planner prompt construction, and phase plan validation."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 730,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib phase_receipt",
+      "invariants": [],
+      "path": "crates/axon-cli/src/harness/phase_receipt.rs",
+      "prod_lines": 470,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "Receipt inspection, provenance extraction, heterogeneous review checks, and prompt budgeting."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 757,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib phase_tests",
+      "invariants": [],
+      "path": "crates/axon-cli/src/harness/phase_tests.rs",
+      "prod_lines": 443,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Rust module phase_tests"
     },
     {
       "budget_ceiling": 1200,
@@ -1617,8 +1801,8 @@
       "summary": "Applies or revokes the managed Axon controller rules and optional native hooks"
     },
     {
-      "budget_ceiling": 1849,
-      "budget_headroom": 0,
+      "budget_ceiling": 1200,
+      "budget_headroom": 881,
       "crate": "axon-cli",
       "deps": [
         "axon-bench",
@@ -1636,13 +1820,105 @@
         "test_guard"
       ],
       "path": "crates/axon-cli/src/soak.rs",
-      "prod_lines": 1849,
+      "prod_lines": 319,
       "protected_tests": [
         "crates/axon-cli/tests/compare_and_soak_v019.rs",
         "crates/axon-cli/tests/round4_remediation.rs"
       ],
       "role": "io_shell",
       "summary": "Unified offline comparison (`axon compare`) and multi-batch soak harness (`axon soak`)."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 432,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib soak_batch",
+      "invariants": [],
+      "path": "crates/axon-cli/src/soak_batch.rs",
+      "prod_lines": 768,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Same-batch end-to-end comparison (`bench -> context -> route -> swarm -> replay`) and mock HTTP helpers."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 910,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib soak_faults",
+      "invariants": [],
+      "path": "crates/axon-cli/src/soak_faults.rs",
+      "prod_lines": 290,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Fault-injection, crash-recovery, and process-probe helpers for `axon soak`."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 1019,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib soak_replay",
+      "invariants": [],
+      "path": "crates/axon-cli/src/soak_replay.rs",
+      "prod_lines": 181,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "Seeded kernel state-machine replay verification for `axon compare`."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 613,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib soak_runner",
+      "invariants": [],
+      "path": "crates/axon-cli/src/soak_runner.rs",
+      "prod_lines": 587,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Multi-batch soak harness (`axon soak`) with crash, drift, and rollback fault injection."
     },
     {
       "budget_ceiling": 1200,
