@@ -9,7 +9,7 @@ use axon_core::{ExecutionStatus, VerificationStatus};
 /// Minimum allowed concurrent worker cap for a wave.
 pub const MIN_WORKER_CAP: usize = 1;
 /// Maximum allowed concurrent worker cap for a wave.
-pub const MAX_WORKER_CAP: usize = 32;
+pub const MAX_WORKER_CAP: usize = 64;
 
 /// Pure budget parameters for a single worker inside a wave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,8 +391,8 @@ mod tests {
             DispatchCapAction::InvalidCap(0)
         );
         assert_eq!(
-            decide_dispatch_admission(33, 0, 4, 0, false),
-            DispatchCapAction::InvalidCap(33)
+            decide_dispatch_admission(65, 0, 4, 0, false),
+            DispatchCapAction::InvalidCap(65)
         );
         assert_eq!(
             decide_dispatch_admission(MIN_WORKER_CAP, 0, 4, 0, false),

@@ -143,7 +143,7 @@ fn query_only_run_id(db: &Path) -> String {
 #[test]
 fn dispatch_policy_standalone_api_verification() {
     assert_eq!(MIN_WORKER_CAP, 1);
-    assert_eq!(MAX_WORKER_CAP, 32);
+    assert_eq!(MAX_WORKER_CAP, 64);
 
     assert_eq!(
         decide_wave_admission(&[10, 25], 35),
@@ -169,8 +169,8 @@ fn dispatch_policy_standalone_api_verification() {
         DispatchCapAction::InvalidCap(0)
     );
     assert_eq!(
-        decide_dispatch_admission(33, 0, 3, 0, false),
-        DispatchCapAction::InvalidCap(33)
+        decide_dispatch_admission(65, 0, 3, 0, false),
+        DispatchCapAction::InvalidCap(65)
     );
     assert_eq!(
         decide_dispatch_admission(2, 1, 5, 0, false),

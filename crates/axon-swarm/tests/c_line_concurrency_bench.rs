@@ -929,8 +929,8 @@ fn c_line_concurrency_matrix() {
 #[ignore = "Stage 1 Swarm 8->50 LPAC concurrency scale matrix"]
 fn swarm_scale_20_to_50_matrix() {
     let caps: Vec<usize> = std::env::var("AXON_SCALE_CAPS")
-        // Bounded by `MAX_WORKER_CAP = 32` in `crates/axon-swarm/src/dispatch_policy.rs`.
-        .unwrap_or_else(|_| "8,16,24,32".into())
+        // Bounded by `MAX_WORKER_CAP = 64` in `crates/axon-swarm/src/dispatch_policy.rs`.
+        .unwrap_or_else(|_| "8,16,24,32,50".into())
         .split(',')
         .filter_map(|s| {
             let trimmed = s.trim();
@@ -951,7 +951,7 @@ fn swarm_scale_20_to_50_matrix() {
         .parse()
         .expect("invalid AXON_SCALE_TRIALS");
     let sleep_ms: u64 = std::env::var("AXON_SCALE_SLEEP_MS")
-        .unwrap_or_else(|_| "150".into())
+        .unwrap_or_else(|_| "400".into())
         .parse()
         .expect("invalid AXON_SCALE_SLEEP_MS");
     run_cap_matrix(

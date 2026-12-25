@@ -244,6 +244,32 @@ type WorkerThread<'scope> = (
     SwarmWorktreeOwnership,
 );
 
+const WORKTREE_OP_CHUNK_SIZE: usize = 12;
+
+fn remove_worktrees_parallel(repo: &Path, owners: Vec<SwarmWorktreeOwnership>) {
+    if owners.is_empty() {
+        return;
+    }
+    if owners.len() == 1 {
+        let _ = remove_owned_worktree(repo, &owners[0], true);
+        return;
+    }
+    for chunk in owners.chunks(WORKTREE_OP_CHUNK_SIZE) {
+        thread::scope(|scope| {
+            for owner in chunk {
+                if thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        let _ = remove_owned_worktree(repo, owner, true);
+                    })
+                    .is_err()
+                {
+                    let _ = remove_owned_worktree(repo, owner, true);
+                }
+            }
+        });
+    }
+}
+
 fn drain_finished_workers(
     repo: &Path,
     threads: &mut Vec<WorkerThread<'_>>,
@@ -253,13 +279,14 @@ fn drain_finished_workers(
     control: &dyn SwarmControl,
 ) -> bool {
     let mut drained = false;
+    let mut to_remove: Vec<SwarmWorktreeOwnership> = Vec::new();
     while let Some(i) = threads.iter().position(|(_, h, _)| h.is_finished()) {
         drained = true;
         let (idx, h, owner) = threads.swap_remove(i);
         let joined = h
             .join()
             .unwrap_or_else(|_| Err(SwarmError::Invariant("worker panicked".into())));
-        let _ = remove_owned_worktree(repo, &owner, true);
+        to_remove.push(owner);
         if abort_err.is_none()
             && let Err(err) = control.activity(threads.len(), 0)
         {
@@ -274,6 +301,7 @@ fn drain_finished_workers(
         }
         *completed += 1;
     }
+    remove_worktrees_parallel(repo, to_remove);
     drained
 }
 
@@ -338,6 +366,15 @@ impl ReservedWave<'_> {
         Ok(())
     }
 
+    fn is_transient_git_lock_err(err: &SwarmError) -> bool {
+        matches!(
+            err,
+            SwarmError::GitFailed { stderr, .. }
+                if (stderr.contains("Unable to create") && stderr.contains(".lock"))
+                    || stderr.contains("cannot lock ref")
+        )
+    }
+
     fn create_single_worktree(
         &self,
         repo: &Path,
@@ -352,6 +389,95 @@ impl ReservedWave<'_> {
         let dir = parent.join(format!("wt-{tid}"));
         let owner = create_owned_worktree(repo, &dir, &branch, self.baseline, self.run_id, tid)?;
         Ok((dir, branch, owner))
+    }
+
+    fn create_single_worktree_with_retry(
+        &self,
+        repo: &Path,
+        parent: &Path,
+        idx: usize,
+    ) -> Result<(PathBuf, String, SwarmWorktreeOwnership), SwarmError> {
+        const BACKOFF_MS: [u64; 3] = [40, 80, 160];
+        for attempt in 0..=BACKOFF_MS.len() {
+            match self.create_single_worktree(repo, parent, idx) {
+                Ok(wt) => return Ok(wt),
+                Err(err) if Self::is_transient_git_lock_err(&err) => {
+                    if let Some(&delay_ms) = BACKOFF_MS.get(attempt) {
+                        thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!()
+    }
+
+    fn prepare_batch_worktrees(
+        &self,
+        repo: &Path,
+        parent: &Path,
+        range: std::ops::Range<usize>,
+    ) -> Result<Vec<(usize, PathBuf, String, SwarmWorktreeOwnership)>, SwarmError> {
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        if range.len() == 1 {
+            let idx = range.start;
+            let (dir, branch, owner) = self.create_single_worktree(repo, parent, idx)?;
+            return Ok(vec![(idx, dir, branch, owner)]);
+        }
+
+        let indices: Vec<usize> = range.collect();
+        let mut ready: Vec<(usize, PathBuf, String, SwarmWorktreeOwnership)> =
+            Vec::with_capacity(indices.len());
+        let mut first_err: Option<SwarmError> = None;
+
+        for chunk in indices.chunks(WORKTREE_OP_CHUNK_SIZE) {
+            let chunk_results: Vec<_> = thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(chunk.len());
+                for &idx in chunk {
+                    let spawned = thread::Builder::new().spawn_scoped(scope, move || {
+                        self.create_single_worktree_with_retry(repo, parent, idx)
+                    });
+                    handles.push((idx, spawned));
+                }
+                handles
+                    .into_iter()
+                    .map(|(idx, spawned)| {
+                        let res = match spawned {
+                            Ok(h) => h.join().unwrap_or_else(|_| {
+                                Err(SwarmError::Invariant(
+                                    "worktree preparation worker panicked".into(),
+                                ))
+                            }),
+                            Err(err) => Err(SwarmError::Io(err)),
+                        };
+                        (idx, res)
+                    })
+                    .collect()
+            });
+
+            for (idx, res) in chunk_results {
+                match res {
+                    Ok((dir, branch, owner)) => ready.push((idx, dir, branch, owner)),
+                    Err(err) => {
+                        first_err.get_or_insert(err);
+                    }
+                }
+            }
+            if first_err.is_some() {
+                break;
+            }
+        }
+
+        if let Some(err) = first_err {
+            let created_owners = ready.into_iter().map(|(_, _, _, owner)| owner).collect();
+            remove_worktrees_parallel(repo, created_owners);
+            return Err(err);
+        }
+        Ok(ready)
     }
 
     #[cfg(test)]
@@ -600,6 +726,56 @@ impl ReservedWave<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn admit_prepared_batch<'scope, 'env>(
+        &'env self,
+        scope: &'scope thread::Scope<'scope, 'env>,
+        repo: &Path,
+        batch: Vec<(usize, PathBuf, String, SwarmWorktreeOwnership)>,
+        store: &mut SqliteStore,
+        current_state: &mut axon_core::KernelState,
+        next_ts: &mut impl FnMut() -> u64,
+        done_tx: &std::sync::mpsc::Sender<usize>,
+        control: &'env dyn SwarmControl,
+        cfg: &'env BenchConfig,
+        dispatched: &mut [bool],
+        next: &mut usize,
+        threads: &mut Vec<WorkerThread<'scope>>,
+        pending_cleanup: &mut Vec<SwarmWorktreeOwnership>,
+        outcomes: &mut [Option<Result<PreparedWorker, String>>],
+        abort_err: &mut Option<SwarmError>,
+    ) {
+        let mut iter = batch.into_iter();
+        while let Some((idx, dir, branch, owner)) = iter.next() {
+            if let Err(err) = self.dispatch_one(idx, store, current_state, next_ts) {
+                let mut cleanup_now = vec![owner];
+                cleanup_now.extend(iter.map(|(_, _, _, rem_owner)| rem_owner));
+                remove_worktrees_parallel(repo, cleanup_now);
+                *abort_err = Some(err);
+                break;
+            }
+            dispatched[idx] = true;
+            *next = idx + 1;
+            if let Err(err) = self.spawn_admitted_worker(
+                scope,
+                idx,
+                dir,
+                branch,
+                owner,
+                done_tx,
+                control,
+                cfg,
+                threads,
+                pending_cleanup,
+                outcomes,
+            ) {
+                pending_cleanup.extend(iter.map(|(_, _, _, rem_owner)| rem_owner));
+                abort_err.get_or_insert(err);
+                break;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_and_dispatch(
         &self,
         repo: &Path,
@@ -635,39 +811,26 @@ impl ReservedWave<'_> {
                             abort_err.is_some(),
                         ) {
                             DispatchCapAction::AdmitRange(range) => {
-                                for idx in range {
-                                    let (dir, branch, owner) =
-                                        match self.create_single_worktree(repo, parent, idx) {
-                                            Ok(wt) => wt,
-                                            Err(err) => {
-                                                abort_err = Some(err);
-                                                break;
-                                            }
-                                        };
-                                    if let Err(err) =
-                                        self.dispatch_one(idx, store, current_state, next_ts)
-                                    {
-                                        let _ = remove_owned_worktree(repo, &owner, true);
-                                        abort_err = Some(err);
-                                        break;
-                                    }
-                                    dispatched[idx] = true;
-                                    next = idx + 1;
-                                    if let Err(err) = self.spawn_admitted_worker(
+                                match self.prepare_batch_worktrees(repo, parent, range) {
+                                    Ok(batch) => self.admit_prepared_batch(
                                         scope,
-                                        idx,
-                                        dir,
-                                        branch,
-                                        owner,
+                                        repo,
+                                        batch,
+                                        store,
+                                        current_state,
+                                        next_ts,
                                         &done_tx,
                                         control,
                                         cfg,
+                                        &mut dispatched,
+                                        &mut next,
                                         &mut threads,
                                         &mut pending_cleanup,
                                         &mut outcomes,
-                                    ) {
-                                        abort_err.get_or_insert(err);
-                                        break;
+                                        &mut abort_err,
+                                    ),
+                                    Err(err) => {
+                                        abort_err = Some(err);
                                     }
                                 }
                             }
@@ -698,9 +861,7 @@ impl ReservedWave<'_> {
             drop(done_tx);
         });
 
-        for owner in &pending_cleanup {
-            let _ = remove_owned_worktree(repo, owner, true);
-        }
+        remove_worktrees_parallel(repo, pending_cleanup);
 
         if let Some(err) = abort_err {
             self.reconcile_aborted_wave(
