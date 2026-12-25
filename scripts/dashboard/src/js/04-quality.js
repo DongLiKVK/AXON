@@ -172,14 +172,25 @@
 
   function getBaselineValue(dim, baselineKey) {
     const b = APP.health?.baselines || {};
-    if (baselineKey === "rubric") return dim.rubricScore;
+    const toFinite = (val) => {
+      if (val == null || (typeof val === "string" && !val.trim())) return null;
+      const n = Number(val);
+      return Number.isFinite(n) ? n : null;
+    };
+    if (baselineKey === "rubric") return toFinite(dim.rubricScore);
     if (baselineKey === "peerRef") {
       const ref = b.peerRef?.[dim.name];
-      return Array.isArray(ref) && ref[0] != null ? Number(ref[0]) : null;
+      return Array.isArray(ref) ? toFinite(ref[0]) : null;
+    }
+    if (baselineKey === "nextGate") {
+      const n1 = toFinite(b.nextGateScore?.[dim.name]);
+      if (n1 != null) return n1;
+      const n2 = toFinite(b.nextGate?.[dim.name]);
+      if (n2 != null) return n2;
+      return Math.min(10, (Number(dim.score) || 0) + 1);
     }
     const map = b[baselineKey];
-    if (map && map[dim.name] != null) return Number(map[dim.name]);
-    return null;
+    return map ? toFinite(map[dim.name]) : null;
   }
 
   function buildReportText(model) {
@@ -329,6 +340,8 @@
     const gate = getBaselineValue(dim, "nextGate");
     const peerRef = APP.health?.baselines?.peerRef?.[dim.name];
     const peerTxt = Array.isArray(peerRef) && peerRef[0] != null ? `${peerRef[0]} (${peerRef[1]} 家)` : "无参照";
+    const rawNextGate = APP.health?.baselines?.nextGate?.[dim.name];
+    const nextText = typeof rawNextGate === "string" && rawNextGate.trim() ? rawNextGate : dim.next;
 
     return `<div class="spoke-inspector card-sub" style="margin-top:10px;padding:12px;border-radius:8px;border:1px solid var(--border, rgba(148,163,184,0.2))">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
@@ -340,12 +353,12 @@
           <span>vs base22: ${b22 != null ? fmtDelta(dim.score - b22) : "—"}</span>
           <span>vs ${esc(APP.health?.baselines?.prevLabel || "940a899")}: ${p24 != null ? fmtDelta(dim.score - p24) : "—"}</span>
           <span>同行中位: <strong>${esc(peerTxt)}</strong></span>
-          <span>下阶段门槛: <strong>${gate != null ? gate : "—"}</strong></span>
+          <span>下阶段门槛: <strong>${gate != null ? `${gate} 分` : "—"}</strong></span>
         </div>
       </div>
       <div style="margin-top:8px;font-size:13px;line-height:1.5">
         <div><span class="muted">实证依据：</span>${esc(dim.evidence || "暂无")}</div>
-        ${dim.next ? `<div style="margin-top:4px"><span class="muted">下步提升：</span>${esc(dim.next)}</div>` : ""}
+        ${nextText ? `<div style="margin-top:4px"><span class="muted">下步提升：</span>${esc(nextText)}</div>` : ""}
       </div>
       <div style="margin-top:8px;display:flex;gap:8px">
         <button type="button" class="btn btn-sm" data-jump-subtab="abilities">查看 17 维明细</button>
