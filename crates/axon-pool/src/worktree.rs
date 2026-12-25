@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::PoolError;
 
+#[path = "worktree_hygiene.rs"]
 mod worktree_hygiene;
 use worktree_hygiene::{
     ensure_no_symlink_components, is_symlink_or_reparse, snapshot_target_files,

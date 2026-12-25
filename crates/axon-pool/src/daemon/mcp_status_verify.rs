@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::config::CostTier;
 use crate::scheduler::{PoolStatusReport, wall_now_ms};
 
-use super::DaemonState;
+use super::super::DaemonState;
 
 pub(super) fn daemon_status_output_schema() -> Value {
     json!({
@@ -217,7 +217,7 @@ fn build_compact_status_sections(
             "elapsedMs": elapsed_ms,
         });
         if status == "queued" {
-            entry["queuePosition"] = json!(super::dispatch::queue_position(state, &job_id));
+            entry["queuePosition"] = json!(super::super::dispatch::queue_position(state, &job_id));
         }
         active_jobs.push(entry);
     }
