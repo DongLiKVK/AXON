@@ -6,7 +6,7 @@
 //! Never modifies the user's main working tree, never auto-applies changes, and removes tainted
 //! worktrees on out-of-scope or empty writer results.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,6 +16,12 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::PoolError;
+
+mod worktree_hygiene;
+use worktree_hygiene::{
+    ensure_no_symlink_components, is_symlink_or_reparse, snapshot_target_files,
+    tracked_numstat_paths,
+};
 
 pub use axon_core::path::{
     MAX_OWNED_FILES, normalize_owned_path as core_normalize_owned_path, paths_overlap,
@@ -43,6 +49,10 @@ pub struct WorktreeOwnerStamp {
     pub dispatched: bool,
     #[serde(default)]
     pub retained_completed: bool,
+    #[serde(default)]
+    pub overlay_uncommitted: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub overlay_source_hashes: BTreeMap<String, Option<String>>,
 }
 
 /// Result returned by [`reap_abandoned_writer_worktree`].
@@ -66,6 +76,10 @@ pub struct WorktreeChangeReport {
     pub base_head: String,
     pub changed_files: Vec<String>,
     pub untracked_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overlay_uncommitted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_preview: Option<String>,
 }
 
 /// Summary returned after applying verified candidate changes back to a target workspace.
@@ -82,6 +96,8 @@ pub struct WorktreeApplyReport {
     pub deleted_files: Vec<String>,
     pub cleaned_up: bool,
     pub verified: bool,
+    pub verify_status: String,
+    pub verify_detail: String,
 }
 
 /// Handle to a detached Git worktree created strictly for one writer attempt.
@@ -92,6 +108,7 @@ pub struct IsolatedWorktree {
     worktree_path: PathBuf,
     base_head: String,
     stamp: Option<WorktreeOwnerStamp>,
+    overlay_uncommitted: bool,
 }
 
 impl IsolatedWorktree {
@@ -145,6 +162,35 @@ impl IsolatedWorktree {
         slot_id: Option<&str>,
         created_at_ms: u64,
     ) -> Result<Self, PoolError> {
+        Self::create_for_attempt_with_overlay(
+            repo_root,
+            worktree_base_dir,
+            owned_files,
+            logical_task_id,
+            attempt_id,
+            run_id,
+            reservation_id,
+            slot_id,
+            created_at_ms,
+            false,
+        )
+    }
+
+    /// Create a fresh stamped worktree for one writer attempt, optionally overlaying the
+    /// uncommitted main-tree contents of `owned_files` into the isolated worktree.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_for_attempt_with_overlay(
+        repo_root: &Path,
+        worktree_base_dir: &Path,
+        owned_files: &[String],
+        logical_task_id: &str,
+        attempt_id: &str,
+        run_id: Option<&str>,
+        reservation_id: Option<&str>,
+        slot_id: Option<&str>,
+        created_at_ms: u64,
+        overlay_uncommitted: bool,
+    ) -> Result<Self, PoolError> {
         let normalized_owned = validate_owned_files(owned_files)?;
         let canonical_repo = repo_root
             .canonicalize()
@@ -156,14 +202,20 @@ impl IsolatedWorktree {
                 "refusing isolated worktree during in-progress git operation: {op}"
             )));
         }
-        let overlapping =
-            axon_store::worktree_git::check_no_dirty_overlap(&canonical_repo, &normalized_owned)
-                .map_err(|e| PoolError::Worktree(format!("dirty overlap check failed: {e}")))?;
-        if !overlapping.is_empty() {
-            return Err(PoolError::Worktree(format!(
-                "uncommitted edits overlap ownedFiles: {}",
-                overlapping.join(", ")
-            )));
+        if overlay_uncommitted {
+            crate::file_budget::validate_referee_protection(&normalized_owned)?;
+        } else {
+            let overlapping = axon_store::worktree_git::check_no_dirty_overlap(
+                &canonical_repo,
+                &normalized_owned,
+            )
+            .map_err(|e| PoolError::Worktree(format!("dirty overlap check failed: {e}")))?;
+            if !overlapping.is_empty() {
+                return Err(PoolError::Worktree(format!(
+                    "uncommitted edits overlap ownedFiles: {}",
+                    overlapping.join(", ")
+                )));
+            }
         }
         let safe_att: String = attempt_id
             .chars()
@@ -178,12 +230,32 @@ impl IsolatedWorktree {
             slot_id.map(str::to_string),
             created_at_ms,
         );
-        Self::create_inner(
+        let mut wt = Self::create_inner(
             &canonical_repo,
             worktree_base_dir,
             (!safe_att.is_empty()).then_some(safe_att.as_str()),
             Some(meta),
-        )
+        )?;
+        if overlay_uncommitted {
+            let hashes = match worktree_hygiene::overlay_owned_files_into_worktree(
+                &canonical_repo,
+                &wt.worktree_path,
+                &normalized_owned,
+            ) {
+                Ok(hashes) => hashes,
+                Err(err) => {
+                    wt.cleanup();
+                    return Err(err);
+                }
+            };
+            wt.overlay_uncommitted = true;
+            if let Some(stamp) = wt.stamp.as_mut() {
+                stamp.overlay_uncommitted = true;
+                stamp.overlay_source_hashes = hashes;
+                write_owner_stamp(&wt.parent_dir, stamp)?;
+            }
+        }
+        Ok(wt)
     }
 
     #[allow(clippy::type_complexity)]
@@ -285,6 +357,8 @@ impl IsolatedWorktree {
                 created_at_ms,
                 dispatched: false,
                 retained_completed: false,
+                overlay_uncommitted: false,
+                overlay_source_hashes: BTreeMap::new(),
             };
             write_owner_stamp(&parent_dir, &rec)?;
             Some(rec)
@@ -298,6 +372,7 @@ impl IsolatedWorktree {
             worktree_path,
             base_head,
             stamp,
+            overlay_uncommitted: false,
         })
     }
 
@@ -397,6 +472,14 @@ impl IsolatedWorktree {
             let code = &entry[..2];
             let raw_path = &entry[3..];
             let norm = normalize_owned_path(raw_path)?;
+            if worktree_hygiene::filter_and_clean_build_artifact(
+                &self.worktree_path,
+                code,
+                &norm,
+                &normalized_owned,
+            ) {
+                continue;
+            }
             if !is_owned_match(&norm, &normalized_owned) {
                 return Err(PoolError::Worktree(format!(
                     "writer modified out-of-scope file `{norm}`"
@@ -428,6 +511,16 @@ impl IsolatedWorktree {
             return Err(PoolError::Worktree("writer produced no changes".into()));
         }
 
+        let diff_preview = if self.overlay_uncommitted {
+            worktree_hygiene::build_bounded_diff_preview(
+                &self.worktree_path,
+                &changed_files,
+                &untracked_files,
+            )
+        } else {
+            None
+        };
+
         Ok(WorktreeChangeReport {
             ok: true,
             has_changes: true,
@@ -435,6 +528,8 @@ impl IsolatedWorktree {
             base_head: self.base_head.clone(),
             changed_files,
             untracked_files,
+            overlay_uncommitted: self.overlay_uncommitted,
+            diff_preview,
         })
     }
 
@@ -827,6 +922,14 @@ pub fn apply_candidate_worktree(
         }
         let code = &entry[..2];
         let norm = normalize_owned_path(&entry[3..])?;
+        if worktree_hygiene::filter_and_clean_build_artifact(
+            &canon_wt,
+            code,
+            &norm,
+            &normalized_owned,
+        ) {
+            continue;
+        }
         if !is_owned_match(&norm, &normalized_owned) {
             return Err(PoolError::Worktree(format!(
                 "candidate modified out-of-scope file `{norm}`"
@@ -878,24 +981,7 @@ pub fn apply_candidate_worktree(
     affected.sort();
     affected.dedup();
 
-    // Target dirty-tree guard scoped to affected files.
-    let mut status_args: Vec<&str> = vec![
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--no-renames",
-        "--untracked-files=all",
-        "--",
-    ];
-    for p in &affected {
-        status_args.push(p.as_str());
-    }
-    let target_dirty = git_out(&canon_workspace, "target status", &status_args)?;
-    if !target_dirty.is_empty() {
-        return Err(PoolError::Worktree(
-            "target workspace has uncommitted changes in ownedFiles".into(),
-        ));
-    }
+    worktree_hygiene::check_target_apply_guard(&canon_workspace, &canon_wt, &affected)?;
 
     crate::file_budget::validate_candidate_writes(&canon_workspace, &writes)?;
 
@@ -964,87 +1050,10 @@ pub fn apply_candidate_worktree(
         deleted_files: deletes,
         cleaned_up,
         verified: false,
+        verify_status: "skipped_no_command".into(),
+        verify_detail: "no verifyCommand supplied; edits applied without running verification"
+            .into(),
     })
-}
-
-type TargetSnapshots = Vec<(PathBuf, Option<Vec<u8>>)>;
-
-fn snapshot_target_files(
-    canon_workspace: &Path,
-    affected: &[String],
-) -> Result<TargetSnapshots, PoolError> {
-    // Ensure no symlink/reparse point exists along affected target paths and snapshot originals.
-    let mut snapshots: TargetSnapshots = Vec::with_capacity(affected.len());
-    for rel in affected {
-        ensure_no_symlink_components(canon_workspace, rel, "target")?;
-        let target_path = canon_workspace.join(rel);
-        match fs::symlink_metadata(&target_path) {
-            Ok(meta) => {
-                if is_symlink_or_reparse(&meta) {
-                    return Err(PoolError::Worktree(format!(
-                        "target path `{rel}` is a symlink or reparse point"
-                    )));
-                }
-                if !meta.is_file() {
-                    return Err(PoolError::Worktree(format!(
-                        "target path `{rel}` is not a regular file"
-                    )));
-                }
-                let old_bytes = fs::read(&target_path)?;
-                snapshots.push((target_path, Some(old_bytes)));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                snapshots.push((target_path, None));
-            }
-            Err(err) => {
-                return Err(PoolError::Worktree(format!(
-                    "cannot inspect target file `{rel}`: {err}"
-                )));
-            }
-        }
-    }
-    Ok(snapshots)
-}
-
-fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
-}
-
-fn ensure_no_symlink_components(root: &Path, rel: &str, label: &str) -> Result<(), PoolError> {
-    let mut cur = root.to_path_buf();
-    for seg in rel.split('/') {
-        if seg.is_empty() {
-            continue;
-        }
-        cur.push(seg);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if is_symlink_or_reparse(&meta) {
-                    return Err(PoolError::Worktree(format!(
-                        "{label} path `{rel}` traverses a symlink or reparse point"
-                    )));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-            Err(err) => {
-                return Err(PoolError::Worktree(format!(
-                    "cannot inspect {label} path `{rel}`: {err}"
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Normalize and strictly validate one repository-relative `ownedFiles` entry.
@@ -1070,45 +1079,7 @@ pub fn dos_git_path(path: &Path) -> Result<String, PoolError> {
     axon_store::worktree_git::dos_git_path(path).map_err(PoolError::Worktree)
 }
 
-fn tracked_numstat_paths(wt_root: &Path) -> Result<BTreeSet<String>, PoolError> {
-    let raw = git_out(
-        wt_root,
-        "diff",
-        &[
-            "diff",
-            "--numstat",
-            "-z",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--ignore-submodules=none",
-            "HEAD",
-            "--",
-        ],
-    )?;
-    let mut paths = BTreeSet::new();
-    for rec in raw.split_terminator('\0') {
-        let mut fields = rec.splitn(3, '\t');
-        let (Some(added), Some(removed), Some(path)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            return Err(PoolError::Worktree("unexpected git numstat entry".into()));
-        };
-        if (added, removed) != ("-", "-") {
-            let a = added.parse::<u64>().unwrap_or(0);
-            let d = removed.parse::<u64>().unwrap_or(0);
-            if a == 0 && d == 0 {
-                continue;
-            }
-        }
-        if let Ok(norm) = normalize_owned_path(path) {
-            paths.insert(norm);
-        }
-    }
-    Ok(paths)
-}
-
-fn git_out(root: &Path, stage: &str, args: &[&str]) -> Result<String, PoolError> {
+pub(super) fn git_out(root: &Path, stage: &str, args: &[&str]) -> Result<String, PoolError> {
     let mut cmd = axon_store::worktree_git::git_command(root, args)
         .map_err(|e| PoolError::Worktree(format!("git {stage} setup failed: {e}")))?;
     let out = cmd

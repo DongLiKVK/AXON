@@ -52,6 +52,7 @@ struct WriterTaskConfig {
     keep_worktree: bool,
     verify_command: Option<String>,
     max_turns: Option<usize>,
+    overlay_uncommitted: bool,
 }
 
 struct WriterRunCtx {
@@ -60,6 +61,7 @@ struct WriterRunCtx {
     keep_worktree: bool,
     enqueued_at_ms: u64,
     cancel: Arc<AtomicBool>,
+    overlay_uncommitted: bool,
 }
 
 enum WriterPrepAbort {
@@ -227,6 +229,14 @@ fn parse_writer_task_config(args: &Value, state: &DaemonState) -> Result<WriterT
     {
         return Err("maxTurns must be in 1..=32".into());
     }
+    let overlay_uncommitted = args
+        .get("overlayUncommitted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if overlay_uncommitted {
+        crate::file_budget::validate_referee_protection(&owned_files)
+            .map_err(|e| e.to_string())?;
+    }
 
     Ok(WriterTaskConfig {
         repo_root,
@@ -234,6 +244,7 @@ fn parse_writer_task_config(args: &Value, state: &DaemonState) -> Result<WriterT
         keep_worktree,
         verify_command,
         max_turns,
+        overlay_uncommitted,
     })
 }
 
@@ -500,6 +511,7 @@ fn dispatch_writer(
         keep_worktree: cfg.keep_worktree,
         enqueued_at_ms,
         cancel: cancel_flag,
+        overlay_uncommitted: cfg.overlay_uncommitted,
     };
     let run =
         move || -> Result<(), String> { execute_writer_job(&state_bg, run_ctx, &admission_tx) };
@@ -527,7 +539,7 @@ fn prepare_writer_worktree(
         .as_deref()
         .unwrap_or(budget_spec.logical_task_id.as_str());
     let wt_t0 = Instant::now();
-    let mut wt = IsolatedWorktree::create_for_attempt(
+    let mut wt = IsolatedWorktree::create_for_attempt_with_overlay(
         &ctx.repo_root,
         &state.worktree_dir,
         &ctx.writer_req.owned_files,
@@ -537,6 +549,7 @@ fn prepare_writer_worktree(
         None,
         None,
         wall_now_ms(),
+        ctx.overlay_uncommitted,
     )
     .map_err(|e| WriterPrepAbort::Failed(None, e.to_string()))?;
     {
