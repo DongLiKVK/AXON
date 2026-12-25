@@ -21,7 +21,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-monty` | `crates` | 3 | 839 | security | `-p axon-monty --lib` |
 | `axon-observability` | `acf` | 3 | 1060 | protocol | `acf -p axon-observability --lib` |
 | `axon-ops-adapter` | `acf` | 1 | 905 | protocol | `acf -p axon-ops-adapter --lib` |
-| `axon-pool` | `crates` | 59 | 35790 | core, provider, router, security, store | `-p axon-pool --lib` |
+| `axon-pool` | `crates` | 59 | 35974 | core, provider, router, security, store | `-p axon-pool --lib` |
 | `axon-protocol` | `acf` | 1 | 608 | - | `acf -p axon-protocol --lib` |
 | `axon-provider` | `crates` | 6 | 1475 | - | `-p axon-provider --lib` |
 | `axon-router` | `crates` | 6 | 2509 | - | `-p axon-router --lib` |
@@ -67,9 +67,9 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-client-foundation/axon-ops-adapter/src/lib.rs` | 905 | `pure_core` | - |
 | `crates/axon-pool/src/config.rs` | 903 | `io_shell` | test_guard |
 | `crates/axon-pool/src/file_budget.rs` | 863 | `io_shell` | referee_protected, test_guard |
+| `crates/axon-pool/src/http_writer.rs` | 862 | `io_shell` | test_guard |
 | `crates/axon-cli/src/hook_cmd/tests.rs` | 840 | `test_helper` | test_guard |
 | `crates/axon-pool/src/daemon/http_api.rs` | 840 | `io_shell` | - |
-| `crates/axon-pool/src/http_writer.rs` | 829 | `io_shell` | test_guard |
 | `crates/axon-bench/src/runner.rs` | 828 | `io_shell` | - |
 | `crates/axon-swarm/src/worktree.rs` | 825 | `io_shell` | test_guard |
 | `crates/axon-cli/src/pipeline/settlement_preflight.rs` | 812 | `io_shell` | - |

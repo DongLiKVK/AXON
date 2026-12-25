@@ -34,20 +34,20 @@ use verify::first_error_signature;
 #[cfg(test)]
 use tools::{MAX_READ_LINES, contains_lazy_placeholder, handle_edit_file, handle_read_file};
 
-const MAX_INITIAL_FILE_BYTES: usize = 8 * 1024;
-const MAX_INITIAL_TOTAL_BYTES: usize = 24 * 1024;
+const MAX_INITIAL_FILE_BYTES: usize = 32 * 1024;
+const MAX_INITIAL_TOTAL_BYTES: usize = 48 * 1024;
 const MAX_TOOL_CALLS_PER_TURN: usize = 16;
 
 const FROZEN_WRITER_SYSTEM_PROMPT: &str = "\
 You are a constrained code writer operating inside an isolated Git worktree.\n\
 Follow these rules strictly:\n\
 1. Edit ONLY files listed in ownedFiles using edit_file.\n\
-2. Read lines with read_file before editing whenever the needed context is not already shown.\n\
+2. Read lines with read_file ONLY when the needed context is not already shown in the initial snapshots or verification snippets.\n\
 3. Prefer edit_file(mode=\"replace\") with 2-3 unique surrounding context lines; use mode=\"write\" only for new files or existing files with <= 300 lines.\n\
 4. Never write lazy placeholders (// ..., /* ... */, # ..., or ... unchanged).\n\
 5. Never fabricate test or verification results; call run_verify when available after editing.\n\
 6. Stop and return a concise summary once all edits are applied (and verified if run_verify is enabled).\n\
-7. Batch independent read_file calls in one turn, and when ready you may call edit_file and run_verify together in the same turn.";
+7. When ownedFiles snapshots are already complete, skip read_file and emit edit_file (plus run_verify in the same turn) directly on Turn 1.";
 
 /// Configuration for [`run_http_tool_writer`].
 #[derive(Debug, Clone)]
@@ -665,10 +665,22 @@ fn run_final_verify(
         state.last_verify_signature = Some(sig.clone());
         state.last_verify_output = Some(out.redacted_output.clone());
         if turn < session.max_turns && Instant::now() < session.deadline {
-            session.messages.push(ToolChatMessage::user(format!(
-                "Verification failed (exit_code={:?}, timed_out={}). Fix the issue in ownedFiles and re-verify:\n{}",
-                out.exit_code, out.timed_out, out.redacted_output
-            )));
+            let focused = verify::build_focused_verify_context(
+                &session.canon_wt,
+                &out.redacted_output,
+                cfg.outbound_secret_policy,
+            );
+            let mut msg = format!(
+                "Verification failed (exit_code={:?}, timed_out={}). Fix the issue in ownedFiles and re-verify:",
+                out.exit_code, out.timed_out
+            );
+            if !focused.is_empty() {
+                msg.push_str("\n\nFocused diagnostics & source context:\n");
+                msg.push_str(&focused);
+            }
+            msg.push_str("\n\nRaw verification output:\n");
+            msg.push_str(&out.redacted_output);
+            session.messages.push(ToolChatMessage::user(msg));
             return Ok(true);
         }
         return Err(build_writer_error(
@@ -740,12 +752,14 @@ fn pack_initial_user_message(
     out.push_str("\nInitial ownedFiles snapshots:\n");
 
     let mut total_packed_bytes = 0usize;
+    let mut all_inlined = !normalized_owned.is_empty();
     for rel in normalized_owned {
         out.push_str("\n--- ");
         out.push_str(rel);
         out.push_str(" ---\n");
 
         let Ok((_, target_path)) = resolve_safe_worktree_path(canon_wt, rel, false) else {
+            all_inlined = false;
             out.push_str("[skipped unsafe target]\n");
             continue;
         };
@@ -757,25 +771,30 @@ fn pack_initial_user_message(
                 continue;
             }
             Err(_) => {
+                all_inlined = false;
                 out.push_str("[skipped unsafe target]\n");
                 continue;
             }
         };
 
         if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+            all_inlined = false;
             out.push_str("[skipped unsafe target]\n");
             continue;
         }
 
         let Ok(bytes) = fs::read(&target_path) else {
+            all_inlined = false;
             out.push_str("[skipped unsafe target]\n");
             continue;
         };
         if bytes.contains(&0) {
+            all_inlined = false;
             out.push_str("[binary or non-UTF8 file]\n");
             continue;
         }
         let Ok(content) = String::from_utf8(bytes) else {
+            all_inlined = false;
             out.push_str("[binary or non-UTF8 file]\n");
             continue;
         };
@@ -785,6 +804,7 @@ fn pack_initial_user_message(
         if byte_len > MAX_INITIAL_FILE_BYTES
             || total_packed_bytes.saturating_add(byte_len) > MAX_INITIAL_TOTAL_BYTES
         {
+            all_inlined = false;
             out.push_str(&format!(
                 "[exists, {line_count} lines, {byte_len} bytes - use read_file to inspect]\n"
             ));
@@ -795,6 +815,7 @@ fn pack_initial_user_message(
         if scan.hits > 0 {
             match policy {
                 OutboundSecretPolicy::Block => {
+                    all_inlined = false;
                     out.push_str("[inline preview blocked by L0 secret guard]\n");
                     continue;
                 }
@@ -816,9 +837,21 @@ fn pack_initial_user_message(
         }
     }
 
+    if all_inlined {
+        out.push_str(fast_path_note(has_verify));
+    }
+
     out.push_str("\nTask:\n");
     out.push_str(clean_prompt);
     out
+}
+
+fn fast_path_note(has_verify: bool) -> &'static str {
+    if has_verify {
+        "\nFast-path note: all ownedFiles are shown in full above — skip read_file and emit edit_file + run_verify directly in Turn 1.\n"
+    } else {
+        "\nFast-path note: all ownedFiles are shown in full above — skip read_file and emit edit_file directly in Turn 1.\n"
+    }
 }
 
 fn append_numbered_lines(dst: &mut String, text: &str) {

@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
 use super::verify::{
-    execute_verify_command_with_target_dir, first_error_signature, floor_char_boundary,
+    build_focused_verify_context, execute_verify_command_with_target_dir, first_error_signature,
+    floor_char_boundary,
 };
 use super::{HttpWriterConfig, WriterState, record_redaction};
 use crate::PoolError;
@@ -277,13 +278,26 @@ pub(super) fn dispatch_tool_call(
                 ));
                 state.last_verify_output = Some(out.redacted_output.clone());
             }
-            Ok(json!({
+            let mut resp = json!({
                 "ok": out.ok,
                 "exitCode": out.exit_code,
                 "timedOut": out.timed_out,
                 "elapsedMs": out.elapsed_ms,
                 "output": out.redacted_output
-            }))
+            });
+            if !out.ok {
+                let focused = build_focused_verify_context(
+                    canon_wt,
+                    &out.redacted_output,
+                    cfg.outbound_secret_policy,
+                );
+                if !focused.is_empty()
+                    && let Some(obj) = resp.as_object_mut()
+                {
+                    obj.insert("focusedContext".into(), json!(focused));
+                }
+            }
+            Ok(resp)
         }
         other => Ok(json!({
             "ok": false,

@@ -1,6 +1,8 @@
 //! Bounded verification command execution and output truncation/signature helpers
 //! for the constrained HTTP tool writer.
 
+use std::collections::BTreeSet;
+use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -9,13 +11,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use axon_security::l0_command::check_shell_command;
-use axon_security::l0_redact::redact_text_lossless;
+use axon_security::l0_redact::{OutboundSecretPolicy, redact_text_lossless, scan_outbound_text};
 
+use super::tools::{is_symlink_or_reparse, resolve_safe_worktree_path};
 use crate::PoolError;
 
 const MAX_VERIFY_STREAM_BYTES: usize = 64 * 1024;
 const MAX_VERIFY_HEAD_BYTES: usize = 4 * 1024;
 const MAX_VERIFY_TAIL_BYTES: usize = 8 * 1024;
+const MAX_FOCUSED_LOCATIONS: usize = 4;
+const FOCUSED_SNIPPET_RADIUS: usize = 5;
+const MAX_FOCUSED_CONTEXT_BYTES: usize = 4 * 1024;
 
 /// Output captured from a single bounded verification command execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,9 +248,165 @@ pub(super) fn first_error_signature(text: &str, exit_code: Option<i32>, timed_ou
     }
 }
 
+/// Extract compact compiler/test error lines and ±5-line source slices strictly inside `canon_wt`.
+pub(super) fn build_focused_verify_context(
+    canon_wt: &Path,
+    redacted_output: &str,
+    policy: OutboundSecretPolicy,
+) -> String {
+    let mut diag_lines: Vec<&str> = Vec::new();
+    let mut locations: Vec<(String, usize)> = Vec::new();
+    let mut seen_locs: BTreeSet<(String, usize)> = BTreeSet::new();
+
+    for raw in redacted_output.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_compact_error_line(trimmed) && diag_lines.len() < 8 {
+            diag_lines.push(trimmed);
+        }
+        if locations.len() < MAX_FOCUSED_LOCATIONS
+            && let Some((rel, line_no)) = parse_diagnostic_location(trimmed)
+            && seen_locs.insert((rel.clone(), line_no))
+        {
+            locations.push((rel, line_no));
+        }
+    }
+
+    if diag_lines.is_empty() && locations.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::new();
+    for d in &diag_lines {
+        out.push_str(d);
+        out.push('\n');
+    }
+    for (rel, line_no) in locations {
+        if out.len() >= MAX_FOCUSED_CONTEXT_BYTES {
+            break;
+        }
+        if let Some(snippet) = read_snippet_around(canon_wt, &rel, line_no, policy) {
+            out.push_str(&format!(
+                "\n--- {rel}:{line_no} (±{FOCUSED_SNIPPET_RADIUS} lines) ---\n"
+            ));
+            out.push_str(&snippet);
+        }
+    }
+    if out.len() > MAX_FOCUSED_CONTEXT_BYTES {
+        let cut = floor_char_boundary(&out, MAX_FOCUSED_CONTEXT_BYTES);
+        out.truncate(cut);
+        out.push_str("\n...[truncated]");
+    }
+    out
+}
+
+fn is_compact_error_line(trimmed: &str) -> bool {
+    trimmed.starts_with("error[")
+        || trimmed.starts_with("error:")
+        || trimmed.starts_with("panicked at ")
+        || trimmed.contains("panicked at ")
+        || trimmed.starts_with("FAILED")
+        || trimmed.starts_with("assertion ")
+}
+
+fn parse_diagnostic_location(trimmed: &str) -> Option<(String, usize)> {
+    let candidate = if let Some(rest) = trimmed.strip_prefix("-->") {
+        rest.trim()
+    } else if let Some((_, rest)) = trimmed.split_once("panicked at ") {
+        rest.trim()
+    } else {
+        trimmed
+    };
+    let candidate = candidate.trim_matches(|c| c == '\'' || c == '"' || c == '`' || c == ':');
+    let first_tok = candidate.split_whitespace().next()?;
+    let parts: Vec<&str> = first_tok.split(':').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    for idx in 1..parts.len() {
+        let line_str = parts[idx].trim_end_matches(|c: char| !c.is_ascii_digit());
+        if let Ok(line_no) = line_str.parse::<usize>()
+            && line_no > 0
+        {
+            let raw_path = parts[..idx].join(":");
+            let norm = raw_path.replace('\\', "/");
+            if norm.contains('.') && !norm.contains("://") && !norm.starts_with('/') {
+                return Some((norm, line_no));
+            }
+        }
+    }
+    None
+}
+
+fn read_snippet_around(
+    canon_wt: &Path,
+    rel_path: &str,
+    target_line: usize,
+    policy: OutboundSecretPolicy,
+) -> Option<String> {
+    let (_, target) = resolve_safe_worktree_path(canon_wt, rel_path, false).ok()?;
+    let meta = fs::symlink_metadata(&target).ok()?;
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        return None;
+    }
+    let bytes = fs::read(&target).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    let content = String::from_utf8(bytes).ok()?;
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() || target_line == 0 || target_line > lines.len() {
+        return None;
+    }
+    let start = target_line.saturating_sub(FOCUSED_SNIPPET_RADIUS).max(1);
+    let end = target_line
+        .saturating_add(FOCUSED_SNIPPET_RADIUS)
+        .min(lines.len());
+    let mut raw_snippet = String::new();
+    for idx in start..=end {
+        let marker = if idx == target_line { ">" } else { " " };
+        raw_snippet.push_str(&format!("{marker}{idx}: {}\n", lines[idx - 1]));
+    }
+    let scan = scan_outbound_text(&raw_snippet, policy);
+    if scan.hits > 0 {
+        return match policy {
+            OutboundSecretPolicy::Block => None,
+            OutboundSecretPolicy::Redact => Some(scan.redacted_text.unwrap_or(raw_snippet)),
+        };
+    }
+    Some(raw_snippet)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_focused_verify_context_extracts_snippets_and_blocks_escape() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wt = tmp.path().canonicalize().expect("canon wt");
+        fs::create_dir_all(wt.join("src")).expect("mkdir src");
+        let mut src = String::new();
+        for i in 1..=15 {
+            src.push_str(&format!("let v{i} = {i};\n"));
+        }
+        fs::write(wt.join("src/lib.rs"), &src).expect("write src/lib.rs");
+
+        let diag = "\
+error[E0308]: mismatched types
+ --> src/lib.rs:8:5
+ --> ../secret.rs:1:1
+";
+        let focused = build_focused_verify_context(&wt, diag, OutboundSecretPolicy::Block);
+        assert!(focused.contains("error[E0308]: mismatched types"));
+        assert!(focused.contains("--- src/lib.rs:8 (±5 lines) ---"));
+        assert!(focused.contains(">8: let v8 = 8;"));
+        assert!(focused.contains(" 3: let v3 = 3;"));
+        assert!(focused.contains(" 13: let v13 = 13;"));
+        assert!(!focused.contains("secret.rs"));
+    }
 
     #[test]
     fn execute_verify_command_with_target_dir_forwards_cargo_target_dir() {
