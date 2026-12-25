@@ -19,6 +19,7 @@ pub(super) struct PoolProbe {
     pub(super) ready: bool,
     pub(super) max_conc: u64,
     pub(super) free_slots: u64,
+    #[allow(dead_code)]
     pub(super) active_jobs: u64,
     pub(super) free_writer_slots: Option<u64>,
     pub(super) free_readonly_slots: Option<u64>,
@@ -491,15 +492,12 @@ pub(super) fn build_stop_block_reason(
     host: HookHost,
     state: &SessionState,
     tracked_pending: u64,
-    live_active: u64,
 ) -> String {
     let summary = if !state.pending_job_ids.is_empty() {
         let ids = state.pending_job_ids.join(", ");
         format!("当前会话仍有未收口的 Axon 异步任务（{tracked_pending} 个，jobId: {ids}）")
-    } else if tracked_pending > 0 {
-        format!("当前会话仍有 {tracked_pending} 个未轮询收口的 Axon 异步派工")
     } else {
-        format!("本机 Axon 算力池仍有 {live_active} 个运行中的任务且当前会话刚派过单")
+        format!("当前会话仍有 {tracked_pending} 个未轮询收口的 Axon 异步派工")
     };
 
     if host == HookHost::Antigravity {

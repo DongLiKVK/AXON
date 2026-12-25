@@ -1415,7 +1415,8 @@ fn stop_guard_antigravity_continues_once_and_respects_idle_and_poll() {
         assert_eq!(stop, json!({}));
     }
 
-    // f) conv-ag-polled-live: unpolled==0 with recent activity probes activeJobs>0 and blocks.
+    // f) conv-ag-polled-live: unpolled==0 with recent activity must not be blocked by
+    // globally active jobs owned by sibling sessions sharing the same daemon.
     {
         let state = tempdir().unwrap();
         let cid = "conv-ag-polled-live";
@@ -1436,7 +1437,11 @@ fn stop_guard_antigravity_continues_once_and_respects_idle_and_poll() {
             &[],
             &stop_event(cid, "NO_TOOL_CALL", true),
         );
-        assert_eq!(stop["decision"], "continue", "expected continue: {stop}");
+        assert_eq!(
+            stop,
+            json!({}),
+            "global activeJobs must not block settled session: {stop}"
+        );
     }
 }
 
@@ -1582,6 +1587,147 @@ fn stop_guard_codex_and_claude_track_job_ids_until_terminal() {
         );
         assert_eq!(stop, json!({}));
     }
+}
+
+#[test]
+fn stop_guard_cross_session_isolation_allows_settled_session_while_protecting_active_session() {
+    let server = MockStatusServer::start(json!({
+        "ok": true,
+        "activeJobs": 1,
+        "pool": {
+            "readyForDispatch": true,
+            "globalInFlight": 1,
+            "maxGlobalConcurrency": 3,
+        }
+    }));
+    let port = server.port.to_string();
+    let args = [
+        "--host",
+        "antigravity",
+        "--port",
+        port.as_str(),
+        "--timeout-ms",
+        "5000",
+    ];
+    // All three sessions share one global daemon and one state directory.
+    let state = tempdir().unwrap();
+
+    let dispatch_event = |cid: &str, job_id: &str| {
+        json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": cid,
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "axon-rs_pool",
+                    "ToolName": "axon_dispatch",
+                    "Arguments": { "async": true, "prompt": format!("job {job_id}") }
+                }
+            },
+            "toolResponse": {
+                "structuredContent": { "ok": true, "jobId": job_id, "status": "running" }
+            }
+        })
+    };
+    let stop_event = |cid: &str| {
+        json!({
+            "hookEventName": "Stop",
+            "conversationId": cid,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        })
+    };
+
+    // Session A: dispatches job_a and never polls it (still running).
+    assert_eq!(
+        run_hook_json(&args, state.path(), &[], &dispatch_event("sess-a", "job_a")),
+        json!({})
+    );
+
+    // Session B: dispatches job_b and settles it via axon_wait ready/completed.
+    assert_eq!(
+        run_hook_json(&args, state.path(), &[], &dispatch_event("sess-b", "job_b")),
+        json!({})
+    );
+    assert_eq!(
+        run_hook_json(
+            &args,
+            state.path(),
+            &[],
+            &json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": "sess-b",
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "axon-rs_pool",
+                        "ToolName": "axon_wait",
+                        "Arguments": { "jobIds": ["job_b"] }
+                    }
+                },
+                "toolResponse": {
+                    "structuredContent": {
+                        "ok": true,
+                        "ready": [{ "jobId": "job_b", "status": "completed" }],
+                        "pending": [],
+                        "unknown": []
+                    }
+                }
+            }),
+        ),
+        json!({})
+    );
+
+    // Session C: dispatches job_c and settles it via axon_job_status job/completed.
+    assert_eq!(
+        run_hook_json(&args, state.path(), &[], &dispatch_event("sess-c", "job_c")),
+        json!({})
+    );
+    assert_eq!(
+        run_hook_json(
+            &args,
+            state.path(),
+            &[],
+            &json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": "sess-c",
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "axon-rs_pool",
+                        "ToolName": "axon_job_status",
+                        "Arguments": { "jobId": "job_c" }
+                    }
+                },
+                "toolResponse": {
+                    "structuredContent": {
+                        "ok": true,
+                        "job": { "jobId": "job_c", "status": "completed" }
+                    }
+                }
+            }),
+        ),
+        json!({})
+    );
+
+    // Settled sessions B and C stop cleanly despite activeJobs == 1 on the shared daemon.
+    for cid in ["sess-b", "sess-c"] {
+        let stop = run_hook_json(&args, state.path(), &[], &stop_event(cid));
+        assert_eq!(
+            stop,
+            json!({}),
+            "settled session {cid} must not be blocked by sibling active jobs: {stop}"
+        );
+    }
+
+    // Session A still has its own unpolled job_a and must be protected once.
+    let stop_a = run_hook_json(&args, state.path(), &[], &stop_event("sess-a"));
+    assert_eq!(
+        stop_a["decision"], "continue",
+        "active session A must be blocked: {stop_a}"
+    );
+    let reason_a = stop_a["reason"].as_str().unwrap_or("");
+    assert!(reason_a.contains("job_a"), "{reason_a}");
 }
 
 #[test]
