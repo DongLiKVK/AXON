@@ -471,10 +471,10 @@ fn run_single_writer_turn(
     }
 
     let assistant_calls = (!step.tool_calls.is_empty()).then(|| step.tool_calls.clone());
-    session.messages.push(ToolChatMessage::assistant(
-        step.content.clone(),
-        assistant_calls,
-    ));
+    session.messages.push(
+        ToolChatMessage::assistant(step.content.clone(), assistant_calls)
+            .with_extra_content(step.extra_content.clone()),
+    );
     Ok(step)
 }
 

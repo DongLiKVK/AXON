@@ -10,8 +10,8 @@ use axon_pool::scheduler_writer_policy::compute_error_cooldown_ms;
 use axon_pool::{
     BurstRotationTracker, CostTier, DEAD_MODEL_COOLDOWN_MS, DEFAULT_INLINE_UTF16_LIMIT,
     DaemonHandle, DaemonOptions, EndpointConfig, LoopGuardAction, PoolConfig, PoolError,
-    PoolLedger, PoolScheduler, ToolCall, ToolFunctionCall, WriterLoopGuard,
-    is_dead_model_http_error, parse_retry_after_ms, rotate_equivalent_prefix, spawn_daemon,
+    PoolLedger, PoolScheduler, ToolCall, WriterLoopGuard, is_dead_model_http_error,
+    parse_retry_after_ms, rotate_equivalent_prefix, spawn_daemon,
 };
 use serde_json::{Value, json};
 
@@ -267,14 +267,11 @@ fn http_writer_loop_guard_recovers_on_nudge_and_aborts_stuck_loop() {
     use LoopGuardAction::{Abort, Continue, Nudge};
 
     let mut guard = WriterLoopGuard::new();
-    let calls = [ToolCall {
-        id: "read-1".into(),
-        kind: "function".into(),
-        function: ToolFunctionCall {
-            name: "read_file".into(),
-            arguments: json!({"path": "src/lib.rs"}).to_string(),
-        },
-    }];
+    let calls = [ToolCall::function(
+        "read-1",
+        "read_file",
+        json!({"path": "src/lib.rs"}).to_string(),
+    )];
     assert_eq!(guard.observe_turn(&calls, 0), Continue);
     assert!(matches!(guard.observe_turn(&calls, 0), Nudge(_)));
     assert_eq!(guard.observe_turn(&calls, 1), Continue);

@@ -593,3 +593,110 @@ fn execute_verify_command_sets_python_dont_write_bytecode() {
     assert!(out.ok, "verify failed: {:?}", out);
     assert_eq!(out.redacted_output.trim(), "1");
 }
+
+#[test]
+fn http_tool_writer_preserves_extra_content_thought_signature_across_turns() {
+    let tmp = TestDir::new("extra_content");
+    let repo = tmp.path().join("repo");
+    let wt_base = tmp.path().join("wt");
+    let _head = init_repo(&repo, &[("src/lib.rs", "pub fn val() -> i32 { 1 }\n")]);
+    let owned = vec!["src/lib.rs".to_string()];
+    let wt = IsolatedWorktree::create(&repo, &wt_base).expect("create worktree");
+
+    let turn1 = json!({
+        "id": "chatcmpl-t1",
+        "object": "chat.completion",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "extra_content": { "google": { "msg_sig": "msg_sig_456" } },
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": json!({"path": "src/lib.rs"}).to_string()
+                    },
+                    "extra_content": { "google": { "thought_signature": "sig_test_opaque_token_123" } }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": { "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120 }
+    });
+    let server = MockServer::start(vec![
+        turn1,
+        tool_resp(
+            &[(
+                "c2",
+                "edit_file",
+                json!({"path": "src/lib.rs", "mode": "replace", "old_text": "1", "new_text": "2"}),
+            )],
+            120,
+            0,
+            20,
+        ),
+        text_resp("done", 140, 0, 10),
+    ]);
+    let cfg = HttpWriterConfig {
+        max_turns: 4,
+        verify_command: None,
+        ..HttpWriterConfig::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let res = run_http_tool_writer(
+        &server.base_url(),
+        None,
+        &BTreeMap::new(),
+        "gemini-4-neon",
+        "Change 1 to 2 in src/lib.rs.",
+        wt.worktree_path(),
+        &owned,
+        &cfg,
+        &cancel,
+    )
+    .expect("writer run succeeds");
+    assert_eq!(res.turns_used, 3);
+
+    let recorded = server.recorded();
+    assert!(recorded.len() >= 2, "expected at least 2 requests");
+    let turn2_msgs = recorded[1]["messages"].as_array().expect("turn2 messages");
+    let assistant_t1 = turn2_msgs
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .expect("assistant message in turn 2");
+    assert_eq!(
+        assistant_t1["extra_content"],
+        json!({ "google": { "msg_sig": "msg_sig_456" } })
+    );
+    assert_eq!(
+        assistant_t1["tool_calls"][0]["extra_content"],
+        json!({ "google": { "thought_signature": "sig_test_opaque_token_123" } })
+    );
+    for m in turn2_msgs {
+        if m["role"] != "assistant" {
+            assert!(
+                m.get("extra_content").is_none(),
+                "non-assistant message should omit extra_content: {m}"
+            );
+        }
+    }
+    let turn3_msgs = recorded[2]["messages"].as_array().expect("turn3 messages");
+    let assistants: Vec<&Value> = turn3_msgs
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .collect();
+    assert_eq!(assistants.len(), 2);
+    assert!(
+        assistants[1].get("extra_content").is_none(),
+        "assistant without message extra_content should omit key"
+    );
+    assert!(
+        assistants[1]["tool_calls"][0]
+            .get("extra_content")
+            .is_none(),
+        "tool call without extra_content should omit key"
+    );
+}

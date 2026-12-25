@@ -217,8 +217,8 @@
         "axon-store"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
-      "file_count": 59,
-      "prod_lines": 35974,
+      "file_count": 60,
+      "prod_lines": 36026,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
         "crates/axon-pool/tests/ai_ergonomics_worktree.rs",
@@ -3319,7 +3319,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 25,
+      "budget_headroom": 160,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3333,7 +3333,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/http.rs",
-      "prod_lines": 1175,
+      "prod_lines": 1040,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
         "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
@@ -3360,6 +3360,25 @@
       ],
       "role": "io_shell",
       "summary": "Synchronous HTTP/1.1 + HTTPS (`rustls` + `ring` + `webpki-root-certs`) OpenAI-compatible client."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 1013,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib http_framing",
+      "invariants": [],
+      "path": "crates/axon-pool/src/http_framing.rs",
+      "prod_lines": 187,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Low-level bounded HTTP/1.1 framing, status-line parsing, and deadline-aware reads."
     },
     {
       "budget_ceiling": 1200,

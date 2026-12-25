@@ -3,7 +3,7 @@
 //! No `unsafe`, no `tokio`/`hyper`, no credential logging in errors.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::io::BufReader;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -16,8 +16,14 @@ use serde_json::{Value, json};
 
 use crate::PoolError;
 
+#[path = "http_framing.rs"]
+mod http_framing;
 #[path = "http_transport.rs"]
 mod http_transport;
+use http_framing::{
+    check_deadline, parse_status_code, read_chunked, read_exact_with_deadline, read_line_bounded,
+    read_to_eof_bounded,
+};
 #[cfg(test)]
 use http_transport::Transport;
 use http_transport::{
@@ -438,6 +444,26 @@ pub struct ToolCall {
     #[serde(rename = "type", default = "default_tool_type")]
     pub kind: String,
     pub function: ToolFunctionCall,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<Value>,
+}
+
+impl ToolCall {
+    pub fn function(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind: default_tool_type(),
+            function: ToolFunctionCall {
+                name: name.into(),
+                arguments: arguments.into(),
+            },
+            extra_content: None,
+        }
+    }
 }
 
 /// Multi-turn OpenAI-compatible chat message supporting tool calls and tool results.
@@ -450,6 +476,8 @@ pub struct ToolChatMessage {
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<Value>,
 }
 
 impl ToolChatMessage {
@@ -459,6 +487,7 @@ impl ToolChatMessage {
             content: Some(content.into()),
             tool_calls: None,
             tool_call_id: None,
+            extra_content: None,
         }
     }
 
@@ -468,6 +497,7 @@ impl ToolChatMessage {
             content: Some(content.into()),
             tool_calls: None,
             tool_call_id: None,
+            extra_content: None,
         }
     }
 
@@ -477,7 +507,13 @@ impl ToolChatMessage {
             content,
             tool_calls,
             tool_call_id: None,
+            extra_content: None,
         }
+    }
+
+    pub fn with_extra_content(mut self, extra_content: Option<Value>) -> Self {
+        self.extra_content = extra_content;
+        self
     }
 
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
@@ -486,6 +522,7 @@ impl ToolChatMessage {
             content: Some(content.into()),
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
+            extra_content: None,
         }
     }
 }
@@ -497,6 +534,7 @@ pub struct ToolCallResult {
     pub model: String,
     pub content: Option<String>,
     pub tool_calls: Vec<ToolCall>,
+    pub extra_content: Option<Value>,
     pub finish_reason: String,
     pub usage: UsageReport,
     pub latency_ms: u64,
@@ -805,10 +843,12 @@ fn parse_tool_calls(msg_val: &Value) -> Result<Vec<ToolCall>, PoolError> {
             None | Some(Value::Null) => "{}".to_string(),
             Some(other) => serde_json::to_string(other)?,
         };
+        let extra_content = obj.get("extra_content").filter(|v| !v.is_null()).cloned();
         out.push(ToolCall {
             id,
             kind,
             function: ToolFunctionCall { name, arguments },
+            extra_content,
         });
     }
     Ok(out)
@@ -875,6 +915,10 @@ pub fn post_openai_chat_with_tools(
         .and_then(Value::as_str)
         .map(str::to_string);
     let tool_calls = parse_tool_calls(msg_val)?;
+    let extra_content = msg_val
+        .get("extra_content")
+        .filter(|v| !v.is_null())
+        .cloned();
     if content.is_none() && tool_calls.is_empty() {
         return Err(PoolError::InvalidResponse(
             "missing choices[0].message.content and tool_calls".into(),
@@ -893,6 +937,7 @@ pub fn post_openai_chat_with_tools(
         model: resp_model,
         content,
         tool_calls,
+        extra_content,
         finish_reason,
         usage,
         latency_ms,
@@ -987,186 +1032,6 @@ pub fn extract_usage(val: Option<&Value>) -> UsageReport {
         usage_known,
         cost,
     }
-}
-
-fn parse_status_code(line: &str) -> Result<u16, PoolError> {
-    let mut parts = line.split_whitespace();
-    let _http = parts
-        .next()
-        .ok_or_else(|| PoolError::InvalidResponse("empty HTTP status line".into()))?;
-    parts
-        .next()
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| PoolError::InvalidResponse(format!("invalid HTTP status line: {line:?}")))
-}
-
-fn check_deadline(deadline: Instant, cancel: &AtomicBool) -> Result<(), PoolError> {
-    if cancel.load(Ordering::Acquire) {
-        return Err(PoolError::Cancelled);
-    }
-    if Instant::now() >= deadline {
-        return Err(PoolError::Timeout);
-    }
-    Ok(())
-}
-
-fn read_line_bounded<R: BufRead>(
-    reader: &mut R,
-    deadline: Instant,
-    cancel: &AtomicBool,
-) -> Result<String, PoolError> {
-    let mut out = Vec::new();
-    loop {
-        check_deadline(deadline, cancel)?;
-        match reader.fill_buf() {
-            Ok(buf) => {
-                if buf.is_empty() {
-                    break;
-                }
-                if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                    let take = pos + 1;
-                    if out.len() + take > MAX_HEADER_LINE_BYTES {
-                        return Err(PoolError::InvalidResponse(
-                            "HTTP header line too large".into(),
-                        ));
-                    }
-                    out.extend_from_slice(&buf[..take]);
-                    reader.consume(take);
-                    break;
-                }
-                let n = buf.len();
-                if out.len() + n > MAX_HEADER_LINE_BYTES {
-                    return Err(PoolError::InvalidResponse(
-                        "HTTP header line too large".into(),
-                    ));
-                }
-                out.extend_from_slice(buf);
-                reader.consume(n);
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
-            Err(e) => {
-                return Err(PoolError::Http {
-                    status: None,
-                    message: format!("read failed: {e}"),
-                });
-            }
-        }
-    }
-    Ok(String::from_utf8_lossy(&out).into_owned())
-}
-
-fn read_exact_with_deadline<R: Read>(
-    reader: &mut R,
-    len: usize,
-    deadline: Instant,
-    cancel: &AtomicBool,
-) -> Result<Vec<u8>, PoolError> {
-    let mut out = vec![0u8; len];
-    let mut offset = 0usize;
-    while offset < len {
-        check_deadline(deadline, cancel)?;
-        match reader.read(&mut out[offset..]) {
-            Ok(0) => {
-                return Err(PoolError::InvalidResponse(
-                    "unexpected EOF before Content-Length".into(),
-                ));
-            }
-            Ok(n) => offset += n,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
-            Err(e) => {
-                return Err(PoolError::Http {
-                    status: None,
-                    message: format!("body read failed: {e}"),
-                });
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn read_to_eof_bounded<R: Read>(
-    reader: &mut R,
-    deadline: Instant,
-    cancel: &AtomicBool,
-) -> Result<Vec<u8>, PoolError> {
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        check_deadline(deadline, cancel)?;
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if out.len() + n > MAX_RESPONSE_BYTES {
-                    return Err(PoolError::InvalidResponse(
-                        "response exceeds 8 MiB limit".into(),
-                    ));
-                }
-                out.extend_from_slice(&chunk[..n]);
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof && !out.is_empty() => break,
-            Err(e) => {
-                return Err(PoolError::Http {
-                    status: None,
-                    message: format!("body read failed: {e}"),
-                });
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn read_chunked<R: BufRead>(
-    reader: &mut R,
-    deadline: Instant,
-    cancel: &AtomicBool,
-) -> Result<Vec<u8>, PoolError> {
-    let mut out = Vec::new();
-    loop {
-        let header = read_line_bounded(reader, deadline, cancel)?;
-        let size_str = header.trim().split(';').next().unwrap_or("");
-        let chunk_len = usize::from_str_radix(size_str, 16)
-            .map_err(|_| PoolError::InvalidResponse(format!("invalid chunk size {size_str:?}")))?;
-        if chunk_len == 0 {
-            let _ = read_line_bounded(reader, deadline, cancel)?;
-            break;
-        }
-        if out.len() + chunk_len > MAX_RESPONSE_BYTES {
-            return Err(PoolError::InvalidResponse(
-                "chunked response exceeds 8 MiB limit".into(),
-            ));
-        }
-        let chunk = read_exact_with_deadline(reader, chunk_len, deadline, cancel)?;
-        out.extend_from_slice(&chunk);
-        let crlf = read_exact_with_deadline(reader, 2, deadline, cancel)?;
-        if crlf != b"\r\n" {
-            return Err(PoolError::InvalidResponse(
-                "invalid chunk terminator".into(),
-            ));
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -1279,14 +1144,11 @@ mod tests {
     fn tool_chat_message_serde_omits_none_fields_and_serializes_tool_result() {
         let assistant_call = ToolChatMessage::assistant(
             None,
-            Some(vec![ToolCall {
-                id: "call_1".into(),
-                kind: default_tool_type(),
-                function: ToolFunctionCall {
-                    name: "read_file".into(),
-                    arguments: r#"{"path":"src/lib.rs"}"#.into(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "call_1",
+                "read_file",
+                r#"{"path":"src/lib.rs"}"#,
+            )]),
         );
         let assistant_val = serde_json::to_value(&assistant_call).unwrap();
         let assistant_obj = assistant_val.as_object().unwrap();
