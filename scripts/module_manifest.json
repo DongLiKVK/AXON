@@ -274,8 +274,8 @@
         "axon-store"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-swarm --lib",
-      "file_count": 10,
-      "prod_lines": 5349,
+      "file_count": 12,
+      "prod_lines": 5733,
       "protected_tests": [
         "crates/axon-swarm/tests/c_line_concurrency_bench.rs",
         "crates/axon-swarm/tests/c_line_fault_recovery.rs",
@@ -3487,8 +3487,8 @@
       "summary": "Concurrent multi-worker DAG orchestrator backed by `SqliteStore` and real `node --test`."
     },
     {
-      "budget_ceiling": 1250,
-      "budget_headroom": 0,
+      "budget_ceiling": 1200,
+      "budget_headroom": 733,
       "crate": "axon-swarm",
       "deps": [
         "axon-bench",
@@ -3501,7 +3501,7 @@
         "test_guard"
       ],
       "path": "crates/axon-swarm/src/orchestrator/dag.rs",
-      "prod_lines": 1250,
+      "prod_lines": 467,
       "protected_tests": [
         "crates/axon-swarm/tests/c_line_fault_recovery.rs",
         "crates/axon-swarm/tests/dag_delivery_v018.rs",
@@ -3510,6 +3510,42 @@
       ],
       "role": "io_shell",
       "summary": "High-level outcome classification for a worker inside a multi-wave DAG run."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 582,
+      "crate": "axon-swarm",
+      "deps": [
+        "axon-bench",
+        "axon-core",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-swarm --lib dag_merge",
+      "invariants": [],
+      "path": "crates/axon-swarm/src/orchestrator/dag_merge.rs",
+      "prod_lines": 618,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Rust module dag_merge"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 651,
+      "crate": "axon-swarm",
+      "deps": [
+        "axon-bench",
+        "axon-core",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-swarm --lib dag_wave",
+      "invariants": [],
+      "path": "crates/axon-swarm/src/orchestrator/dag_wave.rs",
+      "prod_lines": 549,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Rust module dag_wave"
     },
     {
       "budget_ceiling": 1200,

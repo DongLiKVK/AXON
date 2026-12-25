@@ -296,10 +296,6 @@
       "count": 2,
       "max_lines": 155
     },
-    "crates/axon-swarm/src/orchestrator/dag.rs": {
-      "count": 1,
-      "max_lines": 1064
-    },
     "crates/axon-swarm/src/orchestrator/wave.rs": {
       "count": 1,
       "max_lines": 882
@@ -326,8 +322,7 @@
     "crates/axon-security/src/l0_preflight.rs": 1391,
     "crates/axon-store/src/pool_ledger.rs": 1363,
     "crates/axon-store/src/replay_projection.rs": 1338,
-    "crates/axon-store/src/scheduler.rs": 1327,
-    "crates/axon-swarm/src/orchestrator/dag.rs": 1250
+    "crates/axon-store/src/scheduler.rs": 1327
   },
   "scan_roots": [
     "crates",
