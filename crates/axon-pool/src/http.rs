@@ -867,6 +867,34 @@ pub fn post_openai_chat_with_tools(
     timeout_ms: u64,
     cancel: &AtomicBool,
 ) -> Result<ToolCallResult, PoolError> {
+    post_openai_chat_with_tools_with_effort(
+        base_url,
+        key_opt,
+        extra_headers,
+        model,
+        messages,
+        tools,
+        max_tokens,
+        None,
+        timeout_ms,
+        cancel,
+    )
+}
+
+/// Like [`post_openai_chat_with_tools`], optionally passing `reasoning_effort` in the request body.
+#[allow(clippy::too_many_arguments)]
+pub fn post_openai_chat_with_tools_with_effort(
+    base_url: &str,
+    key_opt: Option<&str>,
+    extra_headers: &BTreeMap<String, String>,
+    model: &str,
+    messages: &[ToolChatMessage],
+    tools: &[Value],
+    max_tokens: Option<u32>,
+    reasoning_effort: Option<&str>,
+    timeout_ms: u64,
+    cancel: &AtomicBool,
+) -> Result<ToolCallResult, PoolError> {
     if cancel.load(Ordering::Acquire) {
         return Err(PoolError::Cancelled);
     }
@@ -895,6 +923,9 @@ pub fn post_openai_chat_with_tools(
     }
     if let Some(mt) = max_tokens {
         body_obj["max_tokens"] = json!(mt);
+    }
+    if let Some(eff) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty()) {
+        body_obj["reasoning_effort"] = json!(eff);
     }
 
     let (parsed_body, latency_ms) = send_openai_json_request(

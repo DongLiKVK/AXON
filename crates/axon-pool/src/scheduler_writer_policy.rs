@@ -289,6 +289,8 @@ pub fn build_http_writer_config(
         verify_timeout_ms,
         outbound_secret_policy,
         cargo_target_dir: None,
+        reference_files: Vec::new(),
+        reasoning_effort: None,
     }
 }
 

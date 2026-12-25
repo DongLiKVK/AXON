@@ -36,6 +36,7 @@ pub(super) struct RaceTarget {
 pub(super) fn validate_race_args(
     race: usize,
     requested_tier: CostTier,
+    allow_paid_race: bool,
     role: &str,
     slot_id: Option<&str>,
 ) -> Result<(), String> {
@@ -45,7 +46,7 @@ pub(super) fn validate_race_args(
         ));
     }
     if race > 1 {
-        if requested_tier != CostTier::FreePool {
+        if !allow_paid_race && requested_tier != CostTier::FreePool {
             return Err("race > 1 is strictly restricted to maxCostTier=free_pool".into());
         }
         if role != "writer" {
@@ -61,6 +62,7 @@ pub(super) fn validate_race_args(
 pub(super) fn select_race_targets(
     state: &DaemonState,
     race: usize,
+    max_cost_tier: CostTier,
     family_filter: Option<&str>,
     exclude_slots: &[String],
     exclude_families: &[String],
@@ -69,17 +71,31 @@ pub(super) fn select_race_targets(
     let Ok(pool) = state.scheduler().status(now_ms) else {
         return Vec::new();
     };
+    let sched = state.scheduler();
+    let cfg = sched.config();
+    let speed_first = cfg.policy.routing_objective == axon_router::RoutingObjective::SpeedFirst;
+    let ep_ranks: std::collections::BTreeMap<&str, i32> = cfg
+        .endpoints
+        .iter()
+        .map(|e| (e.id.as_str(), e.rank))
+        .collect();
+    let cli_ranks: std::collections::BTreeMap<&str, i32> = cfg
+        .cli_accounts
+        .iter()
+        .map(|a| (a.account.as_str(), a.rank))
+        .collect();
     let mut all_writer_ids = Vec::new();
-    let mut candidates: Vec<(String, String)> = Vec::new();
+    let mut candidates: Vec<(bool, u64, i32, String, String)> = Vec::new();
     for ep in &pool.endpoints {
         if !ep.writer_capable {
             continue;
         }
         all_writer_ids.push(ep.id.clone());
-        let ok_ready = ep.cost_tier == CostTier::FreePool
+        let ok_ready = ep.cost_tier <= max_cost_tier
             && ep.eligible_under_policy
             && ep.cooldown_until_ms <= now_ms
             && ep.circuit_state != "open"
+            && !ep.profile.as_ref().is_some_and(|p| p.capability_demoted)
             && ep.in_flight < ep.max_concurrency
             && !exclude_slots.iter().any(|s| s == &ep.id)
             && !exclude_families
@@ -87,7 +103,13 @@ pub(super) fn select_race_targets(
                 .any(|f| f.eq_ignore_ascii_case(&ep.family))
             && family_filter.is_none_or(|f| f.eq_ignore_ascii_case(&ep.family));
         if ok_ready {
-            candidates.push((ep.id.clone(), ep.family.clone()));
+            let p95 = ep
+                .profile
+                .as_ref()
+                .and_then(|p| p.latency_p95_ms)
+                .unwrap_or(60_000);
+            let rank = ep_ranks.get(ep.id.as_str()).copied().unwrap_or(0);
+            candidates.push((false, p95, rank, ep.id.clone(), ep.family.clone()));
         }
     }
     for acc in &pool.cli_accounts {
@@ -105,14 +127,23 @@ pub(super) fn select_race_targets(
                 .any(|f| f.eq_ignore_ascii_case("cli"))
             && family_filter.is_none_or(|f| f.eq_ignore_ascii_case("cli"));
         if ok_ready {
-            candidates.push((sid, "cli".to_string()));
+            let p95 = acc
+                .profile
+                .as_ref()
+                .and_then(|p| p.latency_p95_ms)
+                .unwrap_or(180_000);
+            let rank = cli_ranks.get(acc.account.as_str()).copied().unwrap_or(0);
+            candidates.push((true, p95, rank, sid, "cli".to_string()));
         }
+    }
+    if speed_first {
+        candidates.sort_by_key(|c| (c.0, c.1, c.2));
     }
 
     let mut chosen: Vec<(String, String)> = Vec::new();
     let mut used_families = BTreeSet::new();
     let mut used_slots = BTreeSet::new();
-    for (sid, fam) in &candidates {
+    for (_, _, _, sid, fam) in &candidates {
         if chosen.len() >= race {
             break;
         }
@@ -120,7 +151,7 @@ pub(super) fn select_race_targets(
             chosen.push((sid.clone(), fam.clone()));
         }
     }
-    for (sid, fam) in &candidates {
+    for (_, _, _, sid, fam) in &candidates {
         if chosen.len() >= race {
             break;
         }
@@ -477,6 +508,7 @@ pub(super) const DEFAULT_ADAPTIVE_HEDGE_AFTER_MS: u64 = 90_000;
 pub(super) fn resolve_effective_hedge_ms(
     explicit: Option<u64>,
     requested_tier: CostTier,
+    policy_default_hedge_ms: Option<u64>,
     race: usize,
     slot_id: Option<&str>,
 ) -> Option<u64> {
@@ -486,8 +518,12 @@ pub(super) fn resolve_effective_hedge_ms(
     match explicit {
         Some(0) => None,
         Some(ms) => Some(ms),
-        None if requested_tier == CostTier::FreePool => Some(DEFAULT_ADAPTIVE_HEDGE_AFTER_MS),
-        None => None,
+        None => match policy_default_hedge_ms {
+            Some(0) => None,
+            Some(ms) => Some(ms),
+            None if requested_tier == CostTier::FreePool => Some(DEFAULT_ADAPTIVE_HEDGE_AFTER_MS),
+            None => None,
+        },
     }
 }
 
@@ -525,6 +561,8 @@ fn select_hedge_target(
     let now_ms = wall_now_ms();
     let pool = state.scheduler().status(now_ms).ok()?;
     let mut all_writer_ids = Vec::new();
+    let speed_first = state.scheduler().config().policy.routing_objective
+        == axon_router::RoutingObjective::SpeedFirst;
     let mut candidates = Vec::new();
     let allowed = |slot: &str, family: &str| {
         primary_slot != Some(slot)
@@ -575,7 +613,11 @@ fn select_hedge_target(
             ));
         }
     }
-    candidates.sort_by_key(|c| (c.0, c.1, c.2, c.3));
+    if speed_first {
+        candidates.sort_by_key(|c| (c.0, c.3, c.2, c.1));
+    } else {
+        candidates.sort_by_key(|c| (c.0, c.1, c.2, c.3));
+    }
     let (_, _, _, _, slot_id, family) = candidates.into_iter().next()?;
     let mut exclude_slots = exclude_slots.to_vec();
     for id in all_writer_ids {

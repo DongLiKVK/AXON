@@ -25,7 +25,8 @@ use serde_json::{Value, json};
 
 use crate::PoolError;
 use crate::http::{
-    ToolCall, ToolCallResult, ToolChatMessage, accumulate_usage, post_openai_chat_with_tools,
+    ToolCall, ToolCallResult, ToolChatMessage, accumulate_usage,
+    post_openai_chat_with_tools_with_effort,
 };
 use crate::worktree::validate_owned_files;
 use tools::{dispatch_tool_call, is_symlink_or_reparse, resolve_safe_worktree_path};
@@ -43,7 +44,7 @@ You are a constrained code writer operating inside an isolated Git worktree.\n\
 Follow these rules strictly:\n\
 1. Edit ONLY files listed in ownedFiles using edit_file.\n\
 2. Read lines with read_file ONLY when the needed context is not already shown in the initial snapshots or verification snippets.\n\
-3. Prefer edit_file(mode=\"replace\") with 2-3 unique surrounding context lines; use mode=\"write\" only for new files or existing files with <= 300 lines.\n\
+3. Prefer edit_file(mode=\"replace\") or edit_file(mode=\"multi_replace\") for multiple atomic replacements in one file; use mode=\"write\" only for new files or existing files with <= 300 lines.\n\
 4. Never write lazy placeholders (// ..., /* ... */, # ..., or ... unchanged).\n\
 5. Never fabricate test or verification results; call run_verify when available after editing.\n\
 6. Stop and return a concise summary once all edits are applied (and verified if run_verify is enabled).\n\
@@ -58,6 +59,8 @@ pub struct HttpWriterConfig {
     pub verify_command: Option<String>,
     pub verify_timeout_ms: u64,
     pub cargo_target_dir: Option<PathBuf>,
+    pub reference_files: Vec<String>,
+    pub reasoning_effort: Option<String>,
     pub outbound_secret_policy: OutboundSecretPolicy,
 }
 
@@ -70,6 +73,8 @@ impl Default for HttpWriterConfig {
             verify_command: None,
             verify_timeout_ms: 60_000,
             cargo_target_dir: None,
+            reference_files: Vec::new(),
+            reasoning_effort: None,
             outbound_secret_policy: OutboundSecretPolicy::Block,
         }
     }
@@ -364,7 +369,7 @@ fn prepare_writer_session<'a>(
         .redacted_text
         .unwrap_or_else(|| prompt.to_string());
 
-    let initial_user = pack_initial_user_message(
+    let mut initial_user = pack_initial_user_message(
         &canon_wt,
         &normalized_owned,
         verify_cmd_opt.is_some(),
@@ -373,6 +378,23 @@ fn prepare_writer_session<'a>(
         &mut state.redaction_hits,
         &mut state.redaction_categories,
     );
+    if !cfg.reference_files.is_empty() {
+        let refs_block = pack_reference_snapshots(
+            &canon_wt,
+            &normalized_owned,
+            &cfg.reference_files,
+            cfg.outbound_secret_policy,
+            &mut state.redaction_hits,
+            &mut state.redaction_categories,
+        );
+        if !refs_block.is_empty() {
+            if let Some(idx) = initial_user.rfind("\nTask:\n") {
+                initial_user.insert_str(idx, &refs_block);
+            } else {
+                initial_user.push_str(&refs_block);
+            }
+        }
+    }
 
     let (prefix_hash, prefix_bytes) = frozen_writer_prefix_digest();
     let prefix_hash = Some(prefix_hash);
@@ -437,7 +459,7 @@ fn run_single_writer_turn(
         ));
     }
 
-    let step = post_openai_chat_with_tools(
+    let step = post_openai_chat_with_tools_with_effort(
         base_url,
         key_opt,
         extra_headers,
@@ -445,6 +467,7 @@ fn run_single_writer_turn(
         &session.messages,
         &session.tools,
         cfg.max_tokens_per_turn,
+        cfg.reasoning_effort.as_deref(),
         remaining_ms,
         cancel,
     )
@@ -852,6 +875,84 @@ fn fast_path_note(has_verify: bool) -> &'static str {
     } else {
         "\nFast-path note: all ownedFiles are shown in full above — skip read_file and emit edit_file directly in Turn 1.\n"
     }
+}
+
+const MAX_REFERENCE_FILE_BYTES: usize = 16 * 1024;
+const MAX_REFERENCE_TOTAL_BYTES: usize = 24 * 1024;
+
+fn pack_reference_snapshots(
+    canon_wt: &Path,
+    normalized_owned: &[String],
+    reference_files: &[String],
+    policy: OutboundSecretPolicy,
+    redaction_hits: &mut u32,
+    redaction_categories: &mut Vec<String>,
+) -> String {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = String::new();
+    let mut total_bytes = 0usize;
+    let mut count = 0usize;
+    for raw in reference_files {
+        if count >= 8 {
+            break;
+        }
+        let Ok(norm) = crate::worktree::normalize_owned_path(raw) else {
+            continue;
+        };
+        if normalized_owned.iter().any(|o| o == &norm) || !seen.insert(norm.clone()) {
+            continue;
+        }
+        let Ok((_, target)) = resolve_safe_worktree_path(canon_wt, &norm, false) else {
+            continue;
+        };
+        let Ok(meta) = fs::symlink_metadata(&target) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&target) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(content) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if content.len() > MAX_REFERENCE_FILE_BYTES
+            || total_bytes.saturating_add(content.len()) > MAX_REFERENCE_TOTAL_BYTES
+        {
+            continue;
+        }
+        let scan = scan_outbound_text(&content, policy);
+        let text = if scan.hits > 0 {
+            match policy {
+                OutboundSecretPolicy::Block => continue,
+                OutboundSecretPolicy::Redact => {
+                    record_redaction(
+                        redaction_hits,
+                        redaction_categories,
+                        scan.hits,
+                        &scan.categories,
+                    );
+                    scan.redacted_text.as_deref().unwrap_or(&content)
+                }
+            }
+        } else {
+            &content
+        };
+        if count == 0 {
+            out.push_str("\nRead-only referenceFiles snapshots (DO NOT edit these files):\n");
+        }
+        out.push_str("\n--- [REF] ");
+        out.push_str(&norm);
+        out.push_str(" ---\n");
+        append_numbered_lines(&mut out, text);
+        total_bytes = total_bytes.saturating_add(content.len());
+        count += 1;
+    }
+    out
 }
 
 fn append_numbered_lines(dst: &mut String, text: &str) {

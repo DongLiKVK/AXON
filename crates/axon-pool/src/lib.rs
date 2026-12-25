@@ -60,7 +60,7 @@ pub use cli_driver::{
 };
 pub use config::{
     CliAccountConfig, CostTier, EndpointConfig, HARD_MAX_BEST_OF_N, PoolConfig, PoolPolicy,
-    default_config_path, default_ledger_path, load_config, save_config,
+    RoutingObjective, default_config_path, default_ledger_path, load_config, save_config,
 };
 pub use context_pack::{
     ContextPackFn, DEFAULT_CONTEXT_BUDGET_BYTES, DaemonHooks, OutputFoldFn,
@@ -94,7 +94,7 @@ pub use host_guard::{
 pub use http::{
     EndpointCallResult, ModelsListResult, ParsedUrl, ToolCall, ToolCallResult, ToolChatMessage,
     ToolFunctionCall, accumulate_usage, build_tls_config, fetch_openai_models, parse_endpoint_url,
-    post_openai_chat, post_openai_chat_with_tools,
+    post_openai_chat, post_openai_chat_with_tools, post_openai_chat_with_tools_with_effort,
 };
 pub use http_writer::{
     HttpWriterConfig, HttpWriterError, HttpWriterOutcome, VerifyRunOutput, build_writer_tools,

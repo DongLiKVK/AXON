@@ -57,6 +57,7 @@ struct CommonDispatchArgs {
 struct WriterTaskConfig {
     repo_root: PathBuf,
     owned_files: Vec<String>,
+    reference_files: Vec<String>,
     keep_worktree: bool,
     keep_failed_worktree: Option<bool>,
     verify_command: Option<String>,
@@ -140,13 +141,15 @@ fn parse_common_dispatch_args(
         .and_then(Value::as_str)
         .unwrap_or("readonly")
         .to_ascii_lowercase();
-    let tier_str = args
-        .get("maxCostTier")
-        .and_then(Value::as_str)
-        .unwrap_or("free_pool");
-    let requested_tier =
-        CostTier::parse(tier_str).ok_or_else(|| format!("invalid maxCostTier `{tier_str}`"))?;
-    let sched_policy_tier = state.scheduler().config().policy.max_cost_tier;
+    let sched = state.scheduler();
+    let policy = &sched.config().policy;
+    let requested_tier = match args.get("maxCostTier").and_then(Value::as_str) {
+        Some(tier_str) => {
+            CostTier::parse(tier_str).ok_or_else(|| format!("invalid maxCostTier `{tier_str}`"))?
+        }
+        None => policy.effective_default_cost_tier(),
+    };
+    let sched_policy_tier = policy.max_cost_tier;
     if requested_tier > sched_policy_tier {
         return Err(format!(
             "requested maxCostTier `{}` exceeds policy ceiling `{}`",
@@ -204,7 +207,13 @@ fn parse_common_dispatch_args(
             .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| "invalid race: expected integer in 1..=3".to_string())?,
     };
-    dispatch_race::validate_race_args(race, requested_tier, &role, slot_id.as_deref())?;
+    dispatch_race::validate_race_args(
+        race,
+        requested_tier,
+        state.scheduler().config().policy.allow_paid_race,
+        &role,
+        slot_id.as_deref(),
+    )?;
     let is_async = args.get("async").and_then(Value::as_bool).unwrap_or(true);
     let job_id = format!("job_{}", &Uuid::new_v4().simple().to_string()[..16]);
 
@@ -262,6 +271,15 @@ fn parse_writer_task_config(args: &Value, state: &DaemonState) -> Result<WriterT
         })
         .unwrap_or_default();
     let owned_files = validate_owned_files(&owned_raw).map_err(|e| e.to_string())?;
+    let reference_raw = parse_string_array(args, "referenceFiles");
+    if reference_raw.len() > 8 {
+        return Err("referenceFiles supports at most 8 files".into());
+    }
+    let reference_files = if reference_raw.is_empty() {
+        Vec::new()
+    } else {
+        validate_owned_files(&reference_raw).map_err(|e| format!("invalid referenceFiles: {e}"))?
+    };
     let keep_worktree = args
         .get("keepWorktree")
         .and_then(Value::as_bool)
@@ -303,6 +321,7 @@ fn parse_writer_task_config(args: &Value, state: &DaemonState) -> Result<WriterT
     Ok(WriterTaskConfig {
         repo_root,
         owned_files,
+        reference_files,
         keep_worktree,
         keep_failed_worktree,
         verify_command,
@@ -537,6 +556,7 @@ fn build_writer_retry_meta(
         prompt: common.prompt.clone(),
         repo_root: cfg.repo_root.clone(),
         owned_files: cfg.owned_files.clone(),
+        reference_files: cfg.reference_files.clone(),
         max_cost_tier: common.requested_tier,
         model: common.model.clone(),
         family: common.family.clone(),
@@ -591,6 +611,7 @@ fn dispatch_writer(
         request_id: job_id.clone(),
         prompt: effective_prompt,
         owned_files: cfg.owned_files.clone(),
+        reference_files: cfg.reference_files.clone(),
         max_cost_tier: common.requested_tier,
         model: common.model,
         family: common.family.clone(),
@@ -613,6 +634,7 @@ fn dispatch_writer(
         let targets = dispatch_race::select_race_targets(
             state,
             common.race,
+            common.requested_tier,
             common.family.as_deref(),
             &common.exclude_slots,
             &common.exclude_families,
@@ -636,6 +658,7 @@ fn dispatch_writer(
     if let Some(hedge_ms) = dispatch_race::resolve_effective_hedge_ms(
         common.hedge_after_ms,
         common.requested_tier,
+        state.scheduler().config().policy.default_hedge_after_ms,
         common.race,
         writer_req.slot_id.as_deref(),
     ) {
@@ -761,6 +784,7 @@ pub(super) fn dispatch_writer_from_retry(
         verify_command: meta.verify_command.clone(),
         verify_timeout_ms: None,
         cargo_target_dir: None,
+        reference_files: meta.reference_files.clone(),
         max_turns: meta.max_turns,
         logical_task_id: Some(logical_task_id),
         budget: Some(budget_spec),

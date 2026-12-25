@@ -13,7 +13,7 @@ use tempfile::NamedTempFile;
 use crate::PoolError;
 use crate::http::parse_endpoint_url;
 
-pub use axon_router::{BillingKind, EffortLevel, PoolTier, PrivacyMode, RunMode};
+pub use axon_router::{BillingKind, EffortLevel, PoolTier, PrivacyMode, RoutingObjective, RunMode};
 
 pub const POOL_CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const HARD_MAX_BEST_OF_N: usize = 3;
@@ -203,6 +203,10 @@ pub struct RolesConfig {
 #[serde(default)]
 pub struct PoolPolicy {
     pub max_cost_tier: CostTier,
+    pub default_cost_tier: Option<CostTier>,
+    pub routing_objective: RoutingObjective,
+    pub allow_paid_race: bool,
+    pub default_hedge_after_ms: Option<u64>,
     pub max_global_concurrency: usize,
     pub max_cli_concurrency: usize,
     pub allow_external_writer: bool,
@@ -228,6 +232,10 @@ impl Default for PoolPolicy {
     fn default() -> Self {
         Self {
             max_cost_tier: CostTier::FreePool,
+            default_cost_tier: None,
+            routing_objective: RoutingObjective::CostFirst,
+            allow_paid_race: false,
+            default_hedge_after_ms: None,
             max_global_concurrency: default_max_global_concurrency(),
             max_cli_concurrency: default_max_cli_concurrency(),
             allow_external_writer: false,
@@ -252,6 +260,14 @@ impl Default for PoolPolicy {
 }
 
 impl PoolPolicy {
+    /// Return the default cost tier applied when a caller omits `maxCostTier`,
+    /// always clamped to `max_cost_tier`.
+    pub fn effective_default_cost_tier(&self) -> CostTier {
+        self.default_cost_tier
+            .unwrap_or(CostTier::FreePool)
+            .min(self.max_cost_tier)
+    }
+
     /// Build the runtime [`crate::host_guard::HostGuardPolicy`] derived from this pool policy.
     pub fn host_guard_policy(&self) -> crate::host_guard::HostGuardPolicy {
         crate::host_guard::HostGuardPolicy {
@@ -310,6 +326,8 @@ pub struct EndpointConfig {
     pub is_relay: bool,
     #[serde(default)]
     pub stream: bool,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 impl Default for EndpointConfig {
@@ -337,6 +355,7 @@ impl Default for EndpointConfig {
             effort_tiers: BTreeMap::new(),
             is_relay: false,
             stream: false,
+            reasoning_effort: None,
         }
     }
 }
@@ -534,66 +553,7 @@ impl PoolConfig {
                 self.schema_version
             )));
         }
-        if self.policy.max_global_concurrency == 0 {
-            return Err(PoolError::InvalidConfig(
-                "policy.max_global_concurrency must be >= 1".into(),
-            ));
-        }
-        if self.policy.max_cli_concurrency == 0 {
-            return Err(PoolError::InvalidConfig(
-                "policy.max_cli_concurrency must be >= 1".into(),
-            ));
-        }
-        if !(1..=32).contains(&self.policy.max_http_writer_turns) {
-            return Err(PoolError::InvalidConfig(
-                "policy.max_http_writer_turns must be in 1..=32".into(),
-            ));
-        }
-        if self.policy.max_writer_concurrency == Some(0) {
-            return Err(PoolError::InvalidConfig(
-                "policy.max_writer_concurrency must be >= 1".into(),
-            ));
-        }
-        if !(50..=98).contains(&self.policy.host_max_cpu_percent) {
-            return Err(PoolError::InvalidConfig(
-                "policy.host_max_cpu_percent must be in 50..=98".into(),
-            ));
-        }
-        if !(50..=98).contains(&self.policy.host_max_memory_percent) {
-            return Err(PoolError::InvalidConfig(
-                "policy.host_max_memory_percent must be in 50..=98".into(),
-            ));
-        }
-        if !(1..=25).contains(&self.policy.host_resume_hysteresis_percent) {
-            return Err(PoolError::InvalidConfig(
-                "policy.host_resume_hysteresis_percent must be in 1..=25".into(),
-            ));
-        }
-        if !(500..=30_000).contains(&self.policy.host_probe_interval_ms) {
-            return Err(PoolError::InvalidConfig(
-                "policy.host_probe_interval_ms must be in 500..=30000".into(),
-            ));
-        }
-        if self.policy.host_writer_ram_mb < 128 {
-            return Err(PoolError::InvalidConfig(
-                "policy.host_writer_ram_mb must be >= 128".into(),
-            ));
-        }
-        if !(1..=HARD_MAX_BEST_OF_N).contains(&self.policy.default_best_of_n) {
-            return Err(PoolError::InvalidConfig(format!(
-                "policy.default_best_of_n must be in 1..={HARD_MAX_BEST_OF_N}"
-            )));
-        }
-        if !(1..=HARD_MAX_BEST_OF_N).contains(&self.policy.max_best_of_n) {
-            return Err(PoolError::InvalidConfig(format!(
-                "policy.max_best_of_n must be in 1..={HARD_MAX_BEST_OF_N}"
-            )));
-        }
-        if self.policy.default_best_of_n > self.policy.max_best_of_n {
-            return Err(PoolError::InvalidConfig(
-                "policy.default_best_of_n must be <= policy.max_best_of_n".into(),
-            ));
-        }
+        validate_pool_policy(&self.policy)?;
 
         let mut seen_eps = BTreeSet::new();
         for ep in &self.endpoints {
@@ -632,6 +592,17 @@ impl PoolConfig {
                 return Err(PoolError::InvalidConfig(format!(
                     "endpoint `{id}` max_output_tokens must be >= 1"
                 )));
+            }
+            if let Some(ref eff) = ep.reasoning_effort {
+                let norm = eff.trim().to_ascii_lowercase();
+                if !matches!(
+                    norm.as_str(),
+                    "none" | "minimal" | "low" | "medium" | "high"
+                ) {
+                    return Err(PoolError::InvalidConfig(format!(
+                        "endpoint `{id}` has invalid reasoning_effort `{eff}`"
+                    )));
+                }
             }
             validate_endpoint_url(&ep.base_url, ep.allow_private_network)
                 .map_err(|msg| PoolError::InvalidConfig(format!("endpoint `{id}`: {msg}")))?;
@@ -700,6 +671,85 @@ impl PoolConfig {
         }
         Ok(())
     }
+}
+
+fn validate_pool_policy(policy: &PoolPolicy) -> Result<(), PoolError> {
+    if policy.max_global_concurrency == 0 {
+        return Err(PoolError::InvalidConfig(
+            "policy.max_global_concurrency must be >= 1".into(),
+        ));
+    }
+    if policy.max_cli_concurrency == 0 {
+        return Err(PoolError::InvalidConfig(
+            "policy.max_cli_concurrency must be >= 1".into(),
+        ));
+    }
+    if !(1..=32).contains(&policy.max_http_writer_turns) {
+        return Err(PoolError::InvalidConfig(
+            "policy.max_http_writer_turns must be in 1..=32".into(),
+        ));
+    }
+    if policy.max_writer_concurrency == Some(0) {
+        return Err(PoolError::InvalidConfig(
+            "policy.max_writer_concurrency must be >= 1".into(),
+        ));
+    }
+    if !(50..=98).contains(&policy.host_max_cpu_percent) {
+        return Err(PoolError::InvalidConfig(
+            "policy.host_max_cpu_percent must be in 50..=98".into(),
+        ));
+    }
+    if !(50..=98).contains(&policy.host_max_memory_percent) {
+        return Err(PoolError::InvalidConfig(
+            "policy.host_max_memory_percent must be in 50..=98".into(),
+        ));
+    }
+    if !(1..=25).contains(&policy.host_resume_hysteresis_percent) {
+        return Err(PoolError::InvalidConfig(
+            "policy.host_resume_hysteresis_percent must be in 1..=25".into(),
+        ));
+    }
+    if !(500..=30_000).contains(&policy.host_probe_interval_ms) {
+        return Err(PoolError::InvalidConfig(
+            "policy.host_probe_interval_ms must be in 500..=30000".into(),
+        ));
+    }
+    if policy.host_writer_ram_mb < 128 {
+        return Err(PoolError::InvalidConfig(
+            "policy.host_writer_ram_mb must be >= 128".into(),
+        ));
+    }
+    if !(1..=HARD_MAX_BEST_OF_N).contains(&policy.default_best_of_n) {
+        return Err(PoolError::InvalidConfig(format!(
+            "policy.default_best_of_n must be in 1..={HARD_MAX_BEST_OF_N}"
+        )));
+    }
+    if !(1..=HARD_MAX_BEST_OF_N).contains(&policy.max_best_of_n) {
+        return Err(PoolError::InvalidConfig(format!(
+            "policy.max_best_of_n must be in 1..={HARD_MAX_BEST_OF_N}"
+        )));
+    }
+    if policy.default_best_of_n > policy.max_best_of_n {
+        return Err(PoolError::InvalidConfig(
+            "policy.default_best_of_n must be <= policy.max_best_of_n".into(),
+        ));
+    }
+    if let Some(default_tier) = policy.default_cost_tier
+        && default_tier > policy.max_cost_tier
+    {
+        return Err(PoolError::InvalidConfig(
+            "policy.default_cost_tier must be <= policy.max_cost_tier".into(),
+        ));
+    }
+    if let Some(ms) = policy.default_hedge_after_ms
+        && ms != 0
+        && !(50..=300_000).contains(&ms)
+    {
+        return Err(PoolError::InvalidConfig(
+            "policy.default_hedge_after_ms must be 0 or in 50..=300000".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Default config path: `~/.axon-rs/pool.toml`.

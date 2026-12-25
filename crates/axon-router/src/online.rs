@@ -175,6 +175,15 @@ pub struct SlotHealthSnapshot {
     pub last_error_code: Option<String>,
 }
 
+/// High-level optimization objective for slot selection within the hard cost ceiling.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingObjective {
+    #[default]
+    CostFirst,
+    SpeedFirst,
+}
+
 /// Policy parameters governing sliding-window online profiling, exploration, and paid escalation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -188,6 +197,8 @@ pub struct OnlineRoutingPolicy {
     pub max_latency_penalty: i64,
     pub allow_paid_escalation: bool,
     pub min_budget_for_escalation: u64,
+    #[serde(default)]
+    pub speed_first: bool,
 }
 
 impl Default for OnlineRoutingPolicy {
@@ -202,6 +213,7 @@ impl Default for OnlineRoutingPolicy {
             max_latency_penalty: 2_500,
             allow_paid_escalation: false,
             min_budget_for_escalation: 1,
+            speed_first: false,
         }
     }
 }
@@ -658,69 +670,7 @@ pub fn rank_online_slots(
 
     let mut ranked_free: Vec<(i64, i32, String, RankedSlotDecision)> = free_eligible
         .iter()
-        .map(|c| {
-            let p = &c.profile;
-            let score = compute_capability_score(p, policy);
-            let is_explore_turn = policy.explore_every_n_dispatches > 0
-                && total_pool_dispatches.is_multiple_of(policy.explore_every_n_dispatches)
-                && p.exploration_protected
-                && !p.capability_demoted;
-            let diag = format_profile_diag(p);
-            let (adjusted_score, action, reason) = if p.capability_demoted {
-                let tag = if p.reward_tamper_count >= 1 {
-                    "reward_tamper_demoted"
-                } else {
-                    "capability_demoted"
-                };
-                (
-                    score - 5_000,
-                    SlotRoutingAction::Demoted,
-                    format!(
-                        "{tag} cap_n={} eff={}bps empty={}bps transient_ignored={} {diag}",
-                        p.capability_sample_count,
-                        p.effective_completion_rate_bps,
-                        p.empty_receipt_rate_bps,
-                        p.transient_failure_count
-                    ),
-                )
-            } else if is_explore_turn {
-                (
-                    score + 1_500,
-                    SlotRoutingAction::Explore,
-                    format!(
-                        "cold_start_explore cap_n={} min_n={} transient_ignored={} {diag}",
-                        p.capability_sample_count,
-                        policy.min_samples_for_demotion,
-                        p.transient_failure_count
-                    ),
-                )
-            } else {
-                (
-                    score,
-                    SlotRoutingAction::Prefer,
-                    format!(
-                        "online_prefer cap_n={} eff={}bps p95={}ms cost={} transient_ignored={} {diag}",
-                        p.capability_sample_count,
-                        p.effective_completion_rate_bps,
-                        p.latency_p95_ms.unwrap_or(0),
-                        p.cost_visibility,
-                        p.transient_failure_count
-                    ),
-                )
-            };
-            (
-                adjusted_score,
-                p.base_rank,
-                p.slot_id.clone(),
-                RankedSlotDecision {
-                    slot_id: p.slot_id.clone(),
-                    cost_tier: p.cost_tier,
-                    action,
-                    score: adjusted_score,
-                    reason,
-                },
-            )
-        })
+        .map(|c| score_slot_entry(c, total_pool_dispatches, policy))
         .collect();
     ranked_free.sort_by(|a, b| {
         b.0.cmp(&a.0)
@@ -728,6 +678,177 @@ pub fn rank_online_slots(
             .then_with(|| a.2.cmp(&b.2))
     });
 
+    let (ranked, escalation_allowed, escalation_reason) = if policy.speed_first {
+        rank_speed_first_slots(
+            &free_eligible,
+            &paid_eligible,
+            effective_ceiling,
+            total_pool_dispatches,
+            policy,
+        )
+    } else {
+        rank_cost_first_slots(
+            &free_eligible,
+            &paid_eligible,
+            ranked_free,
+            effective_ceiling,
+            budget_ctx,
+            policy,
+        )
+    };
+
+    // If paid escalation is NOT allowed, never silently include paid slots.
+    let canonical_payload = build_canonical_snapshot_payload(
+        effective_ceiling,
+        escalation_allowed,
+        total_pool_dispatches,
+        &ranked,
+        candidates,
+    );
+    let snapshot_sha256 = sha256_hex(canonical_payload.as_bytes());
+    let snap_short = &snapshot_sha256[..16];
+    let compact_event_tag = if let Some(top) = ranked.first() {
+        let cap_info = candidates
+            .iter()
+            .find(|c| c.profile.slot_id == top.slot_id)
+            .map(|c| {
+                (
+                    c.profile.capability_sample_count,
+                    c.profile.effective_completion_rate_bps,
+                )
+            })
+            .unwrap_or((0, 0));
+        format!(
+            "[route slot={} action={} score={} snap={} ceiling={} cap_n={} eff={}bps]",
+            top.slot_id,
+            top.action.as_str(),
+            top.score,
+            snap_short,
+            effective_ceiling.as_str(),
+            cap_info.0,
+            cap_info.1
+        )
+    } else {
+        format!(
+            "[route slot=none snap={} ceiling={}]",
+            snap_short,
+            effective_ceiling.as_str()
+        )
+    };
+
+    OnlineRoutingDecision {
+        effective_ceiling,
+        ranked,
+        excluded_by_cost_tier,
+        skipped,
+        escalation_allowed,
+        escalation_reason,
+        snapshot_sha256,
+        compact_event_tag,
+    }
+}
+
+fn score_slot_entry(
+    c: &OnlineSlotCandidate,
+    total_pool_dispatches: u64,
+    policy: &OnlineRoutingPolicy,
+) -> (i64, i32, String, RankedSlotDecision) {
+    let p = &c.profile;
+    let score = compute_capability_score(p, policy);
+    let is_explore_turn = policy.explore_every_n_dispatches > 0
+        && total_pool_dispatches.is_multiple_of(policy.explore_every_n_dispatches)
+        && p.exploration_protected
+        && !p.capability_demoted;
+    let diag = format_profile_diag(p);
+    let (adjusted_score, action, reason) = if p.capability_demoted {
+        let tag = if p.reward_tamper_count >= 1 {
+            "reward_tamper_demoted"
+        } else {
+            "capability_demoted"
+        };
+        (
+            score - 5_000,
+            SlotRoutingAction::Demoted,
+            format!(
+                "{tag} cap_n={} eff={}bps empty={}bps transient_ignored={} {diag}",
+                p.capability_sample_count,
+                p.effective_completion_rate_bps,
+                p.empty_receipt_rate_bps,
+                p.transient_failure_count
+            ),
+        )
+    } else if is_explore_turn {
+        (
+            score + 1_500,
+            SlotRoutingAction::Explore,
+            format!(
+                "cold_start_explore cap_n={} min_n={} transient_ignored={} {diag}",
+                p.capability_sample_count,
+                policy.min_samples_for_demotion,
+                p.transient_failure_count
+            ),
+        )
+    } else {
+        (
+            score,
+            SlotRoutingAction::Prefer,
+            format!(
+                "online_prefer cap_n={} eff={}bps p95={}ms cost={} transient_ignored={} {diag}",
+                p.capability_sample_count,
+                p.effective_completion_rate_bps,
+                p.latency_p95_ms.unwrap_or(0),
+                p.cost_visibility,
+                p.transient_failure_count
+            ),
+        )
+    };
+    (
+        adjusted_score,
+        p.base_rank,
+        p.slot_id.clone(),
+        RankedSlotDecision {
+            slot_id: p.slot_id.clone(),
+            cost_tier: p.cost_tier,
+            action,
+            score: adjusted_score,
+            reason,
+        },
+    )
+}
+
+fn rank_speed_first_slots(
+    free_eligible: &[&OnlineSlotCandidate],
+    paid_eligible: &[&OnlineSlotCandidate],
+    effective_ceiling: OnlineCostTier,
+    total_pool_dispatches: u64,
+    policy: &OnlineRoutingPolicy,
+) -> (Vec<RankedSlotDecision>, bool, Option<String>) {
+    let mut unified: Vec<(i64, i32, String, RankedSlotDecision)> = free_eligible
+        .iter()
+        .chain(paid_eligible.iter())
+        .map(|c| score_slot_entry(c, total_pool_dispatches, policy))
+        .collect();
+    unified.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let escalation_allowed = effective_ceiling > OnlineCostTier::FreePool;
+    (
+        unified.into_iter().map(|x| x.3).collect(),
+        escalation_allowed,
+        Some("speed_first_unified_pool".into()),
+    )
+}
+
+fn rank_cost_first_slots(
+    free_eligible: &[&OnlineSlotCandidate],
+    paid_eligible: &[&OnlineSlotCandidate],
+    ranked_free: Vec<(i64, i32, String, RankedSlotDecision)>,
+    effective_ceiling: OnlineCostTier,
+    budget_ctx: Option<&OnlineBudgetContext>,
+    policy: &OnlineRoutingPolicy,
+) -> (Vec<RankedSlotDecision>, bool, Option<String>) {
     let all_free_degraded_or_empty =
         free_eligible.is_empty() || free_eligible.iter().all(|c| c.profile.capability_demoted);
     let (escalation_allowed, escalation_reason) = if effective_ceiling == OnlineCostTier::FreePool {
@@ -810,59 +931,8 @@ pub fn rank_online_slots(
         });
         ranked.extend(paid_ranked.into_iter().map(|x| x.4));
     }
-
-    // Always append remaining free-pool slots (healthy or demoted) after approved escalation.
     ranked.extend(ranked_free.into_iter().map(|x| x.3));
-
-    // If paid escalation is NOT allowed, never silently include paid slots.
-    let canonical_payload = build_canonical_snapshot_payload(
-        effective_ceiling,
-        escalation_allowed,
-        total_pool_dispatches,
-        &ranked,
-        candidates,
-    );
-    let snapshot_sha256 = sha256_hex(canonical_payload.as_bytes());
-    let snap_short = &snapshot_sha256[..16];
-    let compact_event_tag = if let Some(top) = ranked.first() {
-        let cap_info = candidates
-            .iter()
-            .find(|c| c.profile.slot_id == top.slot_id)
-            .map(|c| {
-                (
-                    c.profile.capability_sample_count,
-                    c.profile.effective_completion_rate_bps,
-                )
-            })
-            .unwrap_or((0, 0));
-        format!(
-            "[route slot={} action={} score={} snap={} ceiling={} cap_n={} eff={}bps]",
-            top.slot_id,
-            top.action.as_str(),
-            top.score,
-            snap_short,
-            effective_ceiling.as_str(),
-            cap_info.0,
-            cap_info.1
-        )
-    } else {
-        format!(
-            "[route slot=none snap={} ceiling={}]",
-            snap_short,
-            effective_ceiling.as_str()
-        )
-    };
-
-    OnlineRoutingDecision {
-        effective_ceiling,
-        ranked,
-        excluded_by_cost_tier,
-        skipped,
-        escalation_allowed,
-        escalation_reason,
-        snapshot_sha256,
-        compact_event_tag,
-    }
+    (ranked, escalation_allowed, escalation_reason)
 }
 
 fn format_profile_diag(p: &SlotProfile) -> String {
@@ -900,8 +970,12 @@ fn compute_capability_score(p: &SlotProfile, policy: &OnlineRoutingPolicy) -> i6
     let latency_penalty = p
         .latency_p95_ms
         .map(|ms| {
-            let step = policy.latency_penalty_step_ms.max(1);
-            ((ms / step) as i64 * 100).min(policy.max_latency_penalty)
+            if policy.speed_first {
+                ((ms / 500) as i64 * 100).min(8_000)
+            } else {
+                let step = policy.latency_penalty_step_ms.max(1);
+                ((ms / step) as i64 * 100).min(policy.max_latency_penalty)
+            }
         })
         .unwrap_or(0);
     // Small deterministic tie-breaker favoring lower static rank.

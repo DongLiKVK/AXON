@@ -134,6 +134,8 @@ impl PoolScheduler {
             self.config.policy.outbound_secret_policy,
         );
         hw_cfg.cargo_target_dir = ctx.req.cargo_target_dir.clone();
+        hw_cfg.reference_files = ctx.req.reference_files.clone();
+        hw_cfg.reasoning_effort = ep.reasoning_effort.clone();
         let call = run_http_tool_writer(
             &ep.base_url,
             key_opt.as_deref(),

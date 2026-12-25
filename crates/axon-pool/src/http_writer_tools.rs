@@ -69,8 +69,8 @@ pub fn build_writer_tools(has_verify: bool) -> Vec<Value> {
                         },
                         "mode": {
                             "type": "string",
-                            "enum": ["replace", "write"],
-                            "description": "Edit mode: 'replace' for targeted exact replacement, 'write' for new or <=300-line files."
+                            "enum": ["replace", "multi_replace", "write"],
+                            "description": "Edit mode: 'replace' for one exact replacement, 'multi_replace' for atomic batched replacements, 'write' for new or <=300-line files."
                         },
                         "old_text": {
                             "type": "string",
@@ -79,6 +79,21 @@ pub fn build_writer_tools(has_verify: bool) -> Vec<Value> {
                         "new_text": {
                             "type": "string",
                             "description": "Replacement text (required when mode='replace')."
+                        },
+                        "edits": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 20,
+                            "description": "Atomic sequential exact replacements (required when mode='multi_replace').",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "old_text": { "type": "string" },
+                                    "new_text": { "type": "string" }
+                                },
+                                "required": ["old_text", "new_text"],
+                                "additionalProperties": false
+                            }
                         },
                         "content": {
                             "type": "string",
@@ -493,12 +508,97 @@ pub(super) fn handle_edit_file(
 
     match mode {
         "replace" => edit_file_replace(&norm, &target, args),
+        "multi_replace" => edit_file_multi_replace(&norm, &target, args),
         "write" => edit_file_write(&norm, &target, args),
         other => json!({
             "ok": false,
-            "error": format!("invalid mode `{other}`; expected 'replace' or 'write'")
+            "error": format!("invalid mode `{other}`; expected 'replace', 'multi_replace', or 'write'")
         }),
     }
+}
+
+fn apply_exact_replace_in_memory(
+    norm: &str,
+    existing: &str,
+    old_text: &str,
+    new_text: &str,
+) -> Result<String, String> {
+    if old_text.is_empty() {
+        return Err("`old_text` must not be empty".into());
+    }
+    if old_text.contains('\0') || new_text.contains('\0') {
+        return Err("NUL bytes are not allowed in edit_file".into());
+    }
+    if contains_lazy_placeholder(new_text) {
+        return Err("rejected lazy placeholder in `new_text`; write complete code".into());
+    }
+    let mut eff_old = old_text.to_string();
+    let mut eff_new = new_text.to_string();
+    let mut count = existing.matches(&eff_old).count();
+    if count == 0 && existing.contains("\r\n") && !old_text.contains("\r\n") {
+        let crlf_old = normalize_lf_to_crlf(old_text);
+        let crlf_count = existing.matches(&crlf_old).count();
+        if crlf_count > 0 {
+            eff_old = crlf_old;
+            eff_new = normalize_lf_to_crlf(new_text);
+            count = crlf_count;
+        }
+    }
+    if count == 0 {
+        return Err(format!(
+            "`old_text` was not found in `{norm}`; call read_file to inspect exact lines"
+        ));
+    }
+    if count > 1 {
+        return Err(format!(
+            "`old_text` matched {count} locations in `{norm}`; include more surrounding context lines to make it unique"
+        ));
+    }
+    if eff_old == eff_new {
+        return Err("no-op replace: `old_text` and `new_text` are identical".into());
+    }
+    Ok(existing.replacen(&eff_old, &eff_new, 1))
+}
+
+fn edit_file_multi_replace(norm: &str, target: &Path, args: &Value) -> Value {
+    let Some(edits) = args.get("edits").and_then(Value::as_array) else {
+        return json!({"ok": false, "error": "mode='multi_replace' requires array `edits`"});
+    };
+    if edits.is_empty() || edits.len() > 20 {
+        return json!({"ok": false, "error": "`edits` must contain between 1 and 20 items"});
+    }
+    if !target.is_file() {
+        return json!({
+            "ok": false,
+            "error": format!("file `{norm}` does not exist; use mode='write' to create it")
+        });
+    }
+    let mut working = match read_utf8_file(norm, target, "failed to read", "is a binary file") {
+        Ok(s) => s,
+        Err(err_json) => return err_json,
+    };
+    for (idx, item) in edits.iter().enumerate() {
+        let Some(old_text) = item.get("old_text").and_then(Value::as_str) else {
+            return json!({"ok": false, "error": format!("edit #{idx}: missing string `old_text`")});
+        };
+        let Some(new_text) = item.get("new_text").and_then(Value::as_str) else {
+            return json!({"ok": false, "error": format!("edit #{idx}: missing string `new_text`")});
+        };
+        match apply_exact_replace_in_memory(norm, &working, old_text, new_text) {
+            Ok(updated) => working = updated,
+            Err(msg) => return json!({"ok": false, "error": format!("edit #{idx}: {msg}")}),
+        }
+    }
+    if let Err(msg) = atomic_write_file(target, working.as_bytes()) {
+        return json!({"ok": false, "error": msg});
+    }
+    json!({
+        "ok": true,
+        "path": norm,
+        "mode": "multi_replace",
+        "editsApplied": edits.len(),
+        "totalLines": working.lines().count()
+    })
 }
 
 fn edit_file_replace(norm: &str, target: &Path, args: &Value) -> Value {
@@ -531,39 +631,10 @@ fn edit_file_replace(norm: &str, target: &Path, args: &Value) -> Value {
         Err(err_json) => return err_json,
     };
 
-    let mut eff_old = old_text.to_string();
-    let mut eff_new = new_text.to_string();
-    let mut count = existing.matches(&eff_old).count();
-    if count == 0 && existing.contains("\r\n") && !old_text.contains("\r\n") {
-        let crlf_old = normalize_lf_to_crlf(old_text);
-        let crlf_count = existing.matches(&crlf_old).count();
-        if crlf_count > 0 {
-            eff_old = crlf_old;
-            eff_new = normalize_lf_to_crlf(new_text);
-            count = crlf_count;
-        }
-    }
-
-    if count == 0 {
-        return json!({
-            "ok": false,
-            "error": format!("`old_text` was not found in `{norm}`; call read_file to inspect exact lines")
-        });
-    }
-    if count > 1 {
-        return json!({
-            "ok": false,
-            "error": format!("`old_text` matched {count} locations in `{norm}`; include more surrounding context lines to make it unique")
-        });
-    }
-    if eff_old == eff_new {
-        return json!({
-            "ok": false,
-            "error": "no-op replace: `old_text` and `new_text` are identical"
-        });
-    }
-
-    let updated = existing.replacen(&eff_old, &eff_new, 1);
+    let updated = match apply_exact_replace_in_memory(norm, &existing, old_text, new_text) {
+        Ok(s) => s,
+        Err(msg) => return json!({"ok": false, "error": msg}),
+    };
     if let Err(msg) = atomic_write_file(target, updated.as_bytes()) {
         return json!({"ok": false, "error": msg});
     }

@@ -674,3 +674,124 @@ fn task_profile_2d_routing_isolates_writer_rust_from_readonly_and_falls_back_whe
     assert!(dec_js.ranked[0].reason.contains("profile=writer_js"));
     assert_ne!(dec_rust.snapshot_sha256, dec_js.snapshot_sha256);
 }
+
+#[test]
+fn speed_first_unified_pool_prefers_fast_paid_over_slow_free_within_ceiling() {
+    let policy = OnlineRoutingPolicy {
+        speed_first: true,
+        ..OnlineRoutingPolicy::default()
+    };
+    let slow_free_samples: Vec<SlotObservationSample> = (0..5)
+        .map(|i| verified_sample(50_000, VerificationOutcome::VerifiedOk, None, i))
+        .collect();
+    let fast_paid_samples: Vec<SlotObservationSample> = (0..5)
+        .map(|i| verified_sample(2_000, VerificationOutcome::VerifiedOk, None, i))
+        .collect();
+    let slow_free = build_slot_profile(
+        "slow-free",
+        OnlineCostTier::FreePool,
+        5,
+        &slow_free_samples,
+        &SlotHealthSnapshot::default(),
+        1_000,
+        &policy,
+    );
+    let fast_paid = build_slot_profile(
+        "fast-paid",
+        OnlineCostTier::PaidMid,
+        10,
+        &fast_paid_samples,
+        &SlotHealthSnapshot::default(),
+        1_000,
+        &policy,
+    );
+    let dec = rank_online_slots(
+        &[
+            OnlineSlotCandidate {
+                profile: slow_free,
+                eligible_now: true,
+                skip_reason: None,
+            },
+            OnlineSlotCandidate {
+                profile: fast_paid,
+                eligible_now: true,
+                skip_reason: None,
+            },
+        ],
+        OnlineCostTier::PaidMid,
+        OnlineCostTier::PaidMid,
+        None,
+        1,
+        &policy,
+    );
+    assert!(dec.escalation_allowed);
+    assert_eq!(
+        dec.escalation_reason.as_deref(),
+        Some("speed_first_unified_pool")
+    );
+    assert_eq!(dec.ranked.len(), 2);
+    assert_eq!(dec.ranked[0].slot_id, "fast-paid");
+    assert_eq!(dec.ranked[1].slot_id, "slow-free");
+    assert!(dec.ranked[0].score > dec.ranked[1].score + 5_000);
+}
+
+#[test]
+fn speed_first_still_enforces_hard_effective_ceiling() {
+    let policy = OnlineRoutingPolicy {
+        speed_first: true,
+        ..OnlineRoutingPolicy::default()
+    };
+    let fast_paid = build_slot_profile(
+        "fast-paid-high",
+        OnlineCostTier::PaidHigh,
+        1,
+        &[verified_sample(
+            1_000,
+            VerificationOutcome::VerifiedOk,
+            None,
+            1,
+        )],
+        &SlotHealthSnapshot::default(),
+        1_000,
+        &policy,
+    );
+    let free = build_slot_profile(
+        "slow-free",
+        OnlineCostTier::FreePool,
+        5,
+        &[verified_sample(
+            40_000,
+            VerificationOutcome::VerifiedOk,
+            None,
+            1,
+        )],
+        &SlotHealthSnapshot::default(),
+        1_000,
+        &policy,
+    );
+    let dec = rank_online_slots(
+        &[
+            OnlineSlotCandidate {
+                profile: fast_paid,
+                eligible_now: true,
+                skip_reason: None,
+            },
+            OnlineSlotCandidate {
+                profile: free,
+                eligible_now: true,
+                skip_reason: None,
+            },
+        ],
+        OnlineCostTier::PaidMid,
+        OnlineCostTier::PaidMid,
+        None,
+        1,
+        &policy,
+    );
+    assert_eq!(
+        dec.excluded_by_cost_tier,
+        vec!["fast-paid-high".to_string()]
+    );
+    assert_eq!(dec.ranked.len(), 1);
+    assert_eq!(dec.ranked[0].slot_id, "slow-free");
+}

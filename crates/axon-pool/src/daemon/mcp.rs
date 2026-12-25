@@ -120,6 +120,7 @@ fn dispatch_tool_spec() -> Value {
                 "maxCostTier": { "type": "string", "enum": ["free_pool", "paid_low", "paid_mid", "paid_high"], "default": "free_pool" },
                 "async": { "type": "boolean", "default": true },
                 "ownedFiles": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 },
+                "referenceFiles": { "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "Optional read-only repo-relative files (e.g. tests or trait definitions) preloaded into Turn 1 context without allowing edits." },
                 "isolation": { "type": "string", "enum": ["worktree"], "default": "worktree" },
                 "keepWorktree": { "type": "boolean", "default": true },
                 "model": { "type": "string" },

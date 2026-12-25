@@ -17,6 +17,7 @@ pub(in crate::daemon) struct WriterRetryMeta {
     pub(in crate::daemon) prompt: String,
     pub(in crate::daemon) repo_root: PathBuf,
     pub(in crate::daemon) owned_files: Vec<String>,
+    pub(in crate::daemon) reference_files: Vec<String>,
     pub(in crate::daemon) max_cost_tier: CostTier,
     pub(in crate::daemon) model: Option<String>,
     pub(in crate::daemon) family: Option<String>,

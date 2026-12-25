@@ -323,82 +323,11 @@ pub struct WriterDispatchRequest {
     pub verify_command: Option<String>,
     pub verify_timeout_ms: Option<u64>,
     pub cargo_target_dir: Option<std::path::PathBuf>,
+    pub reference_files: Vec<String>,
     pub max_turns: Option<usize>,
     pub logical_task_id: Option<String>,
     pub budget: Option<DispatchBudgetSpec>,
     pub task_profile_key: Option<String>,
-}
-
-impl WriterDispatchRequest {
-    pub fn simple(
-        request_id: impl Into<String>,
-        prompt: impl Into<String>,
-        owned_files: Vec<String>,
-        max_cost_tier: CostTier,
-    ) -> Self {
-        Self {
-            request_id: request_id.into(),
-            prompt: prompt.into(),
-            owned_files,
-            max_cost_tier,
-            model: None,
-            family: None,
-            slot_id: None,
-            max_tokens: None,
-            min_output_tokens: None,
-            exclude_slots: Vec::new(),
-            exclude_models: Vec::new(),
-            exclude_families: Vec::new(),
-            timeout_ms: None,
-            verify_command: None,
-            verify_timeout_ms: None,
-            cargo_target_dir: None,
-            max_turns: None,
-            logical_task_id: None,
-            budget: None,
-            task_profile_key: None,
-        }
-    }
-
-    pub fn to_filter_request(&self) -> DispatchRequest {
-        DispatchRequest {
-            request_id: self.request_id.clone(),
-            messages: vec![ChatMessage {
-                role: "user".into(),
-                content: self.prompt.clone(),
-            }],
-            model: self.model.clone(),
-            family: self.family.clone(),
-            slot_id: self.slot_id.clone(),
-            required_capabilities: Vec::new(),
-            max_cost_tier: self.max_cost_tier,
-            max_tokens: self.max_tokens,
-            min_output_tokens: self.min_output_tokens,
-            allow_truncated: false,
-            exclude_slots: self.exclude_slots.clone(),
-            exclude_models: self.exclude_models.clone(),
-            exclude_families: self.exclude_families.clone(),
-            timeout_ms: self.timeout_ms,
-            logical_task_id: self.logical_task_id.clone(),
-            budget: self.budget.clone(),
-            task_profile_key: self.task_profile_key.clone(),
-            best_of_n: 1,
-        }
-    }
-
-    pub fn effective_task_profile_key(&self) -> String {
-        normalize_task_profile_key(
-            self.task_profile_key
-                .as_deref()
-                .unwrap_or_else(|| axon_router::infer_writer_task_profile_key(&self.owned_files)),
-        )
-    }
-
-    pub fn effective_logical_task_id(&self) -> Option<&str> {
-        self.logical_task_id
-            .as_deref()
-            .or_else(|| self.budget.as_ref().map(|b| b.logical_task_id.as_str()))
-    }
 }
 
 /// Admission and slot-selection plan for bounded same-tier Best-of-N execution.
@@ -683,6 +612,8 @@ impl PoolScheduler {
                 },
             );
         }
+        let speed_first =
+            config.policy.routing_objective == axon_router::RoutingObjective::SpeedFirst;
         Ok(Self {
             config,
             ledger: Mutex::new(ledger),
@@ -697,7 +628,10 @@ impl PoolScheduler {
             cli_probes: Mutex::new(CliProbeCache::default()),
             secret_store: Arc::new(crate::secrets::SecretStore::empty()),
             scheduling_mode: PoolSchedulingMode::OnlineFeedback,
-            online_policy: OnlineRoutingPolicy::default(),
+            online_policy: OnlineRoutingPolicy {
+                speed_first,
+                ..OnlineRoutingPolicy::default()
+            },
             host_guard,
             admission_lock: Mutex::new(()),
             slot_notify_epoch: Mutex::new(0),
