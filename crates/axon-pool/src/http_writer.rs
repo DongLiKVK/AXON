@@ -6,7 +6,7 @@
 #[path = "http_writer_tools.rs"]
 mod tools;
 #[path = "http_writer_verify.rs"]
-mod verify;
+pub(crate) mod verify;
 
 pub use tools::build_writer_tools;
 pub use verify::{VerifyRunOutput, execute_verify_command, execute_verify_command_with_target_dir};

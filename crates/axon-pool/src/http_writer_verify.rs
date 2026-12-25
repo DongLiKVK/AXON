@@ -143,7 +143,111 @@ fn build_verify_command(
     if let Some(dir) = cargo_target_dir {
         cmd.env("CARGO_TARGET_DIR", dir);
     }
+    maybe_inject_windows_gnu_lld(&mut cmd, worktree_path, cargo_target_dir);
     cmd
+}
+
+/// Pure helper deciding whether space-free Windows GNU worktrees can safely inject `rust-lld`.
+#[allow(dead_code)]
+pub(crate) fn resolve_lld_rustflags_for_paths(
+    worktree_path: &Path,
+    cargo_target_dir: Option<&Path>,
+    gcc_ld_dir: Option<&str>,
+    has_existing_rustflags: bool,
+) -> Option<String> {
+    if has_existing_rustflags {
+        return None;
+    }
+    let gcc_ld = gcc_ld_dir?.trim();
+    if gcc_ld.is_empty() || gcc_ld.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if worktree_path
+        .to_string_lossy()
+        .chars()
+        .any(char::is_whitespace)
+    {
+        return None;
+    }
+    if let Some(target_dir) = cargo_target_dir
+        && target_dir
+            .to_string_lossy()
+            .chars()
+            .any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(format!(
+        "-C link-arg=-fuse-ld=lld -C link-arg=-B{}",
+        gcc_ld.replace('\\', "/")
+    ))
+}
+
+#[cfg(all(windows, target_env = "gnu"))]
+fn detect_rustup_gcc_ld_dir() -> Option<&'static str> {
+    static GCC_LD_DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    GCC_LD_DIR
+        .get_or_init(|| {
+            let home = std::env::var_os("USERPROFILE")?;
+            let toolchains = Path::new(&home).join(".rustup").join("toolchains");
+            let has_lld =
+                |dir: &Path| dir.join("ld.exe").is_file() || dir.join("lld.exe").is_file();
+            let preferred = toolchains
+                .join("stable-x86_64-pc-windows-gnu")
+                .join("lib")
+                .join("rustlib")
+                .join("x86_64-pc-windows-gnu")
+                .join("bin")
+                .join("gcc-ld");
+            if has_lld(&preferred) {
+                return Some(preferred.to_string_lossy().replace('\\', "/"));
+            }
+            let entries = std::fs::read_dir(toolchains).ok()?;
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if !name.contains("x86_64-pc-windows-gnu") {
+                    continue;
+                }
+                let cand = entry
+                    .path()
+                    .join("lib")
+                    .join("rustlib")
+                    .join("x86_64-pc-windows-gnu")
+                    .join("bin")
+                    .join("gcc-ld");
+                if has_lld(&cand) {
+                    return Some(cand.to_string_lossy().replace('\\', "/"));
+                }
+            }
+            None
+        })
+        .as_deref()
+}
+
+/// Automatically inject `rust-lld` linker flags for isolated space-free Windows GNU worktrees.
+pub(crate) fn maybe_inject_windows_gnu_lld(
+    cmd: &mut Command,
+    worktree_path: &Path,
+    cargo_target_dir: Option<&Path>,
+) {
+    #[cfg(all(windows, target_env = "gnu"))]
+    {
+        let has_existing = std::env::var_os("CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS")
+            .is_some()
+            || std::env::var_os("RUSTFLAGS").is_some();
+        if let Some(flags) = resolve_lld_rustflags_for_paths(
+            worktree_path,
+            cargo_target_dir,
+            detect_rustup_gcc_ld_dir(),
+            has_existing,
+        ) {
+            cmd.env("CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS", flags);
+        }
+    }
+    #[cfg(not(all(windows, target_env = "gnu")))]
+    {
+        let _ = (cmd, worktree_path, cargo_target_dir);
+    }
 }
 
 fn wait_for_verify_child(
@@ -433,6 +537,37 @@ error[E0308]: mismatched types
                 .contains(&target_dir.to_string_lossy().into_owned()),
             "expected CARGO_TARGET_DIR in output, got: {}",
             out.redacted_output
+        );
+    }
+
+    #[test]
+    fn windows_gnu_lld_guard_skips_spaces_and_respects_user_env() {
+        let clean_wt = Path::new(r"C:\Users\Admin\.axon-rs\worktrees\wt_1\repo");
+        let space_wt = Path::new(r"D:\DSH program\axon-rs");
+        let clean_target = Path::new(r"C:\Users\Admin\.axon-rs\build-cache\slot-0");
+        let space_target = Path::new(r"D:\My Cache\target");
+        let gcc_ld = Some("C:/Users/Admin/.rustup/toolchains/stable/bin/gcc-ld");
+
+        let ok = resolve_lld_rustflags_for_paths(clean_wt, Some(clean_target), gcc_ld, false)
+            .expect("space-free paths should inject lld");
+        assert!(ok.contains("-fuse-ld=lld"));
+        assert!(ok.contains("-BC:/Users/Admin/.rustup/toolchains/stable/bin/gcc-ld"));
+
+        assert_eq!(
+            resolve_lld_rustflags_for_paths(space_wt, Some(clean_target), gcc_ld, false),
+            None
+        );
+        assert_eq!(
+            resolve_lld_rustflags_for_paths(clean_wt, Some(space_target), gcc_ld, false),
+            None
+        );
+        assert_eq!(
+            resolve_lld_rustflags_for_paths(clean_wt, Some(clean_target), gcc_ld, true),
+            None
+        );
+        assert_eq!(
+            resolve_lld_rustflags_for_paths(clean_wt, Some(clean_target), None, false),
+            None
         );
     }
 }

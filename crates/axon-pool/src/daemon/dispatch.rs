@@ -829,19 +829,21 @@ fn prepare_writer_worktree(
         .as_deref()
         .unwrap_or(budget_spec.logical_task_id.as_str());
     let wt_t0 = Instant::now();
-    let mut wt = IsolatedWorktree::create_for_attempt_with_overlay(
-        &ctx.repo_root,
-        &state.worktree_dir,
-        &ctx.writer_req.owned_files,
-        logical_task_id,
-        job_id,
-        Some(budget_spec.run_id.as_str()),
-        None,
-        None,
-        wall_now_ms(),
-        ctx.overlay_uncommitted,
-    )
-    .map_err(|e| WriterPrepAbort::Failed(None, e.to_string()))?;
+    let mut wt = state
+        .worktree_pool
+        .acquire_or_create(
+            &ctx.repo_root,
+            &state.worktree_dir,
+            &ctx.writer_req.owned_files,
+            logical_task_id,
+            job_id,
+            Some(budget_spec.run_id.as_str()),
+            None,
+            None,
+            wall_now_ms(),
+            ctx.overlay_uncommitted,
+        )
+        .map_err(|e| WriterPrepAbort::Failed(None, e.to_string()))?;
     {
         let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(job) = jobs.map.get_mut(job_id) {

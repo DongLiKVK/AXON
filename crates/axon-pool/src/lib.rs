@@ -38,6 +38,7 @@ pub mod slot_profile;
 pub mod staging;
 pub mod test_guard;
 pub mod worktree;
+pub mod worktree_pool;
 
 pub use apply_batch::{
     BatchAppliedItem, BatchApplyItemInput, BatchApplyReport, BatchRejectedItem,

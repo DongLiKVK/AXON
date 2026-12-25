@@ -694,6 +694,7 @@ fn build_verify_command(dir: &Path, trimmed: &str, cargo_target_dir: Option<&Pat
     if let Some(target_dir) = cargo_target_dir {
         command.env("CARGO_TARGET_DIR", target_dir);
     }
+    crate::http_writer::verify::maybe_inject_windows_gnu_lld(&mut command, dir, cargo_target_dir);
     command
 }
 

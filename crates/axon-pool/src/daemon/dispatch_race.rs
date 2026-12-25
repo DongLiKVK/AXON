@@ -383,21 +383,23 @@ fn run_single_race_leg(
         .map_err(|e| format!("slot busy/unavailable: {e:?}"))?;
     let budget = req.budget.as_ref().expect("race leg budget");
     let wt_t0 = Instant::now();
-    let mut wt = IsolatedWorktree::create_for_attempt_with_overlay(
-        repo_root,
-        &state.worktree_dir,
-        &req.owned_files,
-        req.logical_task_id
-            .as_deref()
-            .unwrap_or(&budget.logical_task_id),
-        &req.request_id,
-        Some(&budget.run_id),
-        None,
-        None,
-        now_ms,
-        overlay_uncommitted,
-    )
-    .map_err(|e| e.to_string())?;
+    let mut wt = state
+        .worktree_pool
+        .acquire_or_create(
+            repo_root,
+            &state.worktree_dir,
+            &req.owned_files,
+            req.logical_task_id
+                .as_deref()
+                .unwrap_or(&budget.logical_task_id),
+            &req.request_id,
+            Some(&budget.run_id),
+            None,
+            None,
+            now_ms,
+            overlay_uncommitted,
+        )
+        .map_err(|e| e.to_string())?;
     if cancel.load(Ordering::Acquire) {
         wt.cleanup();
         return Err(PoolError::Cancelled.to_string());
@@ -796,7 +798,7 @@ fn execute_primary_with_worktree(
     let Some(budget) = req.budget.as_ref() else {
         return HedgeLegOutcome::Failed("missing writer budget".into(), None);
     };
-    let mut wt = match IsolatedWorktree::create_for_attempt_with_overlay(
+    let mut wt = match state.worktree_pool.acquire_or_create(
         &ctx.repo_root,
         &state.worktree_dir,
         &req.owned_files,

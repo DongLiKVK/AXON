@@ -208,6 +208,7 @@ struct DaemonState {
     daemon_epoch: String,
     #[allow(dead_code)]
     build_cache: Arc<crate::build_cache::BuildCachePool>,
+    worktree_pool: Arc<crate::worktree_pool::StandbyWorktreePool>,
     #[allow(dead_code)]
     merge_queues: Arc<crate::merge_queue::RepoMergeQueueRegistry>,
     missions: Arc<crate::mission::MissionManager>,
@@ -381,6 +382,7 @@ pub fn spawn_daemon_with_hooks(
         .spawn(move || {
             run_accept_loop(listener, Arc::clone(&state));
             wait_for_graceful_drain(&state);
+            state.worktree_pool.drain_all();
             let _ = fs::remove_file(&meta_path_bg);
         })
         .map_err(|e| PoolError::Daemon(format!("failed to spawn daemon thread: {e}")))?;
@@ -415,6 +417,7 @@ pub fn serve_daemon_with_hooks(
     let host_monitor = spawn_daemon_host_monitor(&state);
     run_accept_loop(listener, Arc::clone(&state));
     wait_for_graceful_drain(&state);
+    state.worktree_pool.drain_all();
     if let Some(h) = host_monitor {
         let _ = h.join();
     }
@@ -535,6 +538,7 @@ fn prepare_daemon(
         reap_startup_state(&opts.worktree_dir, &scheduler, &daemon_epoch);
     crate::retry_support::sweep_expired_failed_worktrees(&opts.worktree_dir, wall_now_ms());
     let build_cache = build_daemon_cache_pool(&opts.state_dir, &scheduler);
+    let worktree_pool = Arc::new(crate::worktree_pool::StandbyWorktreePool::new());
     let merge_queues = Arc::new(crate::merge_queue::RepoMergeQueueRegistry::new());
 
     if !scheduler.secret_store().is_persistent() {
@@ -561,6 +565,7 @@ fn prepare_daemon(
         mcp_token,
         daemon_epoch,
         build_cache,
+        worktree_pool,
         merge_queues,
         missions: Arc::new(crate::mission::MissionManager::new()),
         startup_reaped_worktrees,

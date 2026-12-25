@@ -507,10 +507,11 @@ pub(super) fn read_json_response_headers<R: BufRead>(
     reader: &mut R,
     deadline: Instant,
     cancel: &AtomicBool,
-) -> Result<(Option<usize>, bool, Option<u64>), PoolError> {
+) -> Result<(Option<usize>, bool, Option<u64>, bool), PoolError> {
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     let mut retry_after_ms: Option<u64> = None;
+    let mut server_wants_close = false;
     loop {
         let line = read_line_bounded(reader, deadline, cancel)?;
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
@@ -527,10 +528,17 @@ pub(super) fn read_json_response_headers<R: BufRead>(
             } else if key == "retry-after" {
                 retry_after_ms =
                     crate::retry_after::parse_retry_after_ms(val, crate::scheduler::wall_now_ms());
+            } else if key == "connection" && val.to_ascii_lowercase().contains("close") {
+                server_wants_close = true;
             }
         }
     }
-    Ok((content_length, is_chunked, retry_after_ms))
+    Ok((
+        content_length,
+        is_chunked,
+        retry_after_ms,
+        server_wants_close,
+    ))
 }
 
 fn read_sse_response_headers<R: BufRead>(

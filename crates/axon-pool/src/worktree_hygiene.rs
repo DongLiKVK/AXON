@@ -213,7 +213,7 @@ pub(super) fn read_optional_owner_stamp(canon_wt: &Path) -> Option<WorktreeOwner
     serde_json::from_slice(&bytes).ok()
 }
 
-pub(super) fn overlay_owned_files_into_worktree(
+pub(crate) fn overlay_owned_files_into_worktree(
     canonical_repo: &Path,
     wt_root: &Path,
     normalized_owned: &[String],

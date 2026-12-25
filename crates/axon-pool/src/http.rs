@@ -18,17 +18,17 @@ use crate::PoolError;
 
 #[path = "http_framing.rs"]
 mod http_framing;
+#[path = "http_pool.rs"]
+mod http_pool;
 #[path = "http_transport.rs"]
 mod http_transport;
 use http_framing::{
     check_deadline, parse_status_code, read_chunked, read_exact_with_deadline, read_line_bounded,
     read_to_eof_bounded,
 };
-#[cfg(test)]
-use http_transport::Transport;
 use http_transport::{
-    open_connected_transport, read_json_response_headers, send_openai_chat_stream_request,
-    write_http_request,
+    Transport, open_connected_transport, read_json_response_headers,
+    send_openai_chat_stream_request, write_http_request,
 };
 
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -327,7 +327,7 @@ fn send_openai_get_json_request(
     let status_line = read_line_bounded(&mut reader, deadline, cancel)?;
     let status = parse_status_code(&status_line)?;
 
-    let (content_length, is_chunked, retry_after_ms) =
+    let (content_length, is_chunked, retry_after_ms, _) =
         read_json_response_headers(&mut reader, deadline, cancel)?;
 
     let raw_body = if is_chunked {
@@ -609,24 +609,14 @@ fn send_openai_json_request(
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_string();
-    let addrs: Vec<SocketAddr> = (host_unbracketed.as_str(), parsed.port)
-        .to_socket_addrs()
-        .map_err(|e| PoolError::Http {
-            status: None,
-            message: format!("resolve {}: {}", parsed.host_header(), e),
-        })?
-        .collect();
-    let mut transport = open_connected_transport(
-        &addrs,
-        &parsed.host_header(),
-        parsed.tls,
-        &host_unbracketed,
-        deadline,
-        cancel,
-    )?;
+    let pool_key = http_pool::PoolKey {
+        tls: parsed.tls,
+        host: host_unbracketed.clone(),
+        port: parsed.port,
+    };
 
     let mut req = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n",
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: keep-alive\r\nContent-Length: {}\r\n",
         parsed.chat_completions_path(),
         parsed.host_header(),
         body_bytes.len(),
@@ -647,13 +637,20 @@ fn send_openai_json_request(
     }
     req.push_str("\r\n");
 
-    write_http_request(&mut transport, &req, &body_bytes)?;
-
-    let mut reader = BufReader::new(transport);
-    let status_line = read_line_bounded(&mut reader, deadline, cancel)?;
+    let mut cached_addrs: Option<Vec<SocketAddr>> = None;
+    let (mut reader, status_line) = send_with_keepalive_retry(
+        &pool_key,
+        &parsed,
+        &host_unbracketed,
+        &req,
+        &body_bytes,
+        &mut cached_addrs,
+        deadline,
+        cancel,
+    )?;
     let status = parse_status_code(&status_line)?;
 
-    let (content_length, is_chunked, retry_after_ms) =
+    let (content_length, is_chunked, retry_after_ms, server_wants_close) =
         read_json_response_headers(&mut reader, deadline, cancel)?;
 
     let raw_body = if is_chunked {
@@ -668,6 +665,13 @@ fn send_openai_json_request(
     } else {
         read_to_eof_bounded(&mut reader, deadline, cancel)?
     };
+    if (is_chunked || content_length.is_some())
+        && !server_wants_close
+        && (200..500).contains(&status)
+        && reader.buffer().is_empty()
+    {
+        http_pool::put(pool_key, reader.into_inner());
+    }
 
     if !(200..300).contains(&status) {
         let excerpt = String::from_utf8_lossy(&raw_body[..raw_body.len().min(240)]).to_string();
@@ -689,6 +693,71 @@ fn send_openai_json_request(
         });
     }
     Ok((parsed_body, t0.elapsed().as_millis() as u64))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_with_keepalive_retry(
+    pool_key: &http_pool::PoolKey,
+    parsed: &ParsedUrl,
+    host_unbracketed: &str,
+    req: &str,
+    body_bytes: &[u8],
+    cached_addrs: &mut Option<Vec<SocketAddr>>,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<(BufReader<Transport>, String), PoolError> {
+    for attempt in 0..2 {
+        let (mut transport, reused) = if attempt == 0
+            && let Some(t) = http_pool::take(pool_key)
+        {
+            (t, true)
+        } else {
+            let addrs = match cached_addrs.as_deref() {
+                Some(a) => a,
+                None => {
+                    let resolved: Vec<SocketAddr> = (host_unbracketed, parsed.port)
+                        .to_socket_addrs()
+                        .map_err(|e| PoolError::Http {
+                            status: None,
+                            message: format!("resolve {}: {}", parsed.host_header(), e),
+                        })?
+                        .collect();
+                    cached_addrs.insert(resolved).as_slice()
+                }
+            };
+            let t = open_connected_transport(
+                addrs,
+                &parsed.host_header(),
+                parsed.tls,
+                host_unbracketed,
+                deadline,
+                cancel,
+            )?;
+            (t, false)
+        };
+        if let Err(err) = write_http_request(&mut transport, req, body_bytes) {
+            if reused && !cancel.load(Ordering::Acquire) {
+                continue;
+            }
+            return Err(err);
+        }
+        let mut r = BufReader::new(transport);
+        match read_line_bounded(&mut r, deadline, cancel) {
+            Ok(line) if !line.trim().is_empty() => return Ok((r, line)),
+            Ok(_) if reused && !cancel.load(Ordering::Acquire) => continue,
+            Ok(line) => return Ok((r, line)),
+            Err(PoolError::Http { status: None, .. } | PoolError::Tls(_))
+                if reused && !cancel.load(Ordering::Acquire) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(PoolError::Http {
+        status: None,
+        message: "failed to send request after stale keep-alive retry".into(),
+    })
 }
 
 /// Execute a non-streaming OpenAI-compatible `POST /v1/chat/completions` call.

@@ -17,6 +17,17 @@ use uuid::Uuid;
 
 use crate::PoolError;
 
+pub(crate) use worktree_hygiene::overlay_owned_files_into_worktree as overlay_owned_into_worktree;
+pub(crate) fn write_stamp_file(
+    parent_dir: &Path,
+    stamp: &WorktreeOwnerStamp,
+) -> Result<(), PoolError> {
+    write_owner_stamp(parent_dir, stamp)
+}
+pub(crate) fn run_git_in_wt(dir: &Path, label: &str, args: &[&str]) -> Result<String, PoolError> {
+    git_out(dir, label, args)
+}
+
 #[path = "worktree_hygiene.rs"]
 mod worktree_hygiene;
 use worktree_hygiene::{
@@ -441,6 +452,66 @@ impl IsolatedWorktree {
             stamp.retained_failed_until_ms = Some(until_ms);
             write_owner_stamp(&self.parent_dir, stamp)?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn create_standby(
+        canonical_repo: &Path,
+        worktree_base_dir: &Path,
+    ) -> Result<Self, PoolError> {
+        let meta = (
+            "__standby__".to_string(),
+            "standby".to_string(),
+            None,
+            None,
+            None,
+            crate::scheduler::wall_now_ms(),
+        );
+        Self::create_inner(
+            canonical_repo,
+            worktree_base_dir,
+            Some("standby"),
+            Some(meta),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn adopt_standby(
+        &mut self,
+        current_head: &str,
+        normalized_owned: &[String],
+        logical_task_id: &str,
+        attempt_id: &str,
+        run_id: Option<&str>,
+        reservation_id: Option<&str>,
+        slot_id: Option<&str>,
+        created_at_ms: u64,
+        overlay_uncommitted: bool,
+    ) -> Result<(), PoolError> {
+        let mut stamp = crate::worktree_pool::make_owner_stamp(
+            logical_task_id,
+            attempt_id,
+            run_id,
+            reservation_id,
+            slot_id,
+            &self.repo_root,
+            &self.worktree_path,
+            current_head,
+            created_at_ms,
+        )?;
+        crate::worktree_pool::reset_standby_checkout(
+            &self.repo_root,
+            &self.worktree_path,
+            &self.parent_dir,
+            &self.base_head,
+            current_head,
+            normalized_owned,
+            overlay_uncommitted,
+            &mut stamp,
+        )?;
+        self.base_head = current_head.to_string();
+        self.overlay_uncommitted = stamp.overlay_uncommitted;
+        self.stamp = Some(stamp);
         Ok(())
     }
 
