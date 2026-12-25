@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Axon Rust 项目看板</title>
+  <style>
+{{STYLES}}
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="#overview" class="brand" data-nav="overview">
+        <svg class="ico" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"></polygon>
+          <polyline points="3.3 7 12 12 20.7 7"></polyline>
+          <line x1="12" y1="22" x2="12" y2="12"></line>
+        </svg>
+        AXON <span>Rust</span>
+      </a>
+
+      <nav class="nav-tabs" aria-label="主导航">
+        <button type="button" data-nav="overview" aria-current="true">总览</button>
+        <button type="button" data-nav="architecture" aria-current="false">架构</button>
+        <button type="button" data-nav="quality" aria-current="false">健康与能力</button>
+        <button type="button" data-nav="journal" aria-current="false">迭代与想法</button>
+        <button type="button" data-nav="archive" aria-current="false">历史档案</button>
+      </nav>
+
+      <div class="topbar-right">
+        <button type="button" id="syncPill" class="sync-pill snapshot" data-action="help" title="查看数据来源与同步说明">
+          <span class="dot" aria-hidden="true"></span>
+          <span id="syncText">离线快照</span>
+        </button>
+        <button id="refreshBtn" type="button" class="icon-btn" data-action="refresh" title="重新读取" aria-label="重新读取">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+          </svg>
+        </button>
+        <button id="connectBtn" type="button" class="btn btn-primary btn-sm" data-action="connect" title="连接本地仓库">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+          </svg>
+          <span class="connect-label">连接本地</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="tab-overview" data-panel="overview"></section>
+    <section id="tab-architecture" data-panel="architecture" hidden></section>
+    <section id="tab-quality" data-panel="quality" hidden></section>
+    <section id="tab-journal" data-panel="journal" hidden></section>
+    <section id="tab-archive" data-panel="archive" hidden></section>
+
+    <footer class="site-foot">
+      <span>Axon Rust 统一项目看板 · 离线单文件架构</span>
+      <button type="button" id="footStamp" class="link num" data-action="help"></button>
+    </footer>
+  </main>
+
+  <dialog id="modal" aria-labelledby="modalTitle">
+    <div class="dialog-head">
+      <h3 id="modalTitle">详情</h3>
+      <button type="button" class="icon-btn" data-action="close" aria-label="关闭窗口">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+    </div>
+    <div id="modalBody" class="dialog-body"></div>
+  </dialog>
+
+  <dialog id="ratingModal" aria-labelledby="ratingTitle">
+    <form id="ratingForm" method="dialog">
+      <div class="dialog-head">
+        <h3 id="ratingTitle">评测打分</h3>
+        <button id="ratingClose" type="button" class="icon-btn" aria-label="关闭打分窗口">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="dialog-body stack">
+        <div id="ratingRunLabel" class="small muted"></div>
+        <div class="grid-2">
+          <div>
+            <label for="ratingName">评测项 / 模型</label>
+            <input id="ratingName" name="name" type="text" class="input" required>
+          </div>
+          <div>
+            <label for="ratingScore">评分</label>
+            <input id="ratingScore" name="score" type="number" class="input num" min="0" max="100" step="any" required>
+          </div>
+        </div>
+        <div>
+          <label for="ratingWhy">评分依据</label>
+          <textarea id="ratingWhy" name="why" class="textarea" rows="3" placeholder="记录实测依据、亮点或缺陷…"></textarea>
+        </div>
+        <div>
+          <label for="ratingNext">下一步建议</label>
+          <textarea id="ratingNext" name="next" class="textarea" rows="2" placeholder="可选：需要跟进的改进项…"></textarea>
+        </div>
+      </div>
+      <div class="dialog-foot">
+        <button id="ratingUndo" type="button" class="btn btn-ghost btn-sm" hidden>撤销修改</button>
+        <div class="grow"></div>
+        <button id="ratingCancel" type="button" class="btn btn-line btn-sm">取消</button>
+        <button type="submit" class="btn btn-primary btn-sm">保存评分</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script type="application/json" id="axonAppData">{{APP_DATA_JSON}}</script>
+  <script type="application/json" id="axonIterations">{{ITERATIONS_JSON}}</script>
+  <script>"use strict";
+{{APP_JS}}
+  </script>
+</body>
+</html>

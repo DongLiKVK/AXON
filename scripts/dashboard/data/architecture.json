@@ -1,0 +1,1758 @@
+{
+  "edition": "Rust 2024 · MSRV 1.89",
+  "unsafePolicy": "unsafe_code = \"forbid\"（唯一 FFI 舱：axon-sandbox 28 处）",
+  "nodeTests": 127,
+  "crateMeta": {
+    "axon-cli": {
+      "layer": "L0 / L1 接入与编排入口",
+      "role": "统一 `axon` 可执行文件入口（20 个子命令）、跨宿主 Fail-Open Hook 门禁、stdio MCP harness、离线/路由执行管线、Git CAS 写回与恢复/压测。",
+      "badges": [
+        "20 CLI",
+        "Hook 门禁",
+        "CAS 交付"
+      ],
+      "tier": 0,
+      "topModules": [
+        {
+          "name": "harness/phase.rs",
+          "lines": 2074,
+          "role": "io_shell"
+        },
+        {
+          "name": "soak.rs",
+          "lines": 1849,
+          "role": "io_shell"
+        },
+        {
+          "name": "git_ops.rs",
+          "lines": 1550,
+          "role": "io_shell"
+        },
+        {
+          "name": "setup/hosts.rs",
+          "lines": 1512,
+          "role": "io_shell"
+        },
+        {
+          "name": "harness/pool.rs",
+          "lines": 1473,
+          "role": "pure_core"
+        },
+        {
+          "name": "hook_cmd.rs",
+          "lines": 1430,
+          "role": "cli_entry"
+        },
+        {
+          "name": "hook_cmd/source_guard.rs",
+          "lines": 1281,
+          "role": "io_shell"
+        },
+        {
+          "name": "main.rs",
+          "lines": 1151,
+          "role": "cli_entry"
+        },
+        {
+          "name": "inspect.rs",
+          "lines": 1150,
+          "role": "pure_core"
+        },
+        {
+          "name": "pipeline.rs",
+          "lines": 445,
+          "role": "io_shell"
+        },
+        {
+          "name": "route_cmd.rs",
+          "lines": 351,
+          "role": "cli_entry"
+        },
+        {
+          "name": "daemon_cmd.rs",
+          "lines": 343,
+          "role": "cli_entry"
+        }
+      ]
+    },
+    "axon-pool": {
+      "layer": "L1–L3 算力池与 Mission 守护进程",
+      "role": "纯 Rust 回环守护进程（`127.0.0.1:4771`）：HTTP/SSE + JSON-RPC 2.0 `/mcp`、v4.1 Mission 运行时（DirectFastPathGate、Staging、MergeQueue、test_guard）、受限 HTTP/CLI Writer 调度与离线监控看板。",
+      "badges": [
+        "8 MCP",
+        "16 HTTP/SSE",
+        "v4.1 运行时"
+      ],
+      "tier": 1,
+      "topModules": [
+        {
+          "name": "scheduler.rs",
+          "lines": 1344,
+          "role": "io_shell"
+        },
+        {
+          "name": "scheduler/slot_exec.rs",
+          "lines": 1269,
+          "role": "pure_core"
+        },
+        {
+          "name": "http.rs",
+          "lines": 1263,
+          "role": "io_shell"
+        },
+        {
+          "name": "cli_driver.rs",
+          "lines": 1155,
+          "role": "io_shell"
+        },
+        {
+          "name": "worktree.rs",
+          "lines": 1126,
+          "role": "io_shell"
+        },
+        {
+          "name": "daemon/jobs_api.rs",
+          "lines": 1100,
+          "role": "io_shell"
+        },
+        {
+          "name": "scheduler/routing.rs",
+          "lines": 1063,
+          "role": "pure_core"
+        },
+        {
+          "name": "dashboard.rs",
+          "lines": 922,
+          "role": "pure_core"
+        },
+        {
+          "name": "mission_exec.rs",
+          "lines": 908,
+          "role": "pure_core"
+        },
+        {
+          "name": "file_budget.rs",
+          "lines": 863,
+          "role": "io_shell"
+        },
+        {
+          "name": "daemon/http_api.rs",
+          "lines": 806,
+          "role": "io_shell"
+        },
+        {
+          "name": "merge_queue.rs",
+          "lines": 740,
+          "role": "io_shell"
+        },
+        {
+          "name": "staging.rs",
+          "lines": 504,
+          "role": "io_shell"
+        },
+        {
+          "name": "fast_path.rs",
+          "lines": 478,
+          "role": "io_shell"
+        },
+        {
+          "name": "test_guard.rs",
+          "lines": 385,
+          "role": "io_shell"
+        },
+        {
+          "name": "daemon/mission_mcp.rs",
+          "lines": 278,
+          "role": "io_shell"
+        }
+      ]
+    },
+    "axon-store": {
+      "layer": "L5 SQLite WAL 账本与租约",
+      "role": "事件溯源 SQLite WAL 存储、检查点与只读重放投影、崩溃恢复租约、算力池冷却表、v4.1 波次文件租约与脱敏负反馈存储。",
+      "badges": [
+        "Lean4",
+        "BFS 模型检查",
+        "WAL 账本"
+      ],
+      "tier": 3,
+      "topModules": [
+        {
+          "name": "pool_ledger.rs",
+          "lines": 1363,
+          "role": "io_shell"
+        },
+        {
+          "name": "replay_projection.rs",
+          "lines": 1338,
+          "role": "io_shell"
+        },
+        {
+          "name": "scheduler.rs",
+          "lines": 1327,
+          "role": "io_shell"
+        },
+        {
+          "name": "store.rs",
+          "lines": 931,
+          "role": "io_shell"
+        },
+        {
+          "name": "negative_results.rs",
+          "lines": 735,
+          "role": "io_shell"
+        },
+        {
+          "name": "schema.rs",
+          "lines": 397,
+          "role": "io_shell"
+        },
+        {
+          "name": "mission_leases.rs",
+          "lines": 345,
+          "role": "io_shell"
+        },
+        {
+          "name": "worktree_git.rs",
+          "lines": 187,
+          "role": "io_shell"
+        },
+        {
+          "name": "error.rs",
+          "lines": 47,
+          "role": "io_shell"
+        },
+        {
+          "name": "lib.rs",
+          "lines": 32,
+          "role": "io_shell"
+        }
+      ]
+    },
+    "axon-swarm": {
+      "layer": "L3 多波次 DAG 编排",
+      "role": "多波次 DAG 拓扑校验、所有权冲突拦截、并发多 Git Worktree 编排器与原子 CAS 合入。",
+      "badges": [
+        "DAG 编排",
+        "多 Worktree",
+        "波次准入"
+      ],
+      "tier": 1,
+      "topModules": [
+        {
+          "name": "worktree.rs",
+          "lines": 825,
+          "role": "io_shell"
+        },
+        {
+          "name": "orchestrator.rs",
+          "lines": 740,
+          "role": "pure_core"
+        },
+        {
+          "name": "orchestrator/wave_merge.rs",
+          "lines": 696,
+          "role": "io_shell"
+        },
+        {
+          "name": "orchestrator/dag_merge.rs",
+          "lines": 618,
+          "role": "io_shell"
+        },
+        {
+          "name": "orchestrator/dag_wave.rs",
+          "lines": 549,
+          "role": "io_shell"
+        },
+        {
+          "name": "git_support.rs",
+          "lines": 543,
+          "role": "io_shell"
+        },
+        {
+          "name": "orchestrator/dag.rs",
+          "lines": 467,
+          "role": "io_shell"
+        },
+        {
+          "name": "orchestrator/wave_exec.rs",
+          "lines": 336,
+          "role": "io_shell"
+        },
+        {
+          "name": "dag.rs",
+          "lines": 303,
+          "role": "pure_core"
+        },
+        {
+          "name": "orchestrator/wave.rs",
+          "lines": 295,
+          "role": "io_shell"
+        }
+      ]
+    },
+    "axon-core": {
+      "layer": "L5 零 IO 证明内核",
+      "role": "纯零 IO 四态执行状态机（已拆为 `state`/`state_plan`/`state_plan_delivery`/`state_apply`）、预算守恒内核、路径隔离与位级 Kani 证明。",
+      "badges": [
+        "零 IO",
+        "Kani",
+        "Lean4",
+        "裁判只读"
+      ],
+      "tier": 4,
+      "topModules": [
+        {
+          "name": "kani_proofs.rs",
+          "lines": 1005,
+          "role": "test_helper"
+        },
+        {
+          "name": "state.rs",
+          "lines": 652,
+          "role": "pure_core"
+        },
+        {
+          "name": "state_plan.rs",
+          "lines": 631,
+          "role": "pure_core"
+        },
+        {
+          "name": "state_apply.rs",
+          "lines": 622,
+          "role": "pure_core"
+        },
+        {
+          "name": "state_plan_delivery.rs",
+          "lines": 608,
+          "role": "pure_core"
+        },
+        {
+          "name": "budget.rs",
+          "lines": 471,
+          "role": "pure_core"
+        },
+        {
+          "name": "events.rs",
+          "lines": 258,
+          "role": "pure_core"
+        },
+        {
+          "name": "path.rs",
+          "lines": 182,
+          "role": "pure_core"
+        },
+        {
+          "name": "types.rs",
+          "lines": 168,
+          "role": "pure_core"
+        },
+        {
+          "name": "error.rs",
+          "lines": 115,
+          "role": "pure_core"
+        }
+      ]
+    },
+    "axon-context": {
+      "layer": "L2 上下文索引与降噪",
+      "role": "Rust/JS 符号级索引、CLI 输出折叠（output_fold）、SHA-256 哈希差分读文件（read_delta）与前缀冻结缓存。",
+      "badges": [
+        "符号索引",
+        "输出折叠",
+        "差分读"
+      ],
+      "tier": 2,
+      "topModules": [
+        {
+          "name": "rust_index.rs",
+          "lines": 1073,
+          "role": "pure_core"
+        },
+        {
+          "name": "index.rs",
+          "lines": 353,
+          "role": "pure_core"
+        },
+        {
+          "name": "output_fold.rs",
+          "lines": 311,
+          "role": "pure_core"
+        },
+        {
+          "name": "eval.rs",
+          "lines": 303,
+          "role": "pure_core"
+        },
+        {
+          "name": "cache.rs",
+          "lines": 297,
+          "role": "io_shell"
+        },
+        {
+          "name": "packer.rs",
+          "lines": 280,
+          "role": "pure_core"
+        },
+        {
+          "name": "read_delta.rs",
+          "lines": 191,
+          "role": "io_shell"
+        },
+        {
+          "name": "prefix.rs",
+          "lines": 184,
+          "role": "pure_core"
+        },
+        {
+          "name": "tools.rs",
+          "lines": 118,
+          "role": "io_shell"
+        },
+        {
+          "name": "lib.rs",
+          "lines": 34,
+          "role": "pure_core"
+        }
+      ]
+    },
+    "axon-router": {
+      "layer": "L2 正交池与在线路由",
+      "role": "v4.1 双字段正交池路由（`pool_tier × billing`，免费/套餐优先无倒挂）、在线 Bandit 选槽与冻结留出集评测。",
+      "badges": [
+        "v4.1 无倒挂",
+        "在线路由"
+      ],
+      "tier": 4,
+      "topModules": [
+        {
+          "name": "online.rs",
+          "lines": 976,
+          "role": "pure_core"
+        },
+        {
+          "name": "v41_pool.rs",
+          "lines": 662,
+          "role": "pure_core"
+        },
+        {
+          "name": "engine.rs",
+          "lines": 405,
+          "role": "pure_core"
+        },
+        {
+          "name": "types.rs",
+          "lines": 146,
+          "role": "pure_core"
+        },
+        {
+          "name": "fixture.rs",
+          "lines": 96,
+          "role": "pure_core"
+        },
+        {
+          "name": "lib.rs",
+          "lines": 31,
+          "role": "pure_core"
+        }
+      ]
+    },
+    "axon-security": {
+      "layer": "L4 安全预检与脱敏",
+      "role": "L0 预检护栏、命令白名单校验与密钥/凭据自动脱敏（防泄露至日志、模型或账本）。",
+      "badges": [
+        "L0 预检",
+        "密钥脱敏"
+      ],
+      "tier": 3,
+      "topModules": [
+        {
+          "name": "l0_preflight.rs",
+          "lines": 1391,
+          "role": "io_shell"
+        },
+        {
+          "name": "l0_command.rs",
+          "lines": 619,
+          "role": "pure_core"
+        },
+        {
+          "name": "l0_redact.rs",
+          "lines": 553,
+          "role": "pure_core"
+        },
+        {
+          "name": "lib.rs",
+          "lines": 207,
+          "role": "pure_core"
+        }
+      ]
+    },
+    "axon-bench": {
+      "layer": "L4 冻结题库与执行验收",
+      "role": "冻结题库身份与顺序校验、安全约束验证及真实 `node --test --test-reporter=tap` 沙箱执行器。",
+      "badges": [
+        "TAP 判分",
+        "题库锁指纹"
+      ],
+      "tier": 3,
+      "topModules": [
+        {
+          "name": "runner.rs",
+          "lines": 828,
+          "role": "io_shell"
+        },
+        {
+          "name": "schema.rs",
+          "lines": 431,
+          "role": "io_shell"
+        },
+        {
+          "name": "validator.rs",
+          "lines": 325,
+          "role": "io_shell"
+        },
+        {
+          "name": "sandbox.rs",
+          "lines": 168,
+          "role": "io_shell"
+        },
+        {
+          "name": "builtin.rs",
+          "lines": 80,
+          "role": "pure_core"
+        },
+        {
+          "name": "lib.rs",
+          "lines": 20,
+          "role": "pure_core"
+        }
+      ]
+    },
+    "axon-provider": {
+      "layer": "L3/L5 HTTP/SSE 协议与熔断",
+      "role": "同步 HTTP/SSE 上游协议客户端、回放、熔断、限流与背压控制。",
+      "badges": [
+        "SSE 容错",
+        "熔断限流"
+      ],
+      "tier": 4,
+      "topModules": [
+        {
+          "name": "http_client.rs",
+          "lines": 644,
+          "role": "io_shell"
+        },
+        {
+          "name": "resilience.rs",
+          "lines": 274,
+          "role": "pure_core"
+        },
+        {
+          "name": "types.rs",
+          "lines": 176,
+          "role": "pure_core"
+        },
+        {
+          "name": "legacy.rs",
+          "lines": 119,
+          "role": "pure_core"
+        },
+        {
+          "name": "replay.rs",
+          "lines": 101,
+          "role": "pure_core"
+        },
+        {
+          "name": "lib.rs",
+          "lines": 18,
+          "role": "pure_core"
+        }
+      ]
+    },
+    "axon-sandbox": {
+      "layer": "L4 Windows FFI 隔离舱",
+      "role": "全仓唯一允许 `unsafe` 的 FFI 隔离舱（28 处 Windows API 调用）：LPAC 低权限容器与 Job Object 进程树资源限制。",
+      "badges": [
+        "唯一 FFI (28)",
+        "LPAC + Job"
+      ],
+      "tier": 4,
+      "topModules": [
+        {
+          "name": "windows.rs",
+          "lines": 1022,
+          "role": "io_shell"
+        },
+        {
+          "name": "lib.rs",
+          "lines": 384,
+          "role": "io_shell"
+        },
+        {
+          "name": "cargo_tools.rs",
+          "lines": 245,
+          "role": "io_shell"
+        },
+        {
+          "name": "platform.rs",
+          "lines": 47,
+          "role": "io_shell"
+        }
+      ]
+    },
+    "axon-monty": {
+      "layer": "L4 实验性子进程（受控封存）",
+      "role": "L3 实验解释器独立子进程（`axon_monty_runner`），默认阻断启用，保留实验特性隔离边界。",
+      "badges": [
+        "默认阻断",
+        "实验封存"
+      ],
+      "tier": 3,
+      "topModules": [
+        {
+          "name": "bin/axon_monty_runner.rs",
+          "lines": 528,
+          "role": "cli_entry"
+        },
+        {
+          "name": "subprocess.rs",
+          "lines": 209,
+          "role": "io_shell"
+        },
+        {
+          "name": "lib.rs",
+          "lines": 102,
+          "role": "io_shell"
+        }
+      ]
+    },
+    "axon-ops-adapter": {
+      "layer": "ACF 客户端底座（待并轨）",
+      "role": "纯 Rust 可插拔运维与策略适配器，负责工具适配边界封装。",
+      "badges": [
+        "双平台 CI",
+        "待二期并轨"
+      ],
+      "tier": 3,
+      "topModules": [
+        {
+          "name": "lib.rs",
+          "lines": 905,
+          "role": "pure_core"
+        }
+      ]
+    },
+    "axon-session": {
+      "layer": "ACF 客户端底座（待并轨）",
+      "role": "客户端会话账本与水位线追踪，支持内容摘要与哈希校验。",
+      "badges": [
+        "双平台 CI",
+        "待二期并轨"
+      ],
+      "tier": 3,
+      "topModules": [
+        {
+          "name": "tests.rs",
+          "lines": 470,
+          "role": "test_helper"
+        },
+        {
+          "name": "ledger.rs",
+          "lines": 439,
+          "role": "io_shell"
+        },
+        {
+          "name": "lib.rs",
+          "lines": 204,
+          "role": "pure_core"
+        }
+      ]
+    },
+    "axon-protocol": {
+      "layer": "ACF 客户端底座（待并轨）",
+      "role": "零 IO 客户端与 Ops Adapter 协议契约 `v1.0.0`。",
+      "badges": [
+        "零 IO",
+        "协议 v1.0.0"
+      ],
+      "tier": 4,
+      "topModules": [
+        {
+          "name": "lib.rs",
+          "lines": 608,
+          "role": "pure_core"
+        }
+      ]
+    },
+    "axon-cache": {
+      "layer": "ACF 客户端底座（待并轨）",
+      "role": "前缀指纹识别与缓存断点规划组件。",
+      "badges": [
+        "双平台 CI",
+        "待二期并轨"
+      ],
+      "tier": 3,
+      "topModules": [
+        {
+          "name": "lib.rs",
+          "lines": 344,
+          "role": "pure_core"
+        },
+        {
+          "name": "tests.rs",
+          "lines": 282,
+          "role": "test_helper"
+        }
+      ]
+    },
+    "axon-budget": {
+      "layer": "ACF 客户端底座（待并轨）",
+      "role": "双轨限额与费用溯源门禁组件。",
+      "badges": [
+        "双平台 CI",
+        "待二期并轨"
+      ],
+      "tier": 3,
+      "topModules": [
+        {
+          "name": "lib.rs",
+          "lines": 305,
+          "role": "pure_core"
+        },
+        {
+          "name": "tests.rs",
+          "lines": 235,
+          "role": "test_helper"
+        }
+      ]
+    }
+  },
+  "layers": [
+    {
+      "id": "L0",
+      "title": "L0 · 宿主与交互接入层",
+      "color": "#eff4ff",
+      "stroke": "#b9cef2",
+      "y": 14,
+      "h": 74,
+      "nodes": [
+        {
+          "id": "host",
+          "x": 185,
+          "w": 212,
+          "title": "宿主 AI / IDE",
+          "sub": "薄转发 + 展示结果",
+          "tone": "navy",
+          "crate": "axon-pool",
+          "desc": "只做意图转发、呈现 needs_action 门禁选项与终态回执；不读全仓、不盯进度、不替守护进程拆 ownedFiles。",
+          "paths": [
+            "axon-pool/src/daemon/mission_mcp.rs",
+            "axon-cli/src/harness/mod.rs"
+          ]
+        },
+        {
+          "id": "cli",
+          "x": 411,
+          "w": 212,
+          "title": "axon CLI 二进制",
+          "sub": "20 子命令 · 单文件",
+          "tone": "blue",
+          "crate": "axon-cli",
+          "desc": "单一 Rust 可执行文件承载离线执行、守护进程、恢复/重放、上下文折叠、Swarm 与浸泡压测。",
+          "paths": [
+            "crates/axon-cli/src/main.rs"
+          ]
+        },
+        {
+          "id": "dash",
+          "x": 637,
+          "w": 212,
+          "title": "实时看板 :4771",
+          "sub": "HTTP + SSE 投影",
+          "tone": "blue",
+          "crate": "axon-pool",
+          "desc": "离线内嵌 HTML 监控看板与 SSE 事件流，观察槽位健康、5h/周配额、任务 diff 与 Mission 状态。",
+          "paths": [
+            "crates/axon-pool/src/dashboard.rs",
+            "crates/axon-pool/src/daemon/mission_http.rs"
+          ]
+        },
+        {
+          "id": "hook",
+          "x": 863,
+          "w": 236,
+          "title": "跨宿主 Hook 门禁",
+          "sub": "Fail-Open 免费优先",
+          "tone": "teal",
+          "crate": "axon-cli",
+          "desc": "通过 source_guard 与 state_probe 在宿主侧提示/约束免费池优先派工，异常时 Fail-Open 不卡死宿主。",
+          "paths": [
+            "crates/axon-cli/src/hook_cmd.rs",
+            "crates/axon-cli/src/hook_cmd/source_guard.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "L1",
+      "title": "L1 · 协议与守护网关层",
+      "color": "#f4f7fc",
+      "stroke": "#cfdceb",
+      "y": 102,
+      "h": 74,
+      "nodes": [
+        {
+          "id": "httpapi",
+          "x": 185,
+          "w": 212,
+          "title": "daemon/http_api",
+          "sub": "17 路由 REST/SSE",
+          "tone": "blue",
+          "crate": "axon-pool",
+          "desc": "纯 Rust 回环 HTTP/1.1 服务（无外网暴露），承载看板、端点管理、任务切片/取消、Mission SSE 与 /shutdown。",
+          "paths": [
+            "crates/axon-pool/src/daemon/http_api.rs",
+            "crates/axon-pool/src/daemon/jobs_api.rs"
+          ]
+        },
+        {
+          "id": "mcp8",
+          "x": 411,
+          "w": 212,
+          "title": "daemon/mcp",
+          "sub": "8 MCP 工具自闭环",
+          "tone": "teal",
+          "crate": "axon-pool",
+          "desc": "暴露 2 个高层 v4.1 工具（axon_mission / watch）与 6 个原子工具，无需宿主管家协议即可 100% 闭环。",
+          "paths": [
+            "crates/axon-pool/src/daemon/mcp.rs",
+            "crates/axon-pool/src/daemon/mission_mcp.rs"
+          ]
+        },
+        {
+          "id": "harness",
+          "x": 637,
+          "w": 212,
+          "title": "harness/mcp",
+          "sub": "stdio 桥接与策略",
+          "tone": "blue",
+          "crate": "axon-cli",
+          "desc": "提供 MCP stdio 入口、阶段计划校验与受控本地 RPC 传输，向后兼容主工程师工作流。",
+          "paths": [
+            "crates/axon-cli/src/harness/mod.rs",
+            "crates/axon-cli/src/harness/phase.rs"
+          ]
+        },
+        {
+          "id": "acfproto",
+          "x": 863,
+          "w": 236,
+          "title": "ACF 底座 (待并轨)",
+          "sub": "5 Crate · 双平台 CI 绿",
+          "tone": "dashed",
+          "crate": "axon-protocol",
+          "desc": "独立 workspace `axon-client-foundation/`：protocol、ops-adapter、session、cache、budget。L1 双平台 CI 已绿，二期并轨暂停待重启。",
+          "paths": [
+            "axon-client-foundation/Cargo.toml"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "L2",
+      "title": "L2 · 定级、路由与上下文",
+      "color": "#f1faf8",
+      "stroke": "#b9e0d7",
+      "y": 190,
+      "h": 74,
+      "nodes": [
+        {
+          "id": "fastpath",
+          "x": 185,
+          "w": 212,
+          "title": "DirectFastPathGate",
+          "sub": "<30ms 扇出扫描",
+          "tone": "teal",
+          "crate": "axon-pool",
+          "desc": "纯 Rust 确定性直通门禁：单文件锚定、入口黑名单过滤、符号扇出统计与 PublicApiHashGuard，越界零浪费带 seed_patch 退回 Planner。",
+          "paths": [
+            "crates/axon-pool/src/fast_path.rs"
+          ]
+        },
+        {
+          "id": "router",
+          "x": 411,
+          "w": 212,
+          "title": "axon-router",
+          "sub": "双字段正交池路由",
+          "tone": "teal",
+          "crate": "axon-router",
+          "desc": "pool_tier (workhorse|reasoning|apex) × billing (free|package|payg) 无倒挂字典序选槽；免费/套餐静默升档，真钱/顶尖轨触发门禁。",
+          "paths": [
+            "crates/axon-router/src/v41_pool.rs",
+            "crates/axon-router/src/online.rs"
+          ]
+        },
+        {
+          "id": "context",
+          "x": 637,
+          "w": 212,
+          "title": "axon-context",
+          "sub": "索引 · 折叠 · 差分",
+          "tone": "blue",
+          "crate": "axon-context",
+          "desc": "Rust/JS 符号级索引、CLI 输出折叠（output_fold）、SHA-256 哈希差分读（read_delta）与前缀冻结缓存。",
+          "paths": [
+            "crates/axon-context/src/rust_index.rs",
+            "crates/axon-context/src/output_fold.rs",
+            "crates/axon-context/src/read_delta.rs"
+          ]
+        },
+        {
+          "id": "planner",
+          "x": 863,
+          "w": 236,
+          "title": "mission_exec",
+          "sub": "Planning · Checkpoint",
+          "tone": "blue",
+          "crate": "axon-pool",
+          "desc": "v4.1 Mission 主循环：Reasoning 起跳规划、成本/审批门禁 CheckpointSaved 放锁、审查打回返工与终态回执。",
+          "paths": [
+            "crates/axon-pool/src/mission_exec.rs",
+            "crates/axon-pool/src/mission_exec/planning.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "L3",
+      "title": "L3 · 隔离执行与波次编排",
+      "color": "#f4f7fc",
+      "stroke": "#cfdceb",
+      "y": 278,
+      "h": 74,
+      "nodes": [
+        {
+          "id": "swarm",
+          "x": 185,
+          "w": 212,
+          "title": "axon-swarm",
+          "sub": "DAG · 多 Worktree",
+          "tone": "blue",
+          "crate": "axon-swarm",
+          "desc": "SwarmDag 拓扑校验、所有权冲突检测、多波次并发工作树编排器与原子 CAS 合入。",
+          "paths": [
+            "crates/axon-swarm/src/dag.rs",
+            "crates/axon-swarm/src/orchestrator.rs",
+            "crates/axon-swarm/src/worktree.rs"
+          ]
+        },
+        {
+          "id": "sched",
+          "x": 411,
+          "w": 212,
+          "title": "scheduler / writers",
+          "sub": "HTTP/CLI 受限写手",
+          "tone": "blue",
+          "crate": "axon-pool",
+          "desc": "统一受限 HTTP Function-Calling 与 CLI Writer 调度器，含 AIMD 并发软着陆、构建缓存池与 host_guard。",
+          "paths": [
+            "crates/axon-pool/src/scheduler.rs",
+            "crates/axon-pool/src/http_writer.rs",
+            "crates/axon-pool/src/cli_driver.rs"
+          ]
+        },
+        {
+          "id": "staging",
+          "x": 637,
+          "w": 212,
+          "title": "staging + merge_queue",
+          "sub": "主工作区零触碰",
+          "tone": "teal",
+          "crate": "axon-pool",
+          "desc": "私有 refs/axon/staging/<id> 累积波次成果，串行 MergeQueue 在私有 worktree 内 rebase + 复验，脏工作区安全落分支。",
+          "paths": [
+            "crates/axon-pool/src/staging.rs",
+            "crates/axon-pool/src/merge_queue.rs"
+          ]
+        },
+        {
+          "id": "provider",
+          "x": 863,
+          "w": 236,
+          "title": "axon-provider",
+          "sub": "HTTP/SSE · 熔断",
+          "tone": "blue",
+          "crate": "axon-provider",
+          "desc": "上游协议客户端、流式拆片容错、熔断限流与回放支持。",
+          "paths": [
+            "crates/axon-provider/src/http_client.rs",
+            "crates/axon-provider/src/resilience.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "L4",
+      "title": "L4 · 安全、沙箱与裁判护栏",
+      "color": "#fff8ee",
+      "stroke": "#ecd4ae",
+      "y": 366,
+      "h": 74,
+      "nodes": [
+        {
+          "id": "security",
+          "x": 185,
+          "w": 212,
+          "title": "axon-security",
+          "sub": "L0 预检 · 密钥脱敏",
+          "tone": "amber",
+          "crate": "axon-security",
+          "desc": "请求/命令白名单预检、路径越界拦截与凭据脱敏，作为安全底线贯穿调度与账本。",
+          "paths": [
+            "crates/axon-security/src/l0_preflight.rs",
+            "crates/axon-security/src/l0_redact.rs"
+          ]
+        },
+        {
+          "id": "sandbox",
+          "x": 411,
+          "w": 212,
+          "title": "axon-sandbox",
+          "sub": "LPAC + Job (唯一 FFI)",
+          "tone": "amber",
+          "crate": "axon-sandbox",
+          "desc": "全仓唯一允许 unsafe（28 处）的 Windows 原生隔离舱，限制子进程权限与进程树资源。",
+          "paths": [
+            "crates/axon-sandbox/src/windows.rs",
+            "crates/axon-sandbox/src/cargo_tools.rs"
+          ]
+        },
+        {
+          "id": "guards",
+          "x": 637,
+          "w": 212,
+          "title": "test_guard + file_budget",
+          "sub": "反弱化 · 裁判只读",
+          "tone": "amber",
+          "crate": "axon-pool",
+          "desc": "静态审计反弱化测试篡改、参数化 verify 白名单与隔离工作树文件预算/黑名单守卫。",
+          "paths": [
+            "crates/axon-pool/src/test_guard.rs",
+            "crates/axon-pool/src/file_budget.rs"
+          ]
+        },
+        {
+          "id": "bench",
+          "x": 863,
+          "w": 236,
+          "title": "axon-bench / monty",
+          "sub": "冻结题库 · 实验封存",
+          "tone": "slate",
+          "crate": "axon-bench",
+          "desc": "axon-bench 执行冻结题库与 TAP 判分；axon-monty 为 L3 实验解释器（默认阻断）。",
+          "paths": [
+            "crates/axon-bench/src/runner.rs",
+            "crates/axon-monty/src/lib.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "L5",
+      "title": "L5 · 证明内核、账本与进化",
+      "color": "#eef2fb",
+      "stroke": "#bacae6",
+      "y": 454,
+      "h": 74,
+      "nodes": [
+        {
+          "id": "core",
+          "x": 185,
+          "w": 212,
+          "title": "axon-core",
+          "sub": "零 IO 4态+预算内核",
+          "tone": "navy",
+          "crate": "axon-core",
+          "desc": "全仓核心不变量源头：状态机已拆 4 模块，预算守恒与路径约束受 Kani + Lean4 双重守护。",
+          "paths": [
+            "crates/axon-core/src/state.rs",
+            "crates/axon-core/src/budget.rs",
+            "crates/axon-core/src/kani_proofs.rs"
+          ]
+        },
+        {
+          "id": "store",
+          "x": 411,
+          "w": 212,
+          "title": "axon-store",
+          "sub": "SQLite WAL · 租约",
+          "tone": "navy",
+          "crate": "axon-store",
+          "desc": "事件溯源账本、检查点重放投影、崩溃恢复、冷却表与 v4.1 波次字典序文件租约。",
+          "paths": [
+            "crates/axon-store/src/store.rs",
+            "crates/axon-store/src/mission_leases.rs",
+            "crates/axon-store/src/pool_ledger.rs"
+          ]
+        },
+        {
+          "id": "formal",
+          "x": 637,
+          "w": 212,
+          "title": "4 层形式化验证",
+          "sub": "Lean4 · Kani · BFS",
+          "tone": "teal",
+          "crate": "axon-core",
+          "desc": "BudgetModel/DeliveryModel.lean + 1,005L Kani 位级证明 + protocol_model_check BFS + 685 Rust / 111 Node 测试。",
+          "paths": [
+            "verification/BudgetModel.lean",
+            "verification/DeliveryModel.lean",
+            "crates/axon-store/tests/protocol_model_check.rs"
+          ]
+        },
+        {
+          "id": "dgm",
+          "x": 863,
+          "w": 236,
+          "title": "健康棘轮 + DGM 闭环",
+          "sub": "0 违规 · Gen-2 晋升",
+          "tone": "teal",
+          "crate": "axon-cli",
+          "desc": "单一事实源 REPO_MAP / module_manifest、check_code_health.py 棘轮门禁及 trial.mjs / run-cycle.mjs 进化漏斗。",
+          "paths": [
+            "scripts/check_code_health.py",
+            "scripts/self-repair/trial.mjs",
+            "scripts/evolution/run-cycle.mjs"
+          ]
+        }
+      ]
+    }
+  ],
+  "pipeline": [
+    {
+      "id": "p_host",
+      "x": 28,
+      "y": 54,
+      "w": 170,
+      "h": 68,
+      "title": "宿主薄转发",
+      "sub": "sessionId + focusFiles",
+      "tone": "navy",
+      "crate": "axon-pool",
+      "desc": "宿主调用 axon_mission(action=run) 与 axon_mission_watch，不预读全仓。",
+      "paths": [
+        "crates/axon-pool/src/daemon/mission_mcp.rs"
+      ]
+    },
+    {
+      "id": "p_intake",
+      "x": 244,
+      "y": 54,
+      "w": 170,
+      "h": 68,
+      "title": "Mission Intake",
+      "sub": "意图校验 · 副作用拦截",
+      "tone": "blue",
+      "crate": "axon-pool",
+      "desc": "高风险外部副作用或极度模糊需求直接落 CheckpointSaved，watch 早返 needs_action。",
+      "paths": [
+        "crates/axon-pool/src/mission_exec.rs"
+      ]
+    },
+    {
+      "id": "p_gate",
+      "x": 460,
+      "y": 54,
+      "w": 190,
+      "h": 68,
+      "title": "DirectFastPathGate",
+      "sub": "<30ms 符号扇出扫描",
+      "tone": "teal",
+      "crate": "axon-pool",
+      "desc": "唯一已存非黑名单文件且 fan_out<=3 时直通（附 PublicApiHashGuard），否则进 Planner。",
+      "paths": [
+        "crates/axon-pool/src/fast_path.rs"
+      ]
+    },
+    {
+      "id": "p_plan",
+      "x": 696,
+      "y": 54,
+      "w": 180,
+      "h": 68,
+      "title": "Reasoning Planner",
+      "sub": "禁 Workhorse 拆 DAG",
+      "tone": "blue",
+      "crate": "axon-pool",
+      "desc": "Planner 固定 reasoning 起跳，产出 standard / high_risk 二元风险与白名单 verify。",
+      "paths": [
+        "crates/axon-pool/src/mission_exec/planning.rs"
+      ]
+    },
+    {
+      "id": "p_dag",
+      "x": 922,
+      "y": 54,
+      "w": 170,
+      "h": 68,
+      "title": "SwarmDag 校验",
+      "sub": "拓扑与所有权校验",
+      "tone": "blue",
+      "crate": "axon-swarm",
+      "desc": "校验无环、ownedFiles 不重叠及波次依赖，失败限打回 Planner 2 次。",
+      "paths": [
+        "crates/axon-swarm/src/dag.rs"
+      ]
+    },
+    {
+      "id": "p_lease",
+      "x": 922,
+      "y": 212,
+      "w": 170,
+      "h": 68,
+      "title": "波次字典序租约",
+      "sub": "绑定 daemon_epoch",
+      "tone": "blue",
+      "crate": "axon-store",
+      "desc": "按波次字典序一次性原子获取文件租约，根除运行中扩锁死锁。",
+      "paths": [
+        "crates/axon-store/src/mission_leases.rs"
+      ]
+    },
+    {
+      "id": "p_route",
+      "x": 696,
+      "y": 212,
+      "w": 180,
+      "h": 68,
+      "title": "正交池路由",
+      "sub": "免费/套餐优先无倒挂",
+      "tone": "teal",
+      "crate": "axon-router",
+      "desc": "按 free_credits -> package_credits -> payg 选槽；未授权触碰 payg/apex 立即存断点放锁。",
+      "paths": [
+        "crates/axon-router/src/v41_pool.rs"
+      ]
+    },
+    {
+      "id": "p_exec",
+      "x": 460,
+      "y": 212,
+      "w": 190,
+      "h": 68,
+      "title": "隔离 Worktree 执行",
+      "sub": "池化 CARGO_TARGET_DIR",
+      "tone": "blue",
+      "crate": "axon-pool",
+      "desc": "在独立 worktree 中运行 HTTP/CLI Writer，复用构建缓存槽，CLI 采用零主动探针 + AIMD。",
+      "paths": [
+        "crates/axon-pool/src/worktree.rs",
+        "crates/axon-pool/src/build_cache.rs"
+      ]
+    },
+    {
+      "id": "p_guard",
+      "x": 244,
+      "y": 212,
+      "w": 170,
+      "h": 68,
+      "title": "L0 + 反弱化 + verify",
+      "sub": "file_budget · 白名单",
+      "tone": "amber",
+      "crate": "axon-pool",
+      "desc": "执行脱敏、测试反弱化静态审计、文件预算拦截与白名单 verifyCommand 验证。",
+      "paths": [
+        "crates/axon-pool/src/test_guard.rs",
+        "crates/axon-pool/src/file_budget.rs",
+        "crates/axon-security/src/l0_preflight.rs"
+      ]
+    },
+    {
+      "id": "p_class",
+      "x": 28,
+      "y": 212,
+      "w": 170,
+      "h": 68,
+      "title": "结果分类器",
+      "sub": "短退避 / 冷却 / 升档",
+      "tone": "amber",
+      "crate": "axon-pool",
+      "desc": "区分协议硬故障（短冷却/风控长冷却）与业务失败（不扣槽位分，带负反馈先提 effort 再升池）。直通越界带 seed_patch 回 Planner。",
+      "paths": [
+        "crates/axon-pool/src/mission_exec.rs",
+        "crates/axon-store/src/negative_results.rs"
+      ]
+    },
+    {
+      "id": "p_cp",
+      "x": 696,
+      "y": 134,
+      "w": 180,
+      "h": 50,
+      "title": "CheckpointSaved",
+      "sub": "释放全部租约 · watch 早返",
+      "tone": "amber",
+      "crate": "axon-pool",
+      "desc": "触碰 payg/apex 未授权、澄清或高风险副作用时立即持久化断点并释放全部锁，等待用户 resume(once|today|deny)。",
+      "paths": [
+        "crates/axon-pool/src/mission_exec/planning.rs"
+      ]
+    },
+    {
+      "id": "p_stage",
+      "x": 28,
+      "y": 382,
+      "w": 192,
+      "h": 68,
+      "title": "refs/axon/staging/<id>",
+      "sub": "私有集成分支累积",
+      "tone": "teal",
+      "crate": "axon-pool",
+      "desc": "本波全绿后写入私有 staging 引用，主工作区保持零触碰。",
+      "paths": [
+        "crates/axon-pool/src/staging.rs"
+      ]
+    },
+    {
+      "id": "p_audit",
+      "x": 266,
+      "y": 382,
+      "w": 192,
+      "h": 68,
+      "title": "异家族 ReviewAudit",
+      "sub": "high_risk 或改既有测试",
+      "tone": "amber",
+      "crate": "axon-pool",
+      "desc": "对 high_risk 或改动既有测试的波次触发独立审查；首次打回走 SameSlotFix(≤1)，超 2 轮落分支。",
+      "paths": [
+        "crates/axon-pool/src/mission_audit.rs"
+      ]
+    },
+    {
+      "id": "p_fix",
+      "x": 266,
+      "y": 466,
+      "w": 192,
+      "h": 40,
+      "title": "SameSlotFix (≤1 次)",
+      "sub": "",
+      "tone": "slate",
+      "crate": "axon-pool",
+      "desc": "首次审查打回后原槽带具体修改意见返工 1 次，避免直接升顶烧钱。",
+      "paths": [
+        "crates/axon-pool/src/mission_audit.rs"
+      ]
+    },
+    {
+      "id": "p_mq",
+      "x": 504,
+      "y": 382,
+      "w": 200,
+      "h": 68,
+      "title": "串行 MergeQueue",
+      "sub": "私有 rebase + 复验",
+      "tone": "teal",
+      "crate": "axon-pool",
+      "desc": "仓库级串行队列在私有 merge-worktree 内执行 rebase、fmt 与 postMergeVerify，防止并发撞库。",
+      "paths": [
+        "crates/axon-pool/src/merge_queue.rs"
+      ]
+    },
+    {
+      "id": "p_land",
+      "x": 750,
+      "y": 382,
+      "w": 170,
+      "h": 68,
+      "title": "原子落主分支",
+      "sub": "单颗 Mission Commit",
+      "tone": "teal",
+      "crate": "axon-pool",
+      "desc": "全绿且主工作区目标文件干净时原子推进主分支并同步干净文件，附 git revert 撤回锚点。",
+      "paths": [
+        "crates/axon-pool/src/merge_queue.rs",
+        "crates/axon-cli/src/git_ops.rs"
+      ]
+    },
+    {
+      "id": "p_fb",
+      "x": 946,
+      "y": 382,
+      "w": 146,
+      "h": 68,
+      "title": "安全落分支",
+      "sub": "axon/mission-<id>",
+      "tone": "slate",
+      "crate": "axon-pool",
+      "desc": "主工作区脏、冲突或审查超轮次时安全落独立分支，绝不丢代码、绝不 reset 主分支。",
+      "paths": [
+        "crates/axon-pool/src/staging.rs"
+      ]
+    }
+  ],
+  "interfaces": {
+    "mcp": [
+      {
+        "name": "axon_mission",
+        "group": "v4.1 高层",
+        "path": "daemon/mission_mcp.rs",
+        "desc": "统一控制面：run / steer / pause / resume / rework / undo / cancel"
+      },
+      {
+        "name": "axon_mission_watch",
+        "group": "v4.1 高层",
+        "path": "daemon/mission_mcp.rs",
+        "desc": "三态查态与长轮询：running / needs_action（立即放锁早返）/ terminal"
+      },
+      {
+        "name": "axon_status",
+        "group": "原子工具 6",
+        "path": "daemon/mcp.rs",
+        "desc": "查看算力池槽位可用性、冷却与并发容量"
+      },
+      {
+        "name": "axon_dispatch",
+        "group": "原子工具 6",
+        "path": "daemon/mcp.rs",
+        "desc": "派发 readonly 或 writer（worktree 隔离 + ownedFiles）任务"
+      },
+      {
+        "name": "axon_job_status",
+        "group": "原子工具 6",
+        "path": "daemon/mcp.rs",
+        "desc": "查询任务状态、耗时、回执摘要与输出句柄"
+      },
+      {
+        "name": "axon_wait",
+        "group": "原子工具 6",
+        "path": "daemon/mcp.rs",
+        "desc": "长轮询等待指定任务完成，避免高频轮询"
+      },
+      {
+        "name": "axon_read_output",
+        "group": "原子工具 6",
+        "path": "daemon/mcp.rs",
+        "desc": "按切片读取被截断的任务完整输出正文"
+      },
+      {
+        "name": "axon_apply_worktree",
+        "group": "原子工具 6",
+        "path": "daemon/mcp.rs",
+        "desc": "校验 expectedRepoHead、ownedFiles 与 verifyCommand 后合入工作树"
+      }
+    ],
+    "http": [
+      {
+        "method": "GET",
+        "path": "/ · /dashboard",
+        "src": "daemon/http_api.rs",
+        "desc": "离线内嵌实时监控看板（槽位、任务、流式心跳、diff 预览）"
+      },
+      {
+        "method": "GET",
+        "path": "/health",
+        "src": "daemon/http_api.rs",
+        "desc": "守护进程存活检查与基础状态"
+      },
+      {
+        "method": "GET",
+        "path": "/api/status",
+        "src": "daemon/http_api.rs",
+        "desc": "算力池、槽位配额/冷却与并发状态 JSON"
+      },
+      {
+        "method": "GET",
+        "path": "/api/endpoints",
+        "src": "daemon/http_api.rs",
+        "desc": "列出已脱敏的 HTTP 端点配置"
+      },
+      {
+        "method": "POST",
+        "path": "/api/endpoints",
+        "src": "daemon/http_api.rs",
+        "desc": "新增/更新 HTTP 端点配置（密钥写入 secrets.toml）"
+      },
+      {
+        "method": "POST",
+        "path": "/api/endpoints/models",
+        "src": "daemon/http_api.rs",
+        "desc": "探测并发现端点 /v1/models 模型列表"
+      },
+      {
+        "method": "DELETE",
+        "path": "/api/endpoints/:id",
+        "src": "daemon/http_api.rs",
+        "desc": "删除指定 HTTP 端点配置"
+      },
+      {
+        "method": "GET",
+        "path": "/api/jobs",
+        "src": "daemon/http_api.rs",
+        "desc": "分页查询异步任务列表与状态"
+      },
+      {
+        "method": "GET",
+        "path": "/api/jobs/wait",
+        "src": "daemon/http_api.rs",
+        "desc": "长轮询等待任务状态变更"
+      },
+      {
+        "method": "GET",
+        "path": "/api/jobs/:id/output",
+        "src": "daemon/jobs_api.rs",
+        "desc": "按 UTF-16 安全边界分片读取任务输出"
+      },
+      {
+        "method": "GET",
+        "path": "/api/jobs/:id/diff",
+        "src": "daemon/jobs_api.rs",
+        "desc": "查看隔离工作树候选补丁 diff"
+      },
+      {
+        "method": "POST",
+        "path": "/api/jobs/:id/cancel",
+        "src": "daemon/jobs_api.rs",
+        "desc": "取消进行中的任务并回收槽位"
+      },
+      {
+        "method": "GET",
+        "path": "/api/missions",
+        "src": "daemon/mission_http.rs",
+        "desc": "查询 v4.1 Mission 列表、阶段与检查点状态"
+      },
+      {
+        "method": "GET",
+        "path": "/api/missions/events",
+        "src": "daemon/mission_http.rs",
+        "desc": "SSE 单向实时事件流（供看板与宿主投影订阅）"
+      },
+      {
+        "method": "POST",
+        "path": "/api/verify-feedback",
+        "src": "daemon/http_api.rs",
+        "desc": "接收外部验收/门禁负反馈并入库脱敏记录"
+      },
+      {
+        "method": "POST",
+        "path": "/mcp",
+        "src": "daemon/http_api.rs",
+        "desc": "JSON-RPC 2.0 MCP 服务入口（GET/DELETE 亦按协议处理）"
+      },
+      {
+        "method": "POST",
+        "path": "/shutdown",
+        "src": "daemon/http_api.rs",
+        "desc": "优雅停止回环守护进程"
+      }
+    ],
+    "cli": [
+      {
+        "name": "setup",
+        "desc": "打开本地浏览器配置页，用户显式确认后接入宿主"
+      },
+      {
+        "name": "hook",
+        "desc": "跨宿主 Fail-Open Hook 门禁，执行免费池优先派工检查"
+      },
+      {
+        "name": "mcp",
+        "desc": "以 stdio 方式运行主工程师工作流 MCP 服务或输出配置"
+      },
+      {
+        "name": "topology",
+        "desc": "将 Swarm DAG 与执行报告渲染为自包含拓扑图"
+      },
+      {
+        "name": "doctor",
+        "desc": "检测本机信号与策略，不启动沙箱、不修改配置"
+      },
+      {
+        "name": "version",
+        "desc": "输出机器可读的构建身份、锁文件摘要与线上二进制 SHA-256"
+      },
+      {
+        "name": "inspect",
+        "desc": "只读诊断、脱敏时间线重放、trace 诊断包与导出"
+      },
+      {
+        "name": "demo",
+        "desc": "离线真实 Git 演练（重试/校验/合并/复验/回放）或导出只读包"
+      },
+      {
+        "name": "run",
+        "desc": "对本地 Git 仓库运行完整离线单任务执行管线"
+      },
+      {
+        "name": "recover",
+        "desc": "巡检队列/租约/未知冻结项，或执行租约回收与预算对账"
+      },
+      {
+        "name": "replay",
+        "desc": "严格只读打开运行库，核验事件流与检查点重放一致性"
+      },
+      {
+        "name": "bench",
+        "desc": "冻结题库完整性校验与真实 node --test 自检入口"
+      },
+      {
+        "name": "route",
+        "desc": "离线路由策略对比与路由执行管线（route run）"
+      },
+      {
+        "name": "pool",
+        "desc": "纯 Rust 算力池配置、状态、旧配置导入与直接派工"
+      },
+      {
+        "name": "daemon",
+        "desc": "纯 Rust 回环守护进程 serve|start|status|stop"
+      },
+      {
+        "name": "wait",
+        "desc": "Condvar 长轮询等待一个或多个异步守护任务"
+      },
+      {
+        "name": "context",
+        "desc": "上下文评估、CLI 输出折叠与 SHA-256 哈希差分读文件"
+      },
+      {
+        "name": "swarm",
+        "desc": "并发多 Worker DAG 隔离工作树交付命令"
+      },
+      {
+        "name": "compare",
+        "desc": "统一离线对比路由、上下文裁剪与带种子重放"
+      },
+      {
+        "name": "soak",
+        "desc": "多批次离线浸泡压测（工作树/锁/余额/SQLite 重放）"
+      }
+    ]
+  },
+  "storage": [
+    {
+      "title": "用户主工作区（Live Working Tree）",
+      "tag": "零触碰",
+      "tone": "done",
+      "desc": "多波次开发与 MergeQueue 复验全程不在主工作区执行；仅终态全绿且目标文件干净时原子推进并同步。"
+    },
+    {
+      "title": "私有 Staging 与归档分支",
+      "tag": "Git Refs",
+      "tone": "done",
+      "desc": "波次成果累积在 `refs/axon/staging/<id>`，串行队列用私有 `merge-worktree`；脏工作区/冲突/超轮次安全落 `axon/mission-<id>`，严禁 reset 主分支。"
+    },
+    {
+      "title": "SQLite WAL 事件溯源账本",
+      "tag": "持久化",
+      "tone": "done",
+      "desc": "统一记录 `events`（检查点与重放投影）、`pool_ledger`（冷却/额度）、`mission_leases`（波次字典序文件租约）与 `negative_results`（脱敏负反馈）。"
+    },
+    {
+      "title": "配置与密钥分离",
+      "tag": "脱敏隔离",
+      "tone": "done",
+      "desc": "`~/.axon-rs/pool.toml` 仅存无密钥拓扑与双字段策略；上游密钥独立存于 `~/.axon-rs/secrets.toml`，L0 脱敏护栏禁止泄露至账本或模型。"
+    },
+    {
+      "title": "池化构建缓存槽",
+      "tag": "性能隔离",
+      "tone": "doing",
+      "desc": "`axon-pool/src/build_cache.rs` 为并发 worktree 分配池化 `CARGO_TARGET_DIR`，减少重复编译并防止共享锁争用。"
+    },
+    {
+      "title": "Windows LPAC + Job Object",
+      "tag": "唯一 FFI",
+      "tone": "doing",
+      "desc": "`axon-sandbox/src/windows.rs` 承载全仓唯一 28 处 `unsafe` FFI，对受控命令与基准测试实施权限收敛与资源回收。"
+    }
+  ],
+  "verification": [
+    {
+      "layer": "L1 · Lean4 定理证明",
+      "scope": "verification/BudgetModel.lean (181L) · DeliveryModel.lean (209L)",
+      "detail": "对预算守恒、预占/冻结/结算与四态交付模型给出机器可检数学规约。"
+    },
+    {
+      "layer": "L2 · Kani 位级符号证明",
+      "scope": "crates/axon-core/src/kani_proofs.rs (1,005L · 裁判只读)",
+      "detail": "覆盖 `axon-core` 状态机、预算与路径边界的无溢出/守恒位级验证（Linux CI 门禁）。"
+    },
+    {
+      "layer": "L3 · BFS 恢复协议穷举",
+      "scope": "crates/axon-store/tests/protocol_model_check.rs (裁判只读)",
+      "detail": "穷举崩溃中断、租约超时与迟到写入交错，保证重放与恢复收敛一致。"
+    },
+    {
+      "layer": "L4 · 回归测试与健康棘轮",
+      "scope": "685 Rust #[test] + 111 Node 测试 + check_code_health.py",
+      "detail": "配合 `docs/REPO_MAP.md`、`module_manifest.json`、10 项裁判黑名单与 DGM（`trial.mjs` / `run-cycle.mjs`，Gen-2 真实晋升）。"
+    }
+  ],
+  "boundaries": {
+    "live": [
+      "12 个主 Workspace Crate（86,809 生产行 / 139,603 总行）与单文件 `axon` 二进制",
+      "v4.1 三层架构 Phase 1–3：DirectFastPathGate、正交池、Staging、MergeQueue、test_guard",
+      "`127.0.0.1:4771` 守护进程、8 MCP 工具、16 HTTP/SSE 路径、离线实时看板",
+      "4 层验证护栏（Lean4/Kani/BFS/685+111）、0 违规健康棘轮、Gen-2 DGM 真实晋升"
+    ],
+    "paused": [
+      "`axon-client-foundation/` 独立底座 5/11 Crate（L1 双平台 CI 已绿）",
+      "二期客户端并轨与剩余 6 个模块（当前按项目记忆处于暂停状态）",
+      "14 个 `prod_line_ceilings` 棘轮大文件继续压至 1,200 行以下",
+      "真实供应商账单配对与 20–50+ Worker 并发压测实证"
+    ],
+    "deferred": [
+      "`axon-monty` L3 实验解释器（默认阻断，受控封存）",
+      "L3/L4 双路赛马执行（按 v4.1 规格移至 v5）",
+      "运行时 `soft_pivot` 热拆半截 DAG 与 `axon_open_panel` 宿主硬耦合",
+      "L3 虚拟机级隔离后端、跨进程全局硬急停与主动 CLI 探针（明确禁止）"
+    ]
+  },
+  "evolutionCompare": [
+    {
+      "dim": "确认门禁边界",
+      "legacy": "按“跨能力池”弹窗 + 冗余配置",
+      "v41": "仅首次动用 payg 真钱或 apex 顶尖池时确认一次",
+      "status": "已落地"
+    },
+    {
+      "dim": "运行模式与定级",
+      "legacy": "4 档模式 × L1~L4 无真源定级，主力池做 Planner",
+      "v41": "3 档模式 × standard/high_risk 二元风险，Planner 固定 reasoning 起跳",
+      "status": "已落地"
+    },
+    {
+      "dim": "Git 合入与撤回",
+      "legacy": "直接合主仓 + hard_pivot 回退主分支",
+      "v41": "私有 refs/axon/staging/<id> 累积，串行 MergeQueue 复验，严禁 reset 主分支",
+      "status": "已落地"
+    },
+    {
+      "dim": "人工等待与租约",
+      "legacy": "挂起等待 UI 胶囊 + 运行中动态扩锁",
+      "v41": "遇门禁即转 CheckpointSaved 并释放全部租约与槽位，波次字典序一次取锁",
+      "status": "已落地"
+    },
+    {
+      "dim": "直通路径判定",
+      "legacy": "由宿主重模型前台翻仓判断是否直通",
+      "v41": "下沉至守护进程 <30ms 纯 Rust DirectFastPathGate + seed_patch 零浪费退路",
+      "status": "已落地"
+    },
+    {
+      "dim": "测试与生态护栏",
+      "legacy": "硬锁死既有测试 + 主动探针 + 业务失败降权槽位",
+      "v41": "反弱化静态审计放行合法重构，CLI 零主动探针 + AIMD 软着陆，仅硬故障冷却",
+      "status": "已落地"
+    },
+    {
+      "dim": "架构图展示",
+      "legacy": "内嵌 1.25 MB base64 独立网页 iframe",
+      "v41": "剥离为独立外链 Axon-Target-Blueprint-Legacy.html，主站零冗余轻量 SVG 驱动",
+      "status": "本轮完成"
+    }
+  ],
+  "legacyBlueprintFile": "Axon-Target-Blueprint-Legacy.html"
+}

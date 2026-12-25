@@ -1,0 +1,449 @@
+{
+  "evaluatedAt": "2026-12-25 20:42 (UTC+9)",
+  "commit": "cd2eb17",
+  "fullCommit": "cd2eb172d9f96d19f16380d01bcdd63be14b30f6",
+  "describe": "v0.2.0-rc.1-144-gcd2eb17",
+  "binarySha256": "CE322F00 (main@89913e2 release daemon; 后续仅改动 JS 脚手架与测试)",
+  "overallScore": 88.9,
+  "grade": "A-",
+  "verdict": "真实 Gfg CSV 核账通过（88.9 / A-，17 维 134/170，≤5 短板缩至 1 项：商业化成熟度 3）：12 对同口径配对对照 ¥0.189040 vs 实验 ¥0.043698（-76.88%，单次合格交付 ¥0.017185→¥0.003973，comparable=true，0 issues）。",
+  "indices": [
+    {
+      "name": "内核与安全隔离",
+      "weight": 20,
+      "score": 93,
+      "tone": "done",
+      "summary": "全仓 16/17 Crate 为 0 处生产 unsafe，仅 axon-sandbox 含 26–28 处文档化 Win32 FFI（LPAC + Job）。LPAC 500/500 并发压测结束均保持 active_processes_after=1、无泄漏；MergeQueue 保持私有 staging --ff-only 原子落地。扣分：缺跨运行全局配额、磁盘配额与 L3 VM 后端。"
+    },
+    {
+      "name": "测试与形式化验证",
+      "weight": 20,
+      "score": 96,
+      "tone": "done",
+      "summary": "全仓 717 个 #[test] 声明（主仓实测 666 passed/0 failed/8 ignored，cf 底座 35 passed/0 failed，合计 701 passed）；Node cost-audit 52/52、evolution+blind 45/45 全绿；并发盲修 4/4 (8/8 隐藏测试) 与 check_code_health 0 违规；保持 Lean4 + 6 项 Kani + 2,557 状态 BFS。"
+    },
+    {
+      "name": "17维技术能力成熟度",
+      "weight": 25,
+      "score": 79,
+      "tone": "doing",
+      "summary": "总分 134 / 170（均分 7.88 / 10），较上轮 41f15ec +3 分（真实成本收益证明 4→7）；15 项达 7–9 分，≤5 分短板缩至 1 项（商业化成熟度 3）。"
+    },
+    {
+      "name": "代码结构与可维护性",
+      "weight": 20,
+      "score": 90,
+      "tone": "done",
+      "summary": "共 17 Crate、269 个 .rs 文件、151,014 总行；check_code_health 0 违规（ratchets: prod=11, inline_test=5, long_fn=44, soft_warns=36, ratchet_warns=6）；本轮 11 次自主进化合入与 4 个 Wave 4 修复均零违规。"
+    },
+    {
+      "name": "工程卫生与发布同步",
+      "weight": 15,
+      "score": 89,
+      "tone": "done",
+      "summary": "线上 4771 守护进程运行 89913e2 release 二进制（SHA-256 CE322F00...，含 TLS 握手超时与显式 slotId 钉选修复），git worktree list 仅剩主仓，axon_memory.py verify 全绿。扣分：未推送 origin/main、scripts/dashboard/ 待入库、尚未发布签名正式版标签。"
+    }
+  ],
+  "pillars": [
+    {
+      "name": "内核、账本与形式化底座",
+      "dims": [
+        "整体架构设计",
+        "预算管理",
+        "形式化验证"
+      ],
+      "note": "Top-3 CLI 巨石清零、最大生产模块降至 1,512L、棘轮 0 违规（prod=11/long_fn=44）+ Lean4/Kani 常绿（均分 8.67）"
+    },
+    {
+      "name": "推理接入、路由与上下文",
+      "dims": [
+        "多模型接入",
+        "模型智能路由",
+        "上下文优化"
+      ],
+      "note": "7 节点 LAN GPU 集群实测接入 + fast_path 词边界与 CLI 空 diff 秒切 + output_fold 自主增强（均分 8.00）"
+    },
+    {
+      "name": "并发执行、沙箱与容错恢复",
+      "dims": [
+        "多 Worker 并行",
+        "大规模 Swarm",
+        "自动化验证",
+        "故障恢复",
+        "Windows 沙箱"
+      ],
+      "note": "MAX_WORKER_CAP=64 + LPAC 500/500 零失败 + 7 节点热态 24 并发 + 50 分支批合并 + 5e9a560 抖动根治（均分 8.40）"
+    },
+    {
+      "name": "自举闭环与自治进化",
+      "dims": [
+        "自举验证",
+        "自主生成自身修复",
+        "自动版本进化"
+      ],
+      "note": "live axon_mission 无人工补丁合入 2d4a211 + Gen-3 L3 真实晋升 + 并发盲修/进化循环接通 4771（均分 7.33）"
+    },
+    {
+      "name": "实证收益、体验与商业化",
+      "dims": [
+        "真实成本收益证明",
+        "产品易用性",
+        "商业化成熟度"
+      ],
+      "note": "五栏看板解耦重构（2.32MB→1.21MB，移动端零溢出）上线，亟待首批 12 对真实供应商账单配对与签名发行（均分 5.00）"
+    }
+  ],
+  "crates": [
+    {
+      "name": "axon-cli",
+      "layer": "接入与编排 CLI",
+      "files": 82,
+      "loc": 46647,
+      "tests": 191,
+      "unsafe": 0,
+      "unwraps": 15,
+      "hotspot": "setup/hosts.rs (1,512) / harness/pool.rs (1,473)",
+      "health": "phase/soak/git_ops全拆",
+      "tone": "done"
+    },
+    {
+      "name": "axon-pool",
+      "layer": "原生算力池与 /mcp 守护",
+      "files": 65,
+      "loc": 45441,
+      "tests": 226,
+      "unsafe": 0,
+      "unwraps": 2,
+      "hotspot": "scheduler.rs (1,329) / slot_exec.rs (1,269)",
+      "health": "批合并+埋点上线",
+      "tone": "done"
+    },
+    {
+      "name": "axon-store",
+      "layer": "SQLite WAL 账本与重放",
+      "files": 17,
+      "loc": 12642,
+      "tests": 37,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "pool_ledger.rs (1,363) / replay_projection.rs (1,338)",
+      "health": "波次租约稳固",
+      "tone": "done"
+    },
+    {
+      "name": "axon-swarm",
+      "layer": "DAG 编排与多工作树",
+      "files": 22,
+      "loc": 12397,
+      "tests": 74,
+      "unsafe": 0,
+      "unwraps": 1,
+      "hotspot": "orchestrator.rs (981) / worktree.rs (825)",
+      "health": "64上限+LPAC500绿",
+      "tone": "done"
+    },
+    {
+      "name": "axon-core",
+      "layer": "零 IO 状态机与 Kani 证明核",
+      "files": 14,
+      "loc": 8430,
+      "tests": 30,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "kani_proofs.rs (1,005) / state.rs (652)",
+      "health": "state四模块Kani绿",
+      "tone": "done"
+    },
+    {
+      "name": "axon-context",
+      "layer": "符号索引、折叠与差分读",
+      "files": 15,
+      "loc": 4331,
+      "tests": 23,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "rust_index.rs (1,073) / index.rs (353)",
+      "health": "自举增强output_fold",
+      "tone": "done"
+    },
+    {
+      "name": "axon-router",
+      "layer": "双字段正交池与在线路由",
+      "files": 10,
+      "loc": 4447,
+      "tests": 31,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "online.rs (976) / v41_pool.rs (662)",
+      "health": "v4.1无倒挂选槽",
+      "tone": "done"
+    },
+    {
+      "name": "axon-security",
+      "layer": "L0 预检、脱敏与只读探针",
+      "files": 5,
+      "loc": 3249,
+      "tests": 14,
+      "unsafe": 0,
+      "unwraps": 1,
+      "hotspot": "l0_preflight.rs (1,391) / l0_command.rs (619)",
+      "health": "零生产 unsafe",
+      "tone": "done"
+    },
+    {
+      "name": "axon-bench",
+      "layer": "冻结题库校验与执行器",
+      "files": 8,
+      "loc": 2518,
+      "tests": 19,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "runner.rs (828) / schema.rs (431)",
+      "health": "健康稳固",
+      "tone": "done"
+    },
+    {
+      "name": "axon-provider",
+      "layer": "回环 HTTP/SSE 与熔断限流",
+      "files": 9,
+      "loc": 2659,
+      "tests": 24,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "http_client.rs (644) / resilience.rs (274)",
+      "health": "健康稳固",
+      "tone": "done"
+    },
+    {
+      "name": "axon-sandbox",
+      "layer": "Windows LPAC + Job FFI",
+      "files": 6,
+      "loc": 2125,
+      "tests": 9,
+      "unsafe": 26,
+      "unwraps": 3,
+      "hotspot": "windows.rs (1,022) / lib.rs (384)",
+      "health": "唯一 FFI 舱",
+      "tone": "done"
+    },
+    {
+      "name": "cf/axon-ops-adapter",
+      "layer": "客户端底座 · 策略与工具适配",
+      "files": 2,
+      "loc": 1849,
+      "tests": 10,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "lib.rs (905)",
+      "health": "双平台 CI",
+      "tone": "done"
+    },
+    {
+      "name": "cf/axon-session",
+      "layer": "客户端底座 · 会话账本与水位线",
+      "files": 3,
+      "loc": 1113,
+      "tests": 5,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "ledger.rs (439) / lib.rs (204)",
+      "health": "L1 双平台绿",
+      "tone": "done"
+    },
+    {
+      "name": "cf/axon-protocol",
+      "layer": "客户端底座 · 零 IO 协议契约",
+      "files": 1,
+      "loc": 1064,
+      "tests": 7,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "lib.rs (608)",
+      "health": "双平台 CI",
+      "tone": "done"
+    },
+    {
+      "name": "axon-monty",
+      "layer": "L3 实验解释器（默认阻断）",
+      "files": 6,
+      "loc": 936,
+      "tests": 4,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "bin/axon_monty_runner.rs (528)",
+      "health": "受控封存",
+      "tone": "todo"
+    },
+    {
+      "name": "cf/axon-cache",
+      "layer": "客户端底座 · 前缀指纹与断点规划",
+      "files": 2,
+      "loc": 626,
+      "tests": 6,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "lib.rs (342)",
+      "health": "L1 双平台绿",
+      "tone": "done"
+    },
+    {
+      "name": "cf/axon-budget",
+      "layer": "客户端底座 · 双轨限额与溯源门禁",
+      "files": 2,
+      "loc": 540,
+      "tests": 7,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "lib.rs (303)",
+      "health": "L1 双平台绿",
+      "tone": "done"
+    }
+  ],
+  "actions": [
+    {
+      "prio": "P1",
+      "tone": "doing",
+      "title": "扩大真实账单样本至多仓/多商业供应商并重跑 7 节点 LAN GPU 并发复测",
+      "detail": "首个 12 对单仓审计已证实 -76.88%（成本证明 7 分）；下一步补充非积分池商业低价模型与多仓样本（冲击 8–9 分）并收紧 6 条 ratchet_warns。",
+      "cmd": "python -I -B -X utf8 scripts/check_code_health.py --report"
+    },
+    {
+      "prio": "P2",
+      "tone": "todo",
+      "title": "提交 scripts/dashboard/、按需推送本地 main 并推进客户端底座与签名发行（商业化 3→6）",
+      "detail": "本轮改动均保留在本地 main（未推送远程）；后续可按需推送、补齐 axon-client-foundation 剩余 6 模块并打包签名发行版。",
+      "cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline --workspace"
+    }
+  ],
+  "baselines": {
+    "base22": {
+      "整体架构设计": 8,
+      "多模型接入": 8,
+      "模型智能路由": 7,
+      "预算管理": 8,
+      "上下文优化": 7,
+      "多 Worker 并行": 7,
+      "大规模 Swarm": 4,
+      "自动化验证": 8,
+      "故障恢复": 8,
+      "Windows 沙箱": 7,
+      "形式化验证": 5,
+      "自举验证": 7,
+      "自主生成自身修复": 4,
+      "自动版本进化": 2,
+      "真实成本收益证明": 3,
+      "产品易用性": 5,
+      "商业化成熟度": 3
+    },
+    "prev24": {
+      "整体架构设计": 9,
+      "多模型接入": 8,
+      "模型智能路由": 8,
+      "预算管理": 9,
+      "上下文优化": 8,
+      "多 Worker 并行": 8,
+      "大规模 Swarm": 5,
+      "自动化验证": 9,
+      "故障恢复": 9,
+      "Windows 沙箱": 8,
+      "形式化验证": 8,
+      "自举验证": 8,
+      "自主生成自身修复": 5,
+      "自动版本进化": 6,
+      "真实成本收益证明": 4,
+      "产品易用性": 7,
+      "商业化成熟度": 3
+    },
+    "peerRef": {
+      "整体架构设计": [
+        8,
+        8
+      ],
+      "多模型接入": [
+        8,
+        6
+      ],
+      "模型智能路由": [
+        9,
+        1
+      ],
+      "预算管理": [
+        null,
+        0
+      ],
+      "上下文优化": [
+        8,
+        1
+      ],
+      "多 Worker 并行": [
+        8,
+        7
+      ],
+      "大规模 Swarm": [
+        7,
+        2
+      ],
+      "自动化验证": [
+        8,
+        6
+      ],
+      "故障恢复": [
+        8,
+        5
+      ],
+      "Windows 沙箱": [
+        9,
+        1
+      ],
+      "形式化验证": [
+        null,
+        0
+      ],
+      "自举验证": [
+        9,
+        1
+      ],
+      "自主生成自身修复": [
+        9,
+        1
+      ],
+      "自动版本进化": [
+        9,
+        1
+      ],
+      "真实成本收益证明": [
+        8,
+        1
+      ],
+      "产品易用性": [
+        6.5,
+        8
+      ],
+      "商业化成熟度": [
+        null,
+        0
+      ]
+    },
+    "nextGate": {
+      "整体架构设计": "继续将 setup/hosts.rs（1,512 生产行）与 harness/pool.rs（1,473 生产行）等余下 11 个棘轮上限文件压至 1,200 行以下，并推进 axon-client-foundation 剩余 6 个模块。",
+      "多模型接入": "使用 Rust 原生算力池（含中转站热重载与 CLI 配额追踪）在至少 3 家真实模型服务上跑通同题集并核对真实 usage 回执。",
+      "模型智能路由": "在冻结留出集上完成 v4.1 双字段正交池 + DirectFastPathGate 对固定强模型的同预算胜率与延迟帕累托实测。",
+      "预算管理": "将真实供应商最终账单接入对账链，验证跨重试、取消、并发结算与 payg 断点续跑零偏差。",
+      "上下文优化": "实现会话实时裁剪（axon-live-cut），并用真实供应商账单量化输出折叠、差分读文件与前缀缓存的实付节省率。",
+      "多 Worker 并行": "补充真实多模型异构代码波次（跨 3+ 家供应商）相比单模型串行的端到端墙钟加速比与返工率对照数据。",
+      "大规模 Swarm": "放宽 LAN GPU max_tokens / 关闭思考链后重跑 7 节点 32–50 真实 LLM 并发复测，冲击 ≥90% 合格率与稳态 50 并发。",
+      "自动化验证": "恢复 .local/input 历史回归题库，并用未见真实模型错误补丁集量化反弱化审计与测试门禁的误放率。",
+      "故障恢复": "增加长编排路径写库失败、跨进程全局硬急停与物理断电级故障注入验证。",
+      "Windows 沙箱": "补齐跨运行全局资源配额、磁盘写入限额及 L3 虚拟机隔离后端。",
+      "形式化验证": "保持每次推送 Linux CI Lean4 + 6 项 Kani 常绿，并逐步将符号证明覆盖扩展至 Staging 合入与波次租约核心不变量。",
+      "自举验证": "将 axon_mission 自主修复与 merge_queue --sync-map 常态化接入多代缺陷回归，覆盖更多核心 crate。",
+      "自主生成自身修复": "完成 run-blind.mjs 在 4771 上的多任务并发盲修收口，产出真实盲修通过率与隐藏测试零泄露证明。",
+      "自动版本进化": "完成 evolution/loop.mjs 连续 5–10 代 dataKind=real 演化实跑，验证跨代踏脚石采样、未见任务晋升与退化自动回退。",
+      "真实成本收益证明": "采集首批 12 对授权脱敏的同任务真实请求回执与供应商账单，填入 observed 模板产出实测单位合格交付成本。",
+      "产品易用性": "将 scripts/dashboard/ 纳入版本库并发布带代码签名的一键安装发行包，记录外部开发者首次独立跑通耗时。",
+      "商业化成熟度": "发布正式签名版本（脱离 rc 开发态），积累外部真实用户留存、长期交付成功率与商业授权闭环。"
+    },
+    "prevLabel": "940a899"
+  },
+  "headline": "12 对真实 RMB 核账通过（-76.88%，11/12 持平），健康度 88.9 (A-)"
+}

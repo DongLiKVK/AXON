@@ -1,0 +1,1040 @@
+{
+  "rubric": [
+    {
+      "name": "整体架构设计",
+      "score": 8,
+      "evidence": "模块划分明确，有较好的扩展基础",
+      "next": "检验跨模块变更是否会破坏既有接口。"
+    },
+    {
+      "name": "多模型接入",
+      "score": 8,
+      "evidence": "旧版具备多种实际算力渠道",
+      "next": "用 Rust 版完成不同供应商的真实任务。"
+    },
+    {
+      "name": "模型智能路由",
+      "score": 7,
+      "evidence": "已有路由与升级策略，真实收益待验证",
+      "next": "同预算对比固定模型和动态路由的交付率。"
+    },
+    {
+      "name": "预算管理",
+      "score": 8,
+      "evidence": "预占、结算、未知费用冻结设计较完整",
+      "next": "用真实账单核对重试、取消和并发结算。"
+    },
+    {
+      "name": "上下文优化",
+      "score": 7,
+      "evidence": "已有索引、缓存及裁剪机制",
+      "next": "衡量节省的上下文和裁剪带来的漏检。"
+    },
+    {
+      "name": "多 Worker 并行",
+      "score": 7,
+      "evidence": "已有 DAG、工作树隔离和冲突检查",
+      "next": "比较串行与并行的耗时、返工和冲突率。"
+    },
+    {
+      "name": "大规模 Swarm",
+      "score": 4,
+      "evidence": "尚缺几十个真实 Worker 的压力测试",
+      "next": "逐级加压，记录吞吐、失败率和整机资源峰值。"
+    },
+    {
+      "name": "自动化验证",
+      "score": 8,
+      "evidence": "有真实编译、测试、合并后复验",
+      "next": "用未公开的错误补丁检查误放行与误拒绝。"
+    },
+    {
+      "name": "故障恢复",
+      "score": 8,
+      "evidence": "有持久化、租约、异常恢复和故障注入",
+      "next": "做长时间中断、重启和重复恢复实验。"
+    },
+    {
+      "name": "Windows 沙箱",
+      "score": 7,
+      "evidence": "有原生内核隔离实现，全局保护仍需验证",
+      "next": "验证多 Worker 同时运行时的总资源和越权边界。"
+    },
+    {
+      "name": "形式化验证",
+      "score": 5,
+      "evidence": "已有 Lean 模型，完整证明范围有限",
+      "next": "核对已证明性质与实际预算实现的对应关系。"
+    },
+    {
+      "name": "自举验证",
+      "score": 7,
+      "evidence": "已经实际验证自身源码的候选补丁",
+      "next": "在不同模块复验错误补丁拒绝和合并回滚。"
+    },
+    {
+      "name": "自主生成自身修复",
+      "score": 4,
+      "evidence": "尚未完成真实模型的完整闭环验证",
+      "next": "不提供标准补丁，让模型读报错、修复并通过隐藏测试。"
+    },
+    {
+      "name": "自动版本进化",
+      "score": 2,
+      "evidence": "主要处于设计构想阶段",
+      "next": "让新版本处理未见任务，与上一版同预算对照，并验证回退。"
+    },
+    {
+      "name": "真实成本收益证明",
+      "score": 3,
+      "evidence": "缺少真实额度消耗的严格对照实验",
+      "next": "用相同任务比较每次合格交付的实付成本。"
+    },
+    {
+      "name": "产品易用性",
+      "score": 5,
+      "evidence": "旧版有界面，Rust 新版仍偏工程工具",
+      "next": "记录新用户独立完成首个任务的时间和求助次数。"
+    },
+    {
+      "name": "商业化成熟度",
+      "score": 3,
+      "evidence": "缺少外部用户和长期运行数据",
+      "next": "跟踪外部用户的持续使用、成功交付和维护成本。"
+    }
+  ],
+  "embeddedRuns": [
+    {
+      "path": ".local/runs/bootstrap-dev-6evt6lx3/bootstrap.log",
+      "time": 1797935060936,
+      "body": "AXON bootstrap \"run_de4be6dc3a534d909eb993b3cafe9d50\" rejected 1 failing test(s), passed 11 after merge, replayed 16 events\ntest bootstrap_budget_guard ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 62.34s"
+    },
+    {
+      "path": ".local/runs/sandbox-1vsu1xc7/boot-1.log",
+      "time": 1797936321265,
+      "body": "AXON bootstrap \"run_c7680e9d40aa4e36a144b9fcefc59dc4\" rejected 1 failing test(s), passed 11 after merge, replayed 16 events\ntest bootstrap_budget_guard ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 106.43s"
+    },
+    {
+      "path": ".local/runs/sandbox-1vsu1xc7/bootstrap-final.log",
+      "time": 1797937518012,
+      "body": "AXON bootstrap \"run_fda9156f22384d5ea68be4256bfe933e\" rejected 1 failing test(s), passed 11 after merge, replayed 16 events\ntest bootstrap_budget_guard ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 97.16s"
+    },
+    {
+      "path": ".local/runs/resume-8ebd5673/bootstrap.log",
+      "time": 1797944579310,
+      "body": "AXON bootstrap \"run_b88eafd6452249c8976f8356f0b1a173\" rejected 1 failing test(s), passed 11 after merge, replayed 16 events\ntest bootstrap_budget_guard ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 113.63s"
+    },
+    {
+      "path": ".local/runs/security-r1-mxyqr5le/bootstrap.log",
+      "time": 1797947363843,
+      "body": "test bootstrap_security_floor ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 53.33s"
+    },
+    {
+      "path": ".local/runs/security-r1-mxyqr5le/bootstrap-linker.log",
+      "time": 1797947498479,
+      "body": "test bootstrap_security_floor ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 24.04s"
+    },
+    {
+      "path": ".local/runs/security-r1-mxyqr5le/bootstrap-security-floor.log",
+      "time": 1797947633891,
+      "body": "test bootstrap_security_floor ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 51.26s"
+    },
+    {
+      "path": ".local/runs/security-r1-mxyqr5le/bootstrap-policy.log",
+      "time": 1797947834072,
+      "body": "AXON bootstrap \"run_4d39d8755a9c46c0871a894228ebef2c\" rejected 1 failing test(s), passed 3 after merge, replayed 16 events\ntest bootstrap_security_floor ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 138.59s"
+    },
+    {
+      "path": ".local/runs/security-r1-mxyqr5le/bootstrap-budget.log",
+      "time": 1797948386483,
+      "body": "AXON bootstrap \"run_ab1460bb6d31436bbbd44bc2eaa303e4\" rejected 1 failing test(s), passed 11 after merge, replayed 16 events\ntest bootstrap_budget_guard ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 88.89s"
+    },
+    {
+      "path": ".local/ag17-r1/Z/.local/runs/Z-20261223-062023-d21b4046/boot-review.log",
+      "time": 1797975525697,
+      "body": "AXON bootstrap \"run_db8d7de998ab417ea6d12002b516f732\" rejected 1 failing test(s), passed 3 after merge, replayed 16 events\ntest bootstrap_security_floor ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 104.39s"
+    },
+    {
+      "path": ".local/runs/20261224-032204-14bd1457/bootstrap.log",
+      "time": 1798050332293,
+      "body": "AXON bootstrap \"run_a80fe105fa65461e9a3ff59d8aaeee77\" rejected 1 failing test(s), passed 3 after merge, replayed 16 events\ntest bootstrap_security_floor ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 116.07s"
+    },
+    {
+      "path": ".local/runs/20261224-144915-427c1353/f-line/bootstrap/bootstrap_budget_guard/bootstrap.log",
+      "time": 1798094150660,
+      "body": "AXON bootstrap \"run_120d3514606449979ffc42d910602f1b\" rejected 1 failing test(s), passed 11 after merge, replayed 16 events\ntest bootstrap_budget_guard ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 78.75s"
+    },
+    {
+      "path": ".local/runs/20261224-144915-427c1353/f-line/bootstrap/bootstrap_security_floor/bootstrap.log",
+      "time": 1798094298370,
+      "body": "AXON bootstrap \"run_9fd7006c83814bee8e50556d166e7c31\" rejected 1 failing test(s), passed 3 after merge, replayed 16 events\ntest bootstrap_security_floor ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 132.02s"
+    },
+    {
+      "path": ".local/runs/health17-20261225-c7f58fb/bootstrap_security_floor.log",
+      "time": 1798134287000,
+      "body": "AXON bootstrap \"run_9d2728c9817b4c3687a32da4400e844e\" rejected 1 failing test(s), passed 3 after merge, replayed 16 events\ntest bootstrap_security_floor ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 131.93s"
+    },
+    {
+      "path": ".local/runs/evo-gen2-real/eval-receipt.json",
+      "time": 1798165731000,
+      "body": "AXON evaluation \"run_evo_gen2_real_940a899\" evo_gen2_real_main_940a899"
+    },
+    {
+      "path": ".local/runs/swarm-scale-stage2/lan-gpu-scale.json",
+      "time": 1798182300000,
+      "body": "AXON evaluation \"run_eval_eb6f5a7_20261225\" swarm_stage2_gen3_eb6f5a7"
+    }
+  ],
+  "peers": [
+    {
+      "short": "Codex",
+      "name": "OpenAI Codex",
+      "area": "编程智能体",
+      "links": [
+        "https://github.com/openai/codex",
+        "https://github.com/openai/codex/blob/main/codex-rs/core/config.schema.json",
+        "https://github.com/openai/codex/blob/main/codex-rs/core/src/compact.rs",
+        "https://github.com/openai/codex/blob/main/codex-rs/cli/src/main.rs",
+        "https://github.com/openai/codex/blob/main/codex-rs/windows-sandbox-rs/src/lib.rs"
+      ]
+    },
+    {
+      "short": "OpenHands",
+      "name": "OpenHands",
+      "area": "编程平台",
+      "links": [
+        "https://github.com/OpenHands/OpenHands",
+        "https://github.com/OpenHands/software-agent-sdk"
+      ]
+    },
+    {
+      "short": "Gas City",
+      "name": "Gas City",
+      "area": "多智能体编排",
+      "links": [
+        "https://github.com/gastownhall/gascity"
+      ]
+    },
+    {
+      "short": "AO",
+      "name": "Agent Orchestrator",
+      "area": "并行开发与 PR",
+      "links": [
+        "https://github.com/OrchestratorInc/agent-orchestrator"
+      ]
+    },
+    {
+      "short": "Gas Town",
+      "name": "Gas Town",
+      "area": "多智能体协作",
+      "links": [
+        "https://github.com/steveyegge/gastown"
+      ]
+    },
+    {
+      "short": "Symphony",
+      "name": "OpenAI Symphony",
+      "area": "工单调度",
+      "links": [
+        "https://github.com/openai/symphony",
+        "https://github.com/openai/symphony/blob/main/SPEC.md",
+        "https://github.com/openai/symphony/blob/main/elixir/README.md"
+      ]
+    },
+    {
+      "short": "DGM",
+      "name": "Darwin Gödel Machine",
+      "area": "自我改进研究",
+      "links": [
+        "https://github.com/jennyzzt/dgm",
+        "https://github.com/jennyzzt/dgm/blob/main/DGM_outer.py#L270-L334",
+        "https://github.com/jennyzzt/dgm/blob/main/self_improve_step.py#L223-L397"
+      ]
+    },
+    {
+      "short": "RouteLLM",
+      "name": "RouteLLM",
+      "area": "模型路由研究",
+      "links": [
+        "https://github.com/lm-sys/RouteLLM"
+      ]
+    }
+  ],
+  "peerScores": {
+    "整体架构设计": [
+      [
+        8,
+        "CLI、模型提供方配置和沙箱模块各有明确边界。",
+        1
+      ],
+      [
+        9,
+        "SDK、Agent Server 与交互界面可独立组合。",
+        1
+      ],
+      [
+        9,
+        "用工作流图、运行时和可复用组件组织多智能体。"
+      ],
+      [
+        8,
+        "协调者、独立工作区与审查职责分离。"
+      ],
+      [
+        8,
+        "协调、监督和合并队列分别承担不同职责。"
+      ],
+      [
+        8,
+        "有语言无关的调度规范和独立参考实现。"
+      ],
+      [
+        7,
+        "外层搜索、候选修改与基准评估分离。",
+        1
+      ],
+      [
+        7,
+        "路由器、模型和评测接口可分开扩展。"
+      ]
+    ],
+    "多模型接入": [
+      [
+        8,
+        "可配置模型提供方及协议。",
+        1
+      ],
+      [
+        9,
+        "支持多种模型配置与多种智能体后端。"
+      ],
+      [
+        8,
+        "可混用 Claude Code、Codex 与 Gemini 等后端。"
+      ],
+      [
+        8,
+        "支持多种编程智能体，审查与执行支持范围因后端而异。"
+      ],
+      [
+        7,
+        "通过不同编程智能体接入多种模型。"
+      ],
+      null,
+      null,
+      [
+        8,
+        "可路由强弱模型，也能接入本地推理服务。"
+      ]
+    ],
+    "模型智能路由": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      [
+        9,
+        "提供训练好的路由器和成本阈值校准，专门研究模型选择。"
+      ]
+    ],
+    "预算管理": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "上下文优化": [
+      [
+        8,
+        "有专门的上下文压缩、摘要和历史替换实现。",
+        2
+      ],
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "多 Worker 并行": [
+      [
+        8,
+        "有多智能体配置和并行执行入口。",
+        1
+      ],
+      [
+        8,
+        "支持多智能体任务，以及相互隔离的运行环境。",
+        1
+      ],
+      [
+        9,
+        "按依赖把就绪任务并行分发，并在评审后汇合。"
+      ],
+      [
+        9,
+        "分支和工作树独立，多个 Worker 同步处理不同子任务。"
+      ],
+      [
+        9,
+        "可并行分工，使用独立工作树和合并队列。"
+      ],
+      [
+        8,
+        "使用全局和分状态并发槽位，分配独立任务空间。",
+        1
+      ],
+      [
+        5,
+        "进程池可并发运行候选实验，团队式协作证据有限。",
+        1
+      ],
+      null
+    ],
+    "大规模 Swarm": [
+      null,
+      null,
+      [
+        7,
+        "有多运行时、并发分发与重试。公开材料未给出与 Axon 同条件的压力测试。"
+      ],
+      null,
+      [
+        7,
+        "项目说明提到 20–30 个智能体。规模来自作者描述，未独立复测。"
+      ],
+      null,
+      null,
+      null
+    ],
+    "自动化验证": [
+      [
+        8,
+        "支持执行命令和测试，提供非交互 CLI 供自动化集成。",
+        3
+      ],
+      null,
+      [
+        8,
+        "有工作流评审关卡、失败重试和并行开发后审查。"
+      ],
+      [
+        9,
+        "CI、评审和冲突信息回传原 Worker，能继续修复。"
+      ],
+      [
+        8,
+        "合并队列执行验证关卡，隔离失败的合并请求。"
+      ],
+      [
+        7,
+        "演示汇集 CI 和评审证据，具体通过条件由项目工作流提供。"
+      ],
+      [
+        9,
+        "执行 SWE-bench、Polyglot 等基准评估候选改动。",
+        2
+      ],
+      null
+    ],
+    "故障恢复": [
+      [
+        7,
+        "可恢复已有会话，尚未据此评估整条任务链回滚。",
+        3
+      ],
+      null,
+      [
+        8,
+        "版本化存储保留工作记录，并可重试失败步骤。"
+      ],
+      null,
+      [
+        8,
+        "工作状态保存在 Git 工作树，支持重启后接续。"
+      ],
+      [
+        8,
+        "定义退避重试、任务状态对账及启动时清理。",
+        1
+      ],
+      [
+        6,
+        "可以从先前实验目录恢复历史候选库。",
+        1
+      ],
+      null
+    ],
+    "Windows 沙箱": [
+      [
+        9,
+        "有独立 Windows 沙箱实现、程序启动和访问控制。",
+        4
+      ],
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "形式化验证": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "自举验证": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      [
+        9,
+        "对修改自身的候选补丁运行独立编程基准，记录可运行版本。",
+        2
+      ],
+      null
+    ],
+    "自主生成自身修复": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      [
+        9,
+        "诊断自身问题，驱动编程智能体产生并评估新补丁。",
+        2
+      ],
+      null
+    ],
+    "自动版本进化": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      [
+        9,
+        "逐代选取父版本、评估子版本和更新档案，生产环境自动接管不在评估内。",
+        1
+      ],
+      null
+    ],
+    "真实成本收益证明": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      [
+        8,
+        "公开报告路由成本与质量的基准对照。口径为推理成本，不能推算 Axon 的订阅账单。"
+      ]
+    ],
+    "产品易用性": [
+      [
+        9,
+        "提供 CLI、IDE 与桌面入口及安装说明。"
+      ],
+      [
+        8,
+        "图形化工作台可管理模型、会话、后端与自动化。"
+      ],
+      [
+        7,
+        "可监看任务与团队，但需配置运行时及配套工具。"
+      ],
+      [
+        9,
+        "统一看板展示分支、CI、审查和待人工处理的会话。"
+      ],
+      [
+        6,
+        "有命令行与分工模型，需理解多种角色和工作区概念。"
+      ],
+      [
+        6,
+        "有控制台与面板，使用前要配置工单和工作流。",
+        2
+      ],
+      [
+        4,
+        "以研究脚本为主，实验需单独准备环境和数据集。"
+      ],
+      [
+        6,
+        "有 Python 和服务接口，需选择模型并校准阈值。"
+      ]
+    ],
+    "商业化成熟度": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "embeddedReviews": [
+    {
+      "runId": "run_b88eafd6452249c8976f8356f0b1a173",
+      "changes": {
+        "Windows 沙箱": {
+          "score": 7,
+          "evidence": "维持原评估。受管候选 5 轮通过四区授权、失败关闭、动态并发和停止归零。6 Worker 平均占整机 3.99%（上限 4%）。共享内存超限和第 4 进程均被拒。范围限单次受管调用，不覆盖外部模型进程。证据见 .local/runs/resume-8ebd5673/ 下 managed-release-5.log、kernel.log、cpu-observe/summary.json。"
+        }
+      }
+    },
+    {
+      "runId": "run_4d39d8755a9c46c0871a894228ebef2c",
+      "changes": {
+        "自举验证": {
+          "score": 7,
+          "evidence": "维持 7 分。新增隔离策略自举，用临时副本和预设补丁验证最低等级。三次编译失败均保留，修正 GNU 工具镜像后拒绝降到 L1 的候选，恢复 L2 后合并重验通过 3 项，回放 16 事件。尚未验证自主修复。见 .local/runs/security-r1-mxyqr5le/bootstrap-policy.log。"
+        }
+      }
+    },
+    {
+      "runId": "run_ab1460bb6d31436bbbd44bc2eaa303e4",
+      "changes": {
+        "Windows 沙箱": {
+          "score": 8,
+          "evidence": "宿主强制最低 L2，实测拒绝 worker 越权、重复参数降级及 L3 回退。配置失败时停止派工，4 个 worker 完成 5 次隔离检查，急停后活动进程归零。此前已验证单次运行的 CPU、内存与进程上限。跨运行总限额及 VM 后端尚未实现，无虚拟化仅做模拟。见 .local/runs/security-r1-mxyqr5le/ 下 managed-verified.log、duplicate-after.log。"
+        },
+        "自举验证": {
+          "score": 8,
+          "evidence": "自举验证从预算扩展到安全策略。两个模块各拦截一个错误候选，合并后分别通过 11 项和 3 项测试，各回放 16 个事件。两次均在隔离副本中使用预设补丁。另测通用合并回滚通过，尚未验证自举失败后的自动回滚或模型自主修复。见 .local/runs/security-r1-mxyqr5le/ 下 bootstrap-budget.log、bootstrap-policy.log 和 review-mxysnvom/rollback.log。"
+        }
+      }
+    },
+    {
+      "runId": "run_db8d7de998ab417ea6d12002b516f732",
+      "changes": {
+        "整体架构设计": {
+          "score": 8,
+          "evidence": "R 合并了 CLI 和 Swarm 的 Git 逻辑，分离恢复入口和结算判断。Z、R、H 的 30 个文件逐项匹配，组合全仓 154 过、3 项另测。尚缺合入后跨版本兼容记录。见 inspect.out、all.out。"
+        },
+        "多模型接入": {
+          "score": 8,
+          "evidence": "本轮经 Axon 免费池取得 1 份有效只读复核。D、G 用预设候选，不能计作真实模型接入。仍需 Rust 版在多家供应商上完成同类任务并核对回执。见 worker.json。"
+        },
+        "模型智能路由": {
+          "score": 7,
+          "evidence": "E 用 16 个留出任务对比固定强模型、低价优先再升级、校准三种策略。每题预算上限 28，交付 8、8、9，未知结果 3、2、3。校准在 h04 退步，h11 转未知。仅离线评估，默认路由未变。见 held.out、前轮 Z 的 review.md。"
+        },
+        "预算管理": {
+          "score": 8,
+          "evidence": "R 统一结算判断。独立反例用 225 组已知金额和 25 组未知金额核对边界，超额和未知均挂起。D、G 每次尝试各结算 10 个逻辑单位。实付、并发对账和延迟退款仍待核验。见 probe.out、D-run.out、G-run.out。"
+        },
+        "上下文优化": {
+          "score": 7,
+          "evidence": "G 的 13 个样本中有 11 个可比。动态模式漏选从 5 降到 1，含补发的字节从 2003 降到 1581。仍漏选简写变量 x。候选通过本次隔离复验，未纳入组合提交。见前轮 Z 的 review.md、G-run.out。"
+        },
+        "多 Worker 并行": {
+          "score": 7,
+          "evidence": "R 覆盖部分派工失败、取消清理、预留超限和合并后回滚。D 的 4 个受管脚本任务实测并发峰值为 2。仍缺同任务真实多模型串并行的用时和返工对照。见 swarm.out、前轮 Z 的 review.md。"
+        },
+        "大规模 Swarm": {
+          "score": 4,
+          "evidence": "D 验证了最大 512 节点的依赖图，受管脚本实跑峰值为 2。隔离复测有 1 项计时测试忽略。没有几十个真实 Worker 同时运行的吞吐、失败率和资源数据。见 D-run.out、前轮 Z 的 review.md。"
+        },
+        "自动化验证": {
+          "score": 8,
+          "evidence": "D、G 首轮分别拦截 2 项和 1 项失败，修正后和合并后分别通过 6 项和 3 项。B 的反例能通过公开测试，但被隐藏测试拦截。待用更多未公开补丁统计误放和误拒。见 D-run.out、G-run.out、前轮 Z 的 review.md。"
+        },
+        "故障恢复": {
+          "score": 8,
+          "evidence": "R5 的两项复验计划测试通过。中断后拒绝残缺计划和覆盖用户修改，首次回滚为 rolled_back，再次为 already_rolled_back，回放一致。仍缺断电和长期连续重启验证。见 recovery.out、bootstrap.out。"
+        },
+        "Windows 沙箱": {
+          "score": 8,
+          "evidence": "H 让隔离构建能使用固定的 MinGW C 工具。D、G 从缺 gcc 零测试走到合并复验，网络仍关闭。独立反例改动头文件 1 字节后工具被拒。仅本机 Windows GNU 快照，跨运行总限额和 VM 后端待验。见 probe.out、isolation.out。"
+        },
+        "形式化验证": {
+          "score": 5,
+          "evidence": "R 的结算边界通过可执行反例，本轮没有新增 Lean 证明。需逐条核对证明中的预算不变量与实际预留、挂起、重试路径。见 paths.txt、probe.out。"
+        },
+        "自举验证": {
+          "score": 8,
+          "evidence": "Release 下预算、安全策略和中断恢复 3 项通过。D、G 用独立副本重测，错误候选被拒，正确候选合入后复验和回放一致。候选仍为预设，跨环境重复性待验。见 bootstrap.out、D-replay.out、G-replay.out。"
+        },
+        "自主生成自身修复": {
+          "score": 5,
+          "evidence": "B 的一次真实模型盲修通过公开 1/1、隐藏 2/2。只清零的对照通过公开测试，隐藏仅过 1/2。补丁由人工转存，只证明这一例能生成有效修复，尚无无人值守闭环。见前轮 Z 的 review.md 和 B 的 r1、negative。"
+        },
+        "自动版本进化": {
+          "score": 4,
+          "evidence": "A 在相同的 40 个逻辑单位下比较未见任务。交付从 4 增至 8 时，保护项超时阻止晋级。正对照从 4 增至 9 才晋级，中断后能恢复版本指针。仅离线原型，未接生产调度。见 node-A.out、前轮 Z 的 review.md。"
+        },
+        "真实成本收益证明": {
+          "score": 3,
+          "evidence": "C 的 15 项合成核账测试通过，能计入失败与重试。可匹配的真实账单为 0 条，真实请求总量、费用覆盖率和每个合格交付的实付均未知。见 node-C.out、前轮 Z 的 review.md。"
+        },
+        "产品易用性": {
+          "score": 6,
+          "evidence": "F 增加统一入口。环境检查、指定本树程序的离线演示和回放均通过，11 项测试覆盖误用同版本程序等情况。外部试用 0 人，首次独立交付耗时和求助次数未知。见 node-F.out、onboarding.out、demo.out。"
+        },
+        "商业化成熟度": {
+          "score": 3,
+          "evidence": "本次验证覆盖本地候选和演示，缺少外部用户留存、长期成功交付率及维护成本。尚不能从演示成功判断商业可用性。见 demo.out、前轮 Z 的 handoff.md。"
+        }
+      }
+    },
+    {
+      "runId": "run_9fd7006c83814bee8e50556d166e7c31",
+      "changes": {
+        "整体架构设计": {
+          "score": 8,
+          "evidence": "维持 8 分。主仓扩展至 12 个 crate（全仓 forbid unsafe，FFI 仅限 axon-sandbox）并新增零 C 依赖子工作区 axon-client-foundation（protocol/ops-adapter）；抽离纯重放投影与派工容量策略（a1fd9a1、483e5c9）。但 scheduler.rs（4620 行）等 6 个超 2500 行热点文件及 3 条裸内核门禁缺口仍待收敛。"
+        },
+        "多模型接入": {
+          "score": 8,
+          "evidence": "维持 8 分。纯 Rust axon-pool 与回环 /mcp 守护进程落地（cdd8eb9、10d6671），支持本地/第三方 OpenAI 兼容 HTTP+SSE（含多地址回退 620bb2b、受限工具调用写手 618b74b）、显式 CLI 驱动与并发限流熔断不变量（491e04e）。仍缺多家真实供应商同题回执对照。"
+        },
+        "模型智能路由": {
+          "score": 7,
+          "evidence": "维持 7 分。新增在线路由器（0cbc74e online.rs）、按账户最少负载与有界 FIFO 排队（4a8d491）、角色分层 Plan/Loop 预设（07b6360）、防坍缩护栏（80b6462）及 E 线五路径行为基线（b031739）。真实多模型线上帕累托收益与阈值校准仍待实测验证。"
+        },
+        "预算管理": {
+          "score": 9,
+          "evidence": "8→9 分。统一 decide_settlement 与纯账本对账（a1fd9a1），修复 429 结算与波次中止补偿（0e7566a、623e330），新增缓存账本与 UTF-8 预检预算（3c193e5、611b4c4）；经 Lean 4 BudgetModel、Kani 位级符号桩（含 i64::MAX）及 2557 状态 SQLite BFS 守恒验证（491e04e）。仍缺外部真实账单自动勾稽。"
+        },
+        "上下文优化": {
+          "score": 7,
+          "evidence": "维持 7 分。修复 ESM 具名导入闭包并补齐打包质量单测（6b9a2c2），新增原生 Rust 符号索引（0cbc74e rust_index.rs 1073 行）、缓存账本（3c193e5）及客户端底座 TrustTier 片段归因与 6 项缓存探针草案（6d6aacb）。会话实时裁剪（live-cut）与真实账单缓存命中率待验证。"
+        },
+        "多 Worker 并行": {
+          "score": 8,
+          "evidence": "7→8 分。落地准入后派发与中止波次对账（623e330）、多并发 CLI 队列与宿主资源并发守卫（4a8d491、618b74b）、Condvar /api/jobs/wait 与 MCP axon_wait/axon_apply_worktree（53f68ed、10d6671、a55eeb0）及实时子代理监控看板与取消 API（84ea645，daemon_suite 20/20）。仍缺真实多模型串并行耗时对照。"
+        },
+        "大规模 Swarm": {
+          "score": 4,
+          "evidence": "维持 4 分。优化大图传递所有权校验并对齐 512 节点 dag_scale 基准（a0b7ede、e6ea681），增加宿主资源并发守卫（618b74b）。但单连接原生免费池上限为 8 槽位，尚无 20–50+ 真实 Worker 并发压测与整机吞吐/失败率数据，本机亦累积 30 个待修剪历史工作树。"
+        },
+        "自动化验证": {
+          "score": 8,
+          "evidence": "维持 8 分。新增反篡改预检、测试计数门禁、输出门禁（80b6462、3c193e5）、闭环负样本库与轨迹包（03b44e9），配置 Windows 自托管 + Linux 双任务 GitHub Actions（ci.yml）。因 main 领先远端 36 提交尚未推送，云端 CI 与大规模未见真实模型补丁误放率仍待跑通。"
+        },
+        "故障恢复": {
+          "score": 9,
+          "evidence": "8→9 分。抽离纯重放投影（a1fd9a1），补齐孤儿回收与中断安全升级自举（0e7566a、run_cfb59be2e948520f65457a7a）；新增 protocol_model_check.rs 穷举双 Worker 四代租约 2557 个可达状态的可恢复性与磁盘 SQLite 崩溃重放，并击杀 2 个盲突变（491e04e）。仍缺断电与长路径写库故障注入。"
+        },
+        "Windows 沙箱": {
+          "score": 8,
+          "evidence": "维持 8 分。固定离线 LPAC MinGW C 工具链镜像（3ddf19b），对齐 Windows Server NUL 设备 DACL 与 Job 退出时序（ee45164、be91e9c），补齐 L0 命令/Git/脱敏守卫与 LPAC 预检（3c193e5），两次复验 bootstrap_security_floor 通过。跨运行全局配额、磁盘配额及 L3 VM 后端仍未实现。"
+        },
+        "形式化验证": {
+          "score": 7,
+          "evidence": "5→7 分。合入四层形式化验证体系（491e04e）：本机 Lean 4.37.1 零警告机检 BudgetModel 与新增 DeliveryModel 四态定理、axon-core 6 个 Kani 符号桩与 spec_conformance、2557 状态恢复协议 BFS、并发原语不变量及 Z 线双突变击杀。但 Linux CI 首次 cargo-kani 符号机检待推送触发，3 条裸内核反例待收口。"
+        },
+        "自举验证": {
+          "score": 8,
+          "evidence": "维持 8 分。2026-12-24 复验预算守卫、最低安全等级与中断恢复三项隔离自举均通过（run_120d3514、run_9fd7006c、run_cfb59be2），且主会话已通过本机 4771 /mcp 守护进程实跑只读复核与隔离工作树派工。但 cargo_verifier 自举门禁仍采用预设候选补丁。"
+        },
+        "自主生成自身修复": {
+          "score": 5,
+          "evidence": "维持 5 分。加固多任务盲修试验与影子晋级校验（d94cb0a、859de04），落地验证反馈闭环、负样本存储与受限 best-of-n（03b44e9），Node self-repair 单测全过。但跨 crate 复杂真实缺陷的无人值守自主诊断、修复与隐藏测例闭环仍缺批量实证。"
+        },
+        "自动版本进化": {
+          "score": 4,
+          "evidence": "维持 4 分。具备匹配任务版本选择、中断私有试验恢复（54ef31e）、影子晋级保护（d94cb0a）及本地候选打包回滚工具（fbcd319）。但仍属受控离线原型，尚未形成多代父本选择、未见任务集同预算对照与自动晋级/回退常态化闭环。"
+        },
+        "真实成本收益证明": {
+          "score": 4,
+          "evidence": "3→4 分。B 线（705e171..e2bef4d，15 文件）冻结 12 对同口径可比任务协议，完成四维成本核账、配对报告重算、谬误护栏及低交付/高重试反例拦截（Node 89/89 通过）。审计方法学已就绪，但 observed 模板尚无授权脱敏的真实双组请求回执与供应商最终账单，实付节省仍未知。"
+        },
+        "产品易用性": {
+          "score": 7,
+          "evidence": "6→7 分。落地 axon setup 本地授权配置页与宿主 hook 守卫（6252bb4、24d0d86）、F 线 axon version --json 构建身份追溯与首次体验/候选打包脚本及中文指南（82a6683..bc8765f）、MCP 结构化输出与 axon_wait（10d6671），以及 4771 实时浏览器子代理监控与取消看板（84ea645）。仍缺签名安装包与外部新手实测。"
+        },
+        "商业化成熟度": {
+          "score": 3,
+          "evidence": "维持 3 分。明确 AGPL-3.0-only 核心 + MIT sdk/examples 双轨许可、CLA/商业授权/商标规范，并收紧显式 CLI 驱动与本地配置合规边界（2ac1cba、ebf8f77）。但版本仍为本地 v0.2.0-rc.1（未打正式发布标签、远端领先 36 提交待推送），外部用户数与长期运行留存数据仍为 0。"
+        }
+      }
+    },
+    {
+      "runId": "run_9d2728c9817b4c3687a32da4400e844e",
+      "changes": {
+        "整体架构设计": {
+          "score": 8,
+          "evidence": "维持 8 分。四大 >3,000 行热点全部拆至 <1,800 行（e5b633c/fcea51f/057793b）；axon-client-foundation 新增 cache/session/budget 扩至 5 Crate（b25e57d，35/35）。16/17 Crate 零 real unsafe，0 TODO；但中转站管理使 daemon.rs 膨至 4,144 行成为新巨石。"
+        },
+        "多模型接入": {
+          "score": 8,
+          "evidence": "维持 8 分。c7f58fb 新增 secrets.toml 本地凭据隔离仓、OpenAI 兼容 GET /v1/models 拉取（带 DNS-rebinding SSRF 防护）、/api/endpoints CRUD 及调度器零重启热重载，4771 累计 219 次派工。仍缺至少 3 家真实供应商同题集与 usage 回执对照。"
+        },
+        "模型智能路由": {
+          "score": 7,
+          "evidence": "维持 7 分。沿用在线路由器、最少负载队列、角色分层预设及防坍缩护栏，热重载支持中转站动态扩缩（c7f58fb）；4771 遥测显示 6 个端点与 3 个 CLI 账户在线。仍缺基于真实多模型延迟与通过率轨迹的在线阈值帕累托校准。"
+        },
+        "预算管理": {
+          "score": 9,
+          "evidence": "维持 9 分。KernelState 内部直接封堵 3 条未知费用反例（708f45f），新增 L1 axon-budget 双轨硬/软限额与 UsageProvenance 严格分桶门禁（b25e57d，7/7）；Linux Kani 预算守恒与未知冻结桩首绿（16s/13s）。仍缺真实供应商账单自动对账。"
+        },
+        "上下文优化": {
+          "score": 7,
+          "evidence": "维持 7 分。新增 L1 axon-cache 实现确定性前缀规范化、SHA-256 指纹、断点规划与 8 类漂移差分（6/6），以及 axon-session 追加写账本与水位线校验（5/5）。线上 4771 账本已记录 1.11M 缓存命中 token；仍缺实时压缩（axon-live-cut）与真实账单省钱验证。"
+        },
+        "多 Worker 并行": {
+          "score": 8,
+          "evidence": "维持 8 分。4771 守护进程实测累计 219 次派工、161 完成、0 空回执（全局 12 槽位、CLI 并发 6），scheduler/orchestrator 拆分已收口，daemon_suite 等待竞态已消除（8e7a6f5）。仍缺同任务多模型并行工作树对比单模型串行的墙钟加速比与返工率实测。"
+        },
+        "大规模 Swarm": {
+          "score": 4,
+          "evidence": "维持 4 分。32 个历史 wt_job_* 与 2 个旧工作树已清零，git worktree list 仅剩 main；宿主并发上限 12 槽位、硬件估算上限 36，但仍无 20–50+ 真实 Worker 并发压测与整机句柄/CPU/内存峰值数据。"
+        },
+        "自动化验证": {
+          "score": 8,
+          "evidence": "维持 8 分。GitHub Actions run 51633820478 三任务全绿：workspace-windows 99 套 478 过 0 败 7 忽略、底座 35/35、Node 89/89、Python 14/14，hook_and_setup 稳定性已加固（b8ae940）。扣分：.local/input 历史回归题库被误清待恢复，缺未见真实模型错误补丁误放率统计。"
+        },
+        "故障恢复": {
+          "score": 9,
+          "evidence": "维持 9 分。保留 2,557 状态 BFS 可恢复性与 SQLite 崩溃重放验证，新增 Delivered 终态后禁 MarkBudgetUnknown/RecordMerge(Applied) 内核守卫（708f45f/eab9f8b）与 axon-session 半行截断检测安全恢复（5/5）。仍缺断电级与长路径写库故障注入。"
+        },
+        "Windows 沙箱": {
+          "score": 8,
+          "evidence": "维持 8 分。全仓 16/17 Crate 零 real unsafe，Win32 FFI 严格收敛于 axon-sandbox（28 处，deny undocumented/unsafe_op）。c7f58fb 本机 LPAC 隔离自举通过；新增 secrets.toml 凭据隔离与 SSRF 防护。仍缺跨运行全局配额、磁盘写入限额与 L3 VM 后端。"
+        },
+        "形式化验证": {
+          "score": 8,
+          "evidence": "7→8 分。GitHub Actions formal-and-core-linux（run 51633820478，3m33s）首次全绿：Lean 4.37.1 双模型零警告 + 6 项 Kani 位级符号证明全 PASS（2s–28s，路径核 459 项 0 败），且真实捕获并修复 RecordMerge(Applied) 交付后阶段回退缺陷（eab9f8b）。3 条裸内核反例已下沉封堵。"
+        },
+        "自举验证": {
+          "score": 8,
+          "evidence": "维持 8 分。在 c7f58fb 干净工作树实跑隔离自举 bootstrap_security_floor（run_9d2728c9817b，拒绝 1 失败测例、合并后 3 过、回放 16 事件，131.93s，EXIT 0）。但自举门禁仍使用预设候选补丁，尚未扩展为跨模块真实缺陷自动化自举套件。"
+        },
+        "自主生成自身修复": {
+          "score": 5,
+          "evidence": "维持 5 分。保留多任务盲修试验、验证反馈闭环、负样本存储与受限 best-of-n 能力；本轮未新增跨 crate 真实缺陷无人值守诊断-修复-隐藏测例闭环实证，Node self-repair 单测全过。"
+        },
+        "自动版本进化": {
+          "score": 4,
+          "evidence": "维持 4 分。保留离线选择、中断恢复、影子晋级与本地候选打包回滚工具（Node select 单测全过）；仍属受控离线原型，未形成多代候选自动父本选择、未见基准同预算晋级与自动退化回退流水线。"
+        },
+        "真实成本收益证明": {
+          "score": 4,
+          "evidence": "维持 4 分。B 线 12 对同口径可比任务协议与四维核账护栏保持 Node 89/89 通过；但 observed 模板仍无首批授权脱敏的真实双组请求回执与供应商最终账单，实付节省率仍为未知。"
+        },
+        "产品易用性": {
+          "score": 7,
+          "evidence": "维持 7 分。c7f58fb 升级 4771 实时看板，新增第三方中转站 API 增删改启停、模型搜索选择与手动拉取能力（endpoint_admin_daemon 测试通过），保持 hooks.json strict 与构建身份追溯。仍缺代码签名发行包、一键安装体验与外部开发者首次独立跑通耗时数据。"
+        },
+        "商业化成熟度": {
+          "score": 3,
+          "evidence": "维持 3 分。main 已完全同步至 origin/main（c7f58fb，三平台 CI 全绿）并维持 AGPL-3.0 + MIT 双轨许可边界；但仍为 v0.2.0-rc.1 开发态（未打正式发布标签，4771 二进制滞后 1 提交），外部用户数与长期留存仍为 0。"
+        }
+      }
+    },
+    {
+      "runId": "run_evo_gen2_real_940a899",
+      "changes": {
+        "整体架构设计": {
+          "score": 9,
+          "evidence": "8→9 分。v4.1 三层架构规格（ac0a41b）Phase 1–3 全量落地，明确引擎与 5/11 纯净室底座边界（4a449ac）；daemon.rs（4,144 行）、state.rs（2,178 行）、pipeline、route_cmd、http_writer、orchestrator 巨石全数芯片化拆分（最大生产模块降至 2,074 行），check_code_health.py 棘轮 0 违规并自动同步 REPO_MAP.md。"
+        },
+        "多模型接入": {
+          "score": 8,
+          "evidence": "维持 8 分。在 secrets.toml 凭据隔离、中转站 /v1/models 拉取与零重启热重载（c7f58fb）基础上，4eb464d 新增 CLI 渠道 5h 与周配额进度透出及重置提示，4771 守护进程已热切至 940a899（healthyFreeWriterIdle=8）。仍缺至少 3 家真实供应商同题集回执对照。"
+        },
+        "模型智能路由": {
+          "score": 8,
+          "evidence": "7→8 分。落地 v4.1 Phase 1（f8de97d）双字段正交池（pool_tier × billing）无倒挂选槽序（防小活先烧稀缺推理免费额度且禁静默烧 payg）、业务测试失败与渠道硬故障解耦的全局 SQLite 24h 冷却、CLI 零主动探针 AIMD 软着陆，以及 <30ms 纯 Rust DirectFastPathGate（5401733）。仍缺多模型留出集大规模实测胜率报告。"
+        },
+        "预算管理": {
+          "score": 9,
+          "evidence": "维持 9 分。axon-core 完成 state.rs 四子模块无损拆分（940a899）且保持 3 条未知费用内核守卫、Lean 4.37.1 双模型与 6 项 Kani 证明不变量不变；新增 ReconciliationPending 禁盲目故障转移（9ff6cdb）及首次触碰 payg/apex 落盘 CheckpointSaved 瞬时放锁机制。仍缺真实供应商账单自动勾稽。"
+        },
+        "上下文优化": {
+          "score": 8,
+          "evidence": "7→8 分。acca62b 新增确定性无损 CLI 输出折叠（output_fold.rs）与基于哈希差分的增量文件读取器；配合 v4.1 DirectFastPathGate 内存级导出符号扇出扫描（fan_out<=3 附 PublicApiGuard 4c5b51c）及自动生成的紧凑单一事实源 docs/REPO_MAP.md（ba1a794）。仍缺真实账单前缀缓存节省率对账。"
+        },
+        "多 Worker 并行": {
+          "score": 8,
+          "evidence": "维持 8 分。v4.1 Phase 2（53e40e7）落地私有 refs/axon/staging/<id> 集成分支、波次字典序一次性文件租约（根除动态扩锁死锁）、池化构建缓存与主仓 git merge --ff-only 原子落地（主工作区零触碰）；orchestrator 完成 dag/wave 执行与合入解耦（c59c313/1a78ad6）。仍缺多模型并行对单模型串行的墙钟加速比实测。"
+        },
+        "大规模 Swarm": {
+          "score": 5,
+          "evidence": "4→5 分。v4.1 Staging 隔离 + 仓库级串行 MergeQueue + 波次字典序租约 + DirectFastPathGate 从架构上消除了多会话并发撞坏主仓 Index/HEAD 的结构性瓶颈，支撑 4–5 会话并发托管；但尚未开展 20–50+ 真实 Worker 并发压测与整机句柄/CPU/内存峰值度量。"
+        },
+        "自动化验证": {
+          "score": 9,
+          "evidence": "8→9 分。全仓扩至 685 个 Rust #[test] + Node 111 + Python 34 项测试；新增 check_code_health.py 代码健康棘轮、测试反弱化静态审计（5401733）、错误转回归测试只增不减棘轮（d2c890b）及裁判只读黑名单（file_budget/test_guard/kani_proofs/lean/select/trial 严禁触碰，ba1a794）。仍缺未见真实模型错误补丁误放率统计。"
+        },
+        "故障恢复": {
+          "score": 9,
+          "evidence": "维持 9 分。在 2,557 状态恢复协议 BFS（4/4 PASS）与内核终态守卫之上，新增 ReconciliationPending 停止无效故障重试（9ff6cdb）、v4.1 人工门禁 CheckpointSaved 瞬时释放全部文件租约/槽位以及 Staging 安全 undo 回退（53e40e7）。仍缺物理断电级与长路径写库故障注入实验。"
+        },
+        "Windows 沙箱": {
+          "score": 8,
+          "evidence": "维持 8 分。全仓 17 个 Crate 均声明 forbid unsafe（16/17 零 unsafe），唯一 Win32 LPAC + Job Objects FFI 边界严格收敛于 axon-sandbox（28 处），配合工作树文件预算守卫与 PYTHONDONTWRITEBYTECODE=1 隔离防越界（066d55b）。仍缺跨运行全局资源/磁盘配额与 L3 VM 后端。"
+        },
+        "形式化验证": {
+          "score": 8,
+          "evidence": "维持 8 分。Lean 4.37.1 双模型（BudgetModel + DeliveryModel）与 6 项零分配 Kani 符号证明在 Linux CI 常绿；940a899 将 axon-core/src/state.rs（2,178 行）拆解为 state/state_apply/state_plan/state_plan_delivery 四模块后，Kani 证明核符号与 spec_conformance 镜像单测完整保持。"
+        },
+        "自举验证": {
+          "score": 8,
+          "evidence": "维持 8 分。a50fc04 收敛严格 source_guard 至当前仓库工作区，9ff6cdb 为严格钩子补齐 healthyFreeWriterIdle 健康空闲写槽位门禁；c59c313 至 940a899 多波次巨型函数与 state.rs 拆分全数经 Axon 免费池隔离工作树自举完成并零回归合入。"
+        },
+        "自主生成自身修复": {
+          "score": 5,
+          "evidence": "维持 5 分。066d55b 修复真实 verify 失败签名提取，v4.1 引入审查打回先走 1 次 SameSlotFix 原槽返工机制，配合 trial.mjs 4 冻结任务盲测台与隐藏测试脱敏护栏（Node 单测全绿）；但独立模型无人值守跨模块真实缺陷盲修成功率尚未完成大规模实测。"
+        },
+        "自动版本进化": {
+          "score": 6,
+          "evidence": "4→6 分。d2c890b 与 b1ba7b4 落地原生 DGM JSONL 谱系归档、确定性踏脚石采样、L1（健康+快验+裁判防篡改）→L2（错误转回归棘轮+隐藏防泄漏）→L3（家族防坍塌选版）三阶段进化漏斗与一键 run-cycle 编排器，并在 .local/runs/evo-gen2-real 产出首份 dataKind=real 的 L3 晋升回执（清零 2 故障、+5 回归测试）。尚缺多代连续无人值守进化曲线。"
+        },
+        "真实成本收益证明": {
+          "score": 4,
+          "evidence": "维持 4 分。scripts/cost-audit/audit.mjs 12 对可比任务协议、四维成本严格隔离与低交付/高重试反例拦截保持 35/35 单测全过；但仓库 observed-*.template.json 仍无首批授权脱敏的真实双组请求回执与供应商最终账单，实付节省率仍待实证。"
+        },
+        "产品易用性": {
+          "score": 7,
+          "evidence": "维持 7 分。v4.1 Phase 3（5401733）将原 6 个原子派工工具收敛为 axon_mission + axon_mission_watch 两个标准 MCP 意图工具（支持 needs_action 提前返回与 Mission SSE），4771 看板新增 CLI 5h/周配额进度与重置提示（4eb464d）及中转站管理。仍缺代码签名安装包与外部开发者首跑计时实测。"
+        },
+        "商业化成熟度": {
+          "score": 3,
+          "evidence": "维持 3 分。main@940a899 与 origin/main 保持 0/0 同步，纯净室底座 axon-client-foundation 维持 5/11 模块双平台 CI 常绿，线上 4771 已热切至最新 release 二进制；但仍处于 v0.2.0-rc.1 开发阶段，尚无正式签名发行版与外部持续付费/留存用户。"
+        }
+      }
+    },
+    {
+      "runId": "run_eval_eb6f5a7_20261225",
+      "time": "2026-12-25T16:05:00+09:00",
+      "note": "main@eb6f5a7 健康与能力复评：Swarm Stage 1-2 压测、live axon_mission 自治闭环、Gen-3 晋升、Top-3 CLI 巨石拆解与五栏看板重构",
+      "changes": {
+        "整体架构设计": {
+          "score": 9,
+          "evidence": "维持 9 分。Top-3 CLI 巨石 harness/phase.rs、soak.rs、git_ops.rs 全数拆解（ed87cee / 77efa7d），最大生产模块从 2,074L 降至 1,512L，棘轮上限收紧至 prod=11 / long_fn=44，violations=0。"
+        },
+        "多模型接入": {
+          "score": 8,
+          "evidence": "维持 8 分。WOL 唤醒 7 台 LAN GPU 节点（a01-a07，4×3060Ti+3×2060S=56GB）并完成 5 款小模型实时 HTTP 并发接入压测；尚待补齐 3 家商业供应商同题集账单核对。"
+        },
+        "模型智能路由": {
+          "score": 8,
+          "evidence": "维持 8 分。65c3bd5 修复 fast_path 词边界误回退与 CLI 空 diff 秒切（ReleaseUnbilled），并配合 build_cache 作用域收敛；冻结留出集帕累托胜率对照仍待补齐。"
+        },
+        "上下文优化": {
+          "score": 8,
+          "evidence": "维持 8 分。live axon_mission（2d4a211）无人工补丁自主增强 crates/axon-context/src/output_fold.rs（tests 19→20）；实付 Token 节省率待供应商账单核对。"
+        },
+        "多 Worker 并行": {
+          "score": 9,
+          "evidence": "8 → 9 分（+1）。rolling worktree pool、mpsc 完成唤醒、并行 worktree 准备/回收与非重叠批合并（50 分支单次校验 21.7s / 2.31 merges/s，verify=1）全量落地；5e9a560 根治批次 drain 竞争。"
+        },
+        "大规模 Swarm": {
+          "score": 7,
+          "evidence": "5 → 7 分（+2）。MAX_WORKER_CAP 升至 64（7786d6d）。LPAC 50 Worker×2 轮 matrix（cap=8/16/24/32/50）500/500 通过、0 失败（cap=50 峰值 46/45、12.00tps、166 句柄、76.6MiB）；7 节点 LAN GPU 热态 cap=24 实测并发峰值 24（32/32 httpOk、23/32 合格、115.39 tok/s），cap=32 并发 19（24/32 合格）；因 qwen3.5:9b 思考链受 max_tokens=128 截断暂评 7 分。"
+        },
+        "自动化验证": {
+          "score": 9,
+          "evidence": "维持 9 分。Rust 测试升至 703 个（+18），Node 测试 10 套件 127/127 全绿（+16，新增 run-blind.test.mjs 与 loop.test.mjs），LPAC 500/500 与 5e9a560 CI 时序修复验证通过。"
+        },
+        "故障恢复": {
+          "score": 9,
+          "evidence": "维持 9 分。5e9a560 修复 drain 所有已结束 worker 后再准入下波槽位并使超时故障测试确定化；MergeQueue 二分回退保证 0 冲突误放。"
+        },
+        "Windows 沙箱": {
+          "score": 8,
+          "evidence": "维持 8 分。500/500 次 LPAC + Job 隔离并发压测收尾均保持 active_processes_after=1、handles≤166、内存≤76.6MiB，无进程树或句柄泄漏。"
+        },
+        "自举验证": {
+          "score": 9,
+          "evidence": "8 → 9 分（+1）。修复 6 项自举断点（bccd395）与 3 项尾巴（65c3bd5）后，live axon_mission（m_f9cc8fb2a32b）在无任何人工补丁介入下自主完成 output_fold.rs 改动并 --ff-only 合入 main（2d4a211），同时上线 merge_queue 自动 --sync-map。"
+        },
+        "自主生成自身修复": {
+          "score": 6,
+          "evidence": "5 → 6 分（+1）。255c506 新增并发盲修驱动 scripts/self-repair/run-blind.mjs（接通 4771 MCP 协议、反馈脱敏与分页读取），eb6f5a7 改为异步 spawn 消除事件循环阻塞，单测全绿；线上 blind-live 实跑回执尚待收口。"
+        },
+        "自动版本进化": {
+          "score": 7,
+          "evidence": "6 → 7 分（+1）。evo-gen3-uncached（cycle-43-orchestrator-3514a922）基于真实 CI 故障谱系完成 L3 晋升，255c506 新增多代并发进化循环 scripts/evolution/loop.mjs 并接通 4771；待多代连续实跑收口。"
+        },
+        "产品易用性": {
+          "score": 8,
+          "evidence": "7 → 8 分（+1）。Axon-Rust.html 完成五栏统一架构与源/产物解耦重构（scripts/dashboard/，2.32MB→1.21MB，旧蓝图剥离外链），覆盖总览/架构/健康与能力/迭代与想法/历史档案且 390px 移动端零溢出。"
+        }
+      }
+    }
+  ],
+  "supersededReviews": [
+    {
+      "runId": "run_ab1460bb6d31436bbbd44bc2eaa303e4",
+      "changes": {
+        "Windows 沙箱": {
+          "score": 7,
+          "evidence": "维持 7 分。最低 L2 由宿主决定，worker 覆写与 L3 降级被拒，配置失败未在宿主执行。实机 4 个 worker 完成 5 次隔离验证，急停归零。预算自举拒绝 1 项，合并后 11 项通过，回放 16 事件。无虚拟化仅模拟，跨运行总限额和 VM 后端未实现。见 .local/runs/security-r1-mxyqr5le/ 下 managed-final.log、bootstrap-budget.log 和 doctor.json。"
+        }
+      }
+    }
+  ],
+  "reviews": [
+    {
+      "runId": "run_eval_41f15ec_20261225_overnight",
+      "time": "2026-12-25T20:30:00+09:00",
+      "note": "main@41f15ec 过夜无人值守复评：12 题真实采样完成（待 Gfg 账单核账，成本证明维持 4 分）、7 代自举进化 10/14 晋升（+1 晚落地 = 11 次合入，+33 回归测试）、并发盲修 4/4 (100%)、Wave 4 4 切片收口",
+      "changes": {
+        "多模型接入": {
+          "score": 8,
+          "evidence": "维持 8 分。Wave 2 完成 12 对真实任务跨 DeepSeek 积分池（workbuddy/deepseek-v4.1-flash）与中转站 gpt-6.3-astra 双组实跑（19 次付费调用，capReached=false），修复 http.rs TLS 握手前 50ms read_timeout（89913e2）及显式 slotId 钉选被自动升级拦截缺陷（8ffd5e3）。"
+        },
+        "自动化验证": {
+          "score": 9,
+          "evidence": "维持 9 分。全仓实测 717 个 #[test] 声明、主仓 666 passed/0 failed/8 ignored（109 套件）+ cf 底座 35 passed/0 failed（11 套件）= 701 passed；Node cost-audit 52/52、evolution+blind 45/45 全绿；check_code_health 0 违规；并捕获修复进化改变 types.rs 导致 h02 种子漂移（41f15ec）。"
+        },
+        "自举验证": {
+          "score": 9,
+          "evidence": "维持 9 分。Wave 1 修复 skip_sync_map/allowMapStaleOnly（1fb0426、0e6771a）彻底解除进化候选 L1 误杀；Wave 4 全部 4 个代码修复切片均通过 free_pool 隔离工作树自举完成并验证合入（f51b03c/fd8d023/b3e51f2/41f15ec）。"
+        },
+        "自主生成自身修复": {
+          "score": 7,
+          "evidence": "6 → 7 分（+1）。4771 实跑并发盲修 run-blind.mjs：修复前 batch1 与 batch2 均 3/4（75%、7/8 隐藏测试，context 连续两次重试同一失败槽位）；Wave 4 Slice 2（f51b03c）增加失败槽位排除后，postpolish 实跑达 4/4（100% passRate、75% firstHitRate、8/8 隐藏测试全过，context 由 deepseek-credits-pool 切换至 cli:lido 一次修复通过）。"
+        },
+        "自动版本进化": {
+          "score": 8,
+          "evidence": "7 → 8 分（+1）。overnight-evo-batch2（free_pool，dataKind=real，seed=202）完成全部 7 代连续无人值守进化：stoppedReason=completed，10/14 正式晋升、0 回滚、0 tamper_vetoed（另 1 例 replay.rs 在第 6 轮 watch 超时瞬间完成合入 3e14a29 并通过 3/3 测例，已由 fd8d023 修复超时对账竞态），共 11 次合入、+33 条回归测试，全仓 701/701 通过。"
+        },
+        "真实成本收益证明": {
+          "score": 4,
+          "evidence": "维持 4 分（严守未核账不虚高原则）。Wave 2 已完成 12 对真实配对采样（UTC 2026-12-25T08:52:11.972Z..09:22:18.273Z，manifestDigest 118c9f75...）：对照组 gpt-6.3-astra 11/12 合格、16 次强脑调用；实验组 credits-first（deepseek-credits-pool 打底 + gpt-6.3-astra 兜底）11/12 合格、10/12 免费首命中、仅 3 次强脑调用（-81.2%，强脑 prompt -83.3%，completion -75.7%）。待明早导出 Gfg 账单 CSV 完成 import-gfg-logs + audit 最终人民币核账后方可调整分数。"
+        }
+      }
+    },
+    {
+      "runId": "run_audit_gfg_cd2eb17_20261225",
+      "time": "2026-12-25T20:42:00+09:00",
+      "note": "导入真实 Gfg CSV 账单完成 12 对人民币核账（comparable=true，0 issues，-76.88%）",
+      "changes": {
+        "真实成本收益证明": {
+          "score": 7,
+          "evidence": "4 → 7 分（+3）。导入 d:\\下载\\usage-logs-20261225-20261225.csv（窗口内 18 条扣款 + 1 条未计费 HTTP 503 + 12 条免费零账单，5 条窗口前冒烟 ¥0.037070 排除），裁判脚本 audit.mjs 零改动复核：comparable=true、0 issues、recomputeTaskPair 12/12 一致、toolStatus=verified、realBenefitStatus=verified_treatment_advantage。净实付对照 ¥0.189040 vs 实验 ¥0.043698（-¥0.145342 / -76.88%），合格交付 11/12 持平，单次合格交付 ¥0.017185 → ¥0.003973（反例 1/2 均未触发）。升 8–9 分仍待多仓/多商业供应商长周期复测。"
+        }
+      }
+    }
+  ]
+}
