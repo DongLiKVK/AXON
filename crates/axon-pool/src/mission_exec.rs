@@ -119,6 +119,10 @@ pub fn start_mission(rt: &MissionRuntime<'_>, input: MissionRunInput) -> Result<
     let mission_id = format!("m_{}", &Uuid::new_v4().simple().to_string()[..12]);
     let fp = evaluate_direct_fast_path(&repo_root, &prompt, &input.focus_files);
     let fast_path_used = matches!(fp, FastPathDecision::Direct { .. });
+    let fast_path_reason = match &fp {
+        FastPathDecision::RouteToPlanner { reason, .. } => Some(reason.clone()),
+        FastPathDecision::Direct { .. } => None,
+    };
     let now = wall_now_ms();
     let mut rec = MissionRecord {
         mission_id: mission_id.clone(),
@@ -144,7 +148,8 @@ pub fn start_mission(rt: &MissionRuntime<'_>, input: MissionRunInput) -> Result<
         save_checkpoint(rt.scheduler, &rec, "needs_action")?;
         return Ok(json!({
             "ok": true, "missionId": mission_id, "state": "needs_action",
-            "phase": "checkpoint_saved", "fastPathUsed": fast_path_used, "needsAction": na
+            "phase": "checkpoint_saved", "fastPathUsed": fast_path_used,
+            "fastPathReason": fast_path_reason, "needsAction": na
         }));
     }
 
@@ -152,7 +157,8 @@ pub fn start_mission(rt: &MissionRuntime<'_>, input: MissionRunInput) -> Result<
     spawn_mission_worker(rt, mission_id.clone(), input.is_high_risk, Some(fp), cancel);
     Ok(json!({
         "ok": true, "missionId": mission_id, "state": "running",
-        "fastPathUsed": fast_path_used, "phase": "queued"
+        "fastPathUsed": fast_path_used, "fastPathReason": fast_path_reason,
+        "phase": "queued"
     }))
 }
 
@@ -646,13 +652,24 @@ fn is_fatal_writer_err(err: &PoolError) -> bool {
     )
 }
 
+const WRITER_EXECUTION_DISCIPLINE: &str = "\n\n## Execution Discipline\nYou are executing inside an isolated Git worktree. Edit the owned file(s) directly on disk before finishing; do not merely describe a proposed patch or run verification without saving your changes.";
+
+fn build_guarded_writer_prompt(prompt: &str, repo_root: &Path, owned_files: &[String]) -> String {
+    let guarded = inject_file_budget_guidance(prompt, repo_root, owned_files);
+    if guarded.contains("## Execution Discipline") {
+        guarded
+    } else {
+        format!("{guarded}{WRITER_EXECUTION_DISCIPLINE}")
+    }
+}
+
 fn run_isolated_writer(
     ctx: &MissionCtx<'_>,
     prompt: &str,
     owned_files: &[String],
 ) -> Result<WriterAttemptResult, String> {
     let tier = effective_cost_tier(ctx.rt, &ctx.rec.mission_id, &ctx.rec.session_id);
-    let guarded_prompt = inject_file_budget_guidance(prompt, ctx.repo_root, owned_files);
+    let guarded_prompt = build_guarded_writer_prompt(prompt, ctx.repo_root, owned_files);
     let mut last_err = String::from("writer failed");
     let mut excluded_slots: Vec<String> = Vec::new();
     for attempt in 0..=MAX_TRANSIENT_RETRIES {

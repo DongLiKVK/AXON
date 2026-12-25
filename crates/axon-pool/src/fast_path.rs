@@ -41,22 +41,17 @@ const BLACKLIST_EXACT: &[&str] = &[
     "main.rs",
     "build.rs",
 ];
-const REJECT_KEYWORDS: &[&str] = &[
-    "create ",
+const REJECT_ASCII_KEYWORDS: &[&str] = &[
+    "create",
     "new file",
-    "delete ",
+    "delete",
     "remove file",
-    "rename ",
-    "move ",
+    "rename",
+    "move",
     "across modules",
     "cross-module",
-    "新建",
-    "创建",
-    "删除",
-    "重命名",
-    "移动",
-    "跨模块",
 ];
+const REJECT_CJK_KEYWORDS: &[&str] = &["新建", "创建", "删除", "重命名", "移动", "跨模块"];
 
 /// Snapshot of a target file's exported symbols and normalized signature hash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,9 +242,28 @@ fn collect_candidates(repo_root: &Path, prompt: &str, focus_files: &[String]) ->
     unique.into_iter().collect()
 }
 
+fn contains_ascii_phrase_word_bounded(text: &str, phrase: &str) -> bool {
+    let bytes = text.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut offset = 0;
+    while let Some(pos) = text[offset..].find(phrase) {
+        let (start, end) = (offset + pos, offset + pos + phrase.len());
+        if (start == 0 || !is_id(bytes[start - 1]))
+            && (end == bytes.len() || !is_id(bytes[end]))
+        {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
 fn has_disallowed_prompt_intent(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase();
-    REJECT_KEYWORDS.iter().any(|kw| lower.contains(kw))
+    REJECT_ASCII_KEYWORDS
+        .iter()
+        .any(|kw| contains_ascii_phrase_word_bounded(&lower, kw))
+        || REJECT_CJK_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
 fn is_blacklisted(file_path: &str) -> bool {
@@ -642,5 +656,38 @@ mod tests {
         let (symbols, sig_lines, _) = extract_public_api("src/helper.rs", helper_src);
         assert_eq!(symbols, vec!["Helper"]);
         assert!(sig_lines.contains(&"pub fn detect(raw: &str) -> bool { !raw.is_empty() }".to_string()));
+    }
+
+    #[test]
+    fn word_bounded_ascii_keywords_allow_remove_substring_and_reject_disallowed_intents() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        write(tmp.path(), "src/a.rs", "pub fn a() {}\n");
+
+        let allowed = evaluate_direct_fast_path(
+            tmp.path(),
+            "Fix src/a.rs; do not weaken or remove any existing tests",
+            &[],
+        );
+        assert!(matches!(
+            allowed,
+            FastPathDecision::Direct { ref file_path, .. } if file_path == "src/a.rs"
+        ));
+
+        for prompt in [
+            "move src/a.rs to src/b.rs",
+            "remove file src/a.rs",
+            "rename src/a.rs symbol",
+            "移动 src/a.rs",
+        ] {
+            let decision = evaluate_direct_fast_path(tmp.path(), prompt, &[]);
+            assert!(
+                matches!(
+                    decision,
+                    FastPathDecision::RouteToPlanner { ref reason, .. }
+                        if reason == "disallowed_prompt_semantics"
+                ),
+                "expected disallowed_prompt_semantics for `{prompt}`, got {decision:?}"
+            );
+        }
     }
 }

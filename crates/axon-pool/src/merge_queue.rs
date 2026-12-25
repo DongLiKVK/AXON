@@ -36,6 +36,10 @@ const MAX_VERIFY_STREAM_BYTES: usize = 64 * 1024;
 const MAX_VERIFY_OUTPUT_BYTES: usize = 16 * 1024;
 const DAEMON_NAME_CFG: &str = "user.name=axon-daemon";
 const DAEMON_EMAIL_CFG: &str = "user.email=axon-daemon@local.invalid";
+const HEALTH_SCRIPT_REL: &str = "scripts/check_code_health.py";
+const MODULE_MANIFEST_REL: &str = "scripts/module_manifest.json";
+const REPO_MAP_REL: &str = "docs/REPO_MAP.md";
+const SYNC_MAP_TIMEOUT_MS: u64 = 30_000;
 
 /// Per-repository mutex registry serializing merge-queue and undo operations per repo root.
 #[derive(Debug, Default)]
@@ -246,6 +250,8 @@ pub(super) fn land_staging_mission_locked(
             );
         }
     };
+
+    sync_repo_map_if_applicable(merge_wt.path(), &mut prepared_sha, &mut prepared_changed);
 
     if let Some((reason, detail)) = check_main_landing_guards(
         &req.repo_root,
@@ -790,5 +796,182 @@ fn full_branch_ref(branch: &str) -> String {
         branch.to_string()
     } else {
         format!("refs/heads/{branch}")
+    }
+}
+
+fn sync_repo_map_if_applicable(
+    merge_wt: &Path,
+    prepared_sha: &mut String,
+    prepared_changed: &mut Vec<String>,
+) {
+    if !prepared_changed.iter().any(|p| p.ends_with(".rs")) {
+        return;
+    }
+    if ![HEALTH_SCRIPT_REL, MODULE_MANIFEST_REL, REPO_MAP_REL]
+        .iter()
+        .all(|rel| merge_wt.join(rel).is_file())
+    {
+        return;
+    }
+    let build = |bin: &str| {
+        let mut c = Command::new(bin);
+        c.args(["-I", "-B", "-X", "utf8", HEALTH_SCRIPT_REL, "--sync-map"])
+            .current_dir(merge_wt)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR");
+        c
+    };
+    let mut child = match build("python").spawn() {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => match build("python3").spawn() {
+            Ok(child) => child,
+            Err(_) => return,
+        },
+        Err(_) => return,
+    };
+    let deadline = Instant::now() + Duration::from_millis(SYNC_MAP_TIMEOUT_MS);
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code() == Some(0),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(_) => return,
+        }
+    };
+    if !ok {
+        return;
+    }
+    let Ok(status_text) = git_text(
+        merge_wt,
+        &["status", "--porcelain", "--", MODULE_MANIFEST_REL, REPO_MAP_REL],
+    ) else {
+        return;
+    };
+    if status_text.trim().is_empty() {
+        return;
+    }
+    if git_bytes(merge_wt, &["add", "--", MODULE_MANIFEST_REL, REPO_MAP_REL]).is_err() {
+        return;
+    }
+    if git_bytes(
+        merge_wt,
+        &[
+            "-c",
+            DAEMON_NAME_CFG,
+            "-c",
+            DAEMON_EMAIL_CFG,
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--amend",
+            "--no-edit",
+        ],
+    )
+    .is_ok()
+    {
+        if let Ok(new_sha) = resolve_head_commit(merge_wt) {
+            *prepared_sha = new_sha;
+        }
+        for rel in [MODULE_MANIFEST_REL, REPO_MAP_REL] {
+            if status_text.contains(rel) {
+                prepared_changed.push(rel.to_string());
+            }
+        }
+        prepared_changed.sort();
+        prepared_changed.dedup();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_temp_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        git_bytes(dir.path(), &["init"]).expect("git init");
+        dir
+    }
+
+    fn commit_all(dir: &Path, msg: &str) -> String {
+        git_bytes(dir, &["add", "-A"]).expect("git add");
+        git_bytes(
+            dir,
+            &[
+                "-c",
+                DAEMON_NAME_CFG,
+                "-c",
+                DAEMON_EMAIL_CFG,
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                msg,
+            ],
+        )
+        .expect("git commit");
+        resolve_head_commit(dir).expect("head sha")
+    }
+
+    #[test]
+    fn sync_repo_map_updates_and_amends_when_rs_changed_and_skips_without_script() {
+        // (A) Repo with stub health script updating manifest + REPO_MAP on .rs change
+        let repo_a = init_temp_repo();
+        let a = repo_a.path();
+        fs::create_dir_all(a.join("scripts")).unwrap();
+        fs::create_dir_all(a.join("docs")).unwrap();
+        fs::create_dir_all(a.join("src")).unwrap();
+        fs::write(
+            a.join(HEALTH_SCRIPT_REL),
+            "import sys\nfrom pathlib import Path\nif '--sync-map' in sys.argv:\n    Path('scripts/module_manifest.json').write_text('{\"synced\":true}\\n', encoding='utf-8')\n    Path('docs/REPO_MAP.md').write_text('# synced\\n', encoding='utf-8')\n",
+        )
+        .unwrap();
+        fs::write(a.join(MODULE_MANIFEST_REL), "{}\n").unwrap();
+        fs::write(a.join(REPO_MAP_REL), "# init\n").unwrap();
+        fs::write(a.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        let orig_sha = commit_all(a, "init");
+
+        let mut sha = orig_sha.clone();
+        let mut changed = vec!["src/lib.rs".to_string()];
+        sync_repo_map_if_applicable(a, &mut sha, &mut changed);
+
+        assert_ne!(sha, orig_sha, "HEAD should be amended");
+        assert_eq!(sha, resolve_head_commit(a).unwrap());
+        assert!(changed.contains(&MODULE_MANIFEST_REL.to_string()));
+        assert!(changed.contains(&REPO_MAP_REL.to_string()));
+        assert!(
+            git_text(a, &["status", "--porcelain"])
+                .unwrap()
+                .trim()
+                .is_empty(),
+            "working tree should be clean after amend"
+        );
+        assert_eq!(
+            git_text(a, &["show", "HEAD:docs/REPO_MAP.md"]).unwrap().trim(),
+            "# synced"
+        );
+
+        // (B) Repo without health script remains untouched
+        let repo_b = init_temp_repo();
+        let b = repo_b.path();
+        fs::create_dir_all(b.join("src")).unwrap();
+        fs::write(b.join("src/lib.rs"), "pub fn b() {}\n").unwrap();
+        let orig_sha_b = commit_all(b, "init");
+
+        let mut sha_b = orig_sha_b.clone();
+        let mut changed_b = vec!["src/lib.rs".to_string()];
+        sync_repo_map_if_applicable(b, &mut sha_b, &mut changed_b);
+
+        assert_eq!(sha_b, orig_sha_b);
+        assert_eq!(changed_b, vec!["src/lib.rs".to_string()]);
     }
 }

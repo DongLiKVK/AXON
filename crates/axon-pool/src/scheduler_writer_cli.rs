@@ -1,5 +1,6 @@
 //! CLI account writer execution shell for PoolScheduler.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use axon_core::ExecutionStatus;
@@ -17,8 +18,15 @@ use crate::scheduler::{SlotNotifyGuard, classify_cli_failure_reason};
 use crate::scheduler_writer_policy::{
     CliProbeAction, CliWriterFailureDecision, FailoverDirective, build_attempt_id,
     decide_cli_driver_error, decide_cli_empty_receipt, decide_cli_error_result,
-    extract_verify_failure_signature, format_route_summary,
+    decide_cli_no_edits_result, extract_verify_failure_signature, format_route_summary,
 };
+
+fn worktree_has_any_changes(worktree_path: &Path) -> bool {
+    match axon_store::worktree_git::git_text(worktree_path, &["status", "--porcelain"]) {
+        Ok(status) => !status.trim().is_empty(),
+        Err(_) => true,
+    }
+}
 
 struct CliAttemptMeta<'a> {
     slot_id: String,
@@ -222,20 +230,36 @@ impl PoolScheduler {
         let outcome = match call {
             Ok(res) if res.ok && !res.text.trim().is_empty() => {
                 self.update_cli_probe_after_run(&acc.account, &res);
-                match self.run_cli_verify_step(ctx, &meta, res.elapsed_ms, timings) {
-                    Ok(()) => {
-                        CandidateOutcome::Completed(Box::new(self.record_cli_writer_success(
-                            ctx,
-                            guards,
-                            is_probe,
-                            meta,
-                            res.model,
-                            res.text,
-                            res.elapsed_ms,
-                            *timings,
-                        )?))
+                if !worktree_has_any_changes(ctx.worktree_path) {
+                    let decision = decide_cli_no_edits_result(route_event_tag);
+                    let err = PoolError::Worktree("writer produced no changes".into());
+                    self.handle_cli_writer_failure(
+                        acc,
+                        guards,
+                        is_probe,
+                        &meta,
+                        &decision,
+                        res.elapsed_ms,
+                        finish_ms,
+                        *timings,
+                        err,
+                    )
+                } else {
+                    match self.run_cli_verify_step(ctx, &meta, res.elapsed_ms, timings) {
+                        Ok(()) => {
+                            CandidateOutcome::Completed(Box::new(self.record_cli_writer_success(
+                                ctx,
+                                guards,
+                                is_probe,
+                                meta,
+                                res.model,
+                                res.text,
+                                res.elapsed_ms,
+                                *timings,
+                            )?))
+                        }
+                        Err(err) => CandidateOutcome::Stop(err),
                     }
-                    Err(err) => CandidateOutcome::Stop(err),
                 }
             }
             Ok(res) if res.ok => {

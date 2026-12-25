@@ -408,6 +408,22 @@ pub fn decide_http_writer_failure(
     }
 }
 
+/// Decide failure-handling actions when a CLI writer finishes cleanly without editing the worktree.
+pub fn decide_cli_no_edits_result(route_event_tag: &str) -> CliWriterFailureDecision {
+    let summary = format_route_summary("cli writer produced no edits", route_event_tag);
+    CliWriterFailureDecision {
+        status_label: "failed",
+        err_code: "no_edits".to_string(),
+        failure_class: DispatchFailureClass::Capability,
+        failure_reason: "no_edits",
+        counts_as_quota_or_human: false,
+        empty_output: false,
+        probe: CliProbeAction::None,
+        kernel: KernelSettlementAction::ReleaseUnbilled { summary },
+        failover: FailoverDirective::ContinueNextCandidate,
+    }
+}
+
 /// Decide failure-handling actions when a CLI writer returns `ok: true` with empty output.
 pub fn decide_cli_empty_receipt(
     submitted: bool,
@@ -770,5 +786,24 @@ mod tests {
             }
         );
         assert_eq!(mutated.failover, FailoverDirective::StopAndReturnError);
+    }
+
+    #[test]
+    fn cli_no_edits_decision_releases_unbilled_and_fails_over() {
+        let decision = decide_cli_no_edits_result("[r]");
+        assert_eq!(decision.status_label, "failed");
+        assert_eq!(decision.err_code, "no_edits");
+        assert_eq!(decision.failure_class, DispatchFailureClass::Capability);
+        assert_eq!(decision.failure_reason, "no_edits");
+        assert!(!decision.counts_as_quota_or_human);
+        assert!(!decision.empty_output);
+        assert_eq!(decision.probe, CliProbeAction::None);
+        assert_eq!(
+            decision.kernel,
+            KernelSettlementAction::ReleaseUnbilled {
+                summary: "cli writer produced no edits [r]".into(),
+            }
+        );
+        assert_eq!(decision.failover, FailoverDirective::ContinueNextCandidate);
     }
 }
