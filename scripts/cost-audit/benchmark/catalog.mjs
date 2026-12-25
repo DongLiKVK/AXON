@@ -16,6 +16,18 @@ import {
   listExternalRepoIds,
   materializeExternalRepo,
 } from './external-repos.mjs';
+import {
+  RUST_LONG_HORIZON_TASK_SPECS,
+  buildRustLongHorizonRepoFiles,
+} from './long-horizon-rust.mjs';
+import {
+  TS_LONG_HORIZON_TASK_SPECS,
+  buildTsLongHorizonRepoFiles,
+} from './long-horizon-ts.mjs';
+import {
+  PY_LONG_HORIZON_TASK_SPECS,
+  buildPyLongHorizonRepoFiles,
+} from './long-horizon-py.mjs';
 
 const H02_HIDDEN_TEST = `use axon_router::RoutingStrategy;
 
@@ -184,7 +196,7 @@ const AXON_RS_TASK_SPECS = [
 ];
 
 function taskSortTuple(taskId) {
-  const match = /^([th])(\d+)$/.exec(taskId);
+  const match = /^(?:lh-)?([th])(\d+)$/.exec(taskId);
   if (!match) return [2, 0, taskId];
   return [match[1] === 't' ? 0 : 1, Number.parseInt(match[2], 10), taskId];
 }
@@ -221,29 +233,44 @@ function sha256Text(text) {
 const ALL_TASK_SPECS = [...EXTERNAL_TASK_SPECS, ...AXON_RS_TASK_SPECS].sort(compareTaskSpecs);
 const TASK_SPECS_BY_ID = new Map(ALL_TASK_SPECS.map(task => [task.taskId, task]));
 
+const LONG_HORIZON_REPOS = {
+  'ext-rust-kvstore': buildRustLongHorizonRepoFiles,
+  'ext-ts-workflow': buildTsLongHorizonRepoFiles,
+  'ext-py-sqlengine': buildPyLongHorizonRepoFiles,
+};
+const LONG_HORIZON_TASK_SPECS = [
+  ...RUST_LONG_HORIZON_TASK_SPECS,
+  ...TS_LONG_HORIZON_TASK_SPECS,
+  ...PY_LONG_HORIZON_TASK_SPECS,
+].sort(compareTaskSpecs);
+const LONG_HORIZON_BY_ID = new Map(LONG_HORIZON_TASK_SPECS.map(task => [task.taskId, task]));
+
 function toPublicTaskView(task) {
   const { _publicCmd, _applyBug, _applyFixFallback, ...pub } = task;
   return {
     ...pub,
     ownedFiles: [...pub.ownedFiles],
+    ...(Array.isArray(pub.contextFiles) ? { contextFiles: [...pub.contextFiles] } : {}),
     publicTestFiles: toFilePathList(pub.publicTestFiles),
   };
 }
 
-export function listBenchmarkTasks() {
-  return ALL_TASK_SPECS.map(toPublicTaskView);
+export function listBenchmarkTasks({ suite = 'v1' } = {}) {
+  if (suite === 'v1') {
+    return ALL_TASK_SPECS.map(toPublicTaskView);
+  }
+  if (suite === 'long-horizon') {
+    return LONG_HORIZON_TASK_SPECS.map(toPublicTaskView);
+  }
+  throw new Error(`Unknown benchmark suite "${String(suite)}": expected "v1" or "long-horizon"`);
 }
 
 export function getBenchmarkTask(taskId) {
-  const task = TASK_SPECS_BY_ID.get(taskId);
-  if (!task) {
-    throw new Error(`Unknown benchmark taskId: ${String(taskId)}`);
-  }
-  return toPublicTaskView(task);
+  return toPublicTaskView(getInternalTask(taskId));
 }
 
 function getInternalTask(taskId) {
-  const task = TASK_SPECS_BY_ID.get(taskId);
+  const task = TASK_SPECS_BY_ID.get(taskId) ?? LONG_HORIZON_BY_ID.get(taskId);
   if (!task) {
     throw new Error(`Unknown benchmark taskId: ${String(taskId)}`);
   }
@@ -265,32 +292,41 @@ function resolveBaselineSha(baselineSha) {
 }
 
 export function buildFrozenManifest({
-  protocolId = 'axon-real-billing-12pairs-v1',
+  suite = 'v1',
+  protocolId,
   seed = 'gfg-audit-seed-20261225',
   baselineSha,
   window = '2026-12-25/2026-12-25 UTC',
   version = 'v4.1-cost-audit',
   budget = 20_000_000,
   budgetUnit = 'CNY_micro',
-  timeoutMs = 120_000,
+  timeoutMs,
   maxRetries = 2,
   verifier = 'independent-public-plus-hidden-v1',
 } = {}) {
+  const resolvedProtocolId =
+    protocolId ??
+    (suite === 'long-horizon'
+      ? 'axon-real-billing-12pairs-long-horizon-v2'
+      : 'axon-real-billing-12pairs-v1');
+  const resolvedTimeoutMs = timeoutMs ?? (suite === 'long-horizon' ? 180_000 : 120_000);
   const resolvedBaselineSha = resolveBaselineSha(baselineSha);
-  const tasks = listBenchmarkTasks().map(task => {
-    const inputDigest =
-      'sha256:' +
-      computeCanonicalSha256({
-        taskId: task.taskId,
-        split: task.split,
-        language: task.language,
-        repoId: task.repoId,
-        difficulty: task.difficulty,
-        summary: task.summary,
-        prompt: task.prompt,
-        ownedFiles: task.ownedFiles,
-        baselineSha: resolvedBaselineSha,
-      });
+  const tasks = listBenchmarkTasks({ suite }).map(task => {
+    const digestPayload = {
+      taskId: task.taskId,
+      split: task.split,
+      language: task.language,
+      repoId: task.repoId,
+      difficulty: task.difficulty,
+      summary: task.summary,
+      prompt: task.prompt,
+      ownedFiles: task.ownedFiles,
+      baselineSha: resolvedBaselineSha,
+    };
+    if (Array.isArray(task.contextFiles) && task.contextFiles.length > 0) {
+      digestPayload.contextFiles = task.contextFiles;
+    }
+    const inputDigest = 'sha256:' + computeCanonicalSha256(digestPayload);
     return {
       taskId: task.taskId,
       summary: task.summary,
@@ -301,7 +337,7 @@ export function buildFrozenManifest({
   });
 
   return freezePairedProtocol({
-    protocolId,
+    protocolId: resolvedProtocolId,
     seed,
     controlStrategy: 'single_model:gpt-relay',
     treatmentStrategy: 'axon:v41-tier-escalate',
@@ -310,7 +346,7 @@ export function buildFrozenManifest({
     window,
     budget,
     budgetUnit,
-    timeoutMs,
+    timeoutMs: resolvedTimeoutMs,
     maxRetries,
     verifier,
     tasks,
@@ -357,6 +393,33 @@ export function prepareTaskWorkdir(
       publicTestFiles,
       publicTestHashes,
       isGitWorktree: true,
+    };
+  }
+
+  if (Object.prototype.hasOwnProperty.call(LONG_HORIZON_REPOS, task.repoId)) {
+    mkdirSync(resolvedDir, { recursive: true });
+    try {
+      const repoFiles = LONG_HORIZON_REPOS[task.repoId]();
+      for (const [relPath, content] of toFileEntries(repoFiles)) {
+        const absPath = path.join(resolvedDir, relPath);
+        mkdirSync(path.dirname(absPath), { recursive: true });
+        writeFileSync(absPath, content, 'utf8');
+      }
+      task._applyBug(resolvedDir);
+    } catch (err) {
+      cleanupTaskWorkdir({ workdir: resolvedDir, isGitWorktree: false }, { axonRepoRoot });
+      throw err;
+    }
+    const publicTestFiles = toFilePathList(task.publicTestFiles);
+    const publicTestHashes = hashFiles(resolvedDir, publicTestFiles);
+    return {
+      taskId: task.taskId,
+      repoId: task.repoId,
+      workdir: resolvedDir,
+      language: task.language,
+      publicTestFiles,
+      publicTestHashes,
+      isGitWorktree: false,
     };
   }
 
@@ -409,6 +472,11 @@ export function cleanupTaskWorkdir(info, { axonRepoRoot = process.cwd() } = {}) 
 export function applyReferenceFix(taskId, workdir) {
   const task = getInternalTask(taskId);
   const resolvedDir = path.resolve(workdir);
+
+  if (task.suite === 'long-horizon') {
+    task._applyFixFallback(resolvedDir);
+    return;
+  }
 
   if (task.repoId === 'axon-rs') {
     if (existsSync(path.join(resolvedDir, '.git'))) {

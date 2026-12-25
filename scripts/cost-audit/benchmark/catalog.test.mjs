@@ -46,6 +46,34 @@ test('benchmark catalog has exact 12-task symmetry and stable ordering', () => {
     assert.deepEqual(getBenchmarkTask(task.taskId), task);
   }
   assert.throws(() => getBenchmarkTask('nonexistent-task'));
+  assert.throws(() => listBenchmarkTasks({ suite: 'unknown-suite' }), /Unknown benchmark suite/);
+});
+
+test('long-horizon suite has 12 unique lh-* tasks with ownedFiles and contextFiles', () => {
+  const tasks = listBenchmarkTasks({ suite: 'long-horizon' });
+  assert.equal(tasks.length, 12);
+  const ids = tasks.map(t => t.taskId);
+  assert.equal(new Set(ids).size, 12);
+  assert.deepEqual(
+    ids,
+    [
+      'lh-t01', 'lh-t02', 'lh-t03', 'lh-t04',
+      'lh-h01', 'lh-h02', 'lh-h03', 'lh-h04',
+      'lh-h05', 'lh-h06', 'lh-h07', 'lh-h08',
+    ],
+  );
+  assert.deepEqual(countBy(tasks, 'split'), { tuning: 4, heldout: 8 });
+  assert.deepEqual(countBy(tasks, 'language'), { rust: 4, typescript: 4, python: 4 });
+  for (const task of tasks) {
+    assert.ok(Array.isArray(task.ownedFiles) && task.ownedFiles.length > 0, `${task.taskId}: ownedFiles`);
+    assert.ok(Array.isArray(task.contextFiles) && task.contextFiles.length > 0, `${task.taskId}: contextFiles`);
+    assert.deepEqual(getBenchmarkTask(task.taskId), task);
+  }
+
+  const manifest = buildFrozenManifest({ suite: 'long-horizon', baselineSha: 'a707a33' });
+  assert.equal(manifest.protocolId, 'axon-real-billing-12pairs-long-horizon-v2');
+  assert.equal(manifest.timeoutMs, 180_000);
+  assert.equal(manifest.tasks.length, 12);
 });
 
 test('buildFrozenManifest freezes balanced alternating protocol with canonical digest', () => {

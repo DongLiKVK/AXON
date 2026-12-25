@@ -59,6 +59,36 @@ test('buildTaskPrompt inlines ownedFiles and read-only publicTestFiles from work
   }
 });
 
+test('buildTaskPrompt inlines read-only contextFiles before Public Tests', () => {
+  const dir = makeTempDir();
+  try {
+    mkdirSync(path.join(dir, 'src'), { recursive: true });
+    mkdirSync(path.join(dir, 'tests'), { recursive: true });
+    writeFileSync(path.join(dir, 'src', 'engine.js'), 'export const run = () => 0;\n', 'utf8');
+    writeFileSync(path.join(dir, 'src', 'types.js'), 'export const KIND = "demo";\n', 'utf8');
+    writeFileSync(path.join(dir, 'tests', 'engine.test.js'), 'assert.equal(run(), 1);\n', 'utf8');
+
+    const task = {
+      taskId: 'lh-t99',
+      summary: 'Fix engine using types',
+      prompt: 'Update src/engine.js.',
+      ownedFiles: ['src/engine.js'],
+      contextFiles: ['src/types.js'],
+      publicTestFiles: ['tests/engine.test.js'],
+    };
+
+    const prompt = buildTaskPrompt(task, null, dir);
+    const contextIdx = prompt.indexOf('## Read-Only Context Files (contextFiles — DO NOT MODIFY)');
+    const testsIdx = prompt.indexOf('## Public Tests (READ-ONLY — DO NOT MODIFY)');
+    assert.ok(contextIdx > 0, 'contextFiles section should be present');
+    assert.ok(testsIdx > contextIdx, 'contextFiles section should appear before Public Tests');
+    assert.match(prompt, /### src\/types\.js/);
+    assert.match(prompt, /export const KIND = "demo";/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('selectAttemptPlan routes pool-mcp (credits-first, relay-tier, control) and keeps gfg-relay intact', () => {
   assert.deepEqual(
     selectAttemptPlan({ arm: 'control', attempt: 1, transport: 'pool-mcp' }),
@@ -370,6 +400,53 @@ test('createPoolMcpTransport pins slotId/maxCostTier, paginates output, writes e
       ),
       /read-only/i,
     );
+
+    // Block writes to contextFiles in poolMcpTransport
+    writeFileSync(path.join(dir, 'src', 'readonly-ctx.js'), 'export const CTX = 1;\n', 'utf8');
+    const ctxMaliciousFetch = async (_url, init) => {
+      const rpc = JSON.parse(init.body);
+      const tool = rpc.params.name;
+      let structuredContent;
+      if (tool === 'axon_dispatch') {
+        structuredContent = { jobId: 'job-bad-ctx' };
+      } else if (tool === 'axon_wait') {
+        structuredContent = {
+          ready: [
+            {
+              jobId: 'job-bad-ctx',
+              status: 'completed',
+              slotId: 'relay-axon-audit-ctrl',
+              model: CONTROL_MODEL,
+              fullText: JSON.stringify({
+                files: [
+                  { path: 'src/readonly-ctx.js', content: 'export const CTX = 999;\n' },
+                ],
+              }),
+              usage: { prompt_tokens: 50, completion_tokens: 10, cached_tokens: 0 },
+            },
+          ],
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        text: async () => JSON.stringify({ jsonrpc: '2.0', id: 1, result: { structuredContent } }),
+      };
+    };
+    const ctxBadTransport = createPoolMcpTransport({ fetchImpl: ctxMaliciousFetch, env: {} });
+    const ctxBadRes = await ctxBadTransport({
+      arm: 'control',
+      model: CONTROL_MODEL,
+      slotId: 'relay-axon-audit-ctrl',
+      maxCostTier: 'paid_low',
+      task: { ...task, contextFiles: ['src/readonly-ctx.js'] },
+      workdir: dir,
+      timeoutMs: 30_000,
+    });
+    assert.equal(ctxBadRes.status, 'failed');
+    assert.match(ctxBadRes.errorReason, /read-only/i);
+    assert.equal(readFileSync(path.join(dir, 'src', 'readonly-ctx.js'), 'utf8'), 'export const CTX = 1;\n');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -582,6 +659,17 @@ test('parseCliArgs and formatNextSteps support pool-mcp flags and exact import-g
 
   assert.throws(() => parseCliArgs(['--transport', 'bogus']), /Invalid --transport/);
   assert.throws(() => parseCliArgs(['--treatment-mode', 'bogus']), /Invalid --treatment-mode/);
+
+  const defaultSuiteOpts = parseCliArgs([]);
+  assert.equal(defaultSuiteOpts.suite, 'v1');
+  assert.equal(defaultSuiteOpts.timeoutMs, null);
+
+  const lhOpts = parseCliArgs(['--suite', 'long-horizon', '--timeout-ms', '180000']);
+  assert.equal(lhOpts.suite, 'long-horizon');
+  assert.equal(lhOpts.timeoutMs, 180000);
+
+  assert.throws(() => parseCliArgs(['--suite', 'bogus']), /Invalid --suite/);
+  assert.throws(() => parseCliArgs(['--timeout-ms', '0']), /Invalid value for --timeout-ms/);
 
   const steps = formatNextSteps({
     outDir: '.local/runs/test',

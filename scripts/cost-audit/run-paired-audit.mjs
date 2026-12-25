@@ -468,6 +468,18 @@ export function buildTaskPrompt(task, feedback, workdir = null) {
       parts.push(`## Editable Source Files (ownedFiles)\n\n${ownedBlocks.join('\n\n')}`);
     }
 
+    if (Array.isArray(task.contextFiles) && task.contextFiles.length > 0) {
+      const contextEntries = readConfinedFiles(workdir, task.contextFiles);
+      if (contextEntries.length > 0) {
+        const contextBlocks = contextEntries.map(
+          entry => `### ${entry.displayPath}\n\`\`\`\n${entry.content}\n\`\`\``,
+        );
+        parts.push(
+          `## Read-Only Context Files (contextFiles — DO NOT MODIFY)\n\n${contextBlocks.join('\n\n')}`,
+        );
+      }
+    }
+
     const publicTestEntries = readConfinedFiles(workdir, task.publicTestFiles);
     if (publicTestEntries.length > 0) {
       const testBlocks = publicTestEntries.map(
@@ -754,7 +766,9 @@ export function createPoolMcpTransport({
       const updates = extractFileUpdatesFromContent(rawText);
       if (updates.length > 0 && workdir) {
         try {
-          applyFileUpdatesInWorkdir(workdir, updates, { readOnlyFiles: task?.publicTestFiles });
+          applyFileUpdatesInWorkdir(workdir, updates, {
+            readOnlyFiles: [...(task?.publicTestFiles ?? []), ...(task?.contextFiles ?? [])],
+          });
         } catch (err) {
           return {
             status: 'failed',
@@ -874,7 +888,9 @@ export function createGfgRelayTransport({
       const updates = extractFileUpdatesFromContent(content);
       if (updates.length > 0 && workdir) {
         try {
-          applyFileUpdatesInWorkdir(workdir, updates, { readOnlyFiles: task?.publicTestFiles });
+          applyFileUpdatesInWorkdir(workdir, updates, {
+            readOnlyFiles: [...(task?.publicTestFiles ?? []), ...(task?.contextFiles ?? [])],
+          });
         } catch (err) {
           return {
             status: 'failed',
@@ -1365,6 +1381,8 @@ export function parseCliArgs(argv) {
     transport: 'gfg-relay',
     mcpUrl: process.env.AXON_MCP_URL || DEFAULT_POOL_MCP_URL,
     treatmentMode: 'credits-first',
+    suite: 'v1',
+    timeoutMs: null,
     outDir: null,
     baselineSha: null,
     baseUrl: process.env.AXON_AUDIT_BASE_URL || DEFAULT_GFG_BASE_URL,
@@ -1411,6 +1429,18 @@ export function parseCliArgs(argv) {
         throw new Error(`Invalid --treatment-mode "${next}": expected credits-first or relay-tier`);
       }
       opts.treatmentMode = next;
+    } else if (arg === '--suite') {
+      const next = argv[++i];
+      if (next !== 'v1' && next !== 'long-horizon') {
+        throw new Error(`Invalid --suite "${next}": expected v1 or long-horizon`);
+      }
+      opts.suite = next;
+    } else if (arg === '--timeout-ms') {
+      const parsed = parsePositiveInt(argv[++i], '--timeout-ms');
+      if (parsed <= 0) {
+        throw new Error('Invalid value for --timeout-ms: expected positive integer');
+      }
+      opts.timeoutMs = parsed;
     } else if (arg === '--out-dir') {
       const next = argv[++i];
       if (!next) throw new Error('--out-dir requires a path');
@@ -1456,6 +1486,8 @@ function printHelp() {
     '  --transport <mode>         Transport: gfg-relay (default) or pool-mcp.',
     `  --mcp-url <url>            4771 Pool MCP URL (default: ${DEFAULT_POOL_MCP_URL}).`,
     '  --treatment-mode <mode>    pool-mcp treatment routing: credits-first (default) or relay-tier.',
+    '  --suite <suite>            Benchmark suite: v1 (default) or long-horizon.',
+    '  --timeout-ms <ms>          Per-attempt timeout override in milliseconds.',
     `  --out-dir <dir>            Output directory (default: ${DEFAULT_DRY_RUN_OUT_DIR} for dry-run).`,
     '  --baseline <sha>           Baseline commit SHA (default: git rev-parse HEAD).',
     `  --base-url <url>           Relay base URL (default: ${DEFAULT_GFG_BASE_URL}).`,
@@ -1474,7 +1506,11 @@ export async function runCli(argv = process.argv.slice(2), { axonRepoRoot = proc
   }
 
   const baselineSha = resolveBaselineSha(opts.baselineSha, axonRepoRoot);
-  const manifest = buildFrozenManifest({ baselineSha });
+  const manifest = buildFrozenManifest({
+    baselineSha,
+    suite: opts.suite,
+    ...(opts.timeoutMs != null ? { timeoutMs: opts.timeoutMs } : {}),
+  });
   const manifestDigest = validateManifestDigest(manifest);
 
   if (opts.mode === 'dry-run') {
@@ -1526,7 +1562,7 @@ export async function runCli(argv = process.argv.slice(2), { axonRepoRoot = proc
   const selectedTasks = opts.mode === 'smoke' ? [opts.smokeTaskId] : undefined;
 
   if (opts.mode === 'smoke' && !getBenchmarkTask(opts.smokeTaskId)) {
-    const known = listBenchmarkTasks().map(t => t.taskId).join(', ');
+    const known = listBenchmarkTasks({ suite: opts.suite }).map(t => t.taskId).join(', ');
     throw new Error(`Unknown smoke taskId "${opts.smokeTaskId}". Available: ${known}`);
   }
 
