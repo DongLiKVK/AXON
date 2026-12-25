@@ -114,3 +114,49 @@ node scripts/cost-audit/audit.mjs `
 ```
 
 待取得授权脱敏的真实数据集后，按 `templates/observed-*.json` 填入并先由 `freezePairedProtocol()` 生成 `manifestDigest`，再运行第 2、3 条命令即可完成离线交叉复算。
+
+## 6. 12 题跨语言泛化基准与 Gfg 中转站对账工具（阶段 1 已就绪，待实跑）
+
+> 说明：本节仅表示阶段 1 的 12 题基准夹具、冻结协议与离线对账链路已就绪；真实收费实跑尚未执行，第 1 节中的结论边界（`savingsClaimAllowed: false`）保持不变。
+
+### 6.1 12 题跨语言基准矩阵与防作弊验收
+
+- **分层配比**：共 12 题（`4 tuning` + `8 heldout`，对照组/实验组严格 `6/6` 先后交替）；语言覆盖 **Rust / TypeScript / Python 各 4 题**；难度覆盖 **简单 / 中等 / 困难各 4 题**；仓库来源为 **axon-rs 内部 2 题 + 外部陌生微型仓库 10 题**。
+- **独立双层验收**：每题在全新隔离工作目录运行，独立验收器同时执行**公开测试防稀释校验**（核对公开测试文件哈希，防止模型删改或弱化测试）与**隐藏回归测试**，并在 `finally` 中自动清理工作目录。
+
+### 6.2 双密钥硬封顶与 `CNY_micro` 整数记账
+
+- **双密钥隔离**：对照组（`single_model:gpt-relay`，固定 `gpt-6.3-astra`）与实验组（`axon:v41-tier-escalate`，优先 `deepseek-v4.1-flash-1214` / 可选本地免费槽位，仅验收失败时携带脱敏负反馈升级至 `gpt-6.3-astra`）分别使用独立中转站密钥 `axon-audit-ctrl`（`AXON_AUDIT_CTRL_API_KEY`）与 `axon-audit-treat`（`AXON_AUDIT_TREAT_API_KEY`），分组均为 `default 1X`，每把密钥平台侧硬封顶 `¥20`，客户端同时强制 `maxPaidCalls` 上限与调用间 `quietGapMs` 静默间隔。
+- **整数微元对账**：导出 Gfg 账单后由 `import-gfg-logs.mjs` 转为 `CNY_micro`（`1/1,000,000` 元）非负整数记账，全部失败/重试/取消调用均保留在分子中，绝不打印或落盘原始密钥。
+
+### 6.3 阶段 1 离线演练与阶段 2 实跑 / 对账命令示例
+
+```bash
+# 阶段 1：默认安全离线演练（零网络请求，生成并校验 manifest.json）
+node scripts/cost-audit/run-paired-audit.mjs --dry-run
+
+# 阶段 1（可选）：附加离线基线必败 + 清理冒烟自检（仍零网络请求）
+node scripts/cost-audit/run-paired-audit.mjs --dry-run --verify-fixtures
+
+# 阶段 2（需显式确认与双密钥环境变量）：单题冒烟或 12 题全量实跑
+# export AXON_AUDIT_CTRL_API_KEY=...
+# export AXON_AUDIT_TREAT_API_KEY=...
+node scripts/cost-audit/run-paired-audit.mjs --smoke <taskId> --confirm-paid-run
+node scripts/cost-audit/run-paired-audit.mjs --run-all --confirm-paid-run --out-dir .local/runs/cost-audit-phase2-live
+
+# 阶段 2 账单导入：从 https://api.thatgfsj.xyz/usage-logs/common 分别导出两把密钥日志后导入
+node scripts/cost-audit/import-gfg-logs.mjs \
+  --raw-run .local/runs/cost-audit-phase2-live/raw-run.json \
+  --manifest .local/runs/cost-audit-phase2-live/manifest.json \
+  --ctrl-logs .local/runs/cost-audit-phase2-live/gfg-ctrl-logs.json \
+  --treat-logs .local/runs/cost-audit-phase2-live/gfg-treat-logs.json \
+  --out-dir .local/runs/cost-audit-phase2-live/observed
+
+# 阶段 2 离线交叉审计：输出机器可读 JSON 与中文 Markdown 报告
+node scripts/cost-audit/audit.mjs \
+  .local/runs/cost-audit-phase2-live/observed/control.observed.json \
+  .local/runs/cost-audit-phase2-live/observed/treatment.observed.json \
+  --manifest .local/runs/cost-audit-phase2-live/manifest.json \
+  --out-json .local/runs/cost-audit-phase2-live/audit-report.json \
+  --out-md .local/runs/cost-audit-phase2-live/audit-report.md
+```

@@ -1,0 +1,99 @@
+# Axon Cost Audit Pool Configuration Template (Secret-Free)
+#
+# Schema matches `crates/axon-pool/src/config.rs` (`PoolConfig`, schema_version = 1).
+#
+# Local Environment Setup (NEVER commit plaintext API keys or secrets):
+#   Create two dedicated Gfg relay keys with a ¥20 cap each:
+#     - `axon-audit-ctrl`  -> export as AXON_AUDIT_CTRL_API_KEY
+#     - `axon-audit-treat` -> export as AXON_AUDIT_TREAT_API_KEY
+#
+#   PowerShell (current session):
+#     $env:AXON_AUDIT_CTRL_API_KEY  = "<your-axon-audit-ctrl-key>"
+#     $env:AXON_AUDIT_TREAT_API_KEY = "<your-axon-audit-treat-key>"
+#
+#   Bash / Zsh (current session):
+#     export AXON_AUDIT_CTRL_API_KEY="<your-axon-audit-ctrl-key>"
+#     export AXON_AUDIT_TREAT_API_KEY="<your-axon-audit-treat-key>"
+#
+# Keep keys strictly in local environment variables; never paste plaintext keys into
+# this file, copied configs under git, logs, or commit history.
+
+schema_version = 1
+
+[policy]
+max_cost_tier = "paid_low"
+# Strictly serial execution for clean Gfg usage-log timestamp alignment.
+max_global_concurrency = 1
+max_cli_concurrency = 1
+allow_external_writer = false
+outbound_secret_policy = "block"
+
+[mission]
+run_mode = "auto"
+privacy_mode = "standard"
+daily_budget_units = 2000
+
+[[endpoints]]
+id = "audit-ctrl-gpt"
+display_name = "Audit Control · GPT-6.3-Astra"
+family = "openai"
+base_url = "https://api.thatgfsj.xyz/v1"
+api_key_env = "AXON_AUDIT_CTRL_API_KEY"
+model = "gpt-6.3-astra"
+allowed_models = ["gpt-6.3-astra"]
+cost_tier = "paid_low"
+rank = 100
+max_concurrency = 1
+timeout_ms = 120000
+supports_tools = true
+is_relay = true
+
+[[endpoints]]
+id = "audit-treat-ds"
+display_name = "Audit Treatment · DeepSeek-V4.1-Flash-1214"
+family = "deepseek"
+base_url = "https://api.thatgfsj.xyz/v1"
+api_key_env = "AXON_AUDIT_TREAT_API_KEY"
+model = "deepseek-v4.1-flash-1214"
+allowed_models = ["deepseek-v4.1-flash-1214"]
+cost_tier = "paid_low"
+rank = 60
+max_concurrency = 1
+timeout_ms = 120000
+supports_tools = true
+is_relay = true
+
+[[endpoints]]
+id = "audit-treat-gpt"
+display_name = "Audit Treatment Escalate · GPT-6.3-Astra"
+family = "openai"
+base_url = "https://api.thatgfsj.xyz/v1"
+api_key_env = "AXON_AUDIT_TREAT_API_KEY"
+model = "gpt-6.3-astra"
+allowed_models = ["gpt-6.3-astra"]
+cost_tier = "paid_low"
+rank = 95
+max_concurrency = 1
+timeout_ms = 120000
+supports_tools = true
+is_relay = true
+
+# Optional LAN GPU free_pool endpoint example:
+# Uncomment and point `base_url` to your local/LAN OpenAI-compatible server so
+# Treatment can exercise free-first routing before escalating to paid_low relays.
+# (`api_key_env` is intentionally omitted for unauthenticated LAN endpoints.)
+#
+# [[endpoints]]
+# id = "lan-qwen35-9b"
+# display_name = "LAN GPU · Qwen3.5-9B (Free Pool)"
+# family = "qwen"
+# base_url = "http://<LAN-HOST>:8000/v1"
+# model = "qwen3.5-9b"
+# allowed_models = ["qwen3.5-9b"]
+# cost_tier = "free_pool"
+# rank = 50
+# max_concurrency = 1
+# timeout_ms = 120000
+# allow_private_network = true
+# supports_tools = true
+# is_relay = false
