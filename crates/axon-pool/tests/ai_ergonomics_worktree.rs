@@ -167,7 +167,7 @@ fn overlay_uncommitted_false_rejects_and_true_overlays_and_applies_safely() {
     assert_eq!(fs::read_to_string(wt.worktree_path().join("src/lib.rs")).unwrap(), lib_wip);
     assert_eq!(fs::read_to_string(wt.worktree_path().join("src/wip.rs")).unwrap(), wip_initial);
     assert_eq!(
-        fs::read_to_string(wt.worktree_path().join("src/unrelated.rs")).unwrap(),
+        fs::read_to_string(wt.worktree_path().join("src/unrelated.rs")).unwrap().replace("\r\n", "\n"),
         "pub fn unrelated() -> i32 { 3 }\n"
     );
 
