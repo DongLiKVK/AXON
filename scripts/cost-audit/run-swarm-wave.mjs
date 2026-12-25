@@ -8,7 +8,7 @@
  * ./benchmark/swarm-waves.mjs so this file stays a thin orchestration layer.
  */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -335,10 +335,65 @@ function tasksOf(spec) {
 const taskIdOf = task => task?.id ?? task?.taskId ?? task?.task_id ?? 'unknown-task';
 const stageOf = task => (Number.isFinite(Number(task?.stage)) ? Number(task.stage) : 1);
 
-function buildPrompt(task) {
+const CONTEXT_MAX_FILE_BYTES = 4096;
+const CONTEXT_MAX_TOTAL_BYTES = 10240;
+
+function readOnlyContextPaths(task, tasksById) {
+  const paths = [];
+  const seen = new Set();
+  const excluded = new Set();
+  for (const rel of Array.isArray(task?.hiddenTests) ? task.hiddenTests : []) {
+    if (typeof rel === 'string') excluded.add(rel);
+  }
+  for (const rel of Array.isArray(task?.ownedFiles) ? task.ownedFiles : []) {
+    if (typeof rel === 'string') excluded.add(rel);
+  }
+  const push = value => {
+    if (typeof value !== 'string') return;
+    const rel = value.trim();
+    if (!rel || seen.has(rel) || excluded.has(rel)) return;
+    seen.add(rel);
+    paths.push(rel);
+  };
+  for (const rel of Array.isArray(task?.publicTestFiles) ? task.publicTestFiles : []) push(rel);
+  for (const depId of Array.isArray(task?.dependsOn) ? task.dependsOn : []) {
+    const dep = tasksById?.get?.(depId);
+    for (const rel of Array.isArray(dep?.ownedFiles) ? dep.ownedFiles : []) push(rel);
+  }
+  return paths;
+}
+
+function packReadOnlyContext(task, repoDir, tasksById) {
+  const root = path.resolve(repoDir);
+  const prefix = `${root}${path.sep}`;
+  const sections = [];
+  let totalBytes = 0;
+  for (const rel of readOnlyContextPaths(task, tasksById)) {
+    const abs = path.resolve(root, rel);
+    if (!abs.startsWith(prefix)) continue;
+    if (!existsSync(abs)) continue;
+    let content;
+    try {
+      content = readFileSync(abs, 'utf8');
+    } catch {
+      continue;
+    }
+    const bytes = Buffer.byteLength(content, 'utf8');
+    if (bytes > CONTEXT_MAX_FILE_BYTES) continue;
+    if (totalBytes + bytes > CONTEXT_MAX_TOTAL_BYTES) continue;
+    totalBytes += bytes;
+    sections.push(`### ${rel}\n\`\`\`\n${content}\n\`\`\``);
+  }
+  if (!sections.length) return '';
+  return `\n\n## Read-Only Reference Context (DO NOT MODIFY)\n\n${sections.join('\n\n')}`;
+}
+
+export function buildPrompt(task, repoDir = null, tasksById = null) {
   const base = typeof task?.prompt === 'string' ? task.prompt : '';
   const owned = Array.isArray(task?.ownedFiles) ? task.ownedFiles.join(', ') : '';
-  return `${base}\n\n## Scope\nOnly modify these owned files: ${owned}\nRun the public verification command before finishing.`;
+  const prompt = `${base}\n\n## Scope\nOnly modify these owned files: ${owned}\nRun the public verification command before finishing.`;
+  if (typeof repoDir !== 'string' || !repoDir.trim()) return prompt;
+  return `${prompt}${packReadOnlyContext(task, repoDir, tasksById)}`;
 }
 
 function newTaskRecord(task) {
@@ -545,7 +600,8 @@ export async function runSwarmWave(options = {}, deps = {}) {
   };
 
   const runTask = async ({ task, record }) => {
-    const prompt = buildPrompt(task);
+    const tasksById = new Map(tasks.map(item => [taskIdOf(item), item]));
+    const prompt = buildPrompt(task, repoDir, tasksById);
     const primary = await callAndWait('axon_dispatch', {
       role: 'writer',
       isolation: 'worktree',

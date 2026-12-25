@@ -274,7 +274,6 @@ fn http_tool_writer_multi_turn_read_edit_verify_self_repair_and_usage() {
             40,
             30,
         ),
-        text_resp("fixed", 180, 50, 10),
     ]);
 
     let ep = EndpointConfig {
@@ -337,8 +336,9 @@ fn http_tool_writer_multi_turn_read_edit_verify_self_repair_and_usage() {
             .contains('1')
     );
     assert!(wt.inspect_changes(&owned).is_ok());
-    assert_eq!(receipt.writer_turns, Some(5));
+    assert_eq!(receipt.writer_turns, Some(4));
     assert_eq!(receipt.verify_passed, Some(true));
+    assert_eq!(receipt.finish_reason, "verified_fast_finish");
 
     assert_eq!(
         (
@@ -346,7 +346,7 @@ fn http_tool_writer_multi_turn_read_edit_verify_self_repair_and_usage() {
             receipt.usage.cached_tokens,
             receipt.usage.completion_tokens
         ),
-        (Some(700), Some(150), Some(100))
+        (Some(520), Some(100), Some(90))
     );
     let conn = Connection::open(&db_path).expect("open sqlite");
     let row: (i64, i64, i64) = conn
@@ -356,7 +356,7 @@ fn http_tool_writer_multi_turn_read_edit_verify_self_repair_and_usage() {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .expect("query dispatch_log");
-    assert_eq!(row, (700, 150, 100));
+    assert_eq!(row, (520, 100, 90));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -8,6 +8,7 @@ import {
   ESCALATION_SLOT,
   PRIMARY_MODEL,
   ESCALATION_MODEL,
+  buildPrompt,
   estimateCostCny,
   detectCircuitBreakerSignal,
   evaluateFastPath,
@@ -252,4 +253,51 @@ test('runSwarmWave waits through axon_wait timedOut envelopes and reads nested r
     assert.equal(summary.tasks[0].attempts[0].diagnostic, 'all_public_and_hidden_ok');
     assert.equal(waitCalls, 2);
   });
+});
+
+test('buildPrompt packs bounded read-only publicTestFiles and dependsOn files while excluding hiddenTests and ownedFiles', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'swarm-wave-prompt-'));
+  try {
+    mkdirSync(path.join(dir, 'tests'), { recursive: true });
+    writeFileSync(path.join(dir, 'owned.ts'), 'export const OWNED_SENTINEL = "owned-body-sentinel";\n');
+    writeFileSync(path.join(dir, 'dep.py'), 'DEP_SENTINEL = "dep-body-sentinel"\n');
+    writeFileSync(
+      path.join(dir, 'tests/pub.test.ts'),
+      'export const PUBLIC_TEST_SENTINEL = "public-test-body-sentinel";\n',
+    );
+    writeFileSync(path.join(dir, 'tests/hidden.test.ts'), 'export const HIDDEN_TEST_SENTINEL = "SECRET";\n');
+
+    const prompt = buildPrompt(
+      {
+        taskId: 't2',
+        prompt: 'fix it',
+        ownedFiles: ['owned.ts'],
+        publicTestFiles: ['tests/pub.test.ts'],
+        dependsOn: ['t1'],
+        hiddenTests: { 'tests/hidden.test.ts': 'SECRET' },
+      },
+      dir,
+      new Map([['t1', { taskId: 't1', ownedFiles: ['dep.py'] }]]),
+    );
+
+    assert.equal(typeof prompt, 'string');
+    const marker = 'Read-Only Reference Context';
+    const markerIndex = prompt.indexOf(marker);
+    assert.notEqual(markerIndex, -1, 'prompt should contain a Read-Only Reference Context section');
+    const readOnlySection = prompt.slice(markerIndex);
+
+    assert.ok(readOnlySection.includes('tests/pub.test.ts'), 'public test path should be packed read-only');
+    assert.ok(readOnlySection.includes('public-test-body-sentinel'), 'public test content should be packed read-only');
+    assert.ok(readOnlySection.includes('dep.py'), 'dependency owned file path should be packed read-only');
+    assert.ok(readOnlySection.includes('dep-body-sentinel'), 'dependency owned file content should be packed read-only');
+
+    assert.ok(!prompt.includes('SECRET'), 'hidden test body must never be packed');
+    assert.ok(!prompt.includes('hidden.test.ts'), 'hidden test path must never be packed');
+    assert.ok(
+      !readOnlySection.includes('owned-body-sentinel'),
+      'the task owned file content must not be packed in the read-only section',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -46,7 +46,8 @@ Follow these rules strictly:\n\
 3. Prefer edit_file(mode=\"replace\") with 2-3 unique surrounding context lines; use mode=\"write\" only for new files or existing files with <= 300 lines.\n\
 4. Never write lazy placeholders (// ..., /* ... */, # ..., or ... unchanged).\n\
 5. Never fabricate test or verification results; call run_verify when available after editing.\n\
-6. Stop and return a concise summary once all edits are applied (and verified if run_verify is enabled).";
+6. Stop and return a concise summary once all edits are applied (and verified if run_verify is enabled).\n\
+7. Batch independent read_file calls in one turn, and when ready you may call edit_file and run_verify together in the same turn.";
 
 /// Configuration for [`run_http_tool_writer`].
 #[derive(Debug, Clone)]
@@ -197,6 +198,36 @@ pub fn run_http_tool_writer(
 
         if !step.tool_calls.is_empty() {
             process_writer_tool_calls(&step.tool_calls, cfg, cancel, &mut session, &mut state)?;
+            let called_verify = step
+                .tool_calls
+                .iter()
+                .any(|c| c.function.name == "run_verify");
+            if called_verify
+                && state.edits_applied > 0
+                && state.verify_runs > 0
+                && state.verify_passed
+                && !state.dirty_since_last_verify
+            {
+                return Ok(HttpWriterOutcome {
+                    text: format!(
+                        "Applied {} edit(s) and verified passing in {} turn(s).",
+                        state.edits_applied, state.turns_used
+                    ),
+                    model: last_model,
+                    finish_reason: "verified_fast_finish".to_string(),
+                    usage: state.total_usage.clone(),
+                    turns_used: state.turns_used,
+                    edits_applied: state.edits_applied,
+                    verify_runs: state.verify_runs,
+                    verify_passed: state.verify_passed,
+                    latency_ms: state.t0.elapsed().as_millis() as u64,
+                    verify_ms: state.verify_ms,
+                    redaction_hits: state.redaction_hits,
+                    redaction_categories: state.redaction_categories.clone(),
+                    prefix_hash: session.prefix_hash.clone(),
+                    prefix_bytes: session.prefix_bytes,
+                });
+            }
             match loop_guard.observe_turn(&step.tool_calls, state.edits_applied) {
                 crate::http_writer_loop::LoopGuardAction::Continue => {}
                 crate::http_writer_loop::LoopGuardAction::Nudge(msg) => {
