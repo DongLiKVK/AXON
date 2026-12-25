@@ -183,6 +183,16 @@
       "path": ".local/runs/swarm-scale-stage2/lan-gpu-scale.json",
       "time": 1798182300000,
       "body": "AXON evaluation \"run_eval_eb6f5a7_20261225\" swarm_stage2_gen3_eb6f5a7"
+    },
+    {
+      "path": ".local/runs/overnight-evo-batch2/loop-summary.json",
+      "time": 1798198200000,
+      "body": "AXON evaluation \"run_eval_41f15ec_20261225_overnight\" evo_7gen_10promoted_blind_4of4"
+    },
+    {
+      "path": ".local/runs/cost-audit-real-12pairs/audit-report.json",
+      "time": 1798198920000,
+      "body": "AXON evaluation \"run_audit_gfg_cd2eb17_20261225\" gfg_csv_12pairs_rmb_minus_76_88pct"
     }
   ],
   "peers": [
@@ -980,20 +990,7 @@
           "evidence": "7 → 8 分（+1）。Axon-Rust.html 完成五栏统一架构与源/产物解耦重构（scripts/dashboard/，2.32MB→1.21MB，旧蓝图剥离外链），覆盖总览/架构/健康与能力/迭代与想法/历史档案且 390px 移动端零溢出。"
         }
       }
-    }
-  ],
-  "supersededReviews": [
-    {
-      "runId": "run_ab1460bb6d31436bbbd44bc2eaa303e4",
-      "changes": {
-        "Windows 沙箱": {
-          "score": 7,
-          "evidence": "维持 7 分。最低 L2 由宿主决定，worker 覆写与 L3 降级被拒，配置失败未在宿主执行。实机 4 个 worker 完成 5 次隔离验证，急停归零。预算自举拒绝 1 项，合并后 11 项通过，回放 16 事件。无虚拟化仅模拟，跨运行总限额和 VM 后端未实现。见 .local/runs/security-r1-mxyqr5le/ 下 managed-final.log、bootstrap-budget.log 和 doctor.json。"
-        }
-      }
-    }
-  ],
-  "reviews": [
+    },
     {
       "runId": "run_eval_41f15ec_20261225_overnight",
       "time": "2026-12-25T20:30:00+09:00",
@@ -1033,6 +1030,28 @@
         "真实成本收益证明": {
           "score": 7,
           "evidence": "4 → 7 分（+3）。导入 d:\\下载\\usage-logs-20261225-20261225.csv（窗口内 18 条扣款 + 1 条未计费 HTTP 503 + 12 条免费零账单，5 条窗口前冒烟 ¥0.037070 排除），裁判脚本 audit.mjs 零改动复核：comparable=true、0 issues、recomputeTaskPair 12/12 一致、toolStatus=verified、realBenefitStatus=verified_treatment_advantage。净实付对照 ¥0.189040 vs 实验 ¥0.043698（-¥0.145342 / -76.88%），合格交付 11/12 持平，单次合格交付 ¥0.017185 → ¥0.003973（反例 1/2 均未触发）。升 8–9 分仍待多仓/多商业供应商长周期复测。"
+        }
+      }
+    },
+    {
+      "runId": "run_rollback_credits_caveat_20261225",
+      "time": "2026-12-25T21:05:00+09:00",
+      "note": "口径回调：个人免费积分池不代表外部付费用户，回调真实成本收益证明 7→5，待 12 道泛化性长程题纯商业 API 对照",
+      "changes": {
+        "真实成本收益证明": {
+          "score": 5,
+          "evidence": "7 → 5 分（回调）。前序 12 对核账虽证实 audit.mjs 链路可用（comparable=true、0 issues）且强脑调用降 81.2%，但实验组 10 题按 ¥0 计费依赖个人免费积分池（deepseek-credits-pool），不能外推至外部付费用户。待完成 12 道全新泛化性长程题双组纯商业付费 API（relay-tier）Gfg 核账后再评 7+ 分。"
+        }
+      }
+    }
+  ],
+  "supersededReviews": [
+    {
+      "runId": "run_ab1460bb6d31436bbbd44bc2eaa303e4",
+      "changes": {
+        "Windows 沙箱": {
+          "score": 7,
+          "evidence": "维持 7 分。最低 L2 由宿主决定，worker 覆写与 L3 降级被拒，配置失败未在宿主执行。实机 4 个 worker 完成 5 次隔离验证，急停归零。预算自举拒绝 1 项，合并后 11 项通过，回放 16 事件。无虚拟化仅模拟，跨运行总限额和 VM 后端未实现。见 .local/runs/security-r1-mxyqr5le/ 下 managed-final.log、bootstrap-budget.log 和 doctor.json。"
         }
       }
     }

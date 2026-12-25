@@ -1,12 +1,12 @@
 {
-  "evaluatedAt": "2026-12-25 20:42 (UTC+9)",
+  "evaluatedAt": "2026-12-25 21:05 (UTC+9)",
   "commit": "cd2eb17",
   "fullCommit": "cd2eb172d9f96d19f16380d01bcdd63be14b30f6",
   "describe": "v0.2.0-rc.1-144-gcd2eb17",
   "binarySha256": "CE322F00 (main@89913e2 release daemon; 后续仅改动 JS 脚手架与测试)",
-  "overallScore": 88.9,
+  "overallScore": 88.7,
   "grade": "A-",
-  "verdict": "真实 Gfg CSV 核账通过（88.9 / A-，17 维 134/170，≤5 短板缩至 1 项：商业化成熟度 3）：12 对同口径配对对照 ¥0.189040 vs 实验 ¥0.043698（-76.88%，单次合格交付 ¥0.017185→¥0.003973，comparable=true，0 issues）。",
+  "verdict": "按用户严谨口径回调（88.7 / A-，17 维 132/170，≤5 短板 2 项：真实成本收益证明 5、商业化成熟度 3）：核账工具链路已实测跑通且强脑调用降 81.2%，但个人免费积分池不可代表外部付费用户，正新建 12 道跨语言泛化长程题做双组纯商业付费 API（relay-tier）对照。",
   "indices": [
     {
       "name": "内核与安全隔离",
@@ -25,9 +25,9 @@
     {
       "name": "17维技术能力成熟度",
       "weight": 25,
-      "score": 79,
+      "score": 78,
       "tone": "doing",
-      "summary": "总分 134 / 170（均分 7.88 / 10），较上轮 41f15ec +3 分（真实成本收益证明 4→7）；15 项达 7–9 分，≤5 分短板缩至 1 项（商业化成熟度 3）。"
+      "summary": "总分 132 / 170（均分 7.76 / 10），因剔除个人免费积分池外推口径，真实成本收益证明回调 7→5；14 项达 7–9 分，≤5 分短板 2 项（真实成本收益证明 5、商业化成熟度 3）。"
     },
     {
       "name": "代码结构与可维护性",
@@ -41,7 +41,7 @@
       "weight": 15,
       "score": 89,
       "tone": "done",
-      "summary": "线上 4771 守护进程运行 89913e2 release 二进制（SHA-256 CE322F00...，含 TLS 握手超时与显式 slotId 钉选修复），git worktree list 仅剩主仓，axon_memory.py verify 全绿。扣分：未推送 origin/main、scripts/dashboard/ 待入库、尚未发布签名正式版标签。"
+      "summary": "线上 4771 守护进程运行 89913e2 release 二进制（SHA-256 CE322F00...，含 TLS 握手超时与显式 slotId 钉选修复），git worktree list 仅剩主仓，axon_memory.py verify 全绿。扣分：未推送 origin/main、尚未发布签名正式版标签。"
     }
   ],
   "pillars": [
@@ -81,7 +81,7 @@
         "自主生成自身修复",
         "自动版本进化"
       ],
-      "note": "live axon_mission 无人工补丁合入 2d4a211 + Gen-3 L3 真实晋升 + 并发盲修/进化循环接通 4771（均分 7.33）"
+      "note": "7 代自举进化 10/14 晋升（+1 晚落地、+33 回归测试、0 回滚）+ 并发盲修 4/4 (100%，8/8 隐藏测试)（均分 8.00）"
     },
     {
       "name": "实证收益、体验与商业化",
@@ -90,7 +90,7 @@
         "产品易用性",
         "商业化成熟度"
       ],
-      "note": "五栏看板解耦重构（2.32MB→1.21MB，移动端零溢出）上线，亟待首批 12 对真实供应商账单配对与签名发行（均分 5.00）"
+      "note": "核账链路已通但个人免费积分池不外推（成本证明回调 5 分），正新建 12 道泛化长程题跑纯商业 API 对照（均分 5.33）"
     }
   ],
   "crates": [
@@ -301,17 +301,24 @@
   ],
   "actions": [
     {
-      "prio": "P1",
+      "prio": "P0",
       "tone": "doing",
-      "title": "扩大真实账单样本至多仓/多商业供应商并重跑 7 节点 LAN GPU 并发复测",
-      "detail": "首个 12 对单仓审计已证实 -76.88%（成本证明 7 分）；下一步补充非积分池商业低价模型与多仓样本（冲击 8–9 分）并收紧 6 条 ratchet_warns。",
+      "title": "新建 12 道跨语言泛化长程题并跑双组纯商业付费 API（relay-tier）对照（成本证明 5→7+）",
+      "detail": "摒弃个人免费积分池，对照组走 gpt-6.3-astra，实验组走商业付费低价 DeepSeek API 打底 + gpt-6.3-astra 兜底，完成后经 Gfg CSV 核账再重新评分。",
+      "cmd": "node scripts/cost-audit/run-paired-audit.mjs --suite long-horizon --transport pool-mcp --treatment-mode relay-tier --dry-run"
+    },
+    {
+      "prio": "P1",
+      "tone": "todo",
+      "title": "重跑 7 节点 LAN GPU 并发复测并收紧 6 条 ratchet_warns",
+      "detail": "放宽输出预算重跑并发波次，并评估将余下 11 个棘轮超限文件压至 1,200 行以下。",
       "cmd": "python -I -B -X utf8 scripts/check_code_health.py --report"
     },
     {
       "prio": "P2",
       "tone": "todo",
-      "title": "提交 scripts/dashboard/、按需推送本地 main 并推进客户端底座与签名发行（商业化 3→6）",
-      "detail": "本轮改动均保留在本地 main（未推送远程）；后续可按需推送、补齐 axon-client-foundation 剩余 6 模块并打包签名发行版。",
+      "title": "推进 axon-client-foundation 剩余 6 模块与签名发行（商业化 3→6）",
+      "detail": "当前代码已同步至 origin/main（568334f），后续补齐客户端底座模块并打包签名发行版。",
       "cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline --workspace"
     }
   ],
@@ -437,13 +444,13 @@
       "Windows 沙箱": "补齐跨运行全局资源配额、磁盘写入限额及 L3 虚拟机隔离后端。",
       "形式化验证": "保持每次推送 Linux CI Lean4 + 6 项 Kani 常绿，并逐步将符号证明覆盖扩展至 Staging 合入与波次租约核心不变量。",
       "自举验证": "将 axon_mission 自主修复与 merge_queue --sync-map 常态化接入多代缺陷回归，覆盖更多核心 crate。",
-      "自主生成自身修复": "完成 run-blind.mjs 在 4771 上的多任务并发盲修收口，产出真实盲修通过率与隐藏测试零泄露证明。",
-      "自动版本进化": "完成 evolution/loop.mjs 连续 5–10 代 dataKind=real 演化实跑，验证跨代踏脚石采样、未见任务晋升与退化自动回退。",
-      "真实成本收益证明": "采集首批 12 对授权脱敏的同任务真实请求回执与供应商账单，填入 observed 模板产出实测单位合格交付成本。",
-      "产品易用性": "将 scripts/dashboard/ 纳入版本库并发布带代码签名的一键安装发行包，记录外部开发者首次独立跑通耗时。",
+      "自主生成自身修复": "扩展多文件/低提示真实缺陷盲修集，并将失败槽位切换与隐藏测试零泄露验证接入常态回归。",
+      "自动版本进化": "运行跨批次 10+ 代无人值守进化与未见任务留出验证，补齐自动晋级/退化回退曲线。",
+      "真实成本收益证明": "扩展至跨仓库、多商业供应商与长周期/低提示任务集（含弱本地小模型对照），验证复现稳定性。",
+      "产品易用性": "发布带代码签名的一键安装发行包，并记录外部开发者首次独立跑通耗时。",
       "商业化成熟度": "发布正式签名版本（脱离 rc 开发态），积累外部真实用户留存、长期交付成功率与商业授权闭环。"
     },
     "prevLabel": "940a899"
   },
-  "headline": "12 对真实 RMB 核账通过（-76.88%，11/12 持平），健康度 88.9 (A-)"
+  "headline": "口径严谨回调成本证明至 5 分，启动 12 道泛化长程题纯商业 API 对照"
 }
