@@ -141,6 +141,9 @@ pub(super) fn snapshot_job_for_json(state: &DaemonState, snap: JobSnapshot) -> V
                 "status": "failed",
                 "error": snap.error.unwrap_or_else(|| "job failed".into()),
             });
+            if let Some(res) = snap.result {
+                obj["result"] = res;
+            }
             if snap.retryable {
                 obj["retryable"] = json!(true);
                 if let Some(p) = snap.failed_worktree_path {

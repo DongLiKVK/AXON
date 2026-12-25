@@ -101,8 +101,9 @@ pub(crate) struct ActiveKernelAttempt {
 
 /// Current wall-clock time in Unix milliseconds.
 pub fn wall_now_ms() -> u64 {
-    let ok = SystemTime::now().duration_since(UNIX_EPOCH);
-    ok.map_or(0, |d| d.as_millis() as u64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Request submitted to [`PoolScheduler::dispatch_openai`] or [`PoolScheduler::dispatch_readonly`].
@@ -312,6 +313,7 @@ pub struct WriterDispatchRequest {
     pub max_cost_tier: CostTier,
     pub model: Option<String>,
     pub family: Option<String>,
+    pub slot_id: Option<String>,
     pub max_tokens: Option<u32>,
     pub min_output_tokens: Option<u32>,
     pub exclude_slots: Vec<String>,
@@ -341,6 +343,7 @@ impl WriterDispatchRequest {
             max_cost_tier,
             model: None,
             family: None,
+            slot_id: None,
             max_tokens: None,
             min_output_tokens: None,
             exclude_slots: Vec::new(),
@@ -366,7 +369,7 @@ impl WriterDispatchRequest {
             }],
             model: self.model.clone(),
             family: self.family.clone(),
-            slot_id: None,
+            slot_id: self.slot_id.clone(),
             required_capabilities: Vec::new(),
             max_cost_tier: self.max_cost_tier,
             max_tokens: self.max_tokens,
@@ -1254,30 +1257,18 @@ impl PoolScheduler {
             .global_limiter
             .try_acquire()
             .map_err(|_| AdmissionCheck::BusyWaitable)?;
-        let writer_permit = match self.writer_limiter.try_acquire() {
-            Ok(p) => p,
-            Err(_) => {
-                drop(global_permit);
-                return Err(AdmissionCheck::BusyWaitable);
-            }
-        };
-        let batch_permit = match self.batch_limiter.try_acquire() {
-            Ok(p) => p,
-            Err(_) => {
-                drop(writer_permit);
-                drop(global_permit);
-                return Err(AdmissionCheck::BusyWaitable);
-            }
-        };
-        let cli_global_permit = match self.cli_global_limiter.try_acquire() {
-            Ok(p) => p,
-            Err(_) => {
-                drop(batch_permit);
-                drop(writer_permit);
-                drop(global_permit);
-                return Err(AdmissionCheck::BusyWaitable);
-            }
-        };
+        let writer_permit = self
+            .writer_limiter
+            .try_acquire()
+            .map_err(|_| AdmissionCheck::BusyWaitable)?;
+        let batch_permit = self
+            .batch_limiter
+            .try_acquire()
+            .map_err(|_| AdmissionCheck::BusyWaitable)?;
+        let cli_global_permit = self
+            .cli_global_limiter
+            .try_acquire()
+            .map_err(|_| AdmissionCheck::BusyWaitable)?;
         Ok(WriterPermits {
             _global_permit: global_permit,
             _writer_permit: writer_permit,

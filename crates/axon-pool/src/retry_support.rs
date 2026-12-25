@@ -23,9 +23,13 @@ pub const MAX_FOLDED_FAILURE_BYTES: usize = 4096;
 #[serde(rename_all = "camelCase")]
 pub struct WriterFailureDiag {
     pub slot_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
     pub failure_reason: String,
     pub failure_signature: Option<String>,
     pub verify_output: Option<String>,
+    #[serde(default)]
+    pub usage: Option<axon_provider::UsageReport>,
 }
 
 pub fn write_writer_failure_diag(
@@ -37,6 +41,7 @@ pub fn write_writer_failure_diag(
     };
     let clean = WriterFailureDiag {
         slot_id: diag.slot_id.clone(),
+        model: diag.model.clone(),
         failure_reason: diag.failure_reason.clone(),
         failure_signature: diag
             .failure_signature
@@ -46,6 +51,7 @@ pub fn write_writer_failure_diag(
             .verify_output
             .as_deref()
             .map(|s| redact_text_lossless(s).0),
+        usage: diag.usage.clone(),
     };
     let bytes = serde_json::to_vec_pretty(&clean)?;
     fs::write(parent.join(WRITER_FAILURE_DIAG_FILE), bytes)?;

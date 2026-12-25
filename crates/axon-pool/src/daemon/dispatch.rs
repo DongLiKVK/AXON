@@ -310,15 +310,19 @@ fn apply_receipt_completion(job: &mut DaemonJob, receipt: &DispatchReceipt, now:
     job.last_event = Some("已完成".into());
 }
 
-fn receipt_usage_json(receipt: &DispatchReceipt) -> Value {
+fn usage_report_json(usage: &axon_provider::UsageReport) -> Value {
     json!({
-        "promptTokens": receipt.usage.prompt_tokens,
-        "cachedPromptTokens": receipt.usage.cached_tokens,
-        "completionTokens": receipt.usage.completion_tokens,
-        "totalTokens": receipt.usage.total_tokens,
-        "usageKnown": receipt.usage.usage_known,
-        "costKnown": matches!(receipt.usage.cost, axon_provider::CostVisibility::Known { .. }),
+        "promptTokens": usage.prompt_tokens,
+        "cachedPromptTokens": usage.cached_tokens,
+        "completionTokens": usage.completion_tokens,
+        "totalTokens": usage.total_tokens,
+        "usageKnown": usage.usage_known,
+        "costKnown": matches!(usage.cost, axon_provider::CostVisibility::Known { .. }),
     })
+}
+
+fn receipt_usage_json(receipt: &DispatchReceipt) -> Value {
+    usage_report_json(&receipt.usage)
 }
 
 fn run_sync_or_async<F>(
@@ -522,6 +526,7 @@ fn build_writer_retry_meta(
         max_cost_tier: common.requested_tier,
         model: common.model.clone(),
         family: common.family.clone(),
+        slot_id: common.slot_id.clone(),
         max_tokens: common.max_tokens,
         min_output_tokens: common.min_output_tokens,
         timeout_ms: common.timeout_ms,
@@ -575,6 +580,7 @@ fn dispatch_writer(
         max_cost_tier: common.requested_tier,
         model: common.model,
         family: common.family.clone(),
+        slot_id: common.slot_id,
         max_tokens: common.max_tokens,
         min_output_tokens: common.min_output_tokens,
         exclude_slots: common.exclude_slots.clone(),
@@ -709,6 +715,7 @@ pub(super) fn dispatch_writer_from_retry(
         max_cost_tier: meta.max_cost_tier,
         model: meta.model.clone(),
         family: meta.family.clone(),
+        slot_id: meta.slot_id.clone(),
         max_tokens: meta.max_tokens,
         min_output_tokens: meta.min_output_tokens,
         exclude_slots: meta.exclude_slots.clone(),
@@ -937,22 +944,60 @@ fn handle_writer_failure(
             wall_now_ms().saturating_add(crate::retry_support::DEFAULT_FAILED_WORKTREE_TTL_MS);
         let _ = wt.mark_retained_failed(expires_ms);
         let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(job) = jobs.map.get_mut(job_id)
-            && let Some(ref mut meta) = job.retry_meta
-        {
-            meta.failed_worktree_path = Some(wt.worktree_path().to_path_buf());
-            meta.failed_slot_id = diag
-                .as_ref()
-                .and_then(|d| d.slot_id.clone())
-                .or_else(|| job.slot_id.clone());
-            meta.failure_reason = Some(reason.to_string());
-            meta.verify_output = diag.and_then(|d| d.verify_output);
-            meta.failed_worktree_expires_ms = Some(expires_ms);
+        if let Some(job) = jobs.map.get_mut(job_id) {
+            if let Some(ref mut meta) = job.retry_meta {
+                meta.failed_worktree_path = Some(wt.worktree_path().to_path_buf());
+                meta.failed_slot_id = diag
+                    .as_ref()
+                    .and_then(|d| d.slot_id.clone())
+                    .or_else(|| job.slot_id.clone());
+                meta.failure_reason = Some(reason.to_string());
+                meta.verify_output = diag.as_ref().and_then(|d| d.verify_output.clone());
+                meta.failed_worktree_expires_ms = Some(expires_ms);
+            }
+            record_failed_writer_result(job, diag.as_ref(), reason, &err_msg);
         }
     } else {
         wt.cleanup();
+        let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(job) = jobs.map.get_mut(job_id) {
+            record_failed_writer_result(job, diag.as_ref(), reason, &err_msg);
+        }
     }
     finish_failed(state, job_id, err_msg);
+}
+
+fn record_failed_writer_result(
+    job: &mut DaemonJob,
+    diag: Option<&crate::retry_support::WriterFailureDiag>,
+    reason: &str,
+    err_msg: &str,
+) {
+    let Some(d) = diag else {
+        return;
+    };
+    if let Some(ref sid) = d.slot_id {
+        job.slot_id = Some(sid.clone());
+    }
+    if let Some(ref m) = d.model {
+        job.model = Some(m.clone());
+    }
+    if d.usage.is_some() || d.slot_id.is_some() || d.model.is_some() {
+        let usage = d
+            .usage
+            .as_ref()
+            .map(usage_report_json)
+            .unwrap_or(Value::Null);
+        job.result = Some(json!({
+            "ok": false,
+            "role": "writer",
+            "slotId": d.slot_id,
+            "model": d.model,
+            "failureReason": reason,
+            "error": err_msg,
+            "usage": usage,
+        }));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

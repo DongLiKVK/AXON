@@ -20,6 +20,7 @@ pub(in crate::daemon) struct WriterRetryMeta {
     pub(in crate::daemon) max_cost_tier: CostTier,
     pub(in crate::daemon) model: Option<String>,
     pub(in crate::daemon) family: Option<String>,
+    pub(in crate::daemon) slot_id: Option<String>,
     pub(in crate::daemon) max_tokens: Option<u32>,
     pub(in crate::daemon) min_output_tokens: Option<u32>,
     pub(in crate::daemon) timeout_ms: Option<u64>,
@@ -63,6 +64,7 @@ pub(super) fn retry_tool_spec() -> Value {
                 "jobId": { "type": "string", "minLength": 1 },
                 "hint": { "type": "string" },
                 "excludeFailedSlot": { "type": "boolean", "default": true },
+                "slotId": { "type": "string", "minLength": 1, "description": "Optional exact endpoint or CLI slot ID pin for retry/escalation; never overrides maxCostTier." },
                 "maxCostTier": { "type": "string", "enum": ["free_pool", "paid_low", "paid_mid", "paid_high"], "default": "free_pool" },
                 "async": { "type": "boolean", "default": true },
                 "keepFailedWorktree": { "type": "boolean" },
@@ -165,6 +167,18 @@ fn apply_retry_overrides(
         && !meta.exclude_slots.iter().any(|s| s == failed_slot)
     {
         meta.exclude_slots.push(failed_slot.clone());
+    }
+    let explicit_slot = args
+        .get("slotId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(pin) = explicit_slot {
+        meta.exclude_slots.retain(|s| !s.eq_ignore_ascii_case(&pin));
+        meta.slot_id = Some(pin);
+    } else if exclude_failed_slot {
+        meta.slot_id = None;
     }
     Ok(())
 }

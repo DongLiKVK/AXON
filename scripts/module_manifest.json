@@ -218,7 +218,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
       "file_count": 55,
-      "prod_lines": 33497,
+      "prod_lines": 33558,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
         "crates/axon-pool/tests/ai_ergonomics_worktree.rs",
@@ -2912,7 +2912,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 179,
+      "budget_headroom": 134,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2926,7 +2926,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/daemon/dispatch.rs",
-      "prod_lines": 1021,
+      "prod_lines": 1066,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
         "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
@@ -3001,7 +3001,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 71,
+      "budget_headroom": 68,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3013,7 +3013,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib jobs_api",
       "invariants": [],
       "path": "crates/axon-pool/src/daemon/jobs_api.rs",
-      "prod_lines": 1129,
+      "prod_lines": 1132,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Slice `text` strictly by UTF-16 code units without ever splitting a surrogate pair."
@@ -3107,7 +3107,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 949,
+      "budget_headroom": 935,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3121,7 +3121,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/daemon/retry.rs",
-      "prod_lines": 251,
+      "prod_lines": 265,
       "protected_tests": [
         "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
@@ -3608,7 +3608,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 888,
+      "budget_headroom": 882,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3620,13 +3620,13 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib retry_support",
       "invariants": [],
       "path": "crates/axon-pool/src/retry_support.rs",
-      "prod_lines": 312,
+      "prod_lines": 318,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Failed-worktree diagnostics, lossless failure folding fallback, incremental retry seeding,"
     },
     {
-      "budget_ceiling": 1312,
+      "budget_ceiling": 1303,
       "budget_headroom": 0,
       "crate": "axon-pool",
       "deps": [
@@ -3641,7 +3641,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/scheduler.rs",
-      "prod_lines": 1312,
+      "prod_lines": 1303,
       "protected_tests": [
         "crates/axon-pool/tests/c_line_pool_concurrency.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
@@ -3802,7 +3802,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 843,
+      "budget_headroom": 841,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3814,7 +3814,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib scheduler_writer_http",
       "invariants": [],
       "path": "crates/axon-pool/src/scheduler_writer_http.rs",
-      "prod_lines": 357,
+      "prod_lines": 359,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "HTTP tool-calling writer execution shell for PoolScheduler."

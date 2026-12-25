@@ -510,3 +510,194 @@ fn context_symbols_are_packed_into_writer_prompt_in_background() {
     daemon.stop();
     let _ = h1.join();
 }
+
+#[test]
+fn writer_dispatch_honors_explicit_slot_id() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen_alpha = Arc::new(Mutex::new(Vec::new()));
+    let seen_beta = Arc::new(Mutex::new(Vec::new()));
+    let (p_alpha, h_alpha) =
+        spawn_scripted_writer("ctx", Arc::clone(&seen_alpha), Arc::clone(&stop));
+    let (p_beta, h_beta) = spawn_scripted_writer("ctx", Arc::clone(&seen_beta), Arc::clone(&stop));
+
+    let mut cfg = PoolConfig::default();
+    cfg.policy.max_cost_tier = CostTier::FreePool;
+    cfg.policy.allow_external_writer = true;
+    cfg.endpoints.push(EndpointConfig {
+        id: "slot-alpha".into(),
+        enabled: true,
+        rank: 10,
+        family: "fam-a".into(),
+        base_url: format!("http://127.0.0.1:{p_alpha}/v1"),
+        model: "mock".into(),
+        cost_tier: CostTier::FreePool,
+        supports_tools: true,
+        max_concurrency: 1,
+        ..EndpointConfig::default()
+    });
+    cfg.endpoints.push(EndpointConfig {
+        id: "slot-beta".into(),
+        enabled: true,
+        rank: 20,
+        family: "fam-b".into(),
+        base_url: format!("http://127.0.0.1:{p_beta}/v1"),
+        model: "mock".into(),
+        cost_tier: CostTier::FreePool,
+        supports_tools: true,
+        max_concurrency: 1,
+        ..EndpointConfig::default()
+    });
+
+    let sched = Arc::new(PoolScheduler::new(cfg, PoolLedger::open_in_memory().unwrap()).unwrap());
+    let daemon = spawn_daemon(make_opts(tmp.path(), true), sched).unwrap();
+
+    let (is_err, res) = mcp_call(
+        daemon.port(),
+        "axon_dispatch",
+        json!({
+            "role": "writer",
+            "async": false,
+            "slotId": "slot-beta",
+            "workspaceKey": repo.to_string_lossy(),
+            "ownedFiles": ["src/a.txt"],
+            "maxCostTier": "free_pool",
+            "prompt": "Update a.txt"
+        }),
+    );
+    assert!(!is_err, "dispatch rpc error: {res}");
+    assert_eq!(res["job"]["status"], "completed", "{res}");
+    assert_eq!(res["job"]["result"]["slotId"], "slot-beta", "{res}");
+    assert!(
+        seen_alpha.lock().unwrap().is_empty(),
+        "slot-alpha must not be called when slotId is explicit"
+    );
+
+    stop.store(true, Ordering::Release);
+    daemon.stop();
+    let _ = h_alpha.join();
+    let _ = h_beta.join();
+}
+
+#[test]
+fn axon_retry_accepts_escalation_slot_id_and_preserves_failed_usage() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen_bad = Arc::new(Mutex::new(Vec::new()));
+    let seen_mid = Arc::new(Mutex::new(Vec::new()));
+    let seen_esc = Arc::new(Mutex::new(Vec::new()));
+    let (p_bad, h_bad) =
+        spawn_scripted_writer("fail_then_keep", Arc::clone(&seen_bad), Arc::clone(&stop));
+    let (p_mid, h_mid) =
+        spawn_scripted_writer("fix_on_retry", Arc::clone(&seen_mid), Arc::clone(&stop));
+    let (p_esc, h_esc) =
+        spawn_scripted_writer("fix_on_retry", Arc::clone(&seen_esc), Arc::clone(&stop));
+
+    let mut cfg = PoolConfig::default();
+    cfg.policy.max_cost_tier = CostTier::FreePool;
+    cfg.policy.allow_external_writer = true;
+    cfg.endpoints.push(EndpointConfig {
+        id: "slot-bad".into(),
+        enabled: true,
+        rank: 10,
+        family: "fam-a".into(),
+        base_url: format!("http://127.0.0.1:{p_bad}/v1"),
+        model: "mock".into(),
+        cost_tier: CostTier::FreePool,
+        supports_tools: true,
+        max_concurrency: 1,
+        ..EndpointConfig::default()
+    });
+    cfg.endpoints.push(EndpointConfig {
+        id: "slot-mid".into(),
+        enabled: true,
+        rank: 20,
+        family: "fam-b".into(),
+        base_url: format!("http://127.0.0.1:{p_mid}/v1"),
+        model: "mock".into(),
+        cost_tier: CostTier::FreePool,
+        supports_tools: true,
+        max_concurrency: 1,
+        ..EndpointConfig::default()
+    });
+    cfg.endpoints.push(EndpointConfig {
+        id: "slot-esc".into(),
+        enabled: true,
+        rank: 30,
+        family: "fam-c".into(),
+        base_url: format!("http://127.0.0.1:{p_esc}/v1"),
+        model: "mock".into(),
+        cost_tier: CostTier::FreePool,
+        supports_tools: true,
+        max_concurrency: 1,
+        ..EndpointConfig::default()
+    });
+
+    let sched = Arc::new(PoolScheduler::new(cfg, PoolLedger::open_in_memory().unwrap()).unwrap());
+    let daemon = spawn_daemon(make_opts(tmp.path(), true), sched).unwrap();
+    let port = daemon.port();
+
+    let (is_err, res1) = mcp_call(
+        port,
+        "axon_dispatch",
+        json!({
+            "role": "writer",
+            "async": false,
+            "slotId": "slot-bad",
+            "workspaceKey": repo.to_string_lossy(),
+            "ownedFiles": ["src/a.txt", "src/b.txt"],
+            "maxCostTier": "free_pool",
+            "keepFailedWorktree": true,
+            "maxTurns": 2,
+            "verifyCommand": "node -e \"if(!require('fs').existsSync('src/b.txt')||require('fs').readFileSync('src/b.txt','utf8').indexOf('from_attempt_2')<0){console.error('error[E0001]: missing b fix');process.exit(1)}\"",
+            "prompt": "Update a.txt and b.txt"
+        }),
+    );
+    assert!(!is_err, "dispatch1 rpc error: {res1}");
+    let job1 = &res1["job"];
+    assert_eq!(job1["status"], "failed", "expected failed job1: {res1}");
+    assert_eq!(job1["result"]["ok"], false, "expected ok=false: {res1}");
+    assert_eq!(job1["result"]["slotId"], "slot-bad", "{res1}");
+    assert_eq!(job1["result"]["model"], "mock", "{res1}");
+    assert_eq!(
+        job1["result"]["usage"]["usageKnown"], true,
+        "expected known usage on failed job: {res1}"
+    );
+    assert!(
+        job1["result"]["usage"]["totalTokens"].as_u64().unwrap() >= 20,
+        "expected preserved failed usage tokens: {res1}"
+    );
+    let job1_id = job1["jobId"].as_str().unwrap();
+
+    let (r_err, res2) = mcp_call(
+        port,
+        "axon_retry",
+        json!({
+            "jobId": job1_id,
+            "async": false,
+            "excludeFailedSlot": true,
+            "slotId": "slot-esc",
+            "maxCostTier": "free_pool",
+            "maxTurns": 4
+        }),
+    );
+    assert!(!r_err, "retry rpc error: {res2}");
+    assert_eq!(res2["job"]["status"], "completed", "retry failed: {res2}");
+    assert_eq!(res2["job"]["result"]["slotId"], "slot-esc", "{res2}");
+    assert!(
+        seen_mid.lock().unwrap().is_empty(),
+        "slot-mid must not be called when retry names slot-esc"
+    );
+
+    stop.store(true, Ordering::Release);
+    daemon.stop();
+    let _ = h_bad.join();
+    let _ = h_mid.join();
+    let _ = h_esc.join();
+}

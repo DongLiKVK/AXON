@@ -264,6 +264,8 @@ impl PoolScheduler {
                 failure_reason: werr.failure_reason.to_string(),
                 failure_signature: werr.failure_signature.clone(),
                 verify_output: werr.verify_output.clone(),
+                model: Some(ctx.req.model.as_deref().unwrap_or(&ep.model).to_string()),
+                usage: Some(werr.usage.clone()),
             },
         );
         let (cost_known, cost_unit, cost_amount) = extract_cost_visibility(&werr.usage);
