@@ -952,6 +952,28 @@ impl PoolScheduler {
         })
     }
 
+    fn check_pinned_cooldown_overflow(
+        &self,
+        ep_id: &str,
+        req: &DispatchRequest,
+        health: &BTreeMap<String, SlotHealth>,
+        now_ms: u64,
+    ) -> Option<AdmissionCheck> {
+        if req.slot_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && let Some(h) = health.get(ep_id)
+        {
+            let rem_ms = h.cooldown_until_ms.saturating_sub(now_ms);
+            if rem_ms > self.config.policy.queue_wait_ms {
+                return Some(AdmissionCheck::PermanentUnavailable(format!(
+                    "pinned slot `{ep_id}` is in cooldown for {}s (exceeds queue_wait_ms={}s)",
+                    rem_ms.div_ceil(1000),
+                    self.config.policy.queue_wait_ms.div_ceil(1000)
+                )));
+            }
+        }
+        None
+    }
+
     pub fn try_reserve_readonly_permit(
         &self,
         req: &DispatchRequest,
@@ -1009,6 +1031,9 @@ impl PoolScheduler {
                     free_openai = free_openai.saturating_add(avail);
                 }
                 Some("cooldown") | Some("circuit_open") => {
+                    if skip.as_deref() == Some("cooldown")
+                        && let Some(err) = self.check_pinned_cooldown_overflow(&ep.id, req, &health, now_ms)
+                    { return Err(err); }
                     possible_openai += 1;
                 }
                 Some(_) => {}
@@ -1282,5 +1307,67 @@ impl PoolScheduler {
         cache.probes = probes;
         cache.probed_at_ms = wall_now_ms();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scheduler_with_pinned_cooldown(
+        queue_wait_ms: u64,
+        cooldown_until_ms: u64,
+        now_ms: u64,
+    ) -> PoolScheduler {
+        let mut config = PoolConfig::default();
+        config.policy.queue_wait_ms = queue_wait_ms;
+        config.policy.host_guard_enabled = false;
+        config.endpoints.push(EndpointConfig {
+            id: "ep_pinned".into(),
+            family: "openai".into(),
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "gpt-test".into(),
+            cost_tier: CostTier::FreePool,
+            ..EndpointConfig::default()
+        });
+        let ledger = PoolLedger::open_in_memory().expect("in-memory ledger");
+        ledger
+            .record_slot_failure("ep_pinned", "http_429", cooldown_until_ms, now_ms)
+            .expect("record cooldown");
+        PoolScheduler::new(config, ledger).expect("scheduler")
+    }
+
+    #[test]
+    fn pinned_slot_cooldown_exceeding_queue_wait_returns_permanent_unavailable() {
+        let now_ms = 1_000_000;
+        let scheduler = scheduler_with_pinned_cooldown(10_000, now_ms + 30_000, now_ms);
+        let mut req = DispatchRequest::simple("hello", CostTier::FreePool);
+        req.slot_id = Some("ep_pinned".into());
+
+        let err = scheduler
+            .try_reserve_readonly_permit(&req, now_ms)
+            .expect_err("expected PermanentUnavailable");
+        match err {
+            AdmissionCheck::PermanentUnavailable(msg) => {
+                assert!(
+                    msg.contains("pinned slot `ep_pinned` is in cooldown for 30s (exceeds queue_wait_ms=10s)"),
+                    "unexpected message: {msg}"
+                );
+            }
+            other => panic!("expected PermanentUnavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pinned_slot_cooldown_within_queue_wait_returns_busy_waitable() {
+        let now_ms = 1_000_000;
+        let scheduler = scheduler_with_pinned_cooldown(10_000, now_ms + 5_000, now_ms);
+        let mut req = DispatchRequest::simple("hello", CostTier::FreePool);
+        req.slot_id = Some("ep_pinned".into());
+
+        let err = scheduler
+            .try_reserve_readonly_permit(&req, now_ms)
+            .expect_err("expected BusyWaitable");
+        assert_eq!(err, AdmissionCheck::BusyWaitable);
     }
 }

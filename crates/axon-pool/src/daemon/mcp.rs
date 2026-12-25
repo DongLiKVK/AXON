@@ -126,6 +126,7 @@ fn dispatch_tool_spec() -> Value {
                 "maxTokens": { "type": "integer", "minimum": 1 },
                 "minOutputTokens": { "type": "integer", "minimum": 1 },
                 "allowTruncated": { "type": "boolean", "default": false },
+                "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 600000, "description": "Optional per-attempt execution timeout override in ms (50..=600000)." },
                 "excludeSlots": { "type": "array", "items": { "type": "string" } },
                 "excludeModels": { "type": "array", "items": { "type": "string" } },
                 "excludeFamilies": { "type": "array", "items": { "type": "string" } },

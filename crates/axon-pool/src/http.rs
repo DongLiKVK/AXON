@@ -3,19 +3,22 @@
 //! No `unsafe`, no `tokio`/`hyper`, no credential logging in errors.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axon_provider::{ChatMessage, CostVisibility, UsageReport};
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::PoolError;
+
+#[path = "http_transport.rs"]
+mod http_transport;
+use http_transport::{Transport, open_connected_transport, send_openai_chat_stream_request, write_http_request};
 
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
@@ -281,8 +284,14 @@ fn send_openai_get_json_request(
         safe_addrs.push(addr);
     }
 
-    let tcp = connect_any_addr(&safe_addrs, &parsed.host_header(), deadline, cancel)?;
-    let mut transport = Transport::open(tcp, parsed.tls, host_unbracketed, deadline)?;
+    let mut transport = open_connected_transport(
+        &safe_addrs,
+        &parsed.host_header(),
+        parsed.tls,
+        &host_unbracketed,
+        deadline,
+        cancel,
+    )?;
 
     let mut req = format!(
         "GET {request_path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
@@ -503,70 +512,6 @@ pub struct ToolCallResult {
     pub latency_ms: u64,
 }
 
-enum Transport {
-    Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
-}
-
-impl Transport {
-    fn open(tcp: TcpStream, tls: bool, host: String, deadline: Instant) -> Result<Self, PoolError> {
-        let _ = tcp.set_nodelay(true);
-        let rem = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
-        let _ = tcp.set_read_timeout(Some(rem));
-        let _ = tcp.set_write_timeout(Some(rem));
-        if tls {
-            let server_name = ServerName::try_from(host)
-                .map_err(|_| PoolError::Tls("invalid TLS server name".into()))?;
-            let conn = ClientConnection::new(build_tls_config()?, server_name)
-                .map_err(|e| PoolError::Tls(format!("TLS init failed: {e}")))?;
-            Ok(Self::Tls(Box::new(StreamOwned::new(conn, tcp))))
-        } else {
-            Ok(Self::Plain(tcp))
-        }
-    }
-
-    fn set_read_timeout(&self, dur: Option<Duration>) {
-        match self {
-            Self::Plain(s) => { let _ = s.set_read_timeout(dur); }
-            Self::Tls(s) => { let _ = s.sock.set_read_timeout(dur); }
-        }
-    }
-}
-
-fn write_http_request(transport: &mut Transport, req: &str, body: &[u8]) -> Result<(), PoolError> {
-    transport
-        .write_all(req.as_bytes())
-        .and_then(|()| if body.is_empty() { Ok(()) } else { transport.write_all(body) })
-        .and_then(|()| transport.flush())
-        .map_err(|e| PoolError::Http { status: None, message: format!("request write failed: {e}") })?;
-    transport.set_read_timeout(Some(Duration::from_millis(50)));
-    Ok(())
-}
-
-impl Read for Transport {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Plain(s) => s.read(buf),
-            Self::Tls(s) => s.read(buf),
-        }
-    }
-}
-
-impl Write for Transport {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Plain(s) => s.write(buf),
-            Self::Tls(s) => s.write(buf),
-        }
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Plain(s) => s.flush(),
-            Self::Tls(s) => s.flush(),
-        }
-    }
-}
-
 fn scan_outbound_texts<'a>(
     texts: impl IntoIterator<Item = &'a str>,
     extra_headers: &BTreeMap<String, String>,
@@ -613,54 +558,6 @@ fn scan_outbound_texts<'a>(
     Ok(())
 }
 
-fn connect_any_addr(
-    addrs: &[SocketAddr],
-    host_label: &str,
-    deadline: Instant,
-    cancel: &AtomicBool,
-) -> Result<TcpStream, PoolError> {
-    if addrs.is_empty() {
-        return Err(PoolError::Http {
-            status: None,
-            message: format!("no address resolved for {host_label}"),
-        });
-    }
-    let mut last_err: Option<std::io::Error> = None;
-    for (idx, addr) in addrs.iter().enumerate() {
-        if cancel.load(Ordering::Acquire) {
-            return Err(PoolError::Cancelled);
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(PoolError::Timeout);
-        }
-        let left = (addrs.len() - idx) as u32;
-        let attempt_timeout = if left > 1 {
-            (remaining / left).max(Duration::from_millis(1))
-        } else {
-            remaining
-        };
-        match TcpStream::connect_timeout(addr, attempt_timeout) {
-            Ok(stream) => return Ok(stream),
-            Err(e) => {
-                last_err = Some(e);
-            }
-        }
-    }
-    if cancel.load(Ordering::Acquire) {
-        return Err(PoolError::Cancelled);
-    }
-    let err = last_err.expect("addrs is non-empty");
-    if err.kind() == ErrorKind::TimedOut || Instant::now() >= deadline {
-        Err(PoolError::Timeout)
-    } else {
-        Err(PoolError::Http {
-            status: None,
-            message: format!("connect {host_label}: {err}"),
-        })
-    }
-}
-
 fn send_openai_json_request(
     base_url: &str,
     key_opt: Option<&str>,
@@ -691,8 +588,14 @@ fn send_openai_json_request(
             message: format!("resolve {}: {}", parsed.host_header(), e),
         })?
         .collect();
-    let tcp = connect_any_addr(&addrs, &parsed.host_header(), deadline, cancel)?;
-    let mut transport = Transport::open(tcp, parsed.tls, host_unbracketed, deadline)?;
+    let mut transport = open_connected_transport(
+        &addrs,
+        &parsed.host_header(),
+        parsed.tls,
+        &host_unbracketed,
+        deadline,
+        cancel,
+    )?;
 
     let mut req = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -785,6 +688,44 @@ pub fn post_openai_chat(
     timeout_ms: u64,
     cancel: &AtomicBool,
 ) -> Result<EndpointCallResult, PoolError> {
+    post_openai_chat_with_stream(
+        base_url,
+        api_key,
+        extra_headers,
+        model,
+        messages,
+        max_tokens,
+        false,
+        timeout_ms,
+        cancel,
+    )
+}
+
+/// Execute an OpenAI-compatible `POST /v1/chat/completions` call (optional SSE streaming).
+#[allow(clippy::too_many_arguments)]
+pub fn post_openai_chat_with_stream(
+    base_url: &str,
+    api_key: Option<&str>,
+    extra_headers: &BTreeMap<String, String>,
+    model: &str,
+    messages: &[ChatMessage],
+    max_tokens: Option<u32>,
+    stream: bool,
+    timeout_ms: u64,
+    cancel: &AtomicBool,
+) -> Result<EndpointCallResult, PoolError> {
+    if stream {
+        return send_openai_chat_stream_request(
+            base_url,
+            api_key,
+            extra_headers,
+            model,
+            messages,
+            max_tokens,
+            timeout_ms,
+            cancel,
+        );
+    }
     if cancel.load(Ordering::Acquire) {
         return Err(PoolError::Cancelled);
     }
@@ -1207,6 +1148,7 @@ fn read_to_eof_bounded<R: Read>(
             {
                 continue;
             }
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof && !out.is_empty() => break,
             Err(e) => {
                 return Err(PoolError::Http {
                     status: None,
@@ -1252,7 +1194,7 @@ fn read_chunked<R: BufRead>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{*, http_transport::connect_any_addr};
 
     #[test]
     fn tls_config_initializes_with_webpki_roots() {

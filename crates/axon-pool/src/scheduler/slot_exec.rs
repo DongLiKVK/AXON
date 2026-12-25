@@ -198,15 +198,14 @@ impl PoolScheduler {
         }
 
         let llm_t0 = Instant::now();
-        let call = post_openai_chat(
+        let call = crate::http::post_openai_chat_with_stream(
             &ep.base_url,
             api_key.as_deref(),
             &ep.headers,
             model,
             &outgoing_messages,
             req.max_tokens,
-            timeout_ms,
-            cancel,
+            ep.stream, timeout_ms, cancel,
         );
         let llm_wait_ms = llm_t0.elapsed().as_millis() as u64;
         drop(api_key);

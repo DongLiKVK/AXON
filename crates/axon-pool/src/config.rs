@@ -308,6 +308,8 @@ pub struct EndpointConfig {
     pub effort_tiers: BTreeMap<String, String>,
     #[serde(default)]
     pub is_relay: bool,
+    #[serde(default)]
+    pub stream: bool,
 }
 
 impl Default for EndpointConfig {
@@ -334,6 +336,7 @@ impl Default for EndpointConfig {
             billing: None,
             effort_tiers: BTreeMap::new(),
             is_relay: false,
+            stream: false,
         }
     }
 }

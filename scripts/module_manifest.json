@@ -216,8 +216,8 @@
         "axon-store"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
-      "file_count": 47,
-      "prod_lines": 29536,
+      "file_count": 48,
+      "prod_lines": 30336,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
         "crates/axon-pool/tests/ai_ergonomics_worktree.rs",
@@ -1537,8 +1537,8 @@
       "summary": "Rust renders the entire graph, including every edge. The file needs no runtime."
     },
     {
-      "budget_ceiling": 1430,
-      "budget_headroom": 384,
+      "budget_ceiling": 1200,
+      "budget_headroom": 154,
       "crate": "axon-cli",
       "deps": [
         "axon-bench",
@@ -2761,7 +2761,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 300,
+      "budget_headroom": 297,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2775,7 +2775,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/config.rs",
-      "prod_lines": 900,
+      "prod_lines": 903,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
         "crates/axon-pool/tests/ai_ergonomics_worktree.rs",
@@ -2852,7 +2852,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 474,
+      "budget_headroom": 459,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2866,7 +2866,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/daemon/dispatch.rs",
-      "prod_lines": 726,
+      "prod_lines": 741,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
@@ -2939,7 +2939,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 767,
+      "budget_headroom": 766,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2953,7 +2953,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/daemon/mcp.rs",
-      "prod_lines": 433,
+      "prod_lines": 434,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
         "crates/axon-pool/tests/daemon_suite.rs",
@@ -3133,8 +3133,8 @@
       "summary": "Safe cross-platform host resource guard that caps pool/swarm concurrency"
     },
     {
-      "budget_ceiling": 1263,
-      "budget_headroom": 9,
+      "budget_ceiling": 1200,
+      "budget_headroom": 4,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3148,7 +3148,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/http.rs",
-      "prod_lines": 1254,
+      "prod_lines": 1196,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
         "crates/axon-pool/tests/c_line_pool_concurrency.rs",
@@ -3173,7 +3173,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 1110,
+      "budget_headroom": 963,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3185,10 +3185,29 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib http_timeout_tests",
       "invariants": [],
       "path": "crates/axon-pool/src/http_timeout_tests.rs",
-      "prod_lines": 90,
+      "prod_lines": 237,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Rust module http_timeout_tests"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 533,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib http_transport",
+      "invariants": [],
+      "path": "crates/axon-pool/src/http_transport.rs",
+      "prod_lines": 667,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "HTTP/TLS connection setup (with pre-write handshake retry) and SSE streaming support."
     },
     {
       "budget_ceiling": 1200,
@@ -3456,8 +3475,8 @@
       "summary": "Mission planning, cost/lease gating, checkpoint persistence, and trace helpers."
     },
     {
-      "budget_ceiling": 1344,
-      "budget_headroom": 58,
+      "budget_ceiling": 1312,
+      "budget_headroom": 0,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3471,7 +3490,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/scheduler.rs",
-      "prod_lines": 1286,
+      "prod_lines": 1312,
       "protected_tests": [
         "crates/axon-pool/tests/c_line_pool_concurrency.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
@@ -3574,8 +3593,8 @@
       "summary": "Compute the deterministic online routing decision snapshot for OpenAI endpoints (read-only)."
     },
     {
-      "budget_ceiling": 1269,
-      "budget_headroom": 9,
+      "budget_ceiling": 1259,
+      "budget_headroom": 0,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3587,7 +3606,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib slot_exec",
       "invariants": [],
       "path": "crates/axon-pool/src/scheduler/slot_exec.rs",
-      "prod_lines": 1260,
+      "prod_lines": 1259,
       "protected_tests": [],
       "role": "pure_core",
       "summary": "Rust module slot_exec"

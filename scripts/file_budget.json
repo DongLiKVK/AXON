@@ -162,10 +162,6 @@
       "count": 1,
       "max_lines": 148
     },
-    "crates/axon-cli/src/hook_cmd.rs": {
-      "count": 1,
-      "max_lines": 188
-    },
     "crates/axon-cli/src/hook_cmd/source_guard.rs": {
       "count": 2,
       "max_lines": 183
@@ -214,10 +210,6 @@
       "count": 2,
       "max_lines": 396
     },
-    "crates/axon-pool/src/daemon/mcp.rs": {
-      "count": 1,
-      "max_lines": 197
-    },
     "crates/axon-pool/src/endpoint_admin.rs": {
       "count": 1,
       "max_lines": 249
@@ -227,16 +219,12 @@
       "max_lines": 129
     },
     "crates/axon-pool/src/http.rs": {
-      "count": 2,
-      "max_lines": 150
+      "count": 1,
+      "max_lines": 133
     },
     "crates/axon-pool/src/legacy_import.rs": {
       "count": 1,
       "max_lines": 270
-    },
-    "crates/axon-pool/src/scheduler.rs": {
-      "count": 1,
-      "max_lines": 126
     },
     "crates/axon-pool/src/scheduler/routing.rs": {
       "count": 2,
@@ -244,11 +232,11 @@
     },
     "crates/axon-pool/src/scheduler/slot_exec.rs": {
       "count": 2,
-      "max_lines": 500
+      "max_lines": 499
     },
     "crates/axon-pool/src/worktree.rs": {
       "count": 2,
-      "max_lines": 234
+      "max_lines": 228
     },
     "crates/axon-provider/src/http_client.rs": {
       "count": 2,
@@ -287,7 +275,7 @@
       "max_lines": 214
     },
     "crates/axon-swarm/src/orchestrator.rs": {
-      "count": 2,
+      "count": 1,
       "max_lines": 150
     },
     "crates/axon-swarm/src/worktree.rs": {
@@ -297,12 +285,10 @@
   },
   "prod_line_ceilings": {
     "crates/axon-cli/src/harness/pool.rs": 1473,
-    "crates/axon-cli/src/hook_cmd.rs": 1430,
     "crates/axon-cli/src/hook_cmd/source_guard.rs": 1281,
     "crates/axon-cli/src/setup/hosts.rs": 1512,
-    "crates/axon-pool/src/http.rs": 1263,
-    "crates/axon-pool/src/scheduler.rs": 1344,
-    "crates/axon-pool/src/scheduler/slot_exec.rs": 1269,
+    "crates/axon-pool/src/scheduler.rs": 1312,
+    "crates/axon-pool/src/scheduler/slot_exec.rs": 1259,
     "crates/axon-security/src/l0_preflight.rs": 1391,
     "crates/axon-store/src/pool_ledger.rs": 1363,
     "crates/axon-store/src/replay_projection.rs": 1338,

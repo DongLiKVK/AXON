@@ -39,6 +39,7 @@ struct CommonDispatchArgs {
     max_tokens: Option<u32>,
     min_output_tokens: Option<u32>,
     allow_truncated: bool,
+    timeout_ms: Option<u64>,
     exclude_slots: Vec<String>,
     exclude_models: Vec<String>,
     exclude_families: Vec<String>,
@@ -90,6 +91,16 @@ fn parse_string_array(args: &Value, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn parse_timeout_ms(args: &Value) -> Result<Option<u64>, String> {
+    match args.get("timeoutMs") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(ms) if ms >= 50 => Ok(Some(ms.min(600_000))),
+            _ => Err("invalid timeoutMs: expected integer >= 50".into()),
+        },
+    }
 }
 
 fn parse_common_dispatch_args(
@@ -149,6 +160,7 @@ fn parse_common_dispatch_args(
         .get("allowTruncated")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let timeout_ms = parse_timeout_ms(args)?;
     let is_async = args.get("async").and_then(Value::as_bool).unwrap_or(true);
     let job_id = format!("job_{}", &Uuid::new_v4().simple().to_string()[..16]);
 
@@ -162,6 +174,7 @@ fn parse_common_dispatch_args(
         max_tokens,
         min_output_tokens,
         allow_truncated,
+        timeout_ms,
         exclude_slots: parse_string_array(args, "excludeSlots"),
         exclude_models: parse_string_array(args, "excludeModels"),
         exclude_families: parse_string_array(args, "excludeFamilies"),
@@ -325,6 +338,7 @@ fn dispatch_readonly(
     req.max_tokens = common.max_tokens;
     req.min_output_tokens = common.min_output_tokens;
     req.allow_truncated = common.allow_truncated;
+    req.timeout_ms = common.timeout_ms;
     req.exclude_slots = common.exclude_slots;
     req.exclude_models = common.exclude_models;
     req.exclude_families = common.exclude_families;
@@ -487,7 +501,7 @@ fn dispatch_writer(
         exclude_slots: common.exclude_slots,
         exclude_models: common.exclude_models,
         exclude_families: common.exclude_families,
-        timeout_ms: None,
+        timeout_ms: common.timeout_ms,
         verify_command: cfg.verify_command,
         verify_timeout_ms: None,
         cargo_target_dir: None,
@@ -723,4 +737,37 @@ fn record_writer_completion(
     }
     job.result = Some(obj);
     state.job_events.notify_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_timeout_ms;
+    use serde_json::json;
+
+    #[test]
+    fn parse_timeout_ms_omitted_or_null_is_none() {
+        assert_eq!(parse_timeout_ms(&json!({})).unwrap(), None);
+        assert_eq!(parse_timeout_ms(&json!({"timeoutMs": null})).unwrap(), None);
+    }
+
+    #[test]
+    fn parse_timeout_ms_valid_and_clamped() {
+        assert_eq!(parse_timeout_ms(&json!({"timeoutMs": 50})).unwrap(), Some(50));
+        assert_eq!(
+            parse_timeout_ms(&json!({"timeoutMs": 180_000})).unwrap(),
+            Some(180_000)
+        );
+        assert_eq!(
+            parse_timeout_ms(&json!({"timeoutMs": 999_999})).unwrap(),
+            Some(600_000)
+        );
+    }
+
+    #[test]
+    fn parse_timeout_ms_rejects_invalid_values() {
+        for invalid in [json!(0), json!(49), json!(-1), json!(-500), json!("180000"), json!(100.5)] {
+            let err = parse_timeout_ms(&json!({"timeoutMs": invalid})).unwrap_err();
+            assert_eq!(err, "invalid timeoutMs: expected integer >= 50");
+        }
+    }
 }
