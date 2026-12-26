@@ -614,9 +614,25 @@ impl PoolScheduler {
         let is_degraded = self.writer_degradation_check(req, now_ms, health);
         let probe = crate::scheduler_writer_policy::half_open_recovery_probe_slot;
         let filter_req = req.to_filter_request();
-        let ceiling = req.max_cost_tier.min(self.config.policy.max_cost_tier);
-        let (mut pos_h, mut pos_t, mut free_hh, mut free_ht, mut probe_h, mut sum_in_flight) =
-            (0, 0, 0, 0, 0, 0);
+        let unfiltered_req = crate::scheduler::DispatchRequest {
+            slot_id: None,
+            family: None,
+            exclude_slots: Vec::new(),
+            exclude_families: Vec::new(),
+            ..filter_req.clone()
+        };
+        let policy_ceiling = self.config.policy.max_cost_tier;
+        let ceiling = req.max_cost_tier.min(policy_ceiling);
+        let (
+            mut pos_h,
+            mut pos_t,
+            mut free_hh,
+            mut free_ht,
+            mut probe_h,
+            mut sum_in_flight,
+            mut excl_free_h,
+            mut excl_free_t,
+        ) = (0, 0, 0, 0, 0, 0, 0, 0);
         for ep in self.config.endpoints.iter().filter(|e| e.writer_capable()) {
             let skip = self.skip_reason_for(ep, ceiling, &filter_req, health, now_ms);
             let in_fl = self.guards[&ep.id].limiter.in_flight();
@@ -631,6 +647,16 @@ impl PoolScheduler {
                 free_ht += avail;
                 free_hh += avail * usize::from(!deg);
                 probe_h += probe(deg, cap_dem, false, false, in_fl);
+            } else if matches!(
+                skip.as_deref(),
+                Some("slot_mismatch" | "excluded_slot" | "excluded_family" | "family_mismatch")
+            ) && self
+                .skip_reason_for(ep, policy_ceiling, &unfiltered_req, health, now_ms)
+                .is_none()
+            {
+                let avail = ep.max_concurrency.saturating_sub(in_fl);
+                excl_free_t += avail;
+                excl_free_h += avail * usize::from(!deg);
             }
         }
         let (mut free_ch, mut free_ct, mut probe_c) = (0, 0, 0);
@@ -668,17 +694,19 @@ impl PoolScheduler {
             .writer_limiter
             .in_flight()
             .saturating_sub(sum_in_flight);
+        let spillover_h = pending.saturating_sub(excl_free_h);
+        let spillover_t = pending.saturating_sub(excl_free_t);
         let mut free_h = free_hh.saturating_add(free_ch.min(cli_rem));
-        if free_h <= pending {
+        if free_h <= spillover_h {
             free_h = free_h.saturating_add(probe_h.saturating_add(probe_c.min(cli_rem)));
         }
         WriterAdmissionCapacity {
             possible_healthy: pos_h,
             possible_total: pos_t,
-            effective_free_healthy: free_h.saturating_sub(pending),
+            effective_free_healthy: free_h.saturating_sub(spillover_h),
             effective_free_total: free_ht
                 .saturating_add(free_ct.min(cli_rem))
-                .saturating_sub(pending),
+                .saturating_sub(spillover_t),
         }
     }
 }

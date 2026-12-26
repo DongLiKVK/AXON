@@ -353,6 +353,7 @@ fn execute_race_coordinator(
             &win_slot,
             race_count,
             &cancelled_ids,
+            &errors,
             receipt,
             report,
             ctx.context_pack_bytes,
@@ -449,6 +450,7 @@ fn record_race_winner(
     winner_slot_id: &str,
     race_count: usize,
     cancelled_job_ids: &[String],
+    failed_leg_errors: &[String],
     receipt: DispatchReceipt,
     report: WorktreeChangeReport,
     context_pack_bytes: Option<usize>,
@@ -500,6 +502,9 @@ fn record_race_winner(
     }
     if let Some(bytes) = context_pack_bytes {
         obj["contextPackBytes"] = json!(bytes);
+    }
+    if !failed_leg_errors.is_empty() {
+        obj["failedLegErrors"] = json!(failed_leg_errors);
     }
     job.result = Some(obj);
     state.job_events.notify_all();

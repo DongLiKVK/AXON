@@ -117,7 +117,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
       "file_count": 79,
-      "prod_lines": 41421,
+      "prod_lines": 41454,
       "protected_tests": [
         "crates/axon-pool/tests/adaptive_admission_v3.rs",
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
@@ -2900,7 +2900,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 42,
+      "budget_headroom": 37,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2912,7 +2912,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib dispatch_race",
       "invariants": [],
       "path": "crates/axon-pool/src/daemon/dispatch_race.rs",
-      "prod_lines": 1158,
+      "prod_lines": 1163,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Free-pool-only multi-family concurrent racing (`race: 1..=3`) for writer dispatches."
@@ -3948,7 +3948,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 423,
+      "budget_headroom": 395,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3962,7 +3962,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/scheduler/routing.rs",
-      "prod_lines": 777,
+      "prod_lines": 805,
       "protected_tests": [
         "crates/axon-pool/tests/ingraham_hardening.rs",
         "crates/axon-pool/tests/online_routing_eval.rs",

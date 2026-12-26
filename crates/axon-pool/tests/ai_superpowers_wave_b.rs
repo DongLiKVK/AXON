@@ -306,7 +306,7 @@ fn race_rejects_paid_tier_and_cancels_loser_in_free_pool() {
     assert!(!is_err, "race dispatch failed: {res}");
     assert_eq!(res["job"]["status"], "completed", "{res}");
     let r = &res["job"]["result"];
-    assert_eq!(r["winnerSlotId"], "fast-fam-a");
+    assert_eq!(r["winnerSlotId"], "fast-fam-a", "race result: {res}");
     assert_eq!(r["cancelledJobIds"].as_array().unwrap().len(), 1);
     assert!(r["worktree"]["diffBrief"].is_object());
     let mut job_wts = Vec::new();
@@ -447,4 +447,66 @@ fn slot_profiles_aggregate_accurately_and_respect_compact_status_budget() {
     assert!(serde_json::to_string(&status).unwrap().len() <= 3072);
     assert_eq!(status["pool"]["slotProfiles"][0]["slotId"], "ep-a");
     daemon.stop();
+}
+
+#[test]
+fn try_reserve_writer_permit_ignores_pending_on_excluded_slot() {
+    let mut cfg = PoolConfig::default();
+    cfg.policy.max_cost_tier = CostTier::FreePool;
+    cfg.policy.allow_external_writer = true;
+    cfg.policy.host_guard_enabled = false;
+    for (id, fam) in [("ep-a", "fam-a"), ("ep-b", "fam-b")] {
+        cfg.endpoints.push(EndpointConfig {
+            id: id.into(),
+            enabled: true,
+            family: fam.into(),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model: "mock".into(),
+            cost_tier: CostTier::FreePool,
+            supports_tools: true,
+            max_concurrency: 1,
+            ..EndpointConfig::default()
+        });
+    }
+    let sched = PoolScheduler::new(cfg, PoolLedger::open_in_memory().unwrap()).unwrap();
+    let make_req = |rid: &str, excl: &str| axon_pool::WriterDispatchRequest {
+        request_id: rid.into(),
+        prompt: "p".into(),
+        owned_files: vec!["src/lib.rs".into()],
+        max_cost_tier: CostTier::FreePool,
+        model: None,
+        family: None,
+        slot_id: None,
+        max_tokens: None,
+        min_output_tokens: None,
+        exclude_slots: vec![excl.into()],
+        exclude_models: Vec::new(),
+        exclude_families: Vec::new(),
+        timeout_ms: None,
+        verify_command: None,
+        verify_timeout_ms: None,
+        cargo_target_dir: None,
+        reference_files: Vec::new(),
+        max_turns: None,
+        logical_task_id: None,
+        budget: None,
+        task_profile_key: None,
+    };
+    let now = wall_now_ms();
+    // Leg B reserves a global writer permit while still creating its worktree (slot limiter = 0).
+    let _permit_b = sched
+        .try_reserve_writer_permit(&make_req("r-b", "ep-a"), now)
+        .expect("leg B must reserve permit");
+    // Leg A targeting ep-a (excluding ep-b) must NOT be falsely rejected as BusyWaitable.
+    let _permit_a = sched
+        .try_reserve_writer_permit(&make_req("r-a", "ep-b"), now)
+        .expect("leg A must ignore pending permit covered by excluded ep-b");
+    // A third reservation when both slots are accounted for MUST be rejected as BusyWaitable.
+    let err = sched
+        .try_reserve_writer_permit(&make_req("r-c", "ep-b"), now)
+        .expect_err("third reservation must not oversell");
+    assert!(
+        matches!(err, axon_pool::AdmissionCheck::BusyWaitable),
+        "expected BusyWaitable, got {err:?}"
+    );
 }
