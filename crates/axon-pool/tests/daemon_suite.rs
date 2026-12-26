@@ -1650,15 +1650,37 @@ fn cli_multi_account_least_loaded_spreads_across_accounts() {
         port,
         None,
         "axon_dispatch",
-        json!({"prompt": "SLEEP_MS:800 TAG:spread1", "role": "readonly", "async": true}),
+        json!({"prompt": "SLEEP_MS:1500 TAG:spread1", "role": "readonly", "async": true}),
     );
+    assert!(!e1, "dispatch 1 failed: {d1}");
+
+    // Wait for job 1's worker thread to acquire its CLI permit before submitting job 2,
+    // avoiding a startup check-then-act race on slower cloud CI VMs.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut job1_in_flight = false;
+    while Instant::now() < deadline {
+        let (st_err, st) = mcp_call(port, None, "axon_status", json!({"verbose": true}));
+        let any_cli_in_flight = st["pool"]["cliAccounts"].as_array().is_some_and(|accs| {
+            accs.iter()
+                .any(|a| a["inFlight"].as_u64().unwrap_or(0) >= 1)
+        });
+        if !st_err && any_cli_in_flight {
+            job1_in_flight = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        job1_in_flight,
+        "timed out waiting for job 1 to enter cliInFlight"
+    );
+
     let (e2, d2) = mcp_call(
         port,
         None,
         "axon_dispatch",
         json!({"prompt": "SLEEP_MS:800 TAG:spread2", "role": "readonly", "async": true}),
     );
-    assert!(!e1, "dispatch 1 failed: {d1}");
     assert!(!e2, "dispatch 2 failed: {d2}");
 
     let j1 = poll_job_done(port, d1["jobId"].as_str().unwrap());
