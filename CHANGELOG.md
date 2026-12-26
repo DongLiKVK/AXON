@@ -3,6 +3,27 @@
 All notable changes to **AXON Rust (`axon-rs`)** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-27
+
+Patch release adding dual-architecture macOS release packaging, hardened cross-platform cold-start installers, per-call usage transparency APIs for the Soma client bridge, and scheduler/CI reliability fixes.
+
+### Added
+- **macOS Dual-Architecture Release Pipeline**:
+  - `.github/workflows/release.yml` now builds and verifies all 4 release targets (`windows-x86_64`, `linux-x86_64`, `macos-aarch64` / `aarch64-apple-darwin`, and `macos-x86_64` / `x86_64-apple-darwin` on `macos-latest`) with `MACOSX_DEPLOYMENT_TARGET=11.0`, `lipo -archs` validation, Rosetta smoke checks, `COPYFILE_DISABLE=1 tar`, strict `binarySha256` identity checks, `dry_run` release-creation guard, and an 8-asset completeness gate for `SHA256SUMS.txt`.
+- **Cross-Platform Installer Regression Suite & External Cold-Start Docs**:
+  - `scripts/tests/test_install_scripts.py`: stdlib-only regression tests covering POSIX `sh -n`, Darwin/Linux asset matrix resolution, offline `--local-archive` installs, 1-byte tamper rejection, `shasum -a 256` fallback, and 4-platform workflow invariants.
+  - Updated `docs/QUICKSTART-EXTERNAL.md` with macOS (`arm64` / `x86_64`) and Linux (`x86_64`) install/verification instructions and unsigned-binary Gatekeeper guidance.
+- **Per-Call Usage & Summary APIs (`axon-pool`)**:
+  - Added read-only per-call usage and summary query endpoints (`crates/axon-pool/src/daemon/usage_api.rs`, `crates/axon-pool/src/ledger.rs`, `crates/axon-pool/src/daemon/http_api.rs`) for the `axon-soma` bridge, with integration tests (`crates/axon-pool/tests/usage_api_and_soma_bridge.rs`) covering filtering, pagination, secret redaction, cache/cost aggregation, and percentile summaries.
+
+### Changed
+- Upgraded `scripts/install.sh` with Darwin `arm64`/`aarch64` and `x86_64` platform mapping, `shasum -a 256` fallback with strict 64-hex digest validation, CRLF-safe checksum parsing, trailing-slash-safe `TMPDIR` handling, and pre-extraction integrity verification.
+
+### Fixed
+- **Same-slot FIFO queue ordering (`axon-pool`)**: Enforced strict FIFO admission under lock in `crates/axon-pool/src/daemon/dispatch_queue.rs` with regression tests in `crates/axon-pool/tests/turbo_throughput.rs`.
+- **CI Lean installer resilience**: Added retry handling for transient Lean `elan` download failures in `.github/workflows/ci.yml`.
+- **Clippy cleanup**: Factored `MockHandler` type alias in `crates/axon-pool/tests/usage_api_and_soma_bridge.rs` to satisfy `clippy::type_complexity`.
+
 ## [0.2.0] - 2026-12-26
 
 First stable `v0.2.0` release of the pure-Rust AXON engine (`axon-rs`), following the `v0.2.0-rc.1` offline release candidate and 30-iteration self-bootstrap hardening pass.
