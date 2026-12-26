@@ -105,7 +105,7 @@ class ReleaseAndInstallTests(unittest.TestCase):
             "x86_64-unknown-linux-gnu",
             "aarch64-apple-darwin",
             "x86_64-apple-darwin",
-            "macos-14",
+            "macos-latest",
             "MACOSX_DEPLOYMENT_TARGET",
             "lipo -archs",
             "COPYFILE_DISABLE=1",
@@ -114,7 +114,8 @@ class ReleaseAndInstallTests(unittest.TestCase):
         ]
         for token in required:
             self.assertIn(token, text, f"Missing expected token in release.yml: {token}")
-        self.assertNotIn("macos-13", text, "release.yml must not reference deprecated macos-13")
+        self.assertNotIn("macos-13", text, "release.yml must not reference retired macos-13")
+        self.assertNotIn("macos-14", text, "release.yml must not reference retired macos-14")
 
     def test_install_sh_syntax(self) -> None:
         sh_bin = find_posix_sh()
