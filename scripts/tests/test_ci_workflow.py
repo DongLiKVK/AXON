@@ -6,12 +6,14 @@ from __future__ import annotations
 from pathlib import Path
 import re
 import textwrap
+import tomllib
 import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 CANCEL_YML = REPO_ROOT / ".github" / "workflows" / "cancel-closed-pr-ci.yml"
+NEXTEST_TOML = REPO_ROOT / ".config" / "nextest.toml"
 
 
 def extract_classify_fn(ci_text: str):
@@ -49,7 +51,7 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("github.event_name == 'push' || github.event_name == 'workflow_dispatch'", local_block)
         self.assertIn("[self-hosted, windows, x64, axon-local]", local_block)
 
-        # workspace-windows-pr must run on GitHub-hosted windows-latest for pull_request.
+        # workspace-windows-pr must run across 3 GitHub-hosted windows-latest shards with nextest.
         m_pr = re.search(
             r"\n  workspace-windows-pr:\n(.*?)(?=\n  formal-and-core-linux:\n)",
             text,
@@ -61,6 +63,12 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("github.event_name == 'pull_request'", pr_block)
         self.assertIn("needs.changes.outputs.rust_or_ci == 'true'", pr_block)
         self.assertIn("runs-on: windows-latest", pr_block)
+        self.assertIn("taiki-e/install-action@nextest", pr_block)
+        self.assertIn("cargo nextest run", pr_block)
+        self.assertIn("shard: [1, 2, 3]", pr_block)
+        self.assertIn('--partition "hash:${{ matrix.shard }}/3"', pr_block)
+        self.assertIn("not test(native_tools_are_private_and_read_only)", pr_block)
+        self.assertIn("cargo test --doc", pr_block)
 
         # formal-and-core-linux must gate heavy steps on rust_or_ci == 'true'.
         m_linux = re.search(r"\n  formal-and-core-linux:\n(.*)$", text, re.S)
@@ -80,6 +88,24 @@ class CiWorkflowTests(unittest.TestCase):
                 "if: needs.changes.outputs.rust_or_ci == 'true'",
                 window,
                 f"Heavy step not gated on rust_or_ci: {step_name}",
+            )
+
+    def test_nextest_config_valid_and_no_retries(self) -> None:
+        self.assertTrue(NEXTEST_TOML.is_file(), "Missing .config/nextest.toml")
+        data = tomllib.loads(NEXTEST_TOML.read_text(encoding="utf-8"))
+        self.assertIn("sandbox-kernel", data.get("test-groups", {}))
+        profiles = data.get("profile", {})
+        for prof_name in ("default", "ci"):
+            prof = profiles.get(prof_name, {})
+            self.assertEqual(prof.get("retries"), 0, f"{prof_name} must not mask flakes with retries")
+            overrides = prof.get("overrides", [])
+            self.assertTrue(
+                any(
+                    ov.get("filter") == "package(axon-sandbox)"
+                    and ov.get("test-group") == "sandbox-kernel"
+                    for ov in overrides
+                ),
+                f"{prof_name} must isolate axon-sandbox in sandbox-kernel group",
             )
 
     def test_cancel_closed_pr_workflow_safe_and_scoped(self) -> None:

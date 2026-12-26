@@ -176,7 +176,17 @@ jobs:
 
       - name: Run full root workspace Rust tests
         shell: pwsh
-        run: cargo test --locked --workspace
+        run: |
+          if (Get-Command cargo-nextest -ErrorAction SilentlyContinue) {
+            cargo nextest run --locked --workspace --profile ci
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo test --doc --locked --workspace
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "::notice::cargo-nextest not installed on runner; falling back to cargo test."
+            cargo test --locked --workspace
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Build CLI binary for Node script tests
         shell: pwsh
@@ -197,11 +207,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   workspace-windows-pr:
-    # Run all pull requests in parallel on GitHub-hosted Windows runners so PRs never queue on axon-local.
+    name: workspace-windows-pr (${{ matrix.shard }}/3)
+    # Run all pull requests in parallel across 3 GitHub-hosted Windows shards so PRs never queue on axon-local.
     needs: [changes]
     if: github.event_name == 'pull_request' && needs.changes.outputs.rust_or_ci == 'true'
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     env:
       CARGO_TERM_COLOR: never
     steps:
@@ -229,20 +244,28 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ matrix.shard == 1 }}
+
+      - uses: taiki-e/install-action@nextest
 
       - uses: actions/setup-python@v5
+        if: matrix.shard == 1
         with:
           python-version: "3.12"
 
       - uses: actions/setup-node@v4
+        if: matrix.shard == 1
         with:
           node-version: "24"
 
       - name: Configure git identity for test fixtures
         shell: pwsh
         run: |
-          node -v
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ("${{ matrix.shard }}" -eq "1") {
+            node -v
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           if (-not (git config --global --get user.name)) {
             git config --global user.name "axon-ci"
           }
@@ -251,10 +274,12 @@ jobs:
           }
 
       - name: Check Rust formatting
+        if: matrix.shard == 1
         shell: pwsh
         run: cargo fmt --all -- --check
 
       - name: Check code maintainability gates
+        if: matrix.shard == 1
         shell: pwsh
         run: |
           python -I -B -X utf8 scripts/check_code_health.py
@@ -263,6 +288,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Check Rust clippy
+        if: matrix.shard == 1
         shell: pwsh
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -377,19 +403,29 @@ jobs:
       - name: Run full root workspace Rust tests
         shell: pwsh
         # Hosted windows-latest lacks the local SHA-256 pinned D:/mingw64 16.1.0 image tested by cargo_native (covered on main by workspace-windows).
-        run: cargo test --locked --workspace -- --skip native_tools_are_private_and_read_only --no-fail-fast
+        run: |
+          cargo nextest run --locked --workspace --profile ci --partition "hash:${{ matrix.shard }}/3" -E 'not test(native_tools_are_private_and_read_only)'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Rust doc tests
+        if: matrix.shard == 1
+        shell: pwsh
+        run: cargo test --doc --locked --workspace
 
       - name: Build CLI binary for Node script tests
+        if: matrix.shard == 1
         shell: pwsh
         run: cargo build --locked -p axon-cli --bin axon
 
       - name: Run Node script tests
+        if: matrix.shard == 1
         shell: pwsh
         env:
           AXON_TEST_BIN: ${{ github.workspace }}\target\debug\axon.exe
         run: node --test scripts/evolution/select.test.mjs scripts/evolution/archive.test.mjs scripts/evolution/funnel.test.mjs scripts/evolution/run-cycle.test.mjs scripts/self-repair/trial.test.mjs scripts/cost-audit/audit.test.mjs scripts/first-run/start.test.mjs scripts/first-run/package-candidate.test.mjs
 
       - name: Run Python script tests
+        if: matrix.shard == 1
         shell: pwsh
         run: |
           python -I -B -X utf8 scripts/test_axon_memory.py
