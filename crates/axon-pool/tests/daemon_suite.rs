@@ -561,11 +561,56 @@ fn daemon_mcp_writer_worktree_and_scope_enforcement() {
     assert_eq!(j3["status"], "failed");
     assert!(j3["error"].as_str().unwrap().contains("no changes"));
 
-    // Only the 1 valid retained worktree should remain under worktrees/.
-    let wt_entries: Vec<_> = fs::read_dir(tmp.path().join("state").join("worktrees"))
-        .unwrap()
-        .collect();
-    assert_eq!(wt_entries.len(), 1, "expected only 1 retained worktree");
+    // Only the 1 valid retained job worktree should remain under worktrees/ (plus at most 3 standby).
+    let wt_dir = tmp.path().join("state").join("worktrees");
+    let mut job_wts = Vec::new();
+    let mut standby_wts = Vec::new();
+    let mut unknown = Vec::new();
+    for entry in fs::read_dir(&wt_dir).unwrap().filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if is_dir && name.starts_with("wt_standby_") {
+            standby_wts.push(name);
+        } else if is_dir && name.starts_with("wt_") {
+            job_wts.push(name);
+        } else {
+            unknown.push(name);
+        }
+    }
+    assert!(
+        unknown.is_empty(),
+        "unexpected non-worktree entries in worktrees dir: {unknown:?}"
+    );
+    assert_eq!(
+        job_wts.len(),
+        1,
+        "expected only 1 retained job worktree; got {job_wts:?}"
+    );
+    assert!(
+        standby_wts.len() <= 3,
+        "standby worktrees exceed TARGET_STANDBY_PER_REPO (3): {standby_wts:?}"
+    );
+    let sibling_standby = tmp.path().join("state").join(".worktrees-standby");
+    if sibling_standby.exists() {
+        let entries: Vec<_> = fs::read_dir(&sibling_standby)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        for entry in &entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            assert!(
+                is_dir && name.starts_with("wt_standby_"),
+                "unexpected entry in sibling standby dir {}: {name}",
+                sibling_standby.display()
+            );
+        }
+        assert!(
+            entries.len() <= 3,
+            "sibling standby worktrees exceed TARGET_STANDBY_PER_REPO (3): {}",
+            entries.len()
+        );
+    }
 
     // Main repo working tree stays 100% clean.
     let status = Command::new("git")

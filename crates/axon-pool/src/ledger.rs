@@ -14,11 +14,10 @@ use axon_store::{
 
 pub use axon_store::{
     DispatchFailureClass, LogicalTaskDeliveryCost, NewNegativeResult, StageTimings,
-    StoredDispatchVerification, StoredNegativeResult,
-    StoredSlotLedgerPage, StoredSlotLedgerPage as SlotLedgerPage,
-    StoredSlotUsageSummary, StoredSlotUsageSummary as SlotUsageSummary,
-    StoredSlotUsageWindows, StoredSlotUsageWindows as SlotUsageWindows,
-    TokenUsageBreakdown, VerificationOutcome,
+    StoredDispatchVerification, StoredNegativeResult, StoredSlotLedgerPage,
+    StoredSlotLedgerPage as SlotLedgerPage, StoredSlotUsageSummary,
+    StoredSlotUsageSummary as SlotUsageSummary, StoredSlotUsageWindows,
+    StoredSlotUsageWindows as SlotUsageWindows, TokenUsageBreakdown, VerificationOutcome,
 };
 
 use crate::PoolError;

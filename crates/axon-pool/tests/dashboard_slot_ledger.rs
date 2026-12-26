@@ -19,9 +19,7 @@ const DAY_MS: u64 = 24 * 3_600_000;
 fn http_get_json(port: u16, path: &str) -> (u16, Value) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-    );
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).unwrap();
     stream.flush().unwrap();
 
@@ -232,7 +230,10 @@ fn api_jobs_and_slot_ledger_endpoint_report_accurate_usage_and_rows() {
     let port = handle.port();
 
     // 1. /api/jobs exposes slots.slotUsage across all three windows.
-    let (code, jobs) = http_get_json(port, &format!("/api/jobs?limit=20&todayStartMs={today_start}"));
+    let (code, jobs) = http_get_json(
+        port,
+        &format!("/api/jobs?limit=20&todayStartMs={today_start}"),
+    );
     assert_eq!(code, 200);
     let ds_usage = &jobs["slots"]["slotUsage"]["ep-ds"];
     assert_eq!(ds_usage["today"]["calls"], 1);

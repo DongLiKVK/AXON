@@ -197,12 +197,12 @@ fn format_ledger_entry(row: StoredDispatchRow, enrich: Option<&JobEnrichment>) -
     let title = enrich
         .map(|e| e.title.as_str())
         .unwrap_or(row.request_id.as_str());
-    let total_tokens = row
-        .total_tokens
-        .or_else(|| match (row.prompt_tokens, row.completion_tokens) {
-            (None, None) => None,
-            (p, c) => Some(p.unwrap_or(0).saturating_add(c.unwrap_or(0))),
-        });
+    let total_tokens =
+        row.total_tokens
+            .or_else(|| match (row.prompt_tokens, row.completion_tokens) {
+                (None, None) => None,
+                (p, c) => Some(p.unwrap_or(0).saturating_add(c.unwrap_or(0))),
+            });
     json!({
         "jobId": row.request_id,
         "title": title,
@@ -245,7 +245,11 @@ pub(super) fn handle_slot_ledger(
     };
     let trimmed = slot_id.trim();
     if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains("..") {
-        return (400, "Bad Request", json!({"ok": false, "error": "无效的槽位 ID"}));
+        return (
+            400,
+            "Bad Request",
+            json!({"ok": false, "error": "无效的槽位 ID"}),
+        );
     }
 
     let now_ms = wall_now_ms();

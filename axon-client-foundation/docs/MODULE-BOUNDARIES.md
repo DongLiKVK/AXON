@@ -1,5 +1,8 @@
 # Axon Client Foundation — Module Boundaries & Ownership Matrix
 
+> [!WARNING]
+> **冻结声明（Frozen Snapshot）**：本目录自 `v1.0.0` 起冻结为协议参考快照（Read-Only Reference Snapshot）。独立客户端真源已迁移至 **`DongLiKVK/axon-soma`**（`crates/`），**禁止继续在此目录叠加新业务特性或并行改动**。本文件仅用于历史边界参考，待物理剥离排期确认后统一迁出/移除。
+
 This document defines the unified 11-module architecture for `axon-client-foundation`. It enforces a **strictly acyclic L0–L5 dependency DAG** and **zero-duplication single ownership** while reconciling four upstream reference lineages:
 
 1. `openai/codex` (`52baeae2e1fde193e0f879f33ba5c5e39d385686`)

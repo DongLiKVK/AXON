@@ -24,11 +24,11 @@ pub use pool_ledger::{
     StoredSlotHealth, StoredSlotObservation, TokenUsageBreakdown, VerificationOutcome,
     accumulate_logical_task_cost,
 };
-pub use slot_ledger::{StoredSlotLedgerPage, StoredSlotUsageSummary, StoredSlotUsageWindows};
 pub use scheduler::{
     LeaseHandle, QueueStatus, QueueTaskRow, ReclaimReport, RecoveryDiagnosis,
     UnknownReservationInfo,
 };
+pub use slot_ledger::{StoredSlotLedgerPage, StoredSlotUsageSummary, StoredSlotUsageWindows};
 pub use store::{
     CommandOutcome, CrashHook, CrashStage, NoopHook, ReplayTableChecks, ReplayVerification,
     SqliteStore, StoredBudgetRow, StoredTaskRow,

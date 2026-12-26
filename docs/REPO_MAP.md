@@ -21,14 +21,14 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-monty` | `crates` | 3 | 839 | security | `-p axon-monty --lib` |
 | `axon-observability` | `acf` | 3 | 1060 | protocol | `acf -p axon-observability --lib` |
 | `axon-ops-adapter` | `acf` | 1 | 905 | protocol | `acf -p axon-ops-adapter --lib` |
-| `axon-pool` | `crates` | 69 | 39221 | core, provider, router, security, store | `-p axon-pool --lib` |
+| `axon-pool` | `crates` | 69 | 39224 | core, provider, router, security, store | `-p axon-pool --lib` |
 | `axon-protocol` | `acf` | 1 | 608 | - | `acf -p axon-protocol --lib` |
 | `axon-provider` | `crates` | 7 | 2041 | - | `-p axon-provider --lib` |
 | `axon-router` | `crates` | 6 | 2583 | - | `-p axon-router --lib` |
 | `axon-sandbox` | `crates` | 5 | 1877 | - | `-p axon-sandbox --lib` |
 | `axon-security` | `crates` | 5 | 3065 | core | `-p axon-security --lib` |
 | `axon-session` | `acf` | 3 | 1113 | protocol | `acf -p axon-session --lib` |
-| `axon-store` | `crates` | 12 | 7279 | core | `-p axon-store --lib` |
+| `axon-store` | `crates` | 12 | 7287 | core | `-p axon-store --lib` |
 | `axon-swarm` | `crates` | 17 | 7679 | bench, core, security, store | `-p axon-swarm --lib` |
 
 ## Hotspots & Protected Modules (46)

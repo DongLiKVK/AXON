@@ -66,7 +66,10 @@ fn slot_usage_select_exprs(has_cached: bool) -> String {
     )
 }
 
-fn map_summary_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<StoredSlotUsageSummary> {
+fn map_summary_row(
+    row: &rusqlite::Row<'_>,
+    offset: usize,
+) -> rusqlite::Result<StoredSlotUsageSummary> {
     Ok(StoredSlotUsageSummary {
         calls: row.get::<_, i64>(offset)?.max(0) as u64,
         completed: row.get::<_, i64>(offset + 1)?.max(0) as u64,
@@ -115,9 +118,7 @@ fn query_grouped_window(
              GROUP BY slot_id"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, map_summary_row(r, 1)?))
-        })?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, map_summary_row(r, 1)?)))?;
         for item in rows {
             let (slot_id, summary) = item?;
             out.insert(slot_id, summary);
@@ -316,7 +317,9 @@ impl SqliteStore {
                 "SELECT {exprs} FROM dispatch_log WHERE slot_id = ?1 AND created_at_ms >= ?2"
             );
             self.conn
-                .query_row(&sql, params![trimmed, since as i64], |r| map_summary_row(r, 0))?
+                .query_row(&sql, params![trimmed, since as i64], |r| {
+                    map_summary_row(r, 0)
+                })?
         } else {
             let sql = format!("SELECT {exprs} FROM dispatch_log WHERE slot_id = ?1");
             self.conn
@@ -333,8 +336,10 @@ impl SqliteStore {
                      LIMIT ?3"
                 );
                 let mut stmt = self.conn.prepare(&sql)?;
-                let rows =
-                    stmt.query_map(params![trimmed, since as i64, clamped_limit as i64], map_extended_row)?;
+                let rows = stmt.query_map(
+                    params![trimmed, since as i64, clamped_limit as i64],
+                    map_extended_row,
+                )?;
                 rows.collect::<Result<Vec<_>, _>>()?
             } else {
                 let sql = format!(
@@ -344,7 +349,8 @@ impl SqliteStore {
                      LIMIT ?2"
                 );
                 let mut stmt = self.conn.prepare(&sql)?;
-                let rows = stmt.query_map(params![trimmed, clamped_limit as i64], map_extended_row)?;
+                let rows =
+                    stmt.query_map(params![trimmed, clamped_limit as i64], map_extended_row)?;
                 rows.collect::<Result<Vec<_>, _>>()?
             }
         } else if let Some(since) = since_ms {
@@ -357,8 +363,10 @@ impl SqliteStore {
                  ORDER BY COALESCE(finished_at_ms, created_at_ms) DESC, id DESC
                  LIMIT ?3",
             )?;
-            let rows =
-                stmt.query_map(params![trimmed, since as i64, clamped_limit as i64], map_legacy_row)?;
+            let rows = stmt.query_map(
+                params![trimmed, since as i64, clamped_limit as i64],
+                map_legacy_row,
+            )?;
             rows.collect::<Result<Vec<_>, _>>()?
         } else {
             let mut stmt = self.conn.prepare(
@@ -458,13 +466,68 @@ mod tests {
         let since_7d = today - 6 * day;
 
         // HTTP slot: 1 today, 1 three days ago (total_tokens NULL fallback!), 1 twenty days ago (failed).
-        seed_row(&store, "r1", "ep-ds", "completed", today + 1000, 1000, Some(1000), Some(600), Some(250), Some(1250));
-        seed_row(&store, "r2", "ep-ds", "completed", today - 3 * day, 2000, Some(2000), Some(1000), Some(400), None);
-        seed_row(&store, "r3", "ep-ds", "failed", today - 20 * day, 3000, Some(5000), Some(0), Some(500), Some(5500));
+        seed_row(
+            &store,
+            "r1",
+            "ep-ds",
+            "completed",
+            today + 1000,
+            1000,
+            Some(1000),
+            Some(600),
+            Some(250),
+            Some(1250),
+        );
+        seed_row(
+            &store,
+            "r2",
+            "ep-ds",
+            "completed",
+            today - 3 * day,
+            2000,
+            Some(2000),
+            Some(1000),
+            Some(400),
+            None,
+        );
+        seed_row(
+            &store,
+            "r3",
+            "ep-ds",
+            "failed",
+            today - 20 * day,
+            3000,
+            Some(5000),
+            Some(0),
+            Some(500),
+            Some(5500),
+        );
 
         // CLI slot: subscription calls with NULL tokens.
-        seed_row(&store, "c1", "cli:lido", "completed", today + 2000, 4000, None, None, None, None);
-        seed_row(&store, "c2", "cli:lido", "error", today + 3000, 6000, None, None, None, None);
+        seed_row(
+            &store,
+            "c1",
+            "cli:lido",
+            "completed",
+            today + 2000,
+            4000,
+            None,
+            None,
+            None,
+            None,
+        );
+        seed_row(
+            &store,
+            "c2",
+            "cli:lido",
+            "error",
+            today + 3000,
+            6000,
+            None,
+            None,
+            None,
+            None,
+        );
 
         let windows = store.summarize_slot_usage_windows(today, since_7d).unwrap();
         let ds = &windows["ep-ds"];
@@ -500,9 +563,42 @@ mod tests {
     fn queries_slot_ledger_filtered_ordered_and_handles_missing_slot() {
         let store = SqliteStore::open_in_memory().unwrap();
         let base = 1_700_000_000_000u64;
-        seed_row(&store, "a1", "ep-a", "completed", base + 1000, 100, Some(100), Some(20), Some(30), Some(130));
-        seed_row(&store, "a2", "ep-a", "completed", base + 5000, 200, Some(200), Some(50), Some(40), Some(240));
-        seed_row(&store, "b1", "ep-b", "completed", base + 9000, 300, Some(300), Some(0), Some(10), Some(310));
+        seed_row(
+            &store,
+            "a1",
+            "ep-a",
+            "completed",
+            base + 1000,
+            100,
+            Some(100),
+            Some(20),
+            Some(30),
+            Some(130),
+        );
+        seed_row(
+            &store,
+            "a2",
+            "ep-a",
+            "completed",
+            base + 5000,
+            200,
+            Some(200),
+            Some(50),
+            Some(40),
+            Some(240),
+        );
+        seed_row(
+            &store,
+            "b1",
+            "ep-b",
+            "completed",
+            base + 9000,
+            300,
+            Some(300),
+            Some(0),
+            Some(10),
+            Some(310),
+        );
 
         let all = store.query_slot_ledger("ep-a", None, 10).unwrap();
         assert_eq!(all.slot_id, "ep-a");
@@ -517,7 +613,9 @@ mod tests {
         assert_eq!(limited.entries.len(), 1);
         assert_eq!(limited.entries[0].request_id, "a2");
 
-        let since = store.query_slot_ledger("ep-a", Some(base + 3000), 10).unwrap();
+        let since = store
+            .query_slot_ledger("ep-a", Some(base + 3000), 10)
+            .unwrap();
         assert_eq!(since.summary.calls, 1);
         assert_eq!(since.summary.total_tokens, 240);
         assert_eq!(since.entries.len(), 1);

@@ -219,7 +219,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
       "file_count": 69,
-      "prod_lines": 39221,
+      "prod_lines": 39224,
       "protected_tests": [
         "crates/axon-pool/tests/adaptive_admission_v3.rs",
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
@@ -341,7 +341,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-store --lib",
       "file_count": 12,
-      "prod_lines": 7279,
+      "prod_lines": 7287,
       "protected_tests": [
         "crates/axon-store/tests/e_line_replay_projection.rs",
         "crates/axon-store/tests/idempotency_correlation_v012.rs",
@@ -2204,8 +2204,8 @@
       "summary": "Automatic pre-write snapshot backups and verified rollback for `axon setup`."
     },
     {
-      "budget_ceiling": 1512,
-      "budget_headroom": 24,
+      "budget_ceiling": 1488,
+      "budget_headroom": 0,
       "crate": "axon-cli",
       "deps": [
         "axon-bench",
@@ -3347,7 +3347,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 894,
+      "budget_headroom": 890,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3359,7 +3359,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib slot_ledger_api",
       "invariants": [],
       "path": "crates/axon-pool/src/daemon/slot_ledger_api.rs",
-      "prod_lines": 306,
+      "prod_lines": 310,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "HTTP handlers for per-slot token usage summaries and clickable slot ledger views."
@@ -3723,7 +3723,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 676,
+      "budget_headroom": 677,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3737,7 +3737,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/ledger.rs",
-      "prod_lines": 524,
+      "prod_lines": 523,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
         "crates/axon-pool/tests/ai_superpowers_wave_b.rs",
@@ -4000,8 +4000,8 @@
       "summary": "Failed-worktree diagnostics, lossless failure folding fallback, incremental retry seeding,"
     },
     {
-      "budget_ceiling": 1303,
-      "budget_headroom": 6,
+      "budget_ceiling": 1297,
+      "budget_headroom": 0,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -4123,8 +4123,8 @@
       "summary": "Compute the deterministic online routing decision snapshot for OpenAI endpoints (read-only)."
     },
     {
-      "budget_ceiling": 1245,
-      "budget_headroom": 1,
+      "budget_ceiling": 1244,
+      "budget_headroom": 0,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -4947,7 +4947,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 816,
+      "budget_headroom": 808,
       "crate": "axon-store",
       "deps": [
         "axon-core"
@@ -4955,7 +4955,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-store --lib slot_ledger",
       "invariants": [],
       "path": "crates/axon-store/src/slot_ledger.rs",
-      "prod_lines": 384,
+      "prod_lines": 392,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Per-slot token usage aggregation and paginated ledger queries over `dispatch_log`."

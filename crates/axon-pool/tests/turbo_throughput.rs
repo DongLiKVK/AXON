@@ -787,23 +787,68 @@ fn hedged_writer_cancels_slow_primary_and_cleans_loser_worktree() {
     );
 
     let deadline = Instant::now() + Duration::from_secs(3);
-    let remaining = loop {
-        let count = fs::read_dir(&worktree_dir)
+    let (job_wts, standby_wts, unknown) = loop {
+        let mut job_wts = Vec::new();
+        let mut standby_wts = Vec::new();
+        let mut unknown = Vec::new();
+        for entry in fs::read_dir(&worktree_dir)
             .expect("read worktree_dir")
             .filter_map(Result::ok)
-            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-            .count();
-        if count == 1 || Instant::now() >= deadline {
-            break count;
+        {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir && name.starts_with("wt_standby_") {
+                standby_wts.push(name);
+            } else if is_dir && name.starts_with("wt_") {
+                job_wts.push(name);
+            } else {
+                unknown.push(name);
+            }
+        }
+        if (job_wts.len() == 1 && unknown.is_empty()) || Instant::now() >= deadline {
+            break (job_wts, standby_wts, unknown);
         }
         thread::sleep(Duration::from_millis(25));
     };
-    assert_eq!(
-        remaining,
-        1,
-        "expected only 1 winner worktree dir remaining in {}",
+    assert!(
+        unknown.is_empty(),
+        "unexpected non-worktree entries in {}: {unknown:?}",
         worktree_dir.display()
     );
+    assert_eq!(
+        job_wts.len(),
+        1,
+        "expected only 1 winner job worktree dir remaining in {}; got {job_wts:?}",
+        worktree_dir.display()
+    );
+    assert!(
+        standby_wts.len() <= 3,
+        "standby worktrees exceed TARGET_STANDBY_PER_REPO (3) in {}: {standby_wts:?}",
+        worktree_dir.display()
+    );
+    if let (Some(parent), Some(dir_name)) = (worktree_dir.parent(), worktree_dir.file_name()) {
+        let sibling_standby = parent.join(format!(".{}-standby", dir_name.to_string_lossy()));
+        if sibling_standby.exists() {
+            let entries: Vec<_> = fs::read_dir(&sibling_standby)
+                .expect("read sibling standby dir")
+                .filter_map(Result::ok)
+                .collect();
+            for entry in &entries {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                assert!(
+                    is_dir && name.starts_with("wt_standby_"),
+                    "unexpected entry in sibling standby dir {}: {name}",
+                    sibling_standby.display()
+                );
+            }
+            assert!(
+                entries.len() <= 3,
+                "sibling standby worktrees exceed TARGET_STANDBY_PER_REPO (3): {}",
+                entries.len()
+            );
+        }
+    }
 
     daemon.stop();
 }

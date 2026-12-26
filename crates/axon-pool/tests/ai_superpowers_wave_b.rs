@@ -306,11 +306,56 @@ fn race_rejects_paid_tier_and_cancels_loser_in_free_pool() {
     assert_eq!(r["winnerSlotId"], "fast-fam-a");
     assert_eq!(r["cancelledJobIds"].as_array().unwrap().len(), 1);
     assert!(r["worktree"]["diffBrief"].is_object());
-    let wt_entries: Vec<_> = fs::read_dir(&wt_dir)
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect();
-    assert_eq!(wt_entries.len(), 1, "expected zero orphan loser worktrees");
+    let mut job_wts = Vec::new();
+    let mut standby_wts = Vec::new();
+    let mut unknown = Vec::new();
+    for entry in fs::read_dir(&wt_dir).unwrap().filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if is_dir && name.starts_with("wt_standby_") {
+            standby_wts.push(name);
+        } else if is_dir && name.starts_with("wt_") {
+            job_wts.push(name);
+        } else {
+            unknown.push(name);
+        }
+    }
+    assert!(
+        unknown.is_empty(),
+        "unexpected non-worktree entries in worktrees dir: {unknown:?}"
+    );
+    assert_eq!(
+        job_wts.len(),
+        1,
+        "expected exactly 1 winner job worktree, zero orphan loser worktrees; got {job_wts:?}"
+    );
+    assert!(
+        standby_wts.len() <= 3,
+        "standby worktrees exceed TARGET_STANDBY_PER_REPO (3): {standby_wts:?}"
+    );
+    if let (Some(parent), Some(dir_name)) = (wt_dir.parent(), wt_dir.file_name()) {
+        let sibling_standby = parent.join(format!(".{}-standby", dir_name.to_string_lossy()));
+        if sibling_standby.exists() {
+            let entries: Vec<_> = fs::read_dir(&sibling_standby)
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect();
+            for entry in &entries {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                assert!(
+                    is_dir && name.starts_with("wt_standby_"),
+                    "unexpected entry in sibling standby dir {}: {name}",
+                    sibling_standby.display()
+                );
+            }
+            assert!(
+                entries.len() <= 3,
+                "sibling standby worktrees exceed TARGET_STANDBY_PER_REPO (3): {}",
+                entries.len()
+            );
+        }
+    }
 
     stop.store(true, Ordering::Release);
     daemon.stop();
