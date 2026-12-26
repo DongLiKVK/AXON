@@ -14,6 +14,24 @@ Deterministic, multi-process-isolated Rust runtime for AXON (`v0.2.0-rc.1` offli
 
 Run `axon setup` in a trusted terminal, then open the local one-time URL shown in the output. Orchestrator rules are enabled only after you select `Codex`, `DSH`, or `Antigravity` and explicitly consent. Skipping or declining leaves your settings intact. To revoke, re-run `axon setup` and reload your host. With `Antigravity`, you may also need to enable the rules plugin. To connect MCP, separately run `axon mcp --workspace . --config` in a trusted project. Add the generated configuration to your host and reconnect. Enabling rules grants no permission to send project data, spend money, or edit project files.
 
+## Quick Install & Release Entry (一键安装与外部快速上手)
+
+外部新机器无需私有配置或个人免费池，可直接从 [GitHub Releases](https://github.com/DongLiKVK/AXON/releases) 一键安装（安装脚本会在解压前强制校验 `SHA256SUMS.txt`，并自动运行 `axon version --json` 与 `axon doctor --json` 自检）：
+
+```powershell
+# Windows (PowerShell 5.1+ / 7+, prebuilt x86_64)
+irm https://raw.githubusercontent.com/DongLiKVK/AXON/main/scripts/install.ps1 | iex
+```
+
+```sh
+# Linux (x86_64, POSIX sh)
+curl -fsSL https://raw.githubusercontent.com/DongLiKVK/AXON/main/scripts/install.sh | sh
+```
+
+- **外部 5 分钟上手（填入自有商业 API Key 跑通读写任务 + `v3` A/B 实测数据）**：[docs/QUICKSTART-EXTERNAL.md](docs/QUICKSTART-EXTERNAL.md)
+- **版本变更与升级说明**：[CHANGELOG.md](CHANGELOG.md)
+- **发行说明**：在 `WINDOWS_CERTIFICATE` Secret 配置前，Windows 预发布/社区包为未签名二进制，请务必核对 `SHA256SUMS.txt` 与 `axon version --json`。
+
 ## Build Identity & First-Run Quickstart (构建身份与首次使用)
 
 为保持兼容，`axon --version` 仅显示语义版本（如 `axon 0.2.0-rc.1`），**不能区分同版本不同提交的构建**。请用 `axon version --json` 核对 `gitCommit`、`gitStatus`、`cargoLockSha256`、`target`、`toolchain` 和实时计算的 `binarySha256`。缺少 Git 元数据时，Git 状态明确显示为 `unknown`，不会误报为 `clean`。首次离线体验、校验、诊断与本地回退见[中文快速入门](docs/FIRST-RUN.zh-CN.md)及 `scripts/first-run/start.mjs`、`scripts/first-run/package-candidate.mjs`。本地候选包不含代码签名，不会替换已安装程序或修改系统 `PATH`。

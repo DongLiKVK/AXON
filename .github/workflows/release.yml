@@ -1,0 +1,391 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and package artifacts without publishing a GitHub Release"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  preflight-gate:
+    name: Preflight Gate
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository with full git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve and validate release version metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $version = python -I -B -X utf8 -c @"
+          import pathlib, tomllib
+          data = tomllib.loads(pathlib.Path('Cargo.toml').read_text(encoding='utf-8'))
+          print(data['workspace']['package']['version'])
+          "@
+          $version = $version.Trim()
+          if (-not $version) {
+            throw "Failed to read [workspace.package].version from Cargo.toml"
+          }
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $tag = "${{ github.ref_name }}"
+            $expected = "v$version"
+            if ($tag -ne $expected) {
+              throw "Tag '$tag' does not match Cargo.toml version '$expected'. Bump Cargo.toml before tagging."
+            }
+          } else {
+            $tag = "v$version"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release version: $version (tag: $tag)"
+
+      - name: Check Rust formatting
+        shell: pwsh
+        run: cargo fmt --all -- --check
+
+      - name: Check code maintainability gates
+        shell: pwsh
+        run: |
+          python -I -B -X utf8 scripts/check_code_health.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B -X utf8 scripts/test_check_code_health.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run full workspace tests
+        shell: pwsh
+        run: cargo test --workspace --locked
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: [preflight-gate]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+            ext: ".exe"
+            archive_ext: "zip"
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+            ext: ""
+            archive_ext: "tar.gz"
+    steps:
+      - name: Checkout repository with full git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p axon-cli --bin axon
+
+      - name: Optional Windows code signing
+        if: matrix.platform == 'windows-x86_64'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $exePath = "target\${{ matrix.target }}\release\axon.exe"
+          if (-not (Test-Path -LiteralPath $exePath)) {
+            throw "Built binary not found: $exePath"
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE)) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "axon-signing.pfx"
+            try {
+              $pfxBytes = [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE.Trim())
+              [IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
+              $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1
+              if (-not $signtool) {
+                throw "signtool.exe not found on Windows runner."
+              }
+              $signArgs = @(
+                "sign",
+                "/f", $pfxPath,
+                "/fd", "SHA256",
+                "/tr", "http://timestamp.digicert.com",
+                "/td", "SHA256"
+              )
+              if (-not [string]::IsNullOrEmpty($env:WINDOWS_CERTIFICATE_PASSWORD)) {
+                $signArgs += @("/p", $env:WINDOWS_CERTIFICATE_PASSWORD)
+              }
+              $signArgs += $exePath
+              & $signtool.FullName @signArgs
+              if ($LASTEXITCODE -ne 0) {
+                throw "signtool.exe failed with exit code $LASTEXITCODE"
+              }
+              "signed" | Set-Content -Path "dist\signing-status-windows-x86_64.txt" -NoNewline -Encoding utf8
+              Write-Host "Windows binary signed successfully."
+            } finally {
+              Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+            }
+          } else {
+            Write-Host "::notice::WINDOWS_CERTIFICATE secret not set; packaging unsigned Windows pre-release/community binary."
+            "unsigned" | Set-Content -Path "dist\signing-status-windows-x86_64.txt" -NoNewline -Encoding utf8
+          }
+
+      - name: Capture build identity and run doctor smoke check
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.preflight-gate.outputs.version }}"
+          PLATFORM="${{ matrix.platform }}"
+          BIN_PATH="target/${{ matrix.target }}/release/axon${{ matrix.ext }}"
+          IDENTITY_FILE="dist/axon-v${VERSION}-${PLATFORM}-build-identity.json"
+          mkdir -p dist
+          test -f "$BIN_PATH"
+          "$BIN_PATH" version --json > "$IDENTITY_FILE"
+          echo "=== axon version --json ($PLATFORM) ==="
+          cat "$IDENTITY_FILE"
+          "$BIN_PATH" doctor --json > /dev/null
+          echo "axon doctor --json exited 0"
+
+      - name: Package Windows zip archive
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          $version = "${{ needs.preflight-gate.outputs.version }}"
+          $platform = "${{ matrix.platform }}"
+          $stageName = "axon-v$version-$platform"
+          $stageDir = Join-Path $env:RUNNER_TEMP $stageName
+          if (Test-Path -LiteralPath $stageDir) {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item -LiteralPath "target\${{ matrix.target }}\release\axon.exe" -Destination (Join-Path $stageDir "axon.exe")
+          Copy-Item -LiteralPath "LICENSE" -Destination (Join-Path $stageDir "LICENSE")
+          Copy-Item -LiteralPath "TRADEMARK.md" -Destination (Join-Path $stageDir "TRADEMARK.md")
+          Copy-Item -LiteralPath "CHANGELOG.md" -Destination (Join-Path $stageDir "CHANGELOG.md")
+          Copy-Item -LiteralPath "dist\$stageName-build-identity.json" -Destination (Join-Path $stageDir "build-identity.json")
+          $archivePath = "dist\$stageName.zip"
+          if (Test-Path -LiteralPath $archivePath) {
+            Remove-Item -LiteralPath $archivePath -Force
+          }
+          Compress-Archive -LiteralPath $stageDir -DestinationPath $archivePath -CompressionLevel Optimal
+          Remove-Item -LiteralPath $stageDir -Recurse -Force
+          Write-Host "Packaged $archivePath"
+
+      - name: Package Linux tar.gz archive
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.preflight-gate.outputs.version }}"
+          PLATFORM="${{ matrix.platform }}"
+          STAGE_NAME="axon-v${VERSION}-${PLATFORM}"
+          STAGE_DIR="${RUNNER_TEMP}/${STAGE_NAME}"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR" dist
+          cp "target/${{ matrix.target }}/release/axon" "${STAGE_DIR}/axon"
+          chmod 0755 "${STAGE_DIR}/axon"
+          cp LICENSE "${STAGE_DIR}/LICENSE"
+          cp TRADEMARK.md "${STAGE_DIR}/TRADEMARK.md"
+          cp CHANGELOG.md "${STAGE_DIR}/CHANGELOG.md"
+          cp "dist/${STAGE_NAME}-build-identity.json" "${STAGE_DIR}/build-identity.json"
+          tar -czf "dist/${STAGE_NAME}.tar.gz" -C "${RUNNER_TEMP}" "${STAGE_NAME}"
+          rm -rf "$STAGE_DIR"
+          echo "Packaged dist/${STAGE_NAME}.tar.gz"
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Checksums & Draft Release
+    needs: [preflight-gate, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Determine Windows code signing status and generate SHA256SUMS.txt
+        id: sums
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIGN_STATUS="unsigned"
+          if [ -f release-assets/signing-status-windows-x86_64.txt ]; then
+            SIGN_STATUS="$(tr -d '\r\n ' < release-assets/signing-status-windows-x86_64.txt)"
+            rm -f release-assets/signing-status-windows-x86_64.txt
+          fi
+          echo "windows_signing=${SIGN_STATUS}" >> "$GITHUB_OUTPUT"
+          cd release-assets
+          shopt -s nullglob
+          FILES=( *.zip *.tar.gz *-build-identity.json )
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "No release assets found!" >&2
+            exit 1
+          fi
+          mapfile -t SORTED < <(printf '%s\n' "${FILES[@]}" | sort)
+          sha256sum "${SORTED[@]}" > SHA256SUMS.txt
+          echo "=== SHA256SUMS.txt ==="
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload assembled release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-v${{ needs.preflight-gate.outputs.version }}
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Prepare release notes and create draft GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight-gate.outputs.tag }}
+          VERSION: ${{ needs.preflight-gate.outputs.version }}
+          WINDOWS_SIGNING: ${{ steps.sums.outputs.windows_signing }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 -I -B -X utf8 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          signing = os.environ["WINDOWS_SIGNING"]
+          repo = os.environ["REPO"]
+
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          # Split changelog into "## [...]" sections.
+          sections = re.split(r"(?m)^(?=## \[)", changelog)
+          matched = ""
+          for sec in sections:
+              header = sec.splitlines()[0] if sec.splitlines() else ""
+              if f"[{version}]" in header or f"[{tag}]" in header:
+                  matched = sec.strip()
+                  break
+          if not matched:
+              for sec in sections:
+                  if sec.startswith("## ["):
+                      matched = sec.strip()
+                      break
+          if not matched:
+              matched = f"Release {tag}."
+
+          notes = []
+          if signing != "signed":
+              notes.append(
+                  "> [!WARNING]\n"
+                  "> **Unsigned Windows binary (`WINDOWS_CERTIFICATE` secret not configured)**: "
+                  "Windows SmartScreen may warn on first run. Verify both `SHA256SUMS.txt` and "
+                  "`axon version --json` (`binarySha256`, `gitCommit`, `gitStatus`) before executing."
+              )
+              notes.append("")
+
+          notes.append(matched)
+          notes.append("")
+          notes.append("## One-Click Install")
+          notes.append("")
+          notes.append("**Windows (PowerShell):**")
+          notes.append("```powershell")
+          notes.append(
+              f"irm https://raw.githubusercontent.com/{repo}/{tag}/scripts/install.ps1 | iex"
+          )
+          notes.append("```")
+          notes.append("")
+          notes.append("**Linux (`x86_64`, POSIX `sh`):**")
+          notes.append("```sh")
+          notes.append(
+              f"curl -fsSL https://raw.githubusercontent.com/{repo}/{tag}/scripts/install.sh | sh"
+          )
+          notes.append("```")
+          notes.append("")
+          notes.append("## Verify Integrity & Build Identity")
+          notes.append("")
+          notes.append("```sh")
+          notes.append("sha256sum -c SHA256SUMS.txt")
+          notes.append("axon version --json")
+          notes.append("axon doctor --json")
+          notes.append("```")
+          notes.append("")
+          notes.append(
+              "Corresponding Source for AGPL-3.0-only binaries is provided by this repository tag "
+              "together with the exact `Cargo.lock` digest recorded in each `*-build-identity.json`."
+          )
+
+          pathlib.Path("release-notes.md").write_text("\n".join(notes) + "\n", encoding="utf-8")
+          PY
+
+          FLAGS=( --draft --title "AXON Rust ${TAG}" --notes-file release-notes.md )
+          if [[ "$TAG" == *-* ]]; then
+            FLAGS+=( --prerelease )
+          fi
+
+          gh release create "$TAG" \
+            release-assets/*.zip \
+            release-assets/*.tar.gz \
+            release-assets/SHA256SUMS.txt \
+            release-assets/*-build-identity.json \
+            "${FLAGS[@]}"
