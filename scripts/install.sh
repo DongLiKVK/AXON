@@ -1,5 +1,6 @@
 #!/usr/bin/env sh
-# Install AXON Rust (`axon`) from GitHub Releases or a local archive with strict SHA-256 verification.
+# Install AXON Rust (`axon`) on Linux (x86_64) or macOS (arm64 / x86_64)
+# from GitHub Releases or a local archive with strict SHA-256 verification.
 # POSIX sh compatible.
 
 set -eu
@@ -25,7 +26,8 @@ usage() {
     cat <<'EOF'
 Usage: install.sh [OPTIONS]
 
-Install AXON Rust (`axon`) with strict SHA-256 verification and post-install self-check.
+Install AXON Rust (`axon`) on Linux (x86_64) or macOS (arm64 / x86_64)
+with strict SHA-256 verification and post-install self-check.
 
 Options:
   --version <ver>        Release version or tag (default: latest)
@@ -107,17 +109,31 @@ fetch_text() {
     fi
 }
 
+validate_sha256_hex() {
+    digest="$1"
+    label="$2"
+    [ -n "$digest" ] || fail "Empty SHA-256 digest (${label})"
+    case "$digest" in
+        *[!0-9a-f]*) fail "Invalid SHA-256 digest '${digest}' (${label})" ;;
+    esac
+    if [ "${#digest}" -ne 64 ]; then
+        fail "Invalid SHA-256 digest length (${#digest}) for '${digest}' (${label})"
+    fi
+}
+
 compute_sha256() {
     target="$1"
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$target" | awk '{print tolower($1)}'
+        digest="$(sha256sum "$target" | awk '{print tolower($1)}')"
     elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$target" | awk '{print tolower($1)}'
+        digest="$(shasum -a 256 "$target" | awk '{print tolower($1)}')"
     elif command -v openssl >/dev/null 2>&1; then
-        openssl dgst -sha256 "$target" | awk '{print tolower($NF)}'
+        digest="$(openssl dgst -sha256 "$target" | awk '{print tolower($NF)}')"
     else
         fail "No SHA-256 tool found (requires sha256sum, shasum, or openssl)."
     fi
+    validate_sha256_hex "$digest" "computed from ${target}"
+    printf '%s\n' "$digest"
 }
 
 lookup_expected_sha256() {
@@ -130,8 +146,10 @@ lookup_expected_sha256() {
         case "$line" in
             ""|\#*) continue ;;
         esac
+        # Strictly require 64 hex chars followed by whitespace and optional '*' before filename.
+        entry="$(printf '%s\n' "$line" | sed -nE 's/^[0-9a-fA-F]{64}[[:space:]]+\*?(.+)$/\1/p')"
+        [ -n "$entry" ] || continue
         hash="$(printf '%s\n' "$line" | awk '{print tolower($1)}')"
-        entry="$(printf '%s\n' "$line" | sed -E 's/^[0-9a-fA-F]{64}[[:space:]]+\*?//')"
         case "$entry" in
             ./*) entry="${entry#./}" ;;
         esac
@@ -144,16 +162,14 @@ lookup_expected_sha256() {
     if [ -z "$found" ]; then
         fail "No SHA-256 entry matching '$archive_leaf' found in $sums_file"
     fi
-    case "$found" in
-        *[!0-9a-f]*) fail "Invalid SHA-256 digest '$found' in $sums_file" ;;
-    esac
-    if [ "${#found}" -ne 64 ]; then
-        fail "Invalid SHA-256 digest length in $sums_file"
-    fi
+    validate_sha256_hex "$found" "expected in ${sums_file}"
     printf '%s\n' "$found"
 }
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/axon-install.XXXXXX")"
+TMP_BASE="${TMPDIR:-/tmp}"
+TMP_BASE="${TMP_BASE%/}"
+[ -n "$TMP_BASE" ] || TMP_BASE="/"
+TMP_DIR="$(mktemp -d "${TMP_BASE}/axon-install.XXXXXX")"
 cleanup() {
     rm -rf "$TMP_DIR"
 }
@@ -174,15 +190,23 @@ if [ -n "$LOCAL_ARCHIVE" ]; then
     fi
     info "Offline mode: using archive $ARCHIVE_PATH"
 else
-    OS="$(uname -s)"
-    ARCH="$(uname -m)"
+    OS="${AXON_INSTALL_OS:-$(uname -s)}"
+    ARCH="${AXON_INSTALL_ARCH:-$(uname -m)}"
     case "${OS}:${ARCH}" in
         Linux:x86_64|Linux:amd64)
             PLATFORM="linux-x86_64"
             ARCHIVE_EXT="tar.gz"
             ;;
+        Darwin:arm64|Darwin:aarch64)
+            PLATFORM="macos-aarch64"
+            ARCHIVE_EXT="tar.gz"
+            ;;
+        Darwin:x86_64|Darwin:amd64)
+            PLATFORM="macos-x86_64"
+            ARCHIVE_EXT="tar.gz"
+            ;;
         *)
-            fail "Prebuilt release archives currently target Linux x86_64 and Windows x86_64 (detected ${OS}/${ARCH}). Build from source with 'cargo build --release --locked -p axon-cli' or pass --local-archive."
+            fail "Prebuilt release archives currently target Linux x86_64, macOS arm64/x86_64, and Windows x86_64 (detected ${OS}/${ARCH}). Build from source with 'cargo build --release --locked -p axon-cli' or pass --local-archive."
             ;;
     esac
 
@@ -213,7 +237,7 @@ fi
 # Strict SHA-256 verification BEFORE extraction.
 EXPECTED_HASH="$(lookup_expected_sha256 "$SUMS_PATH" "$ARCHIVE_NAME")"
 ACTUAL_HASH="$(compute_sha256 "$ARCHIVE_PATH")"
-if [ "$EXPECTED_HASH" != "$ACTUAL_HASH" ]; then
+if [ -z "$EXPECTED_HASH" ] || [ -z "$ACTUAL_HASH" ] || [ "$EXPECTED_HASH" != "$ACTUAL_HASH" ]; then
     fail "SHA-256 verification FAILED for ${ARCHIVE_NAME}! Expected ${EXPECTED_HASH}, got ${ACTUAL_HASH}. Aborting without modifying ${INSTALL_DIR}."
 fi
 info "SHA-256 verified OK: ${ACTUAL_HASH}"
