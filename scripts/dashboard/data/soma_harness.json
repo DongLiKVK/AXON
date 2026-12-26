@@ -3,8 +3,8 @@
     "name": "Axon Soma",
     "repoPath": "d:\\DSH program\\axon-soma",
     "branch": "main",
-    "commit": "cc788cb",
-    "commits": 45,
+    "commit": "8bdcc10",
+    "commits": 49,
     "prevCommit": "c015737",
     "prevOverallScore": 81.0,
     "prevDimTotal": 105,
@@ -29,7 +29,7 @@
     "unsafeCount": 0,
     "clippyWarnings": 0,
     "headline": "OS 级沙箱冲刺 9/10 达成（84.2 / A-），Windows LPAC+Job 零降级 + 8/8 真内核红队全绿",
-    "verdict": "Axon Soma（main@cc788cb，489/489 测试全绿，0 ignored，0 unsafe，Cargo.lock 零改动）协同热切后的 axon-rs :4771（main@8ee4388，PID 1576）完成 OS 级沙箱 6→9/10：soma-tui --embedded --check 实测 sandbox_backend=\"axon_lpac_job\" 且 sandbox_degraded=false，8/8 绕过静态正则的真内核红队全绿；14 维 105→108/140。",
+    "verdict": "Axon Soma（main@8bdcc10，489/489 测试全绿，0 ignored，0 unsafe，Cargo.lock 零改动）协同热切后的 axon-rs :4771（main@8ee4388，PID 1576）完成 OS 级沙箱 6→9/10：soma-tui --embedded --check 实测 sandbox_backend=\"axon_lpac_job\" 且 sandbox_degraded=false，9/9 绕过静态正则的真内核红队全绿，GitHub Actions 三平台 CI #51883860236（Windows / Ubuntu bwrap / macOS Seatbelt）全绿；14 维 105→108/140。",
     "hfLinks": [
       {
         "label": "HF Harness Hub 组织",
@@ -180,9 +180,9 @@
     {
       "name": "OS级沙箱隔离",
       "score": 9,
-      "evidence": "cc788cb (axon-soma main) × 8ee4388 (axon-rs main, live :4771 PID 1576)：彻底封堵 run_command 裸壳绕过，统一前后台管线 + Fail-Closed 硬门禁；零 unsafe / 零新依赖接通 4 通道路由（:4771 HTTP + axon.exe Sidecar + L3 OCI + 诚实降级）；soma-tui 实测 axon_lpac_job / sandbox_degraded=false；Windows 真内核 sandbox_kernel_redteam_e2e 9/9 + axon-sandbox 6/6 + axon-pool sandbox_http_api 1/1 + 基础红队 15/15 全绿。",
-      "next": "在 Linux/macOS GitHub Actions CI 实跑 bwrap 与 sandbox-exec 红队矩阵，并在有空闲窗口时热切运行中 :4771 守护进程。",
-      "nextGate": "Ubuntu (bwrap) + macOS (sandbox-exec) + Windows (LPAC+Job) 三平台 CI 真内核红队全绿。"
+      "evidence": "8bdcc10 (axon-soma main) × 8ee4388 (axon-rs main, live :4771 PID 1576)：彻底封堵 run_command 裸壳绕过，统一前后台管线 + Fail-Closed 硬门禁；零 unsafe / 零新依赖接通 4 通道路由（:4771 HTTP + axon.exe Sidecar + L3 OCI + 诚实降级）；soma-tui 实测 axon_lpac_job / sandbox_degraded=false；Windows 真内核 sandbox_kernel_redteam_e2e 9/9 + axon-sandbox 6/6 + axon-pool sandbox_http_api 1/1 + 基础红队 15/15 全绿；GitHub Actions CI #51883860236 三平台全绿（windows-latest / ubuntu-latest bubblewrap 15/15 / macos-latest Seatbelt 15/15）。",
+      "next": "在 Linux/macOS CI 补齐绕过静态正则的真内核 bwrap/Seatbelt 对抗测试，并补齐 L3 OCI 容器实机端到端验证。",
+      "nextGate": "三平台绕过静态正则真内核红队 + L3 OCI 容器端到端均达成零降级全绿（冲击 10/10）。"
     },
     {
       "name": "会话持久化与时光机",
@@ -1164,8 +1164,13 @@
     }
   ],
   "retrospective": {
-    "updatedAt": "2026-12-26 · main @ c015737（Wave-2 五路并发线性合入）",
+    "updatedAt": "2026-12-26 · main @ 8bdcc10（OS 沙箱 9/10 + 三平台 CI 全绿）",
     "wins": [
+      {
+        "tag": "OS 沙箱 9/10",
+        "title": "Windows 原生 LPAC+Job 零降级 + 三平台 CI 全绿",
+        "detail": "热切 live :4771（PID 1576，axon-rs@8ee4388）后 soma-tui 实测 sandbox_backend=\"axon_lpac_job\" 且 sandbox_degraded=false；Windows 真内核 sandbox_kernel_redteam_e2e 9/9 全绿，GitHub Actions CI #51883860236（windows-latest / ubuntu-latest bubblewrap 15/15 / macos-latest Seatbelt 15/15）全部通过。"
+      },
       {
         "tag": "架构里程碑",
         "title": "三大单文件热点全部清零，测试 388 → 480 (+92 项) 全绿",
@@ -1204,11 +1209,6 @@
         "detail": "三轮自进化已把工程底座推到 81.0 / A-，但只要 is_real_api_run 仍为 false，真实竞争力就缺少硬账单背书。"
       },
       {
-        "prio": "P0",
-        "title": "Windows 本地仍缺原生内核沙箱（6/10，落后 Codex -3）",
-        "detail": "需实际接线并验证 axon-rs :4771 原生 LPAC + Job Object 托管执行，消除 degraded_reason。"
-      },
-      {
         "prio": "P1",
         "title": "Tauri v2 正式签名版本 tag 尚未发布（5/10，落后 -3.5）",
         "detail": "需推送 main 触发 GitHub Actions release-desktop.yml 并实测三平台安装包与 SHA256SUMS。"
@@ -1245,13 +1245,6 @@
         "title": "推送 main 触发 release-desktop.yml 发布首个 v0.1.0 正式版（5→7+）",
         "detail": "在 MSVC/macOS/Linux Runner 实跑签名安装包与 SHA256SUMS 校验。",
         "cmd": "git -C \"d:\\DSH program\\axon-soma\" log --oneline -n 8"
-      },
-      {
-        "prio": "P1",
-        "tone": "doing",
-        "title": "接线 :4771 LPAC+Job 托管沙箱消除 Windows degraded_reason（6→8+）",
-        "detail": "依托已拆分的 bridge/swarm_engine.rs 与 sandbox/capability.rs 在线验证内核级越权阻断。",
-        "cmd": "cargo test --manifest-path \"d:\\DSH program\\axon-soma\\Cargo.toml\" --test sandbox_redteam_e2e --locked --offline"
       }
     ],
     "keepVsCut": {
