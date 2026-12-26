@@ -218,6 +218,11 @@
       "path": "CHANGELOG.md",
       "time": 1798313870000,
       "body": "AXON evaluation \"run_review_bc5d7bd_20261227\" main_bc5d7bd_v021_4plat_draft_v022_resilience_eval"
+    },
+    {
+      "path": ".local/runs/Z-20261227-071729-19b5eb36/Z-handoff.md",
+      "time": 1798326000000,
+      "body": "AXON evaluation \"run_review_79b818f_20261227\" main_79b818f_boot_v2_phase1_cleanup_138_of_170"
     }
   ],
   "peers": [
@@ -1233,6 +1238,21 @@
         "商业化成熟度": {
           "score": 4,
           "evidence": "维持 4 分。v0.2.0 Release #51958731252 已公开，v0.2.1 四平台 Draft #51988639290（9 资产）待点 Publish；缺 EV 签名与外部长期留存。"
+        }
+      }
+    },
+    {
+      "runId": "run_review_79b818f_20261227",
+      "time": "2026-12-27T08:05:00+09:00",
+      "note": "main@79b818f 自举 2.0 第一阶段收尾复议（136→138/170）：按实证落盘形式化验证 8→9、商业化成熟度 4→5，其余 15 维维持原分",
+      "changes": {
+        "形式化验证": {
+          "score": 9,
+          "evidence": "8 → 9 分（+1）。StagingLeaseModel.lean（594L，零 sorry/axiom）覆盖波次字典序文件租约、daemon_epoch 围栏与零主仓污染，本机与 axon-lab Linux VM Lean 4.37.1 3/3 双绿 + Kani 6/6（0/46 failed）+ lease_staging_model_check 4/4（1128 态 / 7875 边，3 突变全击杀），并真实捕获修复 wave_file_leases 缺少 daemon_epoch 围栏缺陷（79b818f）。"
+        },
+        "商业化成熟度": {
+          "score": 5,
+          "evidence": "4 → 5 分（+1）。v0.2.1 四平台 Release 已公开 Latest（isDraft: false，Win/Linux/macOS arm64+x86_64 9/9 资产完整），L5 外部冷启动 9 步回归 6/6 通过并清零 main.rs / QUICKSTART-EXTERNAL.md 残余 v0.2.0 文案；仍缺 EV 代码签名与外部长期留存。"
         }
       }
     }

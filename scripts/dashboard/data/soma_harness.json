@@ -3,8 +3,8 @@
     "name": "Axon Soma",
     "repoPath": "<WORKSPACE>\\axon-soma",
     "branch": "main",
-    "commit": "cf73c73",
-    "commits": 81,
+    "commit": "7af6514",
+    "commits": 84,
     "prevCommit": "8bdcc10",
     "prevOverallScore": 84.2,
     "prevDimTotal": 108,
@@ -17,19 +17,19 @@
     "dimAvg": 8.43,
     "crateCount": 13,
     "memberCount": 14,
-    "rsFiles": 171,
-    "totalRsLoc": 132059,
-    "prodEstLoc": 78858,
-    "testFileLoc": 53201,
+    "rsFiles": 172,
+    "totalRsLoc": 132638,
+    "prodEstLoc": 78741,
+    "testFileLoc": 53897,
     "uiFiles": 12,
     "uiLoc": 12460,
-    "testsPassed": 724,
+    "testsPassed": 726,
     "testsFailed": 0,
     "testsIgnored": 0,
     "unsafeCount": 0,
     "clippyWarnings": 0,
     "headline": "W4–W8 60 题真机盲测与稳定性治理解锁（89.2 / A-，118/140）：v3 盲测 28/30 (93.3%) 紧咬 Pi，v2 最佳 25/30 打穿 280.1k",
-    "verdict": "Axon Soma（main@cf73c73，81 commits，+21 未推送；清零宿主 API Key 环境后 724/724 Rust 测 + 37/37 Python 测全绿，0 unsafe，check_code_health 67 棘轮 0 违规）完成 eval_suite_v2（30 题 5 强，420 真实回执）与 eval_suite_v3（全新零重合 30 题 vs Pi，60 真实回执）合计 480/480 条 deepseek-chat 实测（5,925 文件 0 密钥泄露）：v3 盲测 28/30（93.3%，dev 15/15、holdout 13/15）首轮 Prompt 仅 Pi 一半且总耗时更快，v2 单跑最佳 W8.3 达 25/30（280.1k 打穿 Pi 291.1k）。同时合入 SSE EOF fail-closed、截断账本尾恢复与 949L 黑盒拷机 E2E。诚实短板：v3 输出 Token 48.3k vs Pi 30.8k（+69.7k 计费差占 64%）、官网仍为 OFFLINE_MOCK_SMOKE、+21 提交未推（工作树干净）且待发签名 v0.1.0 GA。",
+    "verdict": "Axon Soma（main@7af6514，84 commits，已推 origin/main 0/0；洁净环境 726/726 Rust 测 + 37/37 Python 测全绿，0 unsafe，check_code_health 67 棘轮 0 违规）合入 Auto 会话冻结工具路由、Minimal 4/4+2 模式与 bridge/tool_routing.rs 拆分，并完成 480/480 条 deepseek-chat 真机盲测（v2 5 强 + v3 零重合 30 题 Soma 28/30 vs Pi 29/30，5,925 文件 0 泄露）。短板：v3 输出 48.3k vs Pi 30.8k、官网仍 OFFLINE_MOCK_SMOKE、待远端 CI 验绿发签名 v0.1.0 GA。",
     "hfLinks": [
       {
         "label": "HF Harness Hub 组织",
@@ -71,7 +71,7 @@
       "weight": 20,
       "score": 99,
       "tone": "done",
-      "summary": "13 Crate + tests 扩至 171 .rs / 132,059 LOC（生产 78,858），全仓 0 unsafe；b13abec/8a316c3 落地 stdlib 架构健康门禁（67 棘轮 0 违规）并拆分 workspace_ops 与 swarm_engine，soma-core/tests 外生产 unwrap 为 0。"
+      "summary": "13 Crate + tests 172 .rs / 132,638 LOC（生产 78,741），0 unsafe；67 棘轮 0 违规，已拆 workspace_ops/swarm_engine/tool_routing（mod.rs 1197L）。"
     },
     {
       "name": "上下文压缩与账本溯源",
@@ -99,7 +99,7 @@
       "weight": 15,
       "score": 68,
       "tone": "doing",
-      "summary": "480/480 真实回执（v2 5 强 30 题 + v3 全新 30 题 vs Pi 28/30 vs 29/30）+ v0.1.0-rc.1 tag；扣分：待发布至 axonsoma.com 翻绿 REAL_VERIFIED 与推送 +21 提交打出签名 v0.1.0 GA。"
+      "summary": "480/480 真实回执 + main@7af6514 已推 origin/main；扣分：待官网翻绿 REAL_VERIFIED 与远端 CI 验绿发签名 v0.1.0 GA。"
     }
   ],
   "pillars": [
@@ -152,7 +152,7 @@
     {
       "name": "核心工具与代码编辑",
       "score": 9,
-      "evidence": "W5–W8 连贯清零基础设施摩擦：59d0ff7 修复 Win cmd 双引号截断(27→0)与工具链 env(12→0)、e271090 解决多行/超时/abs 路径、34c451a 上线 POSIX Git Bash(CmdExe 兜底)、993a775 落地 Niubash/batch read_file/remove_file/去重、a0adc61 补齐坏 JSON 工具参数自动重试一次；v3 盲测 bugfix 18/18 (100%)。",
+      "evidence": "W5–W8 根治 Win 引号/工具链/多行/Git Bash/Niubash/坏 JSON 重试，7af6514 新增 Auto 冻结路由与 Minimal/4+2 模式；v3 bugfix 18/18 (100%)。",
       "next": "压降编辑轮次与冗余读取（v3 Soma 57 edit + 34 read vs Pi 37 edit + 21 read），推进 refactor 多文件首击率。",
       "nextGate": "在全新大仓/长程盲测中将编辑轮次与输出 Token 追平 Pi（1.0× 以内）。"
     },
@@ -243,7 +243,7 @@
     {
       "name": "分发成熟度与社区生态",
       "score": 6,
-      "evidence": "较上轮 5→6 (+1)：完成 MITNC-1.1 协议切换（03cfb9d）、v0.1.0-rc.1 tag、统一 soma CLI 与 install.ps1/install.sh 安装脚本（v010_launch_polish_e2e 24/24）。止步 6 分：main 尚有 +21 提交未推送（工作树已干净），且未打出首个正式签名 v0.1.0 GA Release。",
+      "evidence": "较上轮 5→6 (+1)：MITNC-1.1、v0.1.0-rc.1、soma CLI 与安装脚本（24/24），main@7af6514 已推 origin/main。止步 6 分：待远端 CI 验绿并发布签名 v0.1.0 GA。",
       "next": "推送 main（+21）触发三平台 Release CI，发布首个签名 v0.1.0 正式版并同步官网下载矩阵。",
       "nextGate": "发布 v0.1.0 正式签名版并积累外部独立安装跑通记录。"
     }
@@ -1116,13 +1116,13 @@
     {
       "name": "soma-core",
       "layer": "L4.5 W4–W8核+健康棘轮",
-      "files": 90,
-      "loc": 75790,
-      "tests": 401,
+      "files": 91,
+      "loc": 76369,
+      "tests": 403,
       "unsafe": 0,
       "unwraps": "933 (0 prod)",
       "hotspot": "src/tests.rs (5,567)",
-      "health": "401测·soak绿",
+      "health": "403测·Auto路由",
       "tone": "done"
     },
     {
@@ -1164,7 +1164,7 @@
     }
   ],
   "retrospective": {
-    "updatedAt": "2026-12-27 · main @ cf73c73（480 真实盲测回执 + 稳定性治理全绿）",
+    "updatedAt": "2026-12-27 · main @ 7af6514（已推 origin/main + 480 回执）",
     "wins": [
       {
         "tag": "真机盲测 480 回执",
@@ -1193,7 +1193,7 @@
       },
       {
         "tag": "全量验证",
-        "title": "724/724 Rust 测（洁净环境）+ 37/37 Python 测全绿",
+        "title": "726/726 Rust 测（洁净环境）+ 37/37 Python 测全绿",
         "detail": "注：宿主设置 DEEPSEEK_API_KEY 等环境变量时有 5 个空配置断言测试（soma-core 2 / soma-desktop 3）受干扰；清除 API Key 环境后 5/5 全部通过。"
       }
     ],
@@ -1210,8 +1210,8 @@
       },
       {
         "prio": "P1",
-        "title": "main +21 提交未推送 & v0.1.0 GA 未打标",
-        "detail": "origin/main 停留在 v0.1.0-rc.1 (5f3d538)；工作树已干净（launcher 拆分与 multi_harness_arena 已入库），待推送触发三平台 Release CI。"
+        "title": "远端 CI 待验绿 & v0.1.0 GA 正式签名版未打标",
+        "detail": "main@7af6514（24 个线性提交）已推 origin/main，待 GitHub Actions 三平台 CI 与 release-desktop.yml 验绿发版。"
       },
       {
         "prio": "P1",
@@ -1223,9 +1223,9 @@
       {
         "prio": "P0",
         "tone": "bad",
-        "title": "推送 +21 提交至 origin/main 触发 Release CI",
-        "detail": "当前 HEAD cf73c73 领先 origin/main 21 个提交，工作树干净。",
-        "cmd": "git -C \"D:\\DSH program\\axon-soma\" status --short"
+        "title": "核验 GitHub Actions 三平台 CI（7af6514）并筹备 v0.1.0 GA",
+        "detail": "main@7af6514 已与 origin/main 同步（0/0），待远端构建验绿后打正式 tag。",
+        "cmd": "git -C \"D:\\DSH program\\axon-soma\" log --oneline -n 6 --decorate"
       },
       {
         "prio": "P0",

@@ -1,7 +1,7 @@
 {
   "edition": "Rust 2024 · MSRV 1.89",
   "unsafePolicy": "unsafe_code = \"forbid\"（唯一 FFI 舱：axon-sandbox 55 处）",
-  "nodeTests": 178,
+  "nodeTests": 217,
   "crateMeta": {
     "axon-cli": {
       "layer": "L0 / L1 接入与编排入口",
@@ -1169,8 +1169,8 @@
   "verification": [
     {
       "layer": "L1 · Lean4 定理证明",
-      "scope": "verification/BudgetModel.lean (181L) · DeliveryModel.lean (209L)",
-      "detail": "对预算守恒、预占/冻结/结算与四态交付模型给出机器可检数学规约。"
+      "scope": "verification/BudgetModel.lean (181L) · DeliveryModel.lean (209L) · StagingLeaseModel.lean (594L)",
+      "detail": "对预算守恒、四态交付、波次字典序文件租约、daemon_epoch 围栏与零主仓污染给出机器可检数学规约（本机与 axon-lab Lean 4.37.1 双绿）。"
     },
     {
       "layer": "L2 · Kani 位级符号证明",
@@ -1179,12 +1179,12 @@
     },
     {
       "layer": "L3 · BFS 恢复协议穷举",
-      "scope": "crates/axon-store/tests/protocol_model_check.rs (裁判只读)",
-      "detail": "穷举崩溃中断、租约超时与迟到写入交错，保证重放与恢复收敛一致。"
+      "scope": "crates/axon-store/tests/protocol_model_check.rs · lease_staging_model_check.rs",
+      "detail": "穷举崩溃中断、租约超时、迟到旧 epoch 释放与恢复收敛（1128 态 / 7875 边，3 突变全击杀）。"
     },
     {
       "layer": "L4 · 回归测试与健康棘轮",
-      "scope": "893 Rust #[test] + 178 Node + 42 Python + check_code_health.py + axon-lab",
+      "scope": "905 Rust #[test] + 217 Node + 16 Python(scripts/tests) + check_code_health.py + axon-lab",
       "detail": "配合 `docs/REPO_MAP.md`、10 项裁判黑名单、`leak_guard` 防答案穿越守卫、误导经验反向计分与 `axon-lab` 远程全套验证。"
     }
   ],
@@ -1270,13 +1270,13 @@
     "edition": "Rust 2024 · MSRV 1.89",
     "unsafePolicy": "unsafe_code = \"forbid\"（全仓零 unsafe）",
     "protocolBoundary": "MCP (10 工具) + HTTP/SSE :4771 · 零代码耦合",
-    "commit": "cf73c73",
+    "commit": "fe535f8",
     "branch": "main",
     "totals": {
       "crates": 13,
-      "files": 169,
-      "prodLines": 78557,
-      "tests": 713,
+      "files": 170,
+      "prodLines": 78741,
+      "tests": 715,
       "unsafeCount": 0
     },
     "crates": [
@@ -1416,14 +1416,14 @@
         "name": "soma-core",
         "path": "crates/soma-core",
         "layer": "Core",
-        "role": "单核会话桥(:4780)、W4–W8 零摩擦执行(Git Bash/Niubash)、异构 DAG 竞速与稳定性治理",
+        "role": "单核会话桥(:4780)、W4–W8 零摩擦执行、Auto/Minimal/4+2 工具路由(tool_routing)、异构 DAG 竞速与稳定性治理",
         "badges": [
           "单核",
           "MCP/HTTP"
         ],
-        "files": 90,
-        "prodLines": 43365,
-        "tests": 401,
+        "files": 91,
+        "prodLines": 43549,
+        "tests": 403,
         "unsafeCount": 0
       },
       {

@@ -22,7 +22,7 @@
       "label": "三线同步发布门禁",
       "status": "筹备中",
       "tone": "doing",
-      "detail": "引擎 v0.2.0 已公开、v0.2.1 四平台 Draft Release 就绪、v0.2.2 基线 bc5d7bd 已热切 :4771；客户端 v0.1.0（三平台安装器 + CLI）、官网 axonsoma.com（真实榜单 + 下载页）协同发布。"
+      "detail": "引擎 v0.2.1 已公开 Latest（9/9 资产），boot-v2 Phase-1 收尾完成（138/170），79b818f 已推 origin/main 并拉起 :4771（PID 22180）；客户端 fe535f8 待处置 d92ce3d 历史夹具后推送、官网 axonsoma.com 协同发布。"
     }
   ],
   "tracks": {
@@ -37,7 +37,7 @@
       "repoUrl": "https://github.com/DongLiKVK/AXON",
       "license": "AGPL-3.0-only / MIT (sdk)",
       "goal": "少花套餐费、稳态高并发、零 unsafe 扩散与可证明预算账本",
-      "focus": "v0.2.1 四平台 Draft 已全绿待公开，v0.2.2 韧性/防穿越基线已热切 :4771，待推送与 Soma 联调",
+      "focus": "boot-v2 第一阶段收尾完成（138/170，:4771 PID 22180 运行中），进入第二阶段准备",
       "deepLinks": [
         {
           "label": "引擎架构",
@@ -89,35 +89,35 @@
           "id": "e5",
           "title": "Day 2 Google 官方直连 Track 2 单日复测",
           "status": "待验证",
-          "progress": 70,
-          "detail": "2026-12-26 PST 零混杂单日复测，待结算报告出账后导出 CSV 走 audit.mjs 终审（7→8）。"
+          "progress": 85,
+          "detail": "pool.db 0 混杂(24/24)，reconcile-track2-day2.mjs 已核对 Live CSV：~JP¥422→~JP¥177 (-58.06%)，诚实标 partialBillingBlocked 待已结算 CSV 终审（7→8）。"
         },
         {
           "id": "e6",
-          "title": "公开 v0.2.1、推送 bc5d7bd 与多供应商复测",
-          "status": "进行中",
-          "progress": 50,
-          "detail": "待点击 Publish v0.2.1 Draft、推送 main 领先提交及扩至 3+ 家商业供应商复测并核销 Swarm v0→v2 CSV。"
+          "title": "boot-v2 第一阶段收尾完成（138/170）并拉起 :4771",
+          "status": "已完成",
+          "progress": 100,
+          "detail": "v0.2.1 已公开 Latest；boot-v2 临时工作树/分支已清零，handoff 已归档；79b818f 已推 origin/main 并拉起 :4771（PID 22180，balanced 36/18/10）；17 维实证复议更新为 138/170（形式化验证 8→9，商业化成熟度 4→5）。"
         }
       ],
       "actions": [
         {
           "prio": "P1",
-          "title": "复核并公开 v0.2.1 四平台 Draft Release 与推送 bc5d7bd",
-          "detail": "Draft #51988639290（9 资产）已 6/6 全绿；核对说明与签名状态后 Publish，并按需 git push origin main。",
-          "cmd": "gh release view v0.2.1 -R DongLiKVK/AXON"
+          "title": "Google 已结算 CSV 出账后一键终审（7→8）",
+          "detail": "待 2026/12/26 Settled 列由 JP¥0 转正后导出 CSV，运行 reconcile-track2-day2.mjs 自动产出 audit-report.settled.md。",
+          "cmd": "node scripts/cost-audit/reconcile-track2-day2.mjs --day2-dir .local/runs/cost-audit-v4-multi-vendor-day2/track2-gemini-clean --gcp-csv <SETTLED_CSV> --pool-window-json .local/runs/cost-audit-v4-multi-vendor-day2/track2-gemini-clean/pool-window-summary.json"
         },
         {
           "prio": "P1",
-          "title": "Day 2 Google CSV 终审与 Soma 对接新 API",
-          "detail": "导出 2026/12/26 单日 CSV 走 audit.mjs（7→8）；axon-soma 对接 /api/usage/*、/api/resource-profile 与 axon emergency-stop --json。",
-          "cmd": "python -I -B -X utf8 scripts/check_code_health.py"
+          "title": "处置 axon-soma 历史提交 d92ce3d 夹具拦截并推送 origin/main",
+          "detail": "axon-soma fe535f8 已在 HEAD 清理夹具并过 E2E 6/6 + clippy + health；push 仍被未推送历史 d92ce3d 3 处合成字面量拦截，待人工决策处理历史后推送。",
+          "cmd": "git -C \"D:\\DSH program\\axon-soma\" log --oneline origin/main..HEAD"
         },
         {
           "prio": "P2",
-          "title": "v0.3.0 企业加固（已延后）：磁盘配额 / 断电注入 / L3 VM",
-          "detail": "独立强停 CLI 已于 bc5d7bd 落地；其余企业加固项待首批外部反馈后开启。",
-          "cmd": "pwsh -File scripts/install.ps1 --help"
+          "title": "LAN 7 节点上电复测 64 并发与突变逃逸补测",
+          "detail": "节点上线后重跑 lan-gpu-bench.mjs --caps 24,32,64；复筛 L1 11 项 --lib 逃逸突变。",
+          "cmd": "node scripts/swarm-scale/lan-gpu-bench.mjs --base-url http://<LAN_GPU_HOST>:11430 --caps 24,32,64"
         }
       ]
     },
@@ -132,7 +132,7 @@
       "repoUrl": "https://github.com/DongLiKVK/axon-soma",
       "license": "MITNC-1.1",
       "goal": "纯 Rust 同核双端、零 unsafe、真实沙箱隔离与极低 HarnessTax",
-      "focus": "推送 +21 领先提交触发 Release CI + 将 480 条真实盲测回执发布至官网",
+      "focus": "fe535f8 已完成 v0.2.2 桥接清理并过测；待处置 d92ce3d 历史夹具拦截后推 origin/main",
       "deepLinks": [
         {
           "label": "客户端架构",
@@ -153,7 +153,7 @@
           "title": "13 Crate 纯 Rust 底座与双端工作台",
           "status": "已完成",
           "progress": 100,
-          "detail": "171 .rs / 132,059 LOC + 12 UI 文件（0 innerHTML），全仓 0 unsafe，724/724 Rust 测（洁净环境）。"
+          "detail": "172 .rs / 132,638 LOC + 12 UI（0 innerHTML），0 unsafe，726/726 Rust 测（洁净环境）。"
         },
         {
           "id": "c2",
@@ -195,33 +195,33 @@
           "title": "稳定性优先治理、健康棘轮与黑盒拷机 E2E",
           "status": "已完成",
           "progress": 100,
-          "detail": "b13abec 67 棘轮 0 违规；8a316c3 模块拆分；c79910a SSE EOF fail-closed 与账本尾恢复；37169d3 949L 拷机 12/12 全绿。"
+          "detail": "67 棘轮 0 违规；拆分 workspace_ops/swarm_engine/tool_routing；SSE EOF fail-closed 与 949L 拷机 12/12 全绿。"
         },
         {
           "id": "c8",
-          "title": "推送 +21 提交、发版 v0.1.0 GA 与官网翻绿",
+          "title": "v0.2.2 桥接已提交 fe535f8，待处置 d92ce3d 历史拦截后推送",
           "status": "进行中",
-          "progress": 45,
-          "detail": "origin/main 停留在 v0.1.0-rc.1 (5f3d538)；工作树已干净（cf73c73），待推送触发三平台 Release CI 并将真实回执喂给官网。"
+          "progress": 75,
+          "detail": "origin/main 领先 3 提交（d92ce3d/7f0a8c7/fe535f8）；L3 工作树已清理，fe535f8 通过 E2E 6/6 + clippy + health；因未推送历史 d92ce3d 含 3 处合成夹具字面量被秘密守卫拦截，待人工决定如何处理历史。"
         }
       ],
       "actions": [
         {
           "prio": "P0",
-          "title": "推送 +21 领先提交至 origin/main 触发 Release CI",
-          "detail": "工作树已干净（ea5002b/ae770b1/cf73c73 已提交），待推送触发三平台 Release CI。",
-          "cmd": "git -C \"D:\\DSH program\\axon-soma\" status --short"
+          "title": "处置未推送历史 d92ce3d 夹具拦截并推送 origin/main",
+          "detail": "HEAD fe535f8 已改用运行期拼接且全绿；d92ce3d 仍含 3 处合成字面量导致 Git Secret Guard 拒绝推送。",
+          "cmd": "git -C \"D:\\DSH program\\axon-soma\" log --oneline origin/main..HEAD"
         },
         {
           "prio": "P0",
           "title": "运行客户端代码健康门禁（67 棘轮 / 0 违规）",
-          "detail": "校验 131 生产 .rs 分层依赖、禁名与文件行数棘轮。",
+          "detail": "校验 132 生产 .rs 分层依赖、禁名与文件行数棘轮。",
           "cmd": "python \"D:\\DSH program\\axon-soma\\scripts\\check_code_health.py\""
         },
         {
           "prio": "P1",
           "title": "将真实 v2/v3 轨迹同步发布至官网翻绿 REAL_VERIFIED",
-          "detail": "基于 480 条真实 deepseek-chat 回执更新 axon-soma-site public/data/leaderboard.v1.json。",
+          "detail": "基于 480 条真实 deepseek-chat 回执更新 axon-soma-site leaderboard.v1.json。",
           "cmd": "python -I -B -X utf8 \"D:\\DSH program\\axon-soma-site\\scripts\\publish_site_data.py\" --help"
         }
       ]

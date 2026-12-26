@@ -1,17 +1,22 @@
 {
-  "evaluatedAt": "2026-12-27 05:25 (UTC+9)",
-  "commit": "bc5d7bd",
-  "fullCommit": "bc5d7bd36b6472015e2ff044636035fbbe3c007e",
-  "describe": "v0.2.1-1-gbc5d7bd (v0.2.1 Draft 4平台全绿 · v0.2.2 基线已热切 :4771)",
-  "binarySha256": "ea26c11698d3b16b20322ff060ded8008bba540d88e6048129b3c947cdecc1b8",
-  "overallScore": 91.5,
+  "evaluatedAt": "2026-12-27 08:10 (UTC+9)",
+  "commit": "79b818f",
+  "fullCommit": "79b818fa71f91b6b27a7eff79e4338ca529bd182",
+  "describe": "v0.2.1-11-g79b818f (boot-v2 Phase-1 收尾 · 138/170 · :4771 PID 22180 运行中)",
+  "binarySha256": "e9d2b0d364ecb269d80fb4911cd90a1fd1d729450f03d058db27ceb5d5fd37fb",
+  "overallScore": 91.8,
   "grade": "A",
-  "verdict": "v0.2.0 已公开（DongLiKVK/AXON PUBLIC），v0.2.1（76a230d）四平台 Draft Release #51988639290（Win/Linux/macOS arm64+x86_64，9 资产）6/6 全绿待 Publish；v0.2.2 韧性与防穿越基线（bc5d7bd，领先 origin/main 1 提交）已合入并热切 :4771（PID 73468，SHA256 ea26c11698d3...）。健康 91.5 / A，17 维严守 136/170。",
-  "headline": "v0.2.1 四平台 Draft 全绿 + v0.2.2 韧性基线合入并热切 :4771（91.5 / A）",
+  "verdict": "v0.2.1 已公开 Latest（DongLiKVK/AXON，9/9 资产完整）；boot-v2 第一阶段收尾完成（79b818f 已推 origin/main，临时工作树与分支已清零，handoff 已归档），:4771 常驻守护已拉起（PID 22180，SHA256 e9d2b0d3...，balanced 36/18/10）。健康 91.8 / A，violations=0（long_fn=17），17 维复议更新为 138/170（形式化验证 8→9，商业化成熟度 4→5）。axon-soma HEAD 已清理并提交至 fe535f8，但因未推送历史 d92ce3d 仍含 3 处合成夹具字面量，push 被秘密守卫拦截。",
+  "headline": "boot-v2 第一阶段收尾完成 · 17 维 138/170 · :4771 运行中（91.8 / A）",
   "violations": 0,
   "retrospective": {
-    "updatedAt": "2026-12-27 05:25 · v0.2.1 + v0.2.2 基线 (bc5d7bd)",
+    "updatedAt": "2026-12-27 07:50 · boot-v2 + 5 缺陷修复 (79b818f)",
     "wins": [
+      {
+        "tag": "boot-v2",
+        "title": "五线合入、5 缺陷修复与 :4771 热切（79b818f）",
+        "detail": "L1 采矿/突变工厂、L2 策略帕累托进化、L3 axon-soma 桥接、L4 StagingLease Lean4+混沌台、L5 冷启动/消融计划合入；同步修复租约 daemon_epoch 围栏、SSE 截断 EOF fail-closed、unbilled/拒单 replay 对齐、v0.2.1 文案与 16KB 盲修上限并热切 PID 21244。"
+      },
       {
         "tag": "v0.2.2 四件套",
         "title": "资源档位、独立强停、回执对账与防穿越评测（bc5d7bd）",
@@ -44,6 +49,13 @@
       }
     ],
     "benchmarks": [
+      {
+        "name": "boot-v2 Z 总控验收 + 5 缺陷修复 (79b818f)",
+        "delivery": "64/64 · 强停0孤儿",
+        "result": "Lean4 3/3 + Kani 6/6 · 64c 20.86 req/s (22.43MB) · 盲修 0/20 · 突变 1/12",
+        "tone": "warn",
+        "note": "LAN 7 节点离线(onlineCount=0)；Window 1 商业账单挂起；修复前 L4 2 缺陷与 replay 告警已归零"
+      },
       {
         "name": "30 轮免费池自举 + 盲修 + 3 代进化 (ca8afe6)",
         "delivery": "34/34 · 4/4 首中 · 2 保留",
@@ -80,23 +92,44 @@
         "note": "含个人免费积分池(¥0)，仅作核账链路验证"
       },
       {
-        "name": "Swarm 波次演进 (v0 → v2 · 6波次)",
-        "delivery": "Fixed A / Unseen3 4/4",
-        "result": "Fixed A Token -62.5% · Unseen3 耗时 -58.4% / 0 强脑",
+        "name": "Gfg Day 1 复测 (Track 3 · 第2独立日)",
+        "delivery": "12/12 vs 12/12",
+        "result": "¥0.198079 → ¥0.042674 (-78.46%)",
         "tone": "ok",
-        "note": "估算省 56.6%~63.9%，待导出 Gfg CSV 终审"
+        "note": "audit.mjs comparable=true · 连续 2 日复现 ~80% 实付节省"
+      },
+      {
+        "name": "跨供应商 Track 1 (DeepSeek官方+Gfg vs Gfg强脑)",
+        "delivery": "12/12 vs 12/12",
+        "result": "¥0.207539 → ¥0.520674 (+150.88%) · P50 -69.5%",
+        "tone": "bad",
+        "note": "DeepSeek 1h 账单 100% 精确核对；诚实暴露中转折扣价 vs 官方挂牌价差"
+      },
+      {
+        "name": "Day 2 Google 官方直连 Track 2 (零混杂单日)",
+        "delivery": "12/12 vs 12/12",
+        "result": "Live ~JP¥422 → ~JP¥177 (-58.06%) · P50 -50.9%",
+        "tone": "warn",
+        "note": "pool.db 0 混杂(24/24)；当前 CSV 为未结算 Live 列，待已结算 CSV 终审 7→8"
+      },
+      {
+        "name": "Swarm 波次演进 (v0 → v2 · Gfg 实付终审)",
+        "delivery": "Fixed A / Unseen3 4/4",
+        "result": "Fixed A ¥0.005942→¥0.003008 (-49.38%) · Unseen -41.75%",
+        "tone": "ok",
+        "note": "audit.mjs savingsClaimAllowed=true；诚实保留 v1-unseen-2 未回执扣费"
       }
     ],
     "gaps": [
       {
         "prio": "P1",
         "title": "多商业供应商与多日长周期成本复测（7→9）",
-        "detail": "Day 2 Google 官方直连 Track 2 已跑完，待出账导出 CSV 走 audit.mjs 终审（7→8）；后续补跨供应商复测与 Swarm v0→v2 核账。"
+        "detail": "Swarm v0→v2 核账（-49.38%）、Gfg 第 2 天复测（-78.46%）与 Track 1 跨供应商反例（+150.88%）均已完结；Day 2 Google 零混杂单日实时 -58.06%（待 Google 已结算 CSV 转正走 reconcile-track2-day2.mjs 终审 7→8）；冲 9 分待补第 3 家 DeepSeek 官方同供应商内 A/B。"
       },
       {
         "prio": "P2",
-        "title": "v0.2.1 Draft 公开、bc5d7bd 推送与 EV 代码签名",
-        "detail": "v0.2.1 四平台 Draft #51988639290（9 资产）待人工复核点 Publish Release；bc5d7bd 领先 origin/main 1 提交，后续积累外部留存并按需配置 WINDOWS_CERTIFICATE。"
+        "title": "v0.2.1 已公开；待 EV 代码签名与 axon-soma 历史夹具清理推送",
+        "detail": "v0.2.1 四平台 Release 已公开 Latest（9/9 资产完整），axon-rs 79b818f 已推 origin/main；axon-soma fe535f8 已在 HEAD 清理夹具，但未推送历史 d92ce3d 仍含 3 处合成字面量被秘密守卫拦截。后续按需配置 WINDOWS_CERTIFICATE 并积累外部留存。"
       },
       {
         "prio": "P2",
@@ -111,35 +144,35 @@
       "weight": 20,
       "score": 95,
       "tone": "done",
-      "summary": "axon-rs 11/12 Crate 为 0 处 unsafe，唯一 Win32 FFI 严格隔离于 axon-sandbox（55 处，含 emergency_stop.rs 创建时间戳指纹强停）；全仓非测试生产 unwrap() = 0；新增外写回执对账、user_cancelled 防复活与撤权墓碑。扣分：缺跨运行磁盘配额与 L3 VM。"
+      "summary": "axon-rs 11/12 Crate 为 0 处 unsafe，唯一 Win32 FFI 隔离于 axon-sandbox（55 处）；prod unwrap()=0；boot-v2 补齐 wave_file_leases daemon_epoch 释放围栏与 SSE 截断 EOF fail-closed，真实 emergency-stop 强停零孤儿/user_cancelled 零复活。扣分：缺跨运行磁盘配额与 L3 VM。"
     },
     {
       "name": "测试与形式化验证",
       "weight": 20,
       "score": 98,
       "tone": "done",
-      "summary": "main@bc5d7bd 全仓 Rust 893 个 #[test]（实跑 131 套件 876 passed / 0 failed）、Node 178 项（15 套件，含进化反向计分 20/20）、Python 42 项（含 test_install_scripts.py 6/6）；Lean 4.37.1 + Kani 6/6 + 2,557 状态 BFS 双绿；cargo fmt / clippy -D warnings 零警告。"
+      "summary": "main@79b818f 全仓 Rust 905 #[test]、Node 217 项（self-repair/evolution/cost-audit/first-run 全绿）、Python 16 项（scripts/tests）；本机与 axon-lab Linux Lean 4.37.1 3/3（含 StagingLeaseModel.lean）+ Kani 6/6（0/46 failed）+ 1128 态租约 BFS 全绿。扣分：--lib 突变扫描 11/12 逃逸待补测。"
     },
     {
       "name": "17维技术能力成熟度",
       "weight": 25,
-      "score": 80,
+      "score": 81,
       "tone": "done",
-      "summary": "严格维持 136 / 170（均分 8.00 / 10，零自动涨分）：本轮聚焦四平台发布与 v0.2.2 韧性/防穿越加固，未新增多供应商核账或正式签名留存证据；16 项达 7–9 分，≤5 分短板仅剩商业化成熟度 4 分。"
+      "summary": "经实证复议由 136 更新为 138 / 170（均分 8.12 / 10）：形式化验证 8→9（StagingLeaseModel.lean 本机+axon-lab 双绿、Kani 6/6、1128 态 BFS 并捕获 epoch 围栏缺陷），商业化成熟度 4→5（v0.2.1 四平台已公开且冷启动 6/6）。其余 15 维维持原分，≤5 分短板仅剩商业化成熟度 5 分。"
     },
     {
       "name": "代码结构与可维护性",
       "weight": 20,
       "score": 97,
       "tone": "done",
-      "summary": "引擎仓 12 纯引擎 Crate / 249 源码 .rs（总计 370 个 .rs）/ 115,906 生产行（183,708 总行）；ACF 已物理移除；prod_line_ceilings=0、inline_test_ceilings=0、long_fn_budgets=18、violations=0、prod unwrap=0。扣分：余 18 项长函数、31 条 >800L 软告警与 1 条可收紧预警。"
+      "summary": "引擎仓 12 纯引擎 Crate / 249 源码 .rs（总计 372 .rs）；prod_line_ceilings=0、inline_test_ceilings=0、long_fn_budgets=17（收紧 host_guard.rs）、violations=0、prod unwrap=0。扣分：余 17 项长函数与 31 条软告警。"
     },
     {
       "name": "工程卫生与发布同步",
       "weight": 15,
       "score": 90,
       "tone": "done",
-      "summary": "v0.2.0 已公开，v0.2.1 四平台 Draft Release #51988639290 全绿（9 资产待点 Publish）；v0.2.2 基线 bc5d7bd 已热切 :4771（PID 73468），领先 origin/main 1 个提交。扣分：Draft 待发布、EV 签名与外部留存待补。"
+      "summary": "v0.2.1 已公开 Latest（9/9 资产）；boot-v2 临时工作树/分支已清零，79b818f 已推 origin/main，:4771 已拉起（PID 22180）。扣分：axon-soma HEAD 已清理提交 fe535f8，但未推送历史 d92ce3d 仍含 3 处合成夹具字面量被秘密守卫拦截；EV 签名与外部留存待补。"
     }
   ],
   "pillars": [
@@ -150,7 +183,7 @@
         "预算管理",
         "形式化验证"
       ],
-      "note": "12 纯引擎 Crate 收口（prod=0/inline_test=0/unwrap=0）+ managed_jobs 与外写回执对账 + GitHub CI / axon-lab 双重 Lean4 + Kani 6/6 全绿（均分 8.67）"
+      "note": "12 纯引擎 Crate 收口（prod=0/inline_test=0/unwrap=0）+ managed_jobs 与外写回执对账 + StagingLeaseModel/Lean4/Kani 6/6 双绿（均分 9.00）"
     },
     {
       "name": "推理接入、路由与上下文",
@@ -188,20 +221,20 @@
         "产品易用性",
         "商业化成熟度"
       ],
-      "note": "v3 纯商业付费 A/B 12/12 省 80.25% + v0.2.1 四平台 Draft（Win/Linux/macOS arm64+x86_64）与安装脚本回归suite（均分 6.33）"
+      "note": "v3 纯商业付费 A/B 12/12 省 80.25% + v0.2.1 四平台已公开（Win/Linux/macOS arm64+x86_64）与冷启动回归 6/6（均分 6.67）"
     }
   ],
   "crates": [
     {
       "name": "axon-pool",
       "layer": "原生算力池与 /mcp 守护",
-      "files": 122,
+      "files": 123,
       "loc": 68488,
-      "tests": 326,
+      "tests": 334,
       "unsafe": 0,
       "unwraps": 0,
       "hotspot": "worktree.rs (1,191) / daemon/dispatch.rs (1,181)",
-      "health": "三档资源+回执对账+用量API",
+      "health": "SSE fail-closed+三档+用量API",
       "tone": "done"
     },
     {
@@ -231,13 +264,13 @@
     {
       "name": "axon-store",
       "layer": "SQLite WAL 账本与重放",
-      "files": 27,
+      "files": 28,
       "loc": 14577,
-      "tests": 51,
+      "tests": 55,
       "unsafe": 0,
       "unwraps": 0,
       "hotspot": "store.rs (931) / scheduler/recovery.rs (829)",
-      "health": "managed_jobs+防重启复活",
+      "health": "epoch围栏+BFS+防复活",
       "tone": "done"
     },
     {
@@ -341,23 +374,23 @@
     {
       "prio": "P1",
       "tone": "todo",
-      "title": "复核并公开 v0.2.1 四平台 Draft Release 与推送 bc5d7bd",
-      "detail": "Release #51988639290（9 资产）已 6/6 全绿；人工复核说明与签名后 Publish，并按需推送 main 领先提交 bc5d7bd。",
-      "cmd": "gh release view v0.2.1 -R DongLiKVK/AXON"
+      "title": "Window 1 账单终审：Google 已结算 CSV 与第 3 家 DeepSeek 消融",
+      "detail": "待 Google 2026/12/26 Settled 列转正后运行 reconcile-track2-day2.mjs 终审（7→8）；并择机授权 DeepSeek 官方同供应商内 A/B（冲 9 分）。",
+      "cmd": "node scripts/cost-audit/reconcile-track2-day2.mjs --day2-dir .local/runs/cost-audit-v4-multi-vendor-day2/track2-gemini-clean --gcp-csv <SETTLED_CSV> --pool-window-json .local/runs/cost-audit-v4-multi-vendor-day2/track2-gemini-clean/pool-window-summary.json"
     },
     {
       "prio": "P1",
       "tone": "todo",
-      "title": "等 Day 2 Google CSV 终审（7→8）并对接 Soma 新接口",
-      "detail": "导出 2026/12/26 单日 CSV 走未改动 audit.mjs；在 axon-soma 侧对接 /api/usage/*、/api/resource-profile 与 axon emergency-stop --json。",
-      "cmd": "python -I -B -X utf8 scripts/remote_test.py --mode linux"
+      "title": "处置 axon-soma 未推送历史 d92ce3d 夹具拦截并推送 origin/main",
+      "detail": "axon-rs 已推送 79b818f；axon-soma fe535f8 已在工作树 HEAD 清理夹具并过 E2E 6/6 + clippy + health，但未推送历史 d92ce3d 仍含 3 处合成字面量被秘密守卫拦截。",
+      "cmd": "git -C \"D:\\DSH program\\axon-soma\" log --oneline origin/main..HEAD"
     },
     {
       "prio": "P2",
       "tone": "todo",
-      "title": "v0.3.0 企业加固（已延后）：磁盘配额 / 断电注入 / L3 VM",
-      "detail": "独立强停 CLI 已于 bc5d7bd 落地；其余企业加固项待首批外部反馈后启动。",
-      "cmd": "pwsh -File scripts/install.ps1 --help"
+      "title": "LAN 7 节点上电复测 64 并发 + 核心突变逃逸补测",
+      "detail": "物理节点上电后复跑 lan-gpu-bench.mjs --caps 24,32,64；并对 L1 11 项 --lib 逃逸突变用 --verify-scope all 复筛补单测。",
+      "cmd": "node scripts/swarm-scale/lan-gpu-bench.mjs --base-url http://<LAN_GPU_HOST>:11430 --caps 24,32,64"
     }
   ],
   "baselines": {
@@ -470,7 +503,7 @@
       ]
     },
     "nextGate": {
-      "整体架构设计": "prod_line_ceilings 与 inline_test_ceilings 已清零且 ACF 已物理移除；下一步继续收窄剩余 18 项 long_fn_budgets 与 31 条 >800L 软告警。",
+      "整体架构设计": "prod_line_ceilings 与 inline_test_ceilings 已清零且 ACF 已物理移除；下一步继续收窄剩余 17 项 long_fn_budgets 与 31 条 >800L 软告警。",
       "多模型接入": "使用 4771 逐调用用量接口（/api/usage/*）与 OpenAI 兼容网关在 3+ 家商业供应商上完成同题集实测并勾稽最终账单。",
       "模型智能路由": "在 :4771 热切后于冻结留出集上量化 speed_first + P95 尾延迟降权 + 12s 对冲相对固定强模型的帕累托前沿。",
       "预算管理": "将外部供应商 CSV 账单自动对账链与 4771 槽位账本打通，验证重试、对冲取消与并发结算零偏差。",
@@ -486,7 +519,7 @@
       "自动版本进化": "运行跨批次 10+ 代无人值守进化与未见波次留出验证，利用误导经验反向计分建立自动晋级与退化回退长周期曲线。",
       "真实成本收益证明": "扩展至跨多家商业供应商、多仓库与连续多日长周期任务集（含不同折扣/缓存策略对照），推动 7→9 分。",
       "产品易用性": "公开 v0.2.1 四平台包（Win/Linux/macOS arm64+x86_64）并完成 Soma 对接，记录外部开发者按 QUICKSTART-EXTERNAL 独立跑通耗时。",
-      "商业化成熟度": "点击公开 v0.2.1 Draft Release、配置 EV 签名证书，并积累外部真实用户留存、长期交付成功率与商业授权闭环。"
+      "商业化成熟度": "v0.2.1 已公开 Latest（9/9 资产）；下一步配置 EV 签名证书，并积累外部真实用户留存、长期交付成功率与商业授权闭环。"
     },
     "prevLabel": "940a899"
   }
