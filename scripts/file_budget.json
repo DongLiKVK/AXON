@@ -243,12 +243,8 @@
       "max_lines": 202
     },
     "crates/axon-router/src/online.rs": {
-      "count": 2,
-      "max_lines": 136
-    },
-    "crates/axon-router/src/v41_pool.rs": {
       "count": 1,
-      "max_lines": 142
+      "max_lines": 121
     },
     "crates/axon-sandbox/src/windows.rs": {
       "count": 1,
