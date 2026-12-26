@@ -679,6 +679,8 @@ fn usage_endpoints_redact_secrets_and_never_expose_prompts() {
     }
 }
 
+type MockHandler = Arc<dyn Fn(&str, usize) -> (u16, String) + Send + Sync>;
+
 struct MockOpenAiServer {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -686,7 +688,7 @@ struct MockOpenAiServer {
 }
 
 impl MockOpenAiServer {
-    fn start(handler: Arc<dyn Fn(&str, usize) -> (u16, String) + Send + Sync>) -> Self {
+    fn start(handler: MockHandler) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock openai");
         let port = listener.local_addr().expect("mock addr").port();
         let stop = Arc::new(AtomicBool::new(false));
