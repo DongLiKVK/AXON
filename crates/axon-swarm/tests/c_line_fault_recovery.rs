@@ -1240,3 +1240,133 @@ fn fault_simultaneous_peer_ok_and_error_does_not_admit_later_worker() {
         st.reservations["res-w2-later"].status
     );
 }
+
+#[test]
+fn fault_peer_error_finishing_during_cleanup_does_not_admit_later_worker() {
+    struct LatePeerErrDuringCleanup {
+        released: (Mutex<bool>, Condvar),
+    }
+    impl SwarmControl for LatePeerErrDuringCleanup {
+        fn parallelism(&self) -> Result<usize, SwarmError> {
+            Ok(2)
+        }
+        fn activity(&self, _active: usize, started: usize) -> Result<(), SwarmError> {
+            if started == 0 {
+                let (lock, cvar) = &self.released;
+                let mut done = lock.lock().unwrap();
+                *done = true;
+                cvar.notify_all();
+            }
+            Ok(())
+        }
+        fn verify(
+            &self,
+            stage: &str,
+            _repo: &Path,
+            _tests: &[String],
+            _cfg: &BenchConfig,
+        ) -> Result<RunOutcome, SwarmError> {
+            if stage == "w1-err" {
+                let (lock, cvar) = &self.released;
+                let guard = lock.lock().unwrap();
+                let (_guard, wait_res) = cvar
+                    .wait_timeout_while(guard, Duration::from_secs(5), |done| !*done)
+                    .unwrap();
+                assert!(!wait_res.timed_out(), "timed out waiting for w0-ok drain");
+                return Err(SwarmError::Invariant(
+                    "late peer error during cleanup".into(),
+                ));
+            }
+            Ok(RunOutcome {
+                passed: true,
+                exit_code: Some(0),
+                tests_run: 1,
+                tests_passed: 1,
+                tests_failed: 0,
+                ..RunOutcome::default()
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let base = init_repo_with_user_files(&repo);
+    let workers = vec![
+        worker_for(
+            "w0-ok",
+            &[],
+            "src/f0.mjs",
+            "export const f0 = 1;\n",
+            "test/f0.test.mjs",
+        ),
+        worker_for(
+            "w1-err",
+            &[],
+            "src/f1.mjs",
+            "export const f1 = 2;\n",
+            "test/f1.test.mjs",
+        ),
+        worker_for(
+            "w2-later",
+            &[],
+            "src/f2.mjs",
+            "export const f2 = 3;\n",
+            "test/f2.test.mjs",
+        ),
+    ];
+    let db = tmp.path().join("late_peer_err.db");
+    let ctrl = LatePeerErrDuringCleanup {
+        released: (Mutex::new(false), Condvar::new()),
+    };
+    let err = run_controlled_dag(
+        &repo,
+        &tmp.path().join("patches"),
+        &db,
+        200,
+        "units",
+        &workers,
+        &["test/joint.test.mjs".into()],
+        None,
+        None,
+        &ctrl,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("late peer error during cleanup"),
+        "err={err}"
+    );
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), base);
+    assert_eq!(count_worktrees(&repo), 1);
+    assert_user_files_exact(&repo);
+
+    let run_id = query_only_run_id(&db);
+    let ro = SqliteStore::open_read_only(&db).unwrap();
+    let rv = ro.replay_verify(&run_id).unwrap();
+    assert!(rv.ok && rv.conservation_ok, "rv={rv:?}");
+    let evs = ro.load_events(&run_id, 0).unwrap();
+    let st = axon_core::replay_events(None, &evs).unwrap();
+    assert!(
+        matches!(
+            st.reservations["res-w0-ok"].status,
+            ReservationStatus::Settled { actual: 5, .. }
+        ),
+        "res-w0-ok must settle: {:?}",
+        st.reservations["res-w0-ok"].status
+    );
+    assert!(
+        matches!(
+            st.reservations["res-w1-err"].status,
+            ReservationStatus::UnknownPending { held: 20, .. }
+        ),
+        "res-w1-err must stay UnknownPending: {:?}",
+        st.reservations["res-w1-err"].status
+    );
+    assert!(
+        matches!(
+            st.reservations["res-w2-later"].status,
+            ReservationStatus::Released { amount: 20 }
+        ),
+        "res-w2-later must be Released: {:?}",
+        st.reservations["res-w2-later"].status
+    );
+}

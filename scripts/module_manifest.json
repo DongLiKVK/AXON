@@ -367,7 +367,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-swarm --lib",
       "file_count": 17,
-      "prod_lines": 7679,
+      "prod_lines": 7693,
       "protected_tests": [
         "crates/axon-swarm/tests/c_line_concurrency_bench.rs",
         "crates/axon-swarm/tests/c_line_fault_recovery.rs",
@@ -5259,7 +5259,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 132,
+      "budget_headroom": 118,
       "crate": "axon-swarm",
       "deps": [
         "axon-bench",
@@ -5272,7 +5272,7 @@
         "test_guard"
       ],
       "path": "crates/axon-swarm/src/orchestrator.rs",
-      "prod_lines": 1068,
+      "prod_lines": 1082,
       "protected_tests": [
         "crates/axon-swarm/tests/c_line_fault_recovery.rs",
         "crates/axon-swarm/tests/e_line_dispatch_policy.rs"

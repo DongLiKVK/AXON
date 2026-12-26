@@ -310,31 +310,36 @@ fn drain_finished_workers(
     completed: &mut usize,
     control: &dyn SwarmControl,
 ) -> bool {
-    let mut drained = false;
-    let mut to_remove: Vec<SwarmWorktreeOwnership> = Vec::new();
-    while let Some(i) = threads.iter().position(|(_, h, _)| h.is_finished()) {
-        drained = true;
-        let (idx, h, owner) = threads.swap_remove(i);
-        let joined = h
-            .join()
-            .unwrap_or_else(|_| Err(SwarmError::Invariant("worker panicked".into())));
-        to_remove.push(owner);
-        if abort_err.is_none()
-            && let Err(err) = control.activity(threads.len(), 0)
-        {
-            abort_err.get_or_insert(err);
-        }
-        match joined {
-            Ok(prepared) => outcomes[idx] = Some(Ok(prepared)),
-            Err(err) => {
-                outcomes[idx] = Some(Err(err.to_string()));
+    let mut drained_any = false;
+    loop {
+        let mut to_remove: Vec<SwarmWorktreeOwnership> = Vec::new();
+        while let Some(i) = threads.iter().position(|(_, h, _)| h.is_finished()) {
+            drained_any = true;
+            let (idx, h, owner) = threads.swap_remove(i);
+            let joined = h
+                .join()
+                .unwrap_or_else(|_| Err(SwarmError::Invariant("worker panicked".into())));
+            to_remove.push(owner);
+            if abort_err.is_none()
+                && let Err(err) = control.activity(threads.len(), 0)
+            {
                 abort_err.get_or_insert(err);
             }
+            match joined {
+                Ok(prepared) => outcomes[idx] = Some(Ok(prepared)),
+                Err(err) => {
+                    outcomes[idx] = Some(Err(err.to_string()));
+                    abort_err.get_or_insert(err);
+                }
+            }
+            *completed += 1;
         }
-        *completed += 1;
+        if to_remove.is_empty() {
+            break;
+        }
+        remove_worktrees_parallel(repo, to_remove);
     }
-    remove_worktrees_parallel(repo, to_remove);
-    drained
+    drained_any
 }
 
 fn collect_prepared_outcomes(
@@ -776,6 +781,7 @@ impl ReservedWave<'_> {
         cfg: &'env BenchConfig,
         dispatched: &mut [bool],
         next: &mut usize,
+        completed: &mut usize,
         threads: &mut Vec<WorkerThread<'scope>>,
         pending_cleanup: &mut Vec<SwarmWorktreeOwnership>,
         outcomes: &mut [Option<Result<PreparedWorker, String>>],
@@ -783,6 +789,13 @@ impl ReservedWave<'_> {
     ) {
         let mut iter = batch.into_iter();
         while let Some((idx, dir, branch, owner)) = iter.next() {
+            drain_finished_workers(repo, threads, outcomes, abort_err, completed, control);
+            if abort_err.is_some() {
+                let mut cleanup_now = vec![owner];
+                cleanup_now.extend(iter.map(|(_, _, _, rem_owner)| rem_owner));
+                remove_worktrees_parallel(repo, cleanup_now);
+                break;
+            }
             if let Err(err) = self.dispatch_one(idx, store, current_state, next_ts) {
                 let mut cleanup_now = vec![owner];
                 cleanup_now.extend(iter.map(|(_, _, _, rem_owner)| rem_owner));
@@ -917,6 +930,7 @@ impl ReservedWave<'_> {
                                     cfg,
                                     &mut dispatched,
                                     &mut next,
+                                    &mut completed,
                                     &mut threads,
                                     &mut pending_cleanup,
                                     &mut outcomes,
