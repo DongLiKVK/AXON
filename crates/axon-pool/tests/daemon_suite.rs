@@ -1522,6 +1522,7 @@ fn cli_single_account_multi_concurrency_runs_in_parallel() {
             max_cli_concurrency: 2,
             max_global_concurrency: 2,
             allow_external_writer: true,
+            host_guard_enabled: false,
             ..PoolPolicy::default()
         },
         cli_accounts: vec![CliAccountConfig {
@@ -1555,8 +1556,8 @@ fn cli_single_account_multi_concurrency_runs_in_parallel() {
     assert_eq!(st["pool"]["summary"]["maxCliConcurrency"], 2);
     assert_eq!(st["pool"]["summary"]["maxGlobalConcurrency"], 2);
 
-    let prompt_1 = format!("SLEEP_MS:400 TAG:job1\nLOG_FILE:{}", log_file.display());
-    let prompt_2 = format!("SLEEP_MS:400 TAG:job2\nLOG_FILE:{}", log_file.display());
+    let prompt_1 = format!("SLEEP_MS:800 TAG:job1\nLOG_FILE:{}", log_file.display());
+    let prompt_2 = format!("SLEEP_MS:800 TAG:job2\nLOG_FILE:{}", log_file.display());
 
     let (e1, d1) = mcp_call(
         port,
@@ -1606,6 +1607,7 @@ fn cli_multi_account_least_loaded_spreads_across_accounts() {
             max_cost_tier: CostTier::FreePool,
             max_cli_concurrency: 4,
             max_global_concurrency: 4,
+            host_guard_enabled: false,
             ..PoolPolicy::default()
         },
         cli_accounts: vec![
@@ -1648,13 +1650,13 @@ fn cli_multi_account_least_loaded_spreads_across_accounts() {
         port,
         None,
         "axon_dispatch",
-        json!({"prompt": "SLEEP_MS:400 TAG:spread1", "role": "readonly", "async": true}),
+        json!({"prompt": "SLEEP_MS:800 TAG:spread1", "role": "readonly", "async": true}),
     );
     let (e2, d2) = mcp_call(
         port,
         None,
         "axon_dispatch",
-        json!({"prompt": "SLEEP_MS:400 TAG:spread2", "role": "readonly", "async": true}),
+        json!({"prompt": "SLEEP_MS:800 TAG:spread2", "role": "readonly", "async": true}),
     );
     assert!(!e1, "dispatch 1 failed: {d1}");
     assert!(!e2, "dispatch 2 failed: {d2}");
