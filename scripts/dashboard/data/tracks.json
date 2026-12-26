@@ -1,0 +1,294 @@
+{
+  "crossLinks": [
+    {
+      "from": "engine",
+      "to": "client",
+      "label": "引擎线 :4771 → 客户端线",
+      "status": "已接通",
+      "tone": "done",
+      "detail": "axon-rs :4771 提供 Windows 原生 LPAC+Job 零降级沙箱与 Stage-2 算力池回环通道，支撑 Soma 沙箱 9/10 与免费池子代理派工。"
+    },
+    {
+      "from": "client",
+      "to": "site",
+      "label": "客户端线 → 官网线",
+      "status": "待真实实测",
+      "tone": "warn",
+      "detail": "axon-soma 真实 API 15 题 H2H 轨迹喂给官网 leaderboard.v1.json 翻绿 REAL_VERIFIED；v0.1.0 四平台安装包喂给 releases.json。"
+    },
+    {
+      "from": "all",
+      "to": "release",
+      "label": "三线同步发布门禁",
+      "status": "筹备中",
+      "tone": "doing",
+      "detail": "引擎 v0.2.0（公开仓库 + 签名 tag）、客户端 v0.1.0（三平台安装器 + CLI）、官网 axonsoma.com（真实榜单 + 下载页）协同发布。"
+    }
+  ],
+  "tracks": {
+    "engine": {
+      "id": "engine",
+      "order": 1,
+      "name": "引擎线 · Axon Rust",
+      "shortName": "引擎线",
+      "subtitle": "核心算力池 · LPAC 沙箱 · 路由网关 · 形式化内核",
+      "accent": "blue",
+      "repoName": "axon-rs",
+      "repoUrl": "https://github.com/DongLiKVK/AXON",
+      "license": "Apache-2.0 / Commercial",
+      "goal": "少花套餐费、稳态高并发、零 unsafe 扩散与可证明预算账本",
+      "focus": "CI #51946228099 全绿 + :4771 已热切 1977a9e，待打 v0.2.0 tag 与公开仓库",
+      "deepLinks": [
+        { "label": "架构全景", "goSub": "architecture:layers" },
+        { "label": "健康与 17 维", "goSub": "quality:overview" },
+        { "label": "迭代与想法", "goSub": "journal:iterations" },
+        { "label": "历史档案", "goSub": "archive:rounds" }
+      ],
+      "milestones": [
+        {
+          "id": "e1",
+          "title": "30 轮免费池自举清零巨石与生产 unwrap",
+          "status": "已完成",
+          "progress": 100,
+          "detail": "34/34 切片走 :4771 free_pool；prod=0、inline_test=0、unwrap=0、盲修 4/4 首中、3 代进化保留 2 项。"
+        },
+        {
+          "id": "e2",
+          "title": "物理剥离 ACF 与公开前安全/社区包",
+          "status": "已完成",
+          "progress": 100,
+          "detail": "收口为 12 个纯引擎 crate，Cargo 升至 0.2.0，补齐 SECURITY/CoC/Issue 模板与全仓脱敏。"
+        },
+        {
+          "id": "e3",
+          "title": "Windows CI 双轨验证与 :4771 热切新二进制",
+          "status": "已完成",
+          "progress": 100,
+          "detail": "1977a9e 双轨 CI #51946228099（22m9s）全绿；:4771 已优雅热切（PID 20372，SHA256 a8ea25b5...）。"
+        },
+        {
+          "id": "e4",
+          "title": "Day 2 Google 官方直连 Track 2 单日复测",
+          "status": "待验证",
+          "progress": 70,
+          "detail": "2026-12-26 PST 零混杂单日复测，待结算报告出账后导出 CSV 走 audit.mjs 终审（7→8）。"
+        },
+        {
+          "id": "e5",
+          "title": "跨多商业供应商复测与 Swarm 账单核销",
+          "status": "待推进",
+          "progress": 30,
+          "detail": "v3 已在单中转站实证 -80.25%；需扩至 3+ 家商业供应商、多日长周期并核销 Swarm v0→v2 CSV。"
+        },
+        {
+          "id": "e6",
+          "title": "正式发布 v0.2.0 签名标签与公开仓库",
+          "status": "待推进",
+          "progress": 40,
+          "detail": "release.yml 与 SHA-256 校验安装器已就绪；待 CI 全绿后打 tag、热切 :4771 并切换 GitHub Public。"
+        }
+      ],
+      "actions": [
+        {
+          "prio": "P1",
+          "title": "打并推送 v0.2.0 tag 触发 release.yml，再切换仓库 Public",
+          "detail": "CI #51946228099 与本地预检均通过；先走 SHA256SUMS 校验发版，EV 签名后续补齐。",
+          "cmd": "git tag -a v0.2.0 -m \"AXON Rust v0.2.0\" && git push origin v0.2.0"
+        },
+        {
+          "prio": "P1",
+          "title": "等待 Day 2 Google 官方结算 CSV 出账并走 audit.mjs 终审",
+          "detail": "导出 2026/12/26 单日 CSV，将真实成本收益证明从 7 推进至 8。",
+          "cmd": "python -I -B -X utf8 scripts/check_code_health.py"
+        },
+        {
+          "prio": "P2",
+          "title": "v0.3.0 企业加固（已延后）：全局配额 / 断电注入 / L3 VM",
+          "detail": "不阻塞 v0.2.0 发版，待首批外部反馈后开启。",
+          "cmd": "pwsh -File scripts/install.ps1 --help"
+        }
+      ]
+    },
+    "client": {
+      "id": "client",
+      "order": 2,
+      "name": "客户端线 · Axon Soma",
+      "shortName": "客户端线",
+      "subtitle": "统一 soma CLI · ratatui TUI · Tauri 双模桌面 · :4780 桥接",
+      "accent": "teal",
+      "repoName": "axon-soma",
+      "repoUrl": "https://github.com/DongLiKVK/axon-soma",
+      "license": "MITNC-1.1",
+      "goal": "纯 Rust 同核双端、零 unsafe、真实沙箱隔离与极低 HarnessTax",
+      "focus": "推送领先提交触发 Release CI + 真实 API 15 题 H2H 对照实测",
+      "deepLinks": [
+        { "label": "Soma 14 维评测", "goSub": "soma:peers" },
+        { "label": "Soma 概览", "goSub": "soma:overview" },
+        { "label": "客户端架构", "goSub": "architecture:layers" },
+        { "label": "引擎联动", "goSub": "overview:engine" }
+      ],
+      "milestones": [
+        {
+          "id": "c1",
+          "title": "13 Crate 纯 Rust 底座与双端工作台",
+          "status": "已完成",
+          "progress": 100,
+          "detail": "soma-core (:4780) + soma-tui + soma-desktop（Studio ↔ Geek TUI），全仓 0 unsafe。"
+        },
+        {
+          "id": "c2",
+          "title": "OS 级沙箱 9/10 LPAC+Job 与三平台 CI 绿",
+          "status": "已完成",
+          "progress": 100,
+          "detail": "接通 :4771 LPAC+Job 零降级 + 9/9 真内核红队全绿；CI #51883860236 三平台全绿。"
+        },
+        {
+          "id": "c3",
+          "title": "Harness v3 与分层路由 / 抗过拟合 Eval Suite v1",
+          "status": "已完成",
+          "progress": 100,
+          "detail": "四协议流式加固、tier 路由、缓存键漂移监测及 15 题 dev/holdout H2H 评测架。"
+        },
+        {
+          "id": "c4",
+          "title": "Wave 2 自治闭环（LSP / Plan / 审批 / Hooks v2 / 记忆）",
+          "status": "已完成",
+          "progress": 100,
+          "detail": "3 级审批、hooks.v2 全生命周期、auto_memory_recall 零前缀漂移与受控子代理。"
+        },
+        {
+          "id": "c5",
+          "title": "统一 soma CLI、Claude 迁移、渐进工具与安装器",
+          "status": "进行中",
+          "progress": 95,
+          "detail": "086200f 落地 soma CLI / doctor / migrate --from-claude / 渐进工具加载与 v0.1.0 安装脚本，待推远端 CI 验证。"
+        },
+        {
+          "id": "c6",
+          "title": "推送最新提交至 origin/main 并验证 Release CI",
+          "status": "进行中",
+          "progress": 60,
+          "detail": "实时未推送数以顶部 Git 状态条为准；待三平台构建与 release-desktop 产物验证全绿。"
+        },
+        {
+          "id": "c7",
+          "title": "真实 API 跑通 Soma vs Claude Code 15 题 H2H 实测",
+          "status": "待推进",
+          "progress": 20,
+          "detail": "产出首份 is_real_verified: true 轨迹供官网翻绿，把公开基准维度从 3 分推至 6+。"
+        }
+      ],
+      "actions": [
+        {
+          "prio": "P0",
+          "title": "跑通真实 API 15 题 H2H 对照评测",
+          "detail": "配置 API Key 后实跑 eval_suite_v1，产出真实轨迹报告喂给官网。",
+          "cmd": "python -I -B -X utf8 \"D:\\DSH program\\axon-soma\\benchmarks\\head_to_head.py\" --mode real-head-to-head --tasks-dir \"D:\\DSH program\\axon-soma\\benchmarks\\eval_suite_v1\" --output-dir ./real-h2h-out"
+        },
+        {
+          "prio": "P1",
+          "title": "核对最新提交远端 CI 与 Release 流水线",
+          "detail": "确认 workspace 测试、clippy 与三平台 Release 产物状态。",
+          "cmd": "git -C \"D:\\DSH program\\axon-soma\" log --oneline -n 10"
+        },
+        {
+          "prio": "P1",
+          "title": "检查统一 soma CLI 离线自检报告",
+          "detail": "验证沙箱后端、LSP、:4771 连通性与渐进工具配置。",
+          "cmd": "cargo run --manifest-path \"D:\\DSH program\\axon-soma\\Cargo.toml\" --locked --offline --bin soma -- doctor --json"
+        }
+      ]
+    },
+    "site": {
+      "id": "site",
+      "order": 3,
+      "name": "官网线 · axonsoma.com",
+      "shortName": "官网线",
+      "subtitle": "纯静态双语门户 · 透明分层榜单 · Commit-Reveal 校验 · 分发镜像",
+      "accent": "indigo",
+      "repoName": "axon-soma-site",
+      "repoUrl": "https://github.com/DongLiKVK/axon-soma-site",
+      "domain": "https://axonsoma.com",
+      "license": "MITNC-1.1",
+      "goal": "零 CDN 零 innerHTML 严格 CSP、诚实溯源口径、双语透明可复验",
+      "focus": "提交工作树改动并绑定远端仓库 + 接入真实 H2H 与 v0.1.0 发布包",
+      "deepLinks": [
+        { "label": "Soma 14 维评测", "goSub": "soma:peers" },
+        { "label": "客户端线主页", "goSub": "overview:client" },
+        { "label": "三线总控", "goSub": "overview:all" }
+      ],
+      "modules": [
+        { "path": "public/", "role": "零构建静态门户（index.html / styles.css / i18n.js / app.js / charts.js / og-card.png）" },
+        { "path": "public/data/", "role": "leaderboard.v1.json、releases.json、site_config.json 与 30 条 H2H 脱敏轨迹" },
+        { "path": "scripts/publish_site_data.py", "role": "纯 stdlib 数据发布、脱敏、Commit-Reveal 哈希与历史趋势追踪" },
+        { "path": "scripts/generate_og_image.py", "role": "纯 stdlib 生成 1200×630 PNG 社交分享封面" },
+        { "path": "scripts/deploy_site.ps1", "role": "无密钥原子部署脚本（测试 + 隐私扫描门禁）" },
+        { "path": "deploy/nginx-soma.conf", "role": "韩国源站 Nginx + Cloudflare Full(strict) Origin TLS + 严格 CSP" }
+      ],
+      "milestones": [
+        {
+          "id": "s1",
+          "title": "独立静态仓库与严格 CSP 安全架构",
+          "status": "已完成",
+          "progress": 100,
+          "detail": "零外部依赖、零 CDN、零 innerHTML，完全兼容 script-src 'self'; style-src 'self'。"
+        },
+        {
+          "id": "s2",
+          "title": "韩国源站 Nginx + Cloudflare Full(strict) 部署套件",
+          "status": "已完成",
+          "progress": 100,
+          "detail": "f11e67b 完成 axonsoma.com 生产配置、TDM-Reservation: 1 与部署手册。"
+        },
+        {
+          "id": "s3",
+          "title": "双语 i18n、releases.json、OG 封面与 30 条轨迹对照",
+          "status": "进行中",
+          "progress": 90,
+          "detail": "20/20 Python 单元测试通过，工作树含未提交新增与更新文件待入库。"
+        },
+        {
+          "id": "s4",
+          "title": "提交工作树改动并关联远端 Git 仓库",
+          "status": "进行中",
+          "progress": 30,
+          "detail": "实时未提交数与远端绑定状态以顶部 Git 状态条为准；需整理提交并推 GitHub。"
+        },
+        {
+          "id": "s5",
+          "title": "接入真实 API H2H 数据翻绿 REAL_VERIFIED",
+          "status": "待推进",
+          "progress": 10,
+          "detail": "当前诚实标示 OFFLINE_MOCK_SMOKE（is_real_verified: false），待客户端真实实测产出。"
+        },
+        {
+          "id": "s6",
+          "title": "同步 v0.1.0 四平台安装包并正式上线",
+          "status": "待推进",
+          "progress": 15,
+          "detail": "releases.json 当前为 source_only（0/4 平台），待客户端打 tag 后更新校验和与镜像。"
+        }
+      ],
+      "actions": [
+        {
+          "prio": "P0",
+          "title": "运行官网 20 项单元测试并提交工作树改动",
+          "detail": "验证 schema、脱敏、CSP 安全、i18n 对齐与 OG 封面完整性后提交入库。",
+          "cmd": "python -I -B -X utf8 -m unittest discover -s \"D:\\DSH program\\axon-soma-site\\tests\" -p \"test_*.py\" -v"
+        },
+        {
+          "prio": "P1",
+          "title": "接入真实 H2H 报告刷新排行榜",
+          "detail": "拿到客户端 real-h2h-out 后运行发布器并追加历史趋势。",
+          "cmd": "python -I -B -X utf8 \"D:\\DSH program\\axon-soma-site\\scripts\\publish_site_data.py\" --input ./real-h2h-out --soma-repo \"D:\\DSH program\\axon-soma\" --output-dir \"D:\\DSH program\\axon-soma-site\\public\\data\" --append-history"
+        },
+        {
+          "prio": "P2",
+          "title": "本地启动官网静态预览核验",
+          "detail": "检查中英文切换、轨迹 diff 与 #releases 四平台兜底显示。",
+          "cmd": "python -I -B -X utf8 -m http.server --directory \"D:\\DSH program\\axon-soma-site\\public\" 8080"
+        }
+      ]
+    }
+  }
+}

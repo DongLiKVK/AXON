@@ -46,6 +46,17 @@ const fmtNum = n => {
   return Number.isFinite(num) ? num.toLocaleString("en-US") : String(n ?? "—");
 };
 
+const fmtRelTime = v => {
+  if (!v) return "—";
+  const ts = typeof v === "number" ? v : Date.parse(v);
+  if (!Number.isFinite(ts) || ts <= 0) return "—";
+  const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diff < 60) return "刚刚";
+  if (diff < 3600) return `${Math.floor(diff / 60)}分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}小时前`;
+  return fmtStamp(ts);
+};
+
 let _toastTimer = null;
 function toast(msg) {
   const el = $("toast");
@@ -115,7 +126,12 @@ async function copyText(str) {
 const TABS = ["overview", "architecture", "quality", "soma", "journal", "archive"];
 
 const LEGACY_HASH_MAP = {
-  home: ["overview", ""],
+  home: ["overview", "all"],
+  all: ["overview", "all"],
+  tracks: ["overview", "all"],
+  engine: ["overview", "engine"],
+  client: ["overview", "client"],
+  site: ["overview", "site"],
   currentArch: ["architecture", "layers"],
   health: ["quality", "overview"],
   abilities: ["quality", "abilities"],
@@ -140,12 +156,19 @@ const state = {
   live: (() => {
     const _seed = (APP.archive && APP.archive.seed) ? APP.archive.seed : {};
     const _meta = APP.meta || {};
+    const _tracks = (APP.tracks && APP.tracks.items) ? APP.tracks.items : {};
     return {
       ..._seed,
       head: _meta.commit || _seed.head || "—",
       version: _meta.version || _seed.version || "—",
       git: Array.isArray(_meta.git) && _meta.git.length ? _meta.git : (_seed.git || []),
       rs: _meta.rustFiles ?? _seed.rs,
+      services: {},
+      tracks: {
+        engine: _tracks.engine ? { ..._tracks.engine } : null,
+        client: _tracks.client ? { ..._tracks.client } : null,
+        site: _tracks.site ? { ..._tracks.site } : null
+      }
     };
   })(),
   abilityRuns: [],
@@ -269,11 +292,19 @@ function handoffText() {
   const head = state.live.head || meta.commit || "unknown";
   const branch = state.live.branch || meta.branch || "main";
   const describe = meta.describe || "";
+  const tracks = state.live.tracks || {};
+  const tSum = ["engine", "client", "site"].map(k => {
+    const t = tracks[k];
+    if (!t) return null;
+    const tag = t.ahead ? ` +${t.ahead}未推` : "";
+    const dirty = t.dirty != null ? ` · ${t.dirty}改` : "";
+    return `- **${t.shortName || k}** (\`${t.repoName || k}\`): \`${t.branch || "main"}\` @ \`${t.head || "—"}\`${tag}${dirty}`;
+  }).filter(Boolean);
   const lines = [
-    `# Axon Rust 续开发交接`,
+    `# Axon 三线并行续开发交接`,
     ``,
-    `- **基线**: \`${branch}\` @ \`${head}\`${describe ? ` (${describe})` : ""}`,
-    `- **健康评估**: ${health.overallScore ?? "—"} / ${health.grade ?? "—"} — ${health.verdict || ""}`,
+    ...tSum,
+    `- **引擎健康**: ${health.overallScore ?? "—"} / ${health.grade ?? "—"} — ${health.verdict || ""}`,
     `- **同步状态**: ${state.syncMode} (${fmtStamp(state.lastSyncAt || meta.builtAt || meta.evaluatedAt || meta.generatedAt || meta.updatedAt)})`
   ];
 
@@ -445,31 +476,114 @@ async function collectLocalRuns(rootHandle) {
   return runs;
 }
 
-async function readLocalRepo(handle) {
-  const [cargoToml, progressMd, morningMd, finalQaMd, rustFiles, localRuns] = await Promise.all([
-    readTextAtPath(handle, ["Cargo.toml"]),
-    readTextAtPath(handle, [".local", "progress.md"]),
-    readTextAtPath(handle, [".local", "MORNING.md"]),
-    readTextAtPath(handle, [".local", "FINAL-QA.md"]),
-    collectRustFiles(handle),
-    collectLocalRuns(handle)
-  ]);
+async function readGitHeadFromDir(repoHandle) {
+  const headText = (await readTextAtPath(repoHandle, [".git", "HEAD"])).trim();
+  let branch = "", head = "";
+  if (headText.startsWith("ref:")) {
+    const refPath = headText.slice(4).trim();
+    branch = refPath.replace(/^refs\/heads\//, "");
+    const sha = (await readTextAtPath(repoHandle, [".git", ...refPath.split("/")])).trim();
+    head = sha.slice(0, 7);
+  } else if (/^[0-9a-f]{7,}/i.test(headText)) {
+    branch = "HEAD";
+    head = headText.slice(0, 7);
+  }
+  const git = [];
+  const logText = await readTextAtPath(repoHandle, [".git", "logs", "HEAD"]);
+  if (logText) {
+    const lines = logText.trim().split(/\r?\n/).slice(-10).reverse();
+    for (const ln of lines) {
+      const m = ln.match(/^[0-9a-f]+\s+([0-9a-f]+)\s+.+?\s+(\d+)\s+[+-]\d{4}\t(.+)$/);
+      if (m) git.push([m[1].slice(0, 7), Number(m[2]) * 1000, m[3].replace(/^(?:commit|merge|rebase)[^:]*:\s*/i, "").slice(0, 140)]);
+    }
+  }
+  return { branch, head, git, latestCommitTime: git[0] ? git[0][1] : 0 };
+}
 
-  const verMatch = cargoToml.match(/^\s*version\s*=\s*"([^"]+)"/m);
-  state.live = {
-    ...state.live,
-    connected: true,
-    repoName: handle.name || "axon-rs",
-    cargoToml,
-    version: verMatch ? verMatch[1] : (state.live.version || ""),
-    progressMd,
-    morningMd,
-    finalQaMd,
-    files: rustFiles.length ? rustFiles : (state.live.files || []),
-    rustFileCount: rustFiles.length || state.live.rustFileCount || 0,
-    localRuns,
-    updatedAt: new Date().toISOString()
-  };
+function mergeTrackLive(kind, patch) {
+  if (!patch || typeof patch !== "object") return;
+  const cur = (state.live.tracks && state.live.tracks[kind]) || ((APP.tracks && APP.tracks.items && APP.tracks.items[kind]) || {});
+  const merged = { ...cur, ...patch };
+  if (cur.metrics || patch.metrics) merged.metrics = { ...(cur.metrics || {}), ...(patch.metrics || {}) };
+  state.live.tracks = state.live.tracks || {};
+  state.live.tracks[kind] = merged;
+}
+
+async function readSiteSnapshotFromDir(siteHandle) {
+  const parseJ = async parts => { try { return JSON.parse(await readTextAtPath(siteHandle, parts)); } catch (_) { return null; } };
+  const [cfg, lb, rel, gi] = await Promise.all([
+    parseJ(["public", "data", "site_config.json"]),
+    parseJ(["public", "data", "leaderboard.v1.json"]),
+    parseJ(["public", "data", "releases.json"]),
+    readGitHeadFromDir(siteHandle)
+  ]);
+  const patch = { online: true, ...gi };
+  const metrics = {};
+  if (cfg) { metrics.version = cfg.version || ""; metrics.siteUrl = cfg.site_url || ""; }
+  if (lb) {
+    const cr = lb.commit_reveal || {};
+    metrics.leaderboard = {
+      tier: lb.execution_tier || "UNKNOWN",
+      isRealVerified: !!lb.is_real_verified,
+      somaSha: String(lb.soma_git_sha || "").slice(0, 10),
+      generatedAt: lb.generated_at_utc || "",
+      totalTasks: cr.total_tasks || 0,
+      splits: cr.splits || {},
+      suiteSha: String(cr.suite_sha256 || "").slice(0, 12),
+      overfitAlert: !!cr.overfitting_alert,
+      trajectories: Array.isArray(lb.trajectory_index) ? lb.trajectory_index.length : 0,
+      historyCount: Array.isArray(lb.history) ? lb.history.length : 0,
+      entries: (lb.entries || []).slice(0, 6).map(e => ({ name: e.display_name || e.runner || "", runner: e.runner || "", model: e.model_id || "", passed: e.summary?.passed_tasks || 0, total: e.summary?.total_tasks || 0, passAt1: e.summary?.pass_at_1, cacheHitPct: e.summary?.cache_hit_rate_pct, p50Ms: e.summary?.p50_ms }))
+    };
+  }
+  if (rel) {
+    metrics.releases = { status: rel.status || "source_only", latestTag: rel.latest_tag || null, somaSha: String(rel.soma_git_sha || "").slice(0, 10), mirror: rel.mirror_name || "", platforms: (rel.platforms || []).slice(0, 8).map(p => [p.id || "", p.label || p.id || "", !!p.available, p.artifact_name || ""]) };
+  }
+  if (Object.keys(metrics).length) patch.metrics = metrics;
+  mergeTrackLive("site", patch);
+}
+
+async function readLocalRepo(handle) {
+  const tryDir = async name => { try { return await handle.getDirectoryHandle(name); } catch (_) { return null; } };
+  const [subEngine, subClient, subSite] = await Promise.all([tryDir("axon-rs"), tryDir("axon-soma"), tryDir("axon-soma-site")]);
+  const isParent = !!(subEngine || subClient || subSite);
+  const engineDir = subEngine || (handle.name === "axon-rs" || (!isParent && !handle.name.includes("soma")) ? handle : null);
+  const clientDir = subClient || (handle.name === "axon-soma" ? handle : null);
+  const siteDir = subSite || (handle.name === "axon-soma-site" ? handle : null);
+
+  if (engineDir) {
+    const [cargoToml, progressMd, morningMd, finalQaMd, rustFiles, localRuns, gi] = await Promise.all([
+      readTextAtPath(engineDir, ["Cargo.toml"]),
+      readTextAtPath(engineDir, [".local", "progress.md"]),
+      readTextAtPath(engineDir, [".local", "MORNING.md"]),
+      readTextAtPath(engineDir, [".local", "FINAL-QA.md"]),
+      collectRustFiles(engineDir),
+      collectLocalRuns(engineDir),
+      readGitHeadFromDir(engineDir)
+    ]);
+    const verMatch = cargoToml.match(/^\s*version\s*=\s*"([^"]+)"/m);
+    state.live = {
+      ...state.live,
+      connected: true,
+      repoName: engineDir.name || "axon-rs",
+      cargoToml,
+      version: verMatch ? verMatch[1] : (state.live.version || ""),
+      progressMd, morningMd, finalQaMd,
+      files: rustFiles.length ? rustFiles : (state.live.files || []),
+      rustFileCount: rustFiles.length || state.live.rustFileCount || 0,
+      localRuns,
+      updatedAt: new Date().toISOString()
+    };
+    mergeTrackLive("engine", { online: true, ...gi, files: rustFiles.slice(0, 8).map(f => [f.path, Date.parse(f.modified || 0) || 0]), metrics: { version: verMatch ? verMatch[1] : undefined, rsFiles: rustFiles.length || undefined } });
+  }
+  if (clientDir) {
+    const [cargoToml, gi, rustFiles] = await Promise.all([readTextAtPath(clientDir, ["Cargo.toml"]), readGitHeadFromDir(clientDir), collectRustFiles(clientDir)]);
+    const verMatch = cargoToml.match(/^\s*version\s*=\s*"([^"]+)"/m);
+    mergeTrackLive("client", { online: true, ...gi, files: rustFiles.slice(0, 8).map(f => [f.path, Date.parse(f.modified || 0) || 0]), metrics: { version: verMatch ? verMatch[1] : undefined, rsFiles: rustFiles.length || undefined } });
+  }
+  if (siteDir) {
+    await readSiteSnapshotFromDir(siteDir);
+  }
   state.syncMode = "live";
   state.lastSyncAt = Date.now();
 }
@@ -520,18 +634,21 @@ async function restoreRepoHandle() {
 function updateSyncPill() {
   const pill = $("syncPill");
   if (!pill) return;
+  const textEl = $("syncText");
+  const setLabel = txt => { if (textEl) textEl.textContent = txt; else pill.textContent = txt; };
   pill.classList.remove("live", "snapshot", "stale");
   pill.classList.add(state.syncMode || "snapshot");
 
   if (state.syncMode === "live") {
-    pill.textContent = state.server ? "实时同步" : "本地已连接";
+    const t = state.lastSyncAt ? new Date(state.lastSyncAt).toLocaleTimeString("zh-CN", { hour12: false }) : "";
+    setLabel(state.server ? `实时同步${t ? " · " + t : ""}` : "本地已连接");
     pill.title = state.lastSyncAt ? `最近同步：${fmtStamp(state.lastSyncAt)}` : "实时同步中";
   } else if (state.syncMode === "stale") {
-    pill.textContent = "同步暂停";
+    setLabel("同步暂停");
     pill.title = "无法连接到本地实时服务，保留最近一次状态";
   } else {
-    pill.textContent = "离线快照";
-    pill.title = "静态快照模式（可连接本地仓库或通过 Axon-Live.cmd 开启实时同步）";
+    setLabel("离线快照");
+    pill.title = "静态快照模式（可连接本地父目录 D:\\DSH program 或通过 Axon-Live.cmd 开启三仓实时同步）";
   }
 }
 
@@ -565,7 +682,16 @@ async function refreshLive(force = false) {
           state.memoryScan = data.memoryScan;
         }
         const livePatch = data.live && typeof data.live === "object" ? data.live : data;
-        state.live = { ...state.live, ...livePatch };
+        const { tracks: incomingTracks, services: incomingServices, ...restPatch } = livePatch;
+        state.live = { ...state.live, ...restPatch };
+        if (incomingServices && typeof incomingServices === "object") {
+          state.live.services = { ...(state.live.services || {}), ...incomingServices };
+        }
+        if (incomingTracks && typeof incomingTracks === "object") {
+          for (const k of ["engine", "client", "site"]) {
+            if (incomingTracks[k]) mergeTrackLive(k, incomingTracks[k]);
+          }
+        }
       }
       state.syncMode = "live";
       state.lastSyncAt = Date.now();
@@ -610,12 +736,12 @@ function showHelpModal() {
   openModal(
     "使用说明与同步模式",
     `<div class="stack" style="display:grid;gap:12px;">` +
-      `<p>本看板为单文件离线/在线双模仪表盘，包含 5 个核心视图：<strong>总览</strong>、<strong>架构全景</strong>、<strong>质量与能力</strong>、<strong>迭代日志</strong>、<strong>历史归档</strong>。</p>` +
+      `<p>本看板为三线并行单文件离线/实时双模控制中心，顶部「三线主页」下包含 <strong>三线并行总控</strong>、<strong>① 引擎线 (axon-rs)</strong>、<strong>② 客户端线 (axon-soma)</strong>、<strong>③ 官网线 (axon-soma-site)</strong> 三个独立主页，同时保留架构、健康、Soma Harness、迭代与历史档案视图。</p>` +
       `<ul style="margin:0;padding-left:18px;display:grid;gap:6px;">` +
-        `<li><strong>静态快照模式</strong>：直接双击打开 HTML 或通过普通静态服务器浏览，零网络报错、完整可读。</li>` +
-        `<li><strong>本地仓库连接</strong>：在桌面 Chrome / Edge 中点击「连接仓库」授权项目目录，可实时读取 <code>Cargo.toml</code>、<code>.local/</code> 与 <code>crates/</code>。</li>` +
-        `<li><strong>Axon-Live 实时模式</strong>：运行 <code>Axon-Live.cmd</code> 启动带随机 Token 路由的本地服务，自动每 15 秒同步 Git 与记忆状态。</li>` +
-        `<li><strong>快速交接</strong>：点击「复制交接指令」或「导出 Markdown」生成精简交接摘要。</li>` +
+        `<li><strong>静态快照模式</strong>：直接双击打开 HTML，完整展示构建时三仓快照数据。</li>` +
+        `<li><strong>本地父目录连接</strong>：在桌面 Chrome / Edge 中点击「连接本地」选择父目录 <code>D:\\DSH program</code>（或单个仓库），自动读取三仓 Git HEAD、提交历史与官网 JSON 指标。</li>` +
+        `<li><strong>Axon-Live 三仓实时模式</strong>：运行 <code>Axon-Live.cmd</code> 启动本地安全服务，每 15 秒自动同步三仓提交、未提交文件、:4771/:4780 存活与记忆流水。</li>` +
+        `<li><strong>快速交接</strong>：点击「复制续开发指令」或导出 Markdown 生成含三线基线的交接摘要。</li>` +
       `</ul>` +
     `</div>`
   );

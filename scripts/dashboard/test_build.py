@@ -193,6 +193,17 @@ class DashboardBuildTests(unittest.TestCase):
         self.assertEqual(len(_pick_list(soma_harness, "dims")), 14, "Expected 14 somaHarness dims")
         self.assertEqual(len(_pick_list(soma_harness, "peers")), 8, "Expected 8 somaHarness peers")
 
+        tracks = app_data.get("tracks")
+        self.assertIsInstance(tracks, dict, "Expected tracks to be a dict")
+        self.assertEqual(tracks.get("order"), ["engine", "client", "site"])
+        items = tracks.get("items") or {}
+        for key in ("engine", "client", "site"):
+            tk = items.get(key)
+            self.assertIsInstance(tk, dict, f"Expected tracks.items.{key}")
+            self.assertGreaterEqual(len(_pick_list(tk, "milestones")), 5, f"Expected >= 5 milestones for {key}")
+            self.assertIn("metrics", tk)
+            self.assertIn("dirtyFiles", tk)
+
         # Assert total HTML size excluding events.jsonl payload is < 680_000 bytes
         html_size = len(html.encode("utf-8"))
         events_payload_size = len(iterations_raw.encode("utf-8"))

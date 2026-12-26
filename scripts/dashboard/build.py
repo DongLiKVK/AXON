@@ -15,7 +15,7 @@ import tempfile
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_REPO = SCRIPT_DIR.parents[1]
-DATA_FILES = ("health", "abilities", "ideas", "archive", "architecture", "soma_harness")
+DATA_FILES = ("health", "abilities", "ideas", "archive", "architecture", "soma_harness", "tracks")
 ITERATIONS_TAG = '<script type="application/json" id="axonIterations">'
 JSON_SCRIPT_RE = re.compile(
     r'<script\b[^>]*type=["\']application/json["\'][^>]*>(.*?)</script>',
@@ -553,12 +553,286 @@ def write_atomic(output_path: Path, content: bytes) -> None:
             tmp_path.unlink(missing_ok=True)
 
 
+def run_git_raw(repo: Path, *args: str) -> str | None:
+    """Run git and preserve leading whitespace (important for porcelain status)."""
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "-C", str(repo), *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.decode("utf-8", errors="replace").rstrip("\r\n")
+
+
+def _scan_recent_files(repo_path: Path, roots: tuple[str, ...], exts: tuple[str, ...], limit: int = 8) -> list[list]:
+    found: list[list] = []
+    skip_dirs = {".git", "target", "node_modules", "__pycache__", "vendor"}
+    for root_name in roots:
+        target = repo_path / root_name
+        if not target.is_dir():
+            continue
+        for folder, dirs, files in os.walk(target, followlinks=False):
+            dirs[:] = [d for d in dirs if d not in skip_dirs]
+            base = Path(folder)
+            for fname in files:
+                if not fname.lower().endswith(exts):
+                    continue
+                fp = base / fname
+                try:
+                    found.append([fp.relative_to(repo_path).as_posix(), int(fp.stat().st_mtime * 1000)])
+                except OSError:
+                    continue
+    found.sort(key=lambda item: -item[1])
+    return found[:limit]
+
+
+def _scan_git_track(repo_path: Path, file_roots: tuple[str, ...], exts: tuple[str, ...]) -> dict:
+    """Read-only git & recent file snapshot for a parallel development track."""
+    if not repo_path.is_dir():
+        return {
+            "online": False,
+            "path": str(repo_path),
+            "branch": "",
+            "head": "",
+            "fullHead": "",
+            "ahead": 0,
+            "behind": 0,
+            "hasUpstream": False,
+            "dirty": None,
+            "dirtyFiles": [],
+            "git": [],
+            "files": [],
+            "latestCommitTime": 0,
+        }
+
+    branch = run_git(repo_path, "branch", "--show-current") or run_git(repo_path, "rev-parse", "--abbrev-ref", "HEAD") or ""
+    head = run_git(repo_path, "rev-parse", "--short", "HEAD") or ""
+    full_head = run_git(repo_path, "rev-parse", "HEAD") or ""
+
+    ahead, behind, has_upstream = 0, 0, False
+    ab_out = run_git(repo_path, "rev-list", "--left-right", "--count", "@{u}...HEAD")
+    if ab_out:
+        parts = ab_out.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            behind, ahead, has_upstream = int(parts[0]), int(parts[1]), True
+
+    porcelain = run_git_raw(repo_path, "status", "--porcelain=v1", "--untracked-files=all")
+    dirty_files: list[list[str]] = []
+    dirty_count: int | None = None
+    if porcelain is not None:
+        raw_lines = [ln for ln in porcelain.splitlines() if ln.strip()]
+        dirty_count = len(raw_lines)
+        for ln in raw_lines[:12]:
+            code = ln[:2].strip() or "?"
+            fpath = ln[3:] if len(ln) > 3 else ln
+            dirty_files.append([code, fpath[:140]])
+
+    git_hist: list[list] = []
+    log_out = run_git(repo_path, "log", "-10", "--format=%h%x09%ct%x09%s")
+    if log_out:
+        for ln in log_out.splitlines():
+            cols = ln.split("\t", 2)
+            if len(cols) == 3 and cols[1].isdigit():
+                git_hist.append([cols[0], int(cols[1]) * 1000, cols[2][:160]])
+
+    recent_files = _scan_recent_files(repo_path, file_roots, exts, limit=8)
+    return {
+        "online": True,
+        "path": repo_path.name,
+        "branch": branch or "HEAD",
+        "head": head,
+        "fullHead": full_head,
+        "ahead": ahead,
+        "behind": behind,
+        "hasUpstream": has_upstream,
+        "dirty": dirty_count,
+        "dirtyFiles": dirty_files,
+        "git": git_hist,
+        "files": recent_files,
+        "latestCommitTime": git_hist[0][1] if git_hist else 0,
+    }
+
+
+def _read_json_safe(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _scan_site_metrics(site_repo: Path) -> dict:
+    """Compact read-only summary for axon-soma-site static portal."""
+    if not site_repo.is_dir():
+        return {}
+    cfg = _read_json_safe(site_repo / "public" / "data" / "site_config.json") or {}
+    lb = _read_json_safe(site_repo / "public" / "data" / "leaderboard.v1.json") or {}
+    rel = _read_json_safe(site_repo / "public" / "data" / "releases.json") or {}
+
+    public_files = 0
+    pub_dir = site_repo / "public"
+    if pub_dir.is_dir():
+        for _, dirs, files in os.walk(pub_dir, followlinks=False):
+            dirs[:] = [d for d in dirs if d not in {".git", "node_modules", "__pycache__"}]
+            public_files += len(files)
+
+    py_tests = 0
+    tests_dir = site_repo / "tests"
+    if tests_dir.is_dir():
+        for tp in tests_dir.glob("test_*.py"):
+            try:
+                py_tests += len(re.findall(r"(?m)^\s*def test_", tp.read_text(encoding="utf-8", errors="replace")))
+            except OSError:
+                continue
+
+    cr = lb.get("commit_reveal") if isinstance(lb.get("commit_reveal"), dict) else {}
+    entries_out: list[dict] = []
+    for ent in (lb.get("entries") or [])[:6]:
+        if not isinstance(ent, dict):
+            continue
+        sm = ent.get("summary") if isinstance(ent.get("summary"), dict) else {}
+        entries_out.append(
+            {
+                "name": str(ent.get("display_name") or ent.get("runner") or ""),
+                "runner": str(ent.get("runner") or ""),
+                "model": str(ent.get("model_id") or ""),
+                "passed": int(sm.get("passed_tasks", 0) or 0),
+                "total": int(sm.get("total_tasks", 0) or 0),
+                "passAt1": sm.get("pass_at_1"),
+                "cacheHitPct": sm.get("cache_hit_rate_pct"),
+                "p50Ms": sm.get("p50_ms"),
+            }
+        )
+
+    platforms_out: list[list] = []
+    for pl in (rel.get("platforms") or [])[:8]:
+        if not isinstance(pl, dict):
+            continue
+        platforms_out.append(
+            [
+                str(pl.get("id") or ""),
+                str(pl.get("label") or pl.get("id") or ""),
+                bool(pl.get("available")),
+                str(pl.get("artifact_name") or ""),
+            ]
+        )
+
+    return {
+        "version": str(cfg.get("version") or ""),
+        "siteUrl": str(cfg.get("site_url") or ""),
+        "license": str(cfg.get("license_spdx") or rel.get("license") or ""),
+        "publicFiles": public_files,
+        "pyTests": py_tests,
+        "leaderboard": {
+            "tier": str(lb.get("execution_tier") or "UNKNOWN"),
+            "isRealVerified": bool(lb.get("is_real_verified")),
+            "somaSha": str(lb.get("soma_git_sha") or "")[:10],
+            "generatedAt": str(lb.get("generated_at_utc") or ""),
+            "totalTasks": int(cr.get("total_tasks", 0) or 0),
+            "splits": cr.get("splits") if isinstance(cr.get("splits"), dict) else {},
+            "suiteSha": str(cr.get("suite_sha256") or "")[:12],
+            "overfitAlert": bool(cr.get("overfitting_alert")),
+            "trajectories": len(lb.get("trajectory_index") or []),
+            "historyCount": len(lb.get("history") or []),
+            "entries": entries_out,
+        },
+        "releases": {
+            "status": str(rel.get("status") or "source_only"),
+            "latestTag": rel.get("latest_tag"),
+            "somaSha": str(rel.get("soma_git_sha") or "")[:10],
+            "mirror": str(rel.get("mirror_name") or cfg.get("mirror_region") or ""),
+            "platforms": platforms_out,
+        },
+    }
+
+
+def build_tracks_data(
+    repo: Path,
+    soma_repo: Path,
+    site_repo: Path,
+    curated_tracks: dict,
+    health: dict,
+    soma_harness: dict,
+    architecture: dict,
+    client_repo: dict | None,
+    file_budget: dict,
+    version: str,
+) -> dict:
+    raw_items = curated_tracks.get("tracks") if isinstance(curated_tracks.get("tracks"), dict) else {}
+    engine_scan = _scan_git_track(repo, ("crates", "scripts", "docs"), (".rs", ".py", ".mjs", ".md", ".toml"))
+    client_scan = _scan_git_track(soma_repo, ("crates", "apps", "benchmarks", "docs"), (".rs", ".js", ".css", ".html", ".py", ".md", ".toml"))
+    site_scan = _scan_git_track(site_repo, ("public", "scripts", "tests", "deploy", "docs"), (".html", ".css", ".js", ".py", ".json", ".ps1", ".conf", ".md"))
+
+    arch_totals = architecture.get("totals", {}) if isinstance(architecture.get("totals"), dict) else {}
+    cr_totals = (client_repo or {}).get("totals", {}) if isinstance(client_repo, dict) else {}
+    soma_version = read_cargo_version(soma_repo) if soma_repo.is_dir() else "0.1.0"
+    soma_ui_files = 0
+    ui_dir = soma_repo / "apps" / "soma-desktop" / "ui"
+    if ui_dir.is_dir():
+        soma_ui_files = sum(1 for p in ui_dir.rglob("*") if p.is_file())
+
+    engine_item = dict(raw_items.get("engine") or {})
+    engine_item.update(engine_scan)
+    engine_item["metrics"] = {
+        "version": version,
+        "score": health.get("overallScore"),
+        "grade": health.get("grade"),
+        "crates": int(arch_totals.get("crates", 12)),
+        "prodLines": int(arch_totals.get("prodLines", 0)),
+        "rsFiles": int(arch_totals.get("totalFiles", 0)),
+        "rustTests": int(arch_totals.get("rustTests", 0)),
+        "prodLineCeilings": len(file_budget.get("prod_line_ceilings", {})),
+        "longFnBudgets": len(file_budget.get("long_fn_budgets", {})),
+    }
+
+    soma_meta = soma_harness.get("meta") if isinstance(soma_harness.get("meta"), dict) else {}
+    client_item = dict(raw_items.get("client") or {})
+    client_item.update(client_scan)
+    client_item["metrics"] = {
+        "version": soma_version,
+        "score": soma_meta.get("overallScore"),
+        "grade": soma_meta.get("grade"),
+        "dimTotal": soma_meta.get("dimTotal"),
+        "dimMax": soma_meta.get("dimMax"),
+        "crates": int(cr_totals.get("crates", 13)),
+        "prodLines": int(cr_totals.get("prodLines", 0)),
+        "rsFiles": int(cr_totals.get("files", 0)),
+        "tests": int(cr_totals.get("tests", 0)),
+        "unsafeCount": int(cr_totals.get("unsafeCount", 0)),
+        "uiFiles": soma_ui_files,
+    }
+
+    site_item = dict(raw_items.get("site") or {})
+    site_item.update(site_scan)
+    site_item["metrics"] = _scan_site_metrics(site_repo)
+
+    return {
+        "updatedAt": read_built_at(),
+        "order": ["engine", "client", "site"],
+        "crossLinks": list(curated_tracks.get("crossLinks") or []),
+        "items": {
+            "engine": engine_item,
+            "client": client_item,
+            "site": site_item,
+        },
+    }
+
+
 def build_dashboard(
     repo: Path,
     output: Path,
     events_path: Path,
     check_js: bool = False,
     soma_repo: Path | None = None,
+    site_repo: Path | None = None,
 ) -> dict:
     dashboard_dir = repo / "scripts" / "dashboard"
     data_dir = dashboard_dir / "data"
@@ -581,6 +855,7 @@ def build_dashboard(
 
     architecture = merge_architecture(loaded_data["architecture"], manifest, file_budget, loaded_data["health"], git_info)
     soma_dir = soma_repo if soma_repo is not None else (repo.parent / "axon-soma")
+    site_dir = site_repo if site_repo is not None else (repo.parent / "axon-soma-site")
     client_repo = scan_client_repo(soma_dir, architecture.get("clientRepo"))
     if client_repo:
         architecture["clientRepo"] = client_repo
@@ -621,6 +896,19 @@ def build_dashboard(
         },
     }
 
+    tracks_data = build_tracks_data(
+        repo=repo,
+        soma_repo=soma_dir,
+        site_repo=site_dir,
+        curated_tracks=loaded_data["tracks"],
+        health=loaded_data["health"],
+        soma_harness=loaded_data["soma_harness"],
+        architecture=architecture,
+        client_repo=client_repo,
+        file_budget=file_budget,
+        version=version,
+    )
+
     app_data = {
         "meta": meta,
         "health": loaded_data["health"],
@@ -629,6 +917,7 @@ def build_dashboard(
         "archive": loaded_data["archive"],
         "architecture": architecture,
         "somaHarness": loaded_data["soma_harness"],
+        "tracks": tracks_data,
     }
 
     app_data_json = canonical_json(app_data)
@@ -706,6 +995,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional path to sibling axon-soma client repo; defaults to <repo>/../axon-soma.",
     )
+    parser.add_argument(
+        "--site-repo",
+        type=Path,
+        default=None,
+        help="Optional path to sibling axon-soma-site portal repo; defaults to <repo>/../axon-soma-site.",
+    )
     return parser.parse_args(argv)
 
 
@@ -719,6 +1014,7 @@ def main(argv: list[str] | None = None) -> int:
         else (output.parent / "Axon-Iterations" / "events.jsonl")
     )
     soma_repo = args.soma_repo.expanduser().resolve() if args.soma_repo else None
+    site_repo = args.site_repo.expanduser().resolve() if args.site_repo else None
 
     stats = build_dashboard(
         repo=repo,
@@ -726,6 +1022,7 @@ def main(argv: list[str] | None = None) -> int:
         events_path=events_path,
         check_js=args.check_js,
         soma_repo=soma_repo,
+        site_repo=site_repo,
     )
     print(f"Built {stats['output']}")
     print(f"  HTML template : {format_size(stats['template_bytes'])}")
