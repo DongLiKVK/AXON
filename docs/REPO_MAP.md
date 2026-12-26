@@ -13,7 +13,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-context` | `crates` | 12 | 3969 | bench | `-p axon-context --lib` |
 | `axon-core` | `crates` | 11 | 4868 | - | `-p axon-core --lib` |
 | `axon-monty` | `crates` | 3 | 839 | security | `-p axon-monty --lib` |
-| `axon-pool` | `crates` | 79 | 41487 | core, provider, router, security, store | `-p axon-pool --lib` |
+| `axon-pool` | `crates` | 80 | 42258 | core, provider, router, security, store | `-p axon-pool --lib` |
 | `axon-provider` | `crates` | 7 | 2041 | - | `-p axon-provider --lib` |
 | `axon-router` | `crates` | 6 | 2787 | - | `-p axon-router --lib` |
 | `axon-sandbox` | `crates` | 7 | 3059 | - | `-p axon-sandbox --lib` |
@@ -21,7 +21,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-store` | `crates` | 18 | 8421 | core | `-p axon-store --lib` |
 | `axon-swarm` | `crates` | 17 | 7708 | bench, core, security, store | `-p axon-swarm --lib` |
 
-## Hotspots & Protected Modules (38)
+## Hotspots & Protected Modules (39)
 | Path | ProdL | Role | Invariants |
 | --- | ---: | --- | --- |
 | `crates/axon-pool/src/worktree.rs` | 1191 | `io_shell` | test_guard |
@@ -41,13 +41,14 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `crates/axon-pool/src/http_writer.rs` | 963 | `io_shell` | test_guard |
 | `crates/axon-cli/src/pipeline/attempt_exec.rs` | 951 | `io_shell` | - |
 | `crates/axon-store/src/store.rs` | 931 | `io_shell` | lean4, protocol_model_check, test_guard |
+| `crates/axon-pool/src/ledger.rs` | 919 | `io_shell` | test_guard |
 | `crates/axon-pool/src/merge_queue.rs` | 914 | `io_shell` | lean4 |
 | `crates/axon-bench/src/runner.rs` | 900 | `io_shell` | - |
 | `crates/axon-pool/src/file_budget.rs` | 863 | `io_shell` | referee_protected, test_guard |
 | `crates/axon-swarm/src/worktree.rs` | 857 | `io_shell` | test_guard |
 | `crates/axon-sandbox/src/workspace_exec.rs` | 854 | `io_shell` | test_guard |
 | `crates/axon-cli/src/hook_cmd/tests.rs` | 840 | `test_helper` | test_guard |
-| `crates/axon-pool/src/daemon/http_api.rs` | 823 | `io_shell` | - |
+| `crates/axon-pool/src/daemon/http_api.rs` | 826 | `io_shell` | - |
 | `crates/axon-pool/src/scheduler.rs` | 816 | `io_shell` | test_guard |
 | `crates/axon-cli/src/pipeline/settlement_preflight.rs` | 812 | `io_shell` | - |
 | `crates/axon-cli/src/cli_dispatch.rs` | 810 | `io_shell` | - |
