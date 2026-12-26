@@ -957,6 +957,68 @@ pub(crate) fn launch(
     )
 }
 
+/// Initializes a 4-entry process/thread attribute list for LPAC sandbox launch.
+///
+/// # Safety
+/// `caps`, `opt_out`, `jobs`, and `stdio` (including the SID/capability pointers inside
+/// `caps` and all handles in `jobs`/`stdio`) must remain valid and unmoved until after
+/// `CreateProcessW` returns and the returned `Attributes` guard is dropped.
+unsafe fn init_attribute_list(
+    caps: &SECURITY_CAPABILITIES,
+    opt_out: &u32,
+    jobs: &[HANDLE],
+    stdio: &[HANDLE],
+) -> io::Result<(Attributes, LPPROC_THREAD_ATTRIBUTE_LIST)> {
+    let mut bytes = 0;
+    // SAFETY: storage is pointer-aligned. Caller guarantees all four attribute
+    // values, handles, and SID buffers stay live until CreateProcessW returns.
+    unsafe {
+        InitializeProcThreadAttributeList(null_mut(), 4, 0, &mut bytes);
+        if bytes == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        let list = buf.as_mut_ptr().cast();
+        check(InitializeProcThreadAttributeList(list, 4, 0, &mut bytes))
+            .map_err(|e| io::Error::other(format!("InitializeProcThreadAttributeList: {e}")))?;
+        let attrs = Attributes(buf);
+        for (attr, value, len) in [
+            (
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                (&raw const *caps).cast::<c_void>(),
+                size_of_val(caps),
+            ),
+            (
+                PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+                (&raw const *opt_out).cast(),
+                size_of_val(opt_out),
+            ),
+            (
+                PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                jobs.as_ptr().cast(),
+                size_of_val(jobs),
+            ),
+            (
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                stdio.as_ptr().cast(),
+                size_of_val(stdio),
+            ),
+        ] {
+            check(UpdateProcThreadAttribute(
+                list,
+                0,
+                attr as usize,
+                value,
+                len,
+                null_mut(),
+                null_mut(),
+            ))
+            .map_err(|e| io::Error::other(format!("UpdateProcThreadAttribute: {e}")))?;
+        }
+        Ok((attrs, list))
+    }
+}
+
 pub(crate) fn launch_with_options(id: &Identity, opts: LaunchOptions<'_>) -> io::Result<Child> {
     let exe = wide(opts.exe.as_os_str())?;
     let mut cmd = wide(opts.command)?;
@@ -992,53 +1054,11 @@ pub(crate) fn launch_with_options(id: &Identity, opts: LaunchOptions<'_>) -> io:
         si.StartupInfo.hStdOutput,
         si.StartupInfo.hStdError,
     ] = stdio;
-    let mut bytes = 0;
     // SAFETY: storage is pointer-aligned. All four values, handles, SID and UTF-16
     // buffers stay live until CreateProcessW returns. Job membership is atomic with
     // process creation. Neither the Job handle nor host files are inherited.
     unsafe {
-        InitializeProcThreadAttributeList(null_mut(), 4, 0, &mut bytes);
-        if bytes == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut buf = vec![0usize; bytes.div_ceil(size_of::<usize>())];
-        let list = buf.as_mut_ptr().cast();
-        check(InitializeProcThreadAttributeList(list, 4, 0, &mut bytes))
-            .map_err(|e| io::Error::other(format!("InitializeProcThreadAttributeList: {e}")))?;
-        let _list = Attributes(buf);
-        for (attr, value, len) in [
-            (
-                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-                (&raw const caps).cast::<c_void>(),
-                size_of_val(&caps),
-            ),
-            (
-                PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
-                (&raw const opt_out).cast(),
-                size_of_val(&opt_out),
-            ),
-            (
-                PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                jobs.as_ptr().cast(),
-                size_of_val(&jobs),
-            ),
-            (
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                stdio.as_ptr().cast(),
-                size_of_val(&stdio),
-            ),
-        ] {
-            check(UpdateProcThreadAttribute(
-                list,
-                0,
-                attr as usize,
-                value,
-                len,
-                null_mut(),
-                null_mut(),
-            ))
-            .map_err(|e| io::Error::other(format!("UpdateProcThreadAttribute: {e}")))?;
-        }
+        let (_list, list) = init_attribute_list(&caps, &opt_out, &jobs, &stdio)?;
         si.lpAttributeList = list;
         check(CreateProcessW(
             exe.as_ptr(),

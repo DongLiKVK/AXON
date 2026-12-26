@@ -52,7 +52,70 @@ fn phase_task_schema() -> Value {
     })
 }
 
-pub(super) fn tools(writer: bool) -> Value {
+fn status_tool() -> Value {
+    json!({
+        "name": "axon_status",
+        "description": "Checks current Axon pool availability, configured lanes, and capability status without starting tasks or modifying files.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": { "type": "string" },
+                "readyForDispatch": { "type": "boolean" },
+                "freeReadonlyIdle": { "type": "integer" },
+                "freeWriterIdle": { "type": "integer" },
+                "configuredSlots": { "type": "integer" },
+                "reachability": { "type": "string" },
+                "writerEnabled": { "type": "boolean" },
+                "localScan": { "type": "boolean" },
+                "next": { "type": "string" }
+            },
+            "required": ["mode", "readyForDispatch"]
+        },
+        "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        }
+    })
+}
+
+fn scan_tool() -> Value {
+    json!({
+        "name": "axon_scan",
+        "description": "Read-only local workspace scan for offline/no-pool fallback and targeted discovery. Searches literal query, reads up to 10 files, or lists the workspace directory when both are omitted.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": query_schema(),
+                "files": files_schema()
+            },
+            "additionalProperties": false
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "text": { "type": "string" },
+                "truncated": { "type": "boolean" },
+                "lineCount": { "type": "integer", "minimum": 0 }
+            },
+            "required": ["text", "truncated", "lineCount"]
+        },
+        "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        }
+    })
+}
+
+fn dispatch_tool(writer: bool) -> Value {
     let dispatch_description = if writer {
         "Submits an asynchronous task to the Axon free_pool executor. Query text and specified file excerpts are shared with the executor, mode defaults to readonly, and writer tasks require an isolated worktree and explicit ownedFiles."
     } else {
@@ -98,223 +161,180 @@ pub(super) fn tools(writer: bool) -> Value {
     };
 
     json!({
-        "tools": [
-            {
-                "name": "axon_status",
-                "description": "Checks current Axon pool availability, configured lanes, and capability status without starting tasks or modifying files.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                },
-                "outputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "mode": { "type": "string" },
-                        "readyForDispatch": { "type": "boolean" },
-                        "freeReadonlyIdle": { "type": "integer" },
-                        "freeWriterIdle": { "type": "integer" },
-                        "configuredSlots": { "type": "integer" },
-                        "reachability": { "type": "string" },
-                        "writerEnabled": { "type": "boolean" },
-                        "localScan": { "type": "boolean" },
-                        "next": { "type": "string" }
-                    },
-                    "required": ["mode", "readyForDispatch"]
-                },
-                "annotations": {
-                    "readOnlyHint": true,
-                    "destructiveHint": false,
-                    "idempotentHint": true,
-                    "openWorldHint": false
+        "name": "axon_dispatch",
+        "description": dispatch_description,
+        "inputSchema": {
+            "type": "object",
+            "properties": dispatch_properties,
+            "required": ["prompt"],
+            "additionalProperties": false
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "jobId": { "type": "string" },
+                "status": { "type": "string" },
+                "next": { "type": "string" }
+            },
+            "required": ["jobId", "status", "next"]
+        },
+        "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": true
+        }
+    })
+}
+
+fn job_status_tool() -> Value {
+    json!({
+        "name": "axon_job_status",
+        "description": "Poll an async Axon job by jobId and retrieve its status and complete output. The external --pool-port bridge checks receipt fields (failure evidence, role mismatches, blank writer worktree paths, truncated outputs) and both pools require verbatim Evidence lines for readonly tasks with attached scan excerpts; missing or invalid citations return terminal status \"needs_evidence\" (verified: false), so inspect the source or re-dispatch. In all modes, completed results remain verified: false; the lead must independently verify diffs and tests.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "jobId": {
+                    "type": "string",
+                    "description": "Job ID returned by axon_dispatch."
                 }
             },
-            {
-                "name": "axon_scan",
-                "description": "Read-only local workspace scan for offline/no-pool fallback and targeted discovery. Searches literal query, reads up to 10 files, or lists the workspace directory when both are omitted.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "query": query_schema(),
-                        "files": files_schema()
-                    },
-                    "additionalProperties": false
-                },
-                "outputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "text": { "type": "string" },
-                        "truncated": { "type": "boolean" },
-                        "lineCount": { "type": "integer", "minimum": 0 }
-                    },
-                    "required": ["text", "truncated", "lineCount"]
-                },
-                "annotations": {
-                    "readOnlyHint": true,
-                    "destructiveHint": false,
-                    "idempotentHint": true,
-                    "openWorldHint": false
-                }
+            "required": ["jobId"],
+            "additionalProperties": false
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "jobId": { "type": "string" },
+                "status": { "type": "string" },
+                "verified": { "type": "boolean" },
+                "receiptState": { "type": "string" },
+                "alreadyClaimed": { "type": "boolean" },
+                "reviewCount": { "type": "integer" },
+                "role": { "type": "string" },
+                "output": { "type": "string" },
+                "outputOmitted": { "type": "boolean" },
+                "truncated": { "type": "boolean" },
+                "reason": { "type": "string" },
+                "model": { "type": "string" },
+                "usage": { "type": ["object", "null"] },
+                "worktreePath": { "type": "string" },
+                "ownedFiles": { "type": "array", "items": { "type": "string" } },
+                "changedFiles": { "type": "array", "items": { "type": "string" } },
+                "baseHead": { "type": "string" },
+                "expiredReason": { "type": "string" },
+                "retentionSeconds": { "type": "integer" },
+                "retentionCapacity": { "type": "integer" },
+                "next": { "type": "string" }
             },
-            {
-                "name": "axon_dispatch",
-                "description": dispatch_description,
-                "inputSchema": {
-                    "type": "object",
-                    "properties": dispatch_properties,
-                    "required": ["prompt"],
-                    "additionalProperties": false
-                },
-                "outputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "jobId": { "type": "string" },
-                        "status": { "type": "string" },
-                        "next": { "type": "string" }
-                    },
-                    "required": ["jobId", "status", "next"]
-                },
-                "annotations": {
-                    "readOnlyHint": false,
-                    "destructiveHint": false,
-                    "idempotentHint": false,
-                    "openWorldHint": true
-                }
-            },
-            {
-                "name": "axon_job_status",
-                "description": "Poll an async Axon job by jobId and retrieve its status and complete output. The external --pool-port bridge checks receipt fields (failure evidence, role mismatches, blank writer worktree paths, truncated outputs) and both pools require verbatim Evidence lines for readonly tasks with attached scan excerpts; missing or invalid citations return terminal status \"needs_evidence\" (verified: false), so inspect the source or re-dispatch. In all modes, completed results remain verified: false; the lead must independently verify diffs and tests.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "jobId": {
-                            "type": "string",
-                            "description": "Job ID returned by axon_dispatch."
-                        }
-                    },
-                    "required": ["jobId"],
-                    "additionalProperties": false
-                },
-                "outputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "jobId": { "type": "string" },
-                        "status": { "type": "string" },
-                        "verified": { "type": "boolean" },
-                        "receiptState": { "type": "string" },
-                        "alreadyClaimed": { "type": "boolean" },
-                        "reviewCount": { "type": "integer" },
-                        "role": { "type": "string" },
-                        "output": { "type": "string" },
-                        "outputOmitted": { "type": "boolean" },
-                        "truncated": { "type": "boolean" },
-                        "reason": { "type": "string" },
-                        "model": { "type": "string" },
-                        "usage": { "type": ["object", "null"] },
-                        "worktreePath": { "type": "string" },
-                        "ownedFiles": { "type": "array", "items": { "type": "string" } },
-                        "changedFiles": { "type": "array", "items": { "type": "string" } },
-                        "baseHead": { "type": "string" },
-                        "expiredReason": { "type": "string" },
-                        "retentionSeconds": { "type": "integer" },
-                        "retentionCapacity": { "type": "integer" },
-                        "next": { "type": "string" }
-                    },
-                    "required": ["jobId", "status"]
-                },
-                "annotations": {
-                    "readOnlyHint": true,
-                    "destructiveHint": false,
-                    "idempotentHint": true,
-                    "openWorldHint": false
-                }
-            },
-            {
-                "name": "axon_phase",
-                "description": "Plan and execute one complete free_pool phase. Supply a prebuilt tasks DAG, a role-tiered goal (optional mode=\"plan\", plannerModel/workerModel, acceptanceCriteria, contextFiles/writableFiles), or an L0-gated bounded Loop preset (mode=\"loop\", maxLaps 1..=5, workerModel/reviewerModel; worker -> deterministic L0 gate -> independent readonly reviewer with no-progress early stop). Outputs and dependency results are untrusted, verification remains false, and candidates are never applied automatically.",
-                "inputSchema": {
+            "required": ["jobId", "status"]
+        },
+        "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        }
+    })
+}
+
+fn phase_tool() -> Value {
+    json!({
+        "name": "axon_phase",
+        "description": "Plan and execute one complete free_pool phase. Supply a prebuilt tasks DAG, a role-tiered goal (optional mode=\"plan\", plannerModel/workerModel, acceptanceCriteria, contextFiles/writableFiles), or an L0-gated bounded Loop preset (mode=\"loop\", maxLaps 1..=5, workerModel/reviewerModel; worker -> deterministic L0 gate -> independent readonly reviewer with no-progress early stop). Outputs and dependency results are untrusted, verification remains false, and candidates are never applied automatically.",
+        "inputSchema": {
+            "type":"object",
+            "oneOf":[
+                {
                     "type":"object",
-                    "oneOf":[
-                        {
-                            "type":"object",
-                            "properties": {
-                                "tasks":{"type":"array", "minItems":1, "maxItems":32, "items":phase_task_schema()},
-                                "maxCostTier":{"type":"string", "enum":["free_pool"], "default":"free_pool"},
-                                "maxRetries":{"type":"integer", "minimum":0, "maximum":2},
-                                "stopConditions":{"type":"array", "maxItems":16, "items":{"type":"string", "minLength":1, "maxLength":512}},
-                                "maxTotalTokens":{"type":"integer", "minimum":1}
-                            },
-                            "required":["tasks"],
-                            "additionalProperties":false
-                        },
-                        {
-                            "type":"object",
-                            "properties": {
-                                "mode":{"type":"string", "enum":["plan"]},
-                                "goal":{"type":"string", "minLength":1, "maxLength":2048},
-                                "acceptanceCriteria":{"type":"array", "minItems":1, "maxItems":16, "items":{"type":"string", "minLength":1, "maxLength":1024}},
-                                "contextFiles":{"type":"array", "maxItems":10, "items":{"type":"string"}},
-                                "writableFiles":{"type":"array", "maxItems":32, "items":{"type":"string"}},
-                                "maxTasks":{"type":"integer", "minimum":1, "maximum":32, "default":16},
-                                "maxCostTier":{"type":"string", "enum":["free_pool"], "default":"free_pool"},
-                                "maxRetries":{"type":"integer", "minimum":0, "maximum":2, "default":1},
-                                "plannerModel":{"type":"string", "minLength":1, "maxLength":128},
-                                "workerModel":{"type":"string", "minLength":1, "maxLength":128},
-                                "stopConditions":{"type":"array", "maxItems":16, "items":{"type":"string", "minLength":1, "maxLength":512}},
-                                "maxTotalTokens":{"type":"integer", "minimum":1}
-                            },
-                            "required":["goal","acceptanceCriteria"],
-                            "additionalProperties":false
-                        },
-                        {
-                            "type":"object",
-                            "properties": {
-                                "mode":{"type":"string", "enum":["loop"]},
-                                "goal":{"type":"string", "minLength":1, "maxLength":2048},
-                                "acceptanceCriteria":{"type":"array", "minItems":1, "maxItems":16, "items":{"type":"string", "minLength":1, "maxLength":1024}},
-                                "role":{"type":"string", "enum":["readonly","writer"], "default":"readonly"},
-                                "files":{"type":"array", "maxItems":10, "items":{"type":"string"}},
-                                "query":{"type":"string", "maxLength":256},
-                                "ownedFiles":{"type":"array", "maxItems":32, "items":{"type":"string"}},
-                                "workerModel":{"type":"string", "minLength":1, "maxLength":128},
-                                "reviewerModel":{"type":"string", "minLength":1, "maxLength":128},
-                                "maxLaps":{"type":"integer", "minimum":1, "maximum":5, "default":2},
-                                "maxCostTier":{"type":"string", "enum":["free_pool"], "default":"free_pool"}
-                            },
-                            "required":["mode","goal","acceptanceCriteria"],
-                            "additionalProperties":false
-                        }
-                    ]
-                },
-                "outputSchema": {
-                    "type": "object",
                     "properties": {
-                        "status": { "type": "string" },
-                        "verified": { "type": "boolean" },
-                        "costTier": { "type": "string" },
-                        "planningMode": { "type": "string" },
-                        "plan": { "type": "array" },
-                        "tasks": { "type": "array" },
-                        "stopConditions": { "type": "array", "items": { "type": "string" } },
-                        "maxTotalTokens": { "type": ["integer", "null"] },
-                        "totalTokensUsed": { "type": "integer" },
-                        "terminationReason": { "type": ["string", "null"] },
-                        "independentReviewDegraded": { "type": "boolean" },
-                        "mode": { "type": "string" },
-                        "stopReason": { "type": "string" },
-                        "lapsCompleted": { "type": "integer" },
-                        "maxLaps": { "type": "integer" },
-                        "laps": { "type": "array" }
+                        "tasks":{"type":"array", "minItems":1, "maxItems":32, "items":phase_task_schema()},
+                        "maxCostTier":{"type":"string", "enum":["free_pool"], "default":"free_pool"},
+                        "maxRetries":{"type":"integer", "minimum":0, "maximum":2},
+                        "stopConditions":{"type":"array", "maxItems":16, "items":{"type":"string", "minLength":1, "maxLength":512}},
+                        "maxTotalTokens":{"type":"integer", "minimum":1}
                     },
-                    "required": ["status", "verified", "costTier"]
+                    "required":["tasks"],
+                    "additionalProperties":false
                 },
-                "annotations": {
-                    "readOnlyHint": false,
-                    "destructiveHint": false,
-                    "idempotentHint": false,
-                    "openWorldHint": true
+                {
+                    "type":"object",
+                    "properties": {
+                        "mode":{"type":"string", "enum":["plan"]},
+                        "goal":{"type":"string", "minLength":1, "maxLength":2048},
+                        "acceptanceCriteria":{"type":"array", "minItems":1, "maxItems":16, "items":{"type":"string", "minLength":1, "maxLength":1024}},
+                        "contextFiles":{"type":"array", "maxItems":10, "items":{"type":"string"}},
+                        "writableFiles":{"type":"array", "maxItems":32, "items":{"type":"string"}},
+                        "maxTasks":{"type":"integer", "minimum":1, "maximum":32, "default":16},
+                        "maxCostTier":{"type":"string", "enum":["free_pool"], "default":"free_pool"},
+                        "maxRetries":{"type":"integer", "minimum":0, "maximum":2, "default":1},
+                        "plannerModel":{"type":"string", "minLength":1, "maxLength":128},
+                        "workerModel":{"type":"string", "minLength":1, "maxLength":128},
+                        "stopConditions":{"type":"array", "maxItems":16, "items":{"type":"string", "minLength":1, "maxLength":512}},
+                        "maxTotalTokens":{"type":"integer", "minimum":1}
+                    },
+                    "required":["goal","acceptanceCriteria"],
+                    "additionalProperties":false
+                },
+                {
+                    "type":"object",
+                    "properties": {
+                        "mode":{"type":"string", "enum":["loop"]},
+                        "goal":{"type":"string", "minLength":1, "maxLength":2048},
+                        "acceptanceCriteria":{"type":"array", "minItems":1, "maxItems":16, "items":{"type":"string", "minLength":1, "maxLength":1024}},
+                        "role":{"type":"string", "enum":["readonly","writer"], "default":"readonly"},
+                        "files":{"type":"array", "maxItems":10, "items":{"type":"string"}},
+                        "query":{"type":"string", "maxLength":256},
+                        "ownedFiles":{"type":"array", "maxItems":32, "items":{"type":"string"}},
+                        "workerModel":{"type":"string", "minLength":1, "maxLength":128},
+                        "reviewerModel":{"type":"string", "minLength":1, "maxLength":128},
+                        "maxLaps":{"type":"integer", "minimum":1, "maximum":5, "default":2},
+                        "maxCostTier":{"type":"string", "enum":["free_pool"], "default":"free_pool"}
+                    },
+                    "required":["mode","goal","acceptanceCriteria"],
+                    "additionalProperties":false
                 }
-            }
+            ]
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "status": { "type": "string" },
+                "verified": { "type": "boolean" },
+                "costTier": { "type": "string" },
+                "planningMode": { "type": "string" },
+                "plan": { "type": "array" },
+                "tasks": { "type": "array" },
+                "stopConditions": { "type": "array", "items": { "type": "string" } },
+                "maxTotalTokens": { "type": ["integer", "null"] },
+                "totalTokensUsed": { "type": "integer" },
+                "terminationReason": { "type": ["string", "null"] },
+                "independentReviewDegraded": { "type": "boolean" },
+                "mode": { "type": "string" },
+                "stopReason": { "type": "string" },
+                "lapsCompleted": { "type": "integer" },
+                "maxLaps": { "type": "integer" },
+                "laps": { "type": "array" }
+            },
+            "required": ["status", "verified", "costTier"]
+        },
+        "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": true
+        }
+    })
+}
+
+pub(super) fn tools(writer: bool) -> Value {
+    json!({
+        "tools": [
+            status_tool(),
+            scan_tool(),
+            dispatch_tool(writer),
+            job_status_tool(),
+            phase_tool()
         ]
     })
 }
