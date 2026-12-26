@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Axon ｜ 自举 2.0 并行任务书包</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f5f0;color:#192f30;font:16px/1.65 system-ui,sans-serif}button{font:inherit;color:inherit;cursor:pointer;background:none;border:0;padding:0}button:focus-visible,summary:focus-visible,a:focus-visible,pre:focus-visible{outline:3px solid #b36322;outline-offset:3px}a{color:#125e54}code,.mono,#badge,.letter,.brand,.wave{font-family:Consolas,ui-monospace,monospace}.wrap{max-width:1180px;padding:0 36px;margin:auto}header{border-bottom:1px solid #cbd6cd}.top,.brand,.tools,.row,.select,.metric{display:flex;align-items:center}.top,.tools{justify-content:space-between;gap:14px}.top{height:72px}.brand{font-size:21px;letter-spacing:.08em;font-weight:700;gap:12px}.brand svg{width:44px;height:32px}.mono{font-size:13px;color:#425d5a}.top a{font-size:14px}.intro{padding:32px 0 26px}.intro h1{margin:0;font-size:clamp(28px,3vw,40px);letter-spacing:-.035em;line-height:1.3}.intro p{margin:10px 0 0;color:#445e5a}.intro strong{color:#106451}.grid{display:grid;grid-template-columns:260px minmax(0,1fr);gap:30px;align-items:start;padding-bottom:38px}aside{position:sticky;top:20px}.caption,.titleline{font-size:13px;font-weight:600;letter-spacing:.06em;color:#506963}.caption{padding:5px 0 10px}.nav{display:grid;gap:5px}.select{gap:10px;text-align:left;min-height:54px;padding:9px 12px;border-radius:7px;font-size:15px;font-weight:600}.select:hover{background:#e5eae2}.select[aria-pressed=true]{background:#133e3b;color:#fff}.letter{display:inline-grid;place-items:center;flex:none;font-size:14px;font-weight:700;width:32px;height:32px;border:1px solid #b2c3b9;border-radius:50%}.select[aria-pressed=true] .letter{background:#c9f28a;border-color:#c9f28a;color:#173a32}.wave{margin-left:auto;font-size:11px;font-weight:500;color:#47615b;white-space:nowrap}.select[aria-pressed=true] .wave{color:#c9f28a}.sep{margin-top:8px;padding-top:8px;border-top:1px solid #c6d1c7}.memo{font-size:13px;color:#49615b;display:block;margin:18px 0 0}article{min-width:0;border:1px solid #cbd6cd;border-radius:12px;background:#fff;overflow:hidden}.focus{padding:24px 28px 20px}.titleline{display:flex;align-items:center;flex-wrap:wrap;gap:10px;color:#16624e}#badge{background:#ddf0df;padding:1px 8px;border-radius:4px;letter-spacing:.04em}h2{margin:12px 0 6px;font-size:clamp(22px,2vw,29px);letter-spacing:-.02em;line-height:1.38}#lead{margin:0 0 16px;font-size:15.5px;color:#3d5554}.metric{align-items:flex-start;gap:14px;font-size:13.5px;margin-top:7px}.metric b{white-space:nowrap;font-weight:600;color:#526d66}.metric code{display:block;overflow-wrap:anywhere}.tools{padding:14px 28px;border-block:1px solid #d9e0d8;background:#f1f6ef;flex-wrap:wrap}.tools>div{min-width:0;flex:1 1 260px}.tools p{margin:0;font-size:13px;color:#47615b}.tools b{display:block;font-size:15px}.modes{display:inline-flex;padding:3px;background:#e8ede6;border-radius:8px;gap:2px;margin-bottom:6px}.modes button{font-size:13.5px;font-weight:600;color:#465f56;padding:5px 12px;border-radius:6px}.modes button[aria-pressed=true]{background:#fff;color:#105743;box-shadow:0 1px 3px #122f2926}#copy{display:flex;flex:0 0 auto;gap:9px;align-items:center;justify-content:center;min-height:46px;padding:10px 20px;background:#145f50;color:#fff;border-radius:7px;font-weight:700;white-space:nowrap}#copy:hover{background:#0d493e}#copy svg{height:18px;width:18px}#copy.done{color:#113a30;background:#c9f28a}pre{margin:0;padding:22px 28px;overflow:auto;max-height:clamp(320px,46vh,660px);white-space:pre-wrap;overflow-wrap:anywhere;font:13.5px/1.8 Consolas,system-ui,monospace;color:#253b3b;tab-size:4;scrollbar-gutter:stable}details{border-top:1px solid #ccd5c9;padding:16px 0}summary{font-weight:600;cursor:pointer}details p,footer{color:#456059;font-size:14px}.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:13.5px}th,td{text-align:left;border-bottom:1px solid #d5ded6;padding:8px 12px}th{background:#e1e9df}footer{padding:18px 0 40px}.row{justify-content:space-between;gap:20px;flex-wrap:wrap}footer a{font-weight:600}
+@media(max-width:860px){.wrap{padding:0 18px}.grid{display:block}aside{position:static;margin-bottom:18px}.nav{grid-template-columns:repeat(2,minmax(0,1fr))}.focus,.tools,pre{padding:18px}.tools #copy{width:100%}.top .mono{display:none}}
+@media(max-width:540px){.nav{grid-template-columns:1fr}.intro h1{font-size:25px}}
+</style></head><body>
+<header><div class="wrap top"><div class="brand"><svg viewBox="0 0 48 32" aria-hidden="true"><g fill="none" stroke="#146655" stroke-width="2.3"><path d="M5 16H43M5 16C16 16 12 5 25 5H42M5 16C16 16 12 27 25 27H42"/><g fill="#c9f28a"><circle cx="5" cy="16" r="3.5"/><circle cx="42" cy="5" r="3.5"/><circle cx="42" cy="16" r="3.5"/><circle cx="42" cy="27" r="3.5"/></g></g></svg>AXON</div><div class="mono">boot-v2　/　56df4c6 · soma 7af6514</div><a href="#windows">三窗口排程 ↓</a></div></header>
+<main class="wrap"><div class="intro"><h1>自举 2.0 多维度并行任务书包</h1>
+<p><strong>L1–L5 可同时开 5 个会话并行开发。</strong> 全部交接后再开 <strong>Z</strong>，按三个独占串行窗口完成核账、热切与 64 并发验收。</p>
+<p class="mono">基线：axon-rs 56df4c6（136/170 · 健康 91.5/A）　|　axon-soma 7af6514　|　零 CDN · 零外部依赖 · 纯安全 DOM</p></div>
+<div class="grid"><aside><div class="caption">选择并行会话</div><nav class="nav" aria-label="任务书列表" id="nav"></nav>
+<p class="memo">所有任务书文本与同目录 Markdown 文件逐字节一致。切换「原会话续跑」可复制专属短指令。</p></aside>
+<article><section class="focus"><div class="titleline"><span id="badge"></span><span id="comp"></span></div><h2 id="title"></h2><p id="lead"></p><div class="metric"><b>独占分支</b><code id="branch"></code></div><div class="metric"><b>可写文件</b><div id="scope"></div></div><div class="metric"><b>验收依据</b><span id="metric"></span></div></section>
+<div class="tools"><div><div class="modes" role="group" aria-label="选择复制内容"><button type="button" id="fresh">首次开工</button><button type="button" id="resume">原会话续跑</button></div><b id="label">完整任务书</b><p id="state" role="status" aria-live="polite"></p></div><button type="button" id="copy"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="7" y="6" width="10" height="12" rx="2"/><path d="M12 4V2H3V14H5"/></svg><span id="cta">复制当前文本</span></button></div>
+<pre id="body" tabindex="0" aria-label="所选任务书全文"></pre></article></div>
+<details id="windows" open><summary>Z 的三个独占串行验收窗口 &amp; 当前 17 维基线（136/170）</summary>
+<p>编码阶段 L1–L5 完全零重叠；下面 3 件事严禁并行，必须由 Z 依次独占执行：</p>
+<div class="scroll"><table><thead><tr><th>窗口</th><th>独占资源</th><th>核心动作</th><th>禁止同时运行</th></tr></thead><tbody>
+<tr><td><strong>Window 1</strong></td><td>目标商业供应商账号</td><td>Google Day 2 已结算终审 + 第 3 家同供应商消融 A/B + 未改动 audit.mjs 核账</td><td>任何其他商业供应商请求</td></tr>
+<tr><td><strong>Window 2</strong></td><td>main 分支 &amp; :4771</td><td>按序合入 L1/L2/L4/L5 → --tighten/--sync-map → 热切 :4771 → 实跑盲修/突变/策略/L3/Lean</td><td>并行合入、多会话写清单</td></tr>
+<tr><td><strong>Window 3</strong></td><td>本机 + LAN 7 节点</td><td>多仓 64 并发稳态压测 + 单节点掉线 + 真实 emergency-stop 零复活验收</td><td>盲修、进化循环、商业账单实验</td></tr>
+</tbody></table></div>
+<p>当前基线（严禁自动涨分）：整体架构 9、多模型接入 8、模型智能路由 8、预算管理 9、上下文优化 8、多 Worker 并行 9、大规模 Swarm 8、自动化验证 9、故障恢复 9、Windows 沙箱 8、形式化验证 8、自举验证 9、自主生成自身修复 7、自动版本进化 8、真实成本收益证明 7、产品易用性 8、商业化成熟度 4。</p>
+</details>
+<footer class="row"><span>工作区　<code>D:\DSH program\axon-rs</code></span><a href="README.md">查看 README.md ↗</a></footer></main>
+<script type="application/json" id="tasks">
+[
+  {
+    "k": "L1",
+    "wave": "Wave A",
+    "title": "动态盲修历史采矿 + 语义突变工厂",
+    "short": "盲修与突变",
+    "lead": "从本地 fix(*) 提交采出 >= 20 道真实历史盲修题，并建立 4 核心 crate 的隔离语义突变逃逸工厂。",
+    "compare": "自主盲修 7→9 · 自动化验证 9→10",
+    "branch": "boot-v2/l1-blind-mutation",
+    "scope": [
+      "scripts/self-repair/harvest-bugs.mjs",
+      "scripts/self-repair/harvest-bugs.test.mjs",
+      "scripts/self-repair/mutate-check.mjs",
+      "scripts/self-repair/mutate-check.test.mjs"
+    ],
+    "metric": "单文件/多文件分层采矿题数、防泄漏拦截率、突变计划与逃逸工单单测全绿",
+    "body": "# L1（Wave A）｜ 动态盲修历史采矿 + 核心 Crate 语义突变工厂\n\n你是 Axon 自举 2.0 的并行开发会话 **L1**。请直接完成实现、离线单测、边界反例和本地交接，不止写方案。本任务自包含，可与 L2–L5 并行开发。\n\n- **撬动维度（参考，严禁自动涨分）**：`自主生成自身修复 7→9`、`自动化验证 9→10`\n- **目标**：把当前饱和的 4 道单文件固定盲修题库扩展为 **≥ 20 道来自真实 `fix(*):` Git 历史的跨文件/单文件盲修题库**，并建立针对 `axon-core`、`axon-router`、`axon-pool`、`axon-store` 的**有界语义突变逃逸工厂**。\n\n## 首次启动（PowerShell 7）\n\n先只读核对 `D:\\DSH program\\axon-rs\\AGENTS.md` 与 `git worktree list`。确认分支 `boot-v2/l1-blind-mutation` 与目录空闲后再建树。\n\n```powershell\n$ErrorActionPreference = \"Stop\"\n$root = 'D:\\DSH program\\axon-rs'\n$base = '56df4c667b119c5d39ae3ac06d8d41728a61c4b3'\n$tree = 'D:\\DSH program\\axon-rs\\.local\\boot-v2\\L1'\n$branch = 'boot-v2/l1-blind-mutation'\nSet-Location -LiteralPath $root\nfunction Invoke-AxonRecord {\n    $mutex = [System.Threading.Mutex]::new($false, 'Local\\AxonBootV2Memory')\n    $held = $false\n    try {\n        try { $held = $mutex.WaitOne(180000) }\n        catch [System.Threading.AbandonedMutexException] { $held = $true }\n        if (-not $held) { throw \"memory busy\" }\n        python -I -B -X utf8 scripts/axon_memory.py @args\n        if ($LASTEXITCODE -ne 0) { throw \"check memory history\" }\n    } finally {\n        if ($held) { $mutex.ReleaseMutex() }\n        $mutex.Dispose()\n    }\n}\nInvoke-AxonRecord list\ngit cat-file -e \"$base^{commit}\"\nif ($LASTEXITCODE -ne 0) { throw \"missing base\" }\ngit show-ref --verify --quiet \"refs/heads/$branch\"\nif ($LASTEXITCODE -eq 0) { throw \"occupied branch\" }\nif (Test-Path -LiteralPath $tree) { throw \"occupied worktree\" }\ngit worktree add -b $branch $tree $base\nif ($LASTEXITCODE -ne 0) { throw \"worktree creation failed\" }\nSet-Location -LiteralPath $tree\n$env:CARGO_TARGET_DIR = Join-Path $tree \"target\"\n$env:CARGO_BUILD_JOBS = \"1\"\n$env:RUST_TEST_THREADS = \"1\"\n$env:PYTHONDONTWRITEBYTECODE = \"1\"\nInvoke-AxonRecord start \"boot-v2 L1 动态盲修历史采矿与核心 Crate 语义突变工厂\" --area \"self-repair\" --actor \"未知\"\n```\n\n> 可靠知道自身身份时把 `\"未知\"` 换成实际标签（如 `Neon`、`Codex`、`Claude Code`）。保存返回的 `$iterId`。此后所有编辑、命令与工具限定在 `$tree` 内；换终端时重新 `Set-Location` 并恢复上述环境变量与 `Invoke-AxonRecord`。\n\n## 写入边界（独占，仅限以下 4 个新文件）\n\n- `scripts/self-repair/harvest-bugs.mjs`\n- `scripts/self-repair/harvest-bugs.test.mjs`\n- `scripts/self-repair/mutate-check.mjs`\n- `scripts/self-repair/mutate-check.test.mjs`\n\n**严禁触碰（只读 / 禁止）**：\n- `scripts/self-repair/trial.mjs`（裁判黑名单，仅允许 import / 读取契约）\n- `scripts/self-repair/run-blind.mjs`（只读对齐输出清单格式）\n- `scripts/file_budget.json`、`scripts/module_manifest.json`、`docs/REPO_MAP.md`\n- 任何 Rust 生产/测试源码、主仓未提交文件、`axon-soma` 及其他线工作树\n- 严禁运行 `check_code_health.py --tighten` / `--sync-map` 或重启 `:4771`\n\n## 免费池 MCP 分工规则\n\n若本会话接入 `axon-rs_pool`：先调 `axon_status` 确认有空闲 `free_pool` 槽位。`workspaceKey` 指向 `D:\\DSH program\\axon-rs\\.local\\boot-v2\\L1`，`maxCostTier=\"free_pool\"`。独立分析用 `role=\"readonly\"`；拆分写手时严格用 `role=\"writer\"`、`isolation=\"worktree\"` 且每任务独占上述 4 文件之一，审阅真实 diff 后再用 `axon_apply_worktree` 合入本树并跑测试。**禁止**外发凭据或触碰黑名单，**禁止**子任务递归派工。\n\n## 具体交付物\n\n### 1. `scripts/self-repair/harvest-bugs.mjs`（零外部依赖 Node ESM）\n只读参考：`scripts/self-repair/trial.mjs`、`scripts/self-repair/run-blind.mjs`、`crates/axon-bench/src/leak_guard.rs`。\n- 从本地 Git 历史扫描 `fix(*):` / `fix:` 提交，优先选取同时包含「源码修改 + 新增/修改测试」且未触碰黑名单的提交。\n- 按**单文件**与**多文件/跨 crate**分层导出冻结任务清单（目标从本仓真实历史产出 **≥ 20 道**任务 metadata；如本机浅克隆不足 20 道，如实报告可采数量与缺口，绝不伪造）。\n- 对每道题分离：\n  - `problem.json`：仅含反转 bug 后的必要源码切片、公开症状/报错摘要、允许编辑白名单与尝试上限（**严禁**包含修复 diff、commit SHA、隐藏测试名或解题提示）。\n  - `hidden_tests`（仅落本机私有 `.local/runs/L1-<ID>/`，**严禁**提交到 Git 公开目录，防被模型污染）。\n- 内置防答案穿越校验：复刻/对齐 `leakMarkers` 规则，扫描 `problem.json` 是否泄漏修复后特征串、commit hash、隐藏测试函数名或敏感凭据；命中即 fail-closed 拒出。\n- 提供 CLI 入口（`--repo`、`--max-tasks`、`--out-dir`、`--dry-run`、`--json`）与可单测的纯导出函数。\n\n### 2. `scripts/self-repair/mutate-check.mjs`（零外部依赖 Node ESM）\n只读参考：`scripts/module_manifest.json`（读取各 crate 的 `fast_verify_cmd`）、`crates/axon-core/src/budget.rs`、`crates/axon-router/src/online.rs`、`crates/axon-pool/src/scheduler.rs`、`crates/axon-store/src/mission_leases.rs`。\n- 针对 `axon-core`、`axon-router`、`axon-pool`、`axon-store` 四个核心 crate，定义可复现的确定性语义突变算子（如：边界比较符翻转 `<`/`<=`/`>`/`>=`、饱和减法归零、布尔守卫取反、冷却/重试早返跳过）。\n- **绝不原地修改本树源码**：每次突变在独立临时 Git 副本（`os.tmpdir()` 或 `.local/runs/L1-<ID>/mutants/`）中应用单个突变并清理残留。\n- 支持 `--dry-run` / `--plan-only`（零编译列出确定性突变计划与覆盖文件）和 `--run`（离线 `CARGO_NET_OFFLINE=true` 调用 `fast_verify_cmd` 并限时）。\n- 输出结构化结果：`killed` / `escaped` / `build_failed` / `timeout`、逃逸率统计，并为每个 `escaped` 突变自动生成供免费池补写最小回归测试的脱敏工单 JSON。\n\n### 3. 完整离线单元测试（`.test.mjs`）\n- `harvest-bugs.test.mjs`：覆盖真实临时 Git 仓解析 `fix:` 提交、单文件/多文件分层、防泄漏拦截（命中隐藏测试名/修复 diff/密钥即拒）、跳过黑名单提交、幂等确定性 ID 与 manifest 格式校验。\n- `mutate-check.test.mjs`：覆盖突变算子生成与唯一命中校验、边界翻转可逆性、模拟 runner 判定 `killed` / `escaped` / `build_failed` / `timeout`、逃逸工单脱敏生成及临时目录清理。\n\n## 阶段验收命令（本线必跑）\n\n```powershell\nnode --test scripts/self-repair/harvest-bugs.test.mjs scripts/self-repair/mutate-check.test.mjs\n# 另用只读干跑校验在本仓真实 Git 历史上可采出任务与突变计划（输出落 .local/runs/L1-<ID>/）\nnode scripts/self-repair/harvest-bugs.mjs --repo . --max-tasks 25 --dry-run --json\nnode scripts/self-repair/mutate-check.mjs --repo . --manifest scripts/module_manifest.json --plan-only --json\ngit diff --check\ngit status --short --untracked-files=all\n```\n\n> 若时间/资源允许，可选在临时副本中实跑 2–3 个小型 `axon-core` 突变验证 `--run` 端到端链路；重型全仓突变扫描留给 **Z 的 Window 2** 串行执行，避免与并行线抢占本机 CPU/Cargo。\n\n## 交付与交接（`handoff.md`）\n\n1. 通过后仅 `git add -- scripts/self-repair/harvest-bugs.mjs scripts/self-repair/harvest-bugs.test.mjs scripts/self-repair/mutate-check.mjs scripts/self-repair/mutate-check.test.mjs`，核对 `git diff --cached --name-only` 与 `--check` 后在 `boot-v2/l1-blind-mutation` 分支提交（Conventional Commit）。**严禁**推送或合入 `main`。\n2. 运行 `Invoke-AxonRecord log <ID> --actor \"...\" --status 已完成 --change \"...\" --check \"...\" --next \"交 Z 在 Window 2 合入并实跑 20 题盲修与全量突变扫描\" --file ... --commit ...`，收尾执行 `pending` 与 `verify`。\n3. 在 `.local/runs/L1-<ID>/handoff.md` 写明：基线、分支、提交 SHA、4 个文件清单、实测命令与通过/失败数、干跑采出的真实历史题数（单文件 vs 多文件）与突变计划数、未实测项（全量 20 题实跑 / 核心 crate 全量突变实跑留给 Z Window 2）、可否合入。\n",
+    "resume": "继续本会话在 boot-v2 的原任务 L1（动态盲修历史采矿 + 语义突变工厂）。\n先核对工作树路径 D:/DSH program/axon-rs/.local/boot-v2/L1、分支 boot-v2/l1-blind-mutation、基线提交 56df4c667b119c5d39ae3ac06d8d41728a61c4b3、迭代 ID、Git 状态、项目记忆与上次验证停顿点。\n保留现有改动，不重建工作树，不重复 start，不碰主仓脏文件或裁判黑名单，不重启线上 :4771。\n回到本树后重载 Invoke-AxonRecord 与环境变量（CARGO_TARGET_DIR、CARGO_BUILD_JOBS=1、RUST_TEST_THREADS=1、PYTHONDONTWRITEBYTECODE=1）。\n按原独占文件边界完成剩余实现与离线验证，沿用原 ID 留证并更新 handoff.md。"
+  },
+  {
+    "k": "L2",
+    "wave": "Wave B",
+    "title": "路由/上下文策略帕累托进化 + 四臂消融矩阵",
+    "short": "策略进化",
+    "lead": "把进化飞轮从源码补测扩展到路由与上下文超参帕累托前沿搜索，并量化净字节收益 vs 漏依赖返工。",
+    "compare": "自动进化 8→9 · 路由 8→9 · 上下文 8→9",
+    "branch": "boot-v2/l2-policy-evolution",
+    "scope": [
+      "scripts/evolution/policy-evo.mjs",
+      "scripts/evolution/policy-evo.test.mjs",
+      "scripts/evolution/ablation-matrix.mjs",
+      "scripts/evolution/ablation-matrix.test.mjs"
+    ],
+    "metric": "帕累托支配判定、train/heldOut 防泄露、过拟合反向计分与 4 臂消融单测全绿",
+    "body": "# L2（Wave B）｜ 路由与上下文策略帕累托进化轨 + 四臂消融矩阵\n\n你是 Axon 自举 2.0 的并行开发会话 **L2**。请直接完成实现、离线单测、边界反例和本地交接，不止写方案。本任务自包含，可与 L1、L3–L5 并行开发。\n\n- **撬动维度（参考，严禁自动涨分）**：`自动版本进化 8→9`、`模型智能路由 8→9`、`上下文优化 8→9`\n- **目标**：把进化飞轮从「只改源码补单测」升级为**双层进化**——在不碰裁判黑名单的前提下，新增消费真实/回放轨迹与留出集的**策略超参帕累托进化轨**（路由 P95/对冲/冷却 + 上下文 `symbol_pack`/`output_fold`/`referenceFiles`）与**四臂消融矩阵评估器**。\n\n## 首次启动（PowerShell 7）\n\n先只读核对 `D:\\DSH program\\axon-rs\\AGENTS.md` 与 `git worktree list`。确认分支 `boot-v2/l2-policy-evolution` 与目录空闲后再建树。\n\n```powershell\n$ErrorActionPreference = \"Stop\"\n$root = 'D:\\DSH program\\axon-rs'\n$base = '56df4c667b119c5d39ae3ac06d8d41728a61c4b3'\n$tree = 'D:\\DSH program\\axon-rs\\.local\\boot-v2\\L2'\n$branch = 'boot-v2/l2-policy-evolution'\nSet-Location -LiteralPath $root\nfunction Invoke-AxonRecord {\n    $mutex = [System.Threading.Mutex]::new($false, 'Local\\AxonBootV2Memory')\n    $held = $false\n    try {\n        try { $held = $mutex.WaitOne(180000) }\n        catch [System.Threading.AbandonedMutexException] { $held = $true }\n        if (-not $held) { throw \"memory busy\" }\n        python -I -B -X utf8 scripts/axon_memory.py @args\n        if ($LASTEXITCODE -ne 0) { throw \"check memory history\" }\n    } finally {\n        if ($held) { $mutex.ReleaseMutex() }\n        $mutex.Dispose()\n    }\n}\nInvoke-AxonRecord list\ngit cat-file -e \"$base^{commit}\"\nif ($LASTEXITCODE -ne 0) { throw \"missing base\" }\ngit show-ref --verify --quiet \"refs/heads/$branch\"\nif ($LASTEXITCODE -eq 0) { throw \"occupied branch\" }\nif (Test-Path -LiteralPath $tree) { throw \"occupied worktree\" }\ngit worktree add -b $branch $tree $base\nif ($LASTEXITCODE -ne 0) { throw \"worktree creation failed\" }\nSet-Location -LiteralPath $tree\n$env:CARGO_TARGET_DIR = Join-Path $tree \"target\"\n$env:CARGO_BUILD_JOBS = \"1\"\n$env:RUST_TEST_THREADS = \"1\"\n$env:PYTHONDONTWRITEBYTECODE = \"1\"\nInvoke-AxonRecord start \"boot-v2 L2 路由与上下文策略帕累托进化轨与四臂消融矩阵\" --area \"evolution\" --actor \"未知\"\n```\n\n> 可靠知道自身身份时把 `\"未知\"` 换成实际标签。保存返回的 `$iterId`。此后所有操作限定在 `$tree` 内；换终端时重新 `Set-Location` 并恢复环境变量与 `Invoke-AxonRecord`。\n\n## 写入边界（独占，仅限以下 4 个新文件）\n\n- `scripts/evolution/policy-evo.mjs`\n- `scripts/evolution/policy-evo.test.mjs`\n- `scripts/evolution/ablation-matrix.mjs`\n- `scripts/evolution/ablation-matrix.test.mjs`\n\n**严禁触碰（只读 / 禁止）**：\n- `scripts/evolution/select.mjs`（裁判黑名单，仅允许 import 复用）\n- `scripts/evolution/archive.mjs`（仅允许 import 复用其谱系与 `misleading_experience_count` 反向计分）\n- `scripts/evolution/funnel.mjs`、`scripts/evolution/loop.mjs`、`scripts/evolution/run-cycle.mjs`\n- `scripts/cost-audit/audit.mjs`（只读对齐可比口径）\n- `scripts/file_budget.json`、`scripts/module_manifest.json`、`docs/REPO_MAP.md`\n- 任何 Rust 源码、主仓未提交文件、线上 `:4771` 及其他线工作树\n\n## 免费池 MCP 分工规则\n\n若接入 `axon-rs_pool`：先查 `axon_status`，确认空闲 `free_pool` 槽位。`workspaceKey` 指向 `D:\\DSH program\\axon-rs\\.local\\boot-v2\\L2`，`maxCostTier=\"free_pool\"`。独立分析用 `readonly`；委派写手用 `writer` + `worktree` 隔离 + 独占文件，审阅 diff 后用 `axon_apply_worktree` 合入本树并复测。禁止外发凭据与递归派工。\n\n## 具体交付物\n\n### 1. `scripts/evolution/policy-evo.mjs`（零外部依赖 Node ESM）\n只读参考：`scripts/evolution/archive.mjs`、`scripts/evolution/select.mjs`、`crates/axon-router/src/online.rs`。\n- 定义显式、可校验的策略参数空间（JSON Schema 风格校验函数）：\n  - **路由参数**：`tailP95WindowMinSamples`（如 `5`–`30`）、`tailP95DegradeRatio`、`hedgeDelayMs`（如 `6000`–`24000`）、`cooldownBaseMs` / `cooldownMaxMs`、`recoveryProbeInterval`。\n  - **上下文参数**：`symbolPackBudgetRatio`、`referenceFilesMaxCount`、`referenceFilesMaxBytes`、`outputFoldMinLines`、`readDeltaEnabled`。\n- 支持读取 JSONL 执行轨迹（及可选只读 SQLite 导出的摘要 JSON），严格区分 `dataKind: 'real' | 'simulated'`，并按任务族隔离 `train` 与 `heldOut` 留出集（检测重合即报错拦截）。\n- 实现**帕累托前沿支配判定**：候选策略必须满足硬约束（`heldOutDeliveryRate >= baselineDeliveryRate` 且 `heldOutBudgetViolations === 0` 且无受保护任务回归），同时在 `costPerQualifiedDelivery` 或 `p95LatencyMs` 上至少一项严格改善且另一项不恶化，才可进入 `frontier` / 判定 `promote`。\n- 集成**误导经验反向计分**：若某策略在 `train` 涨分但在 `heldOut` 掉分，自动记录 `misleading_experience_count`（与 `archive.mjs` `experienceMetrics` 字段一致：`helpful_experience_count`、`misleading_experience_count`、`net_experience_gain`），降权并输出 `rollback` 指针与原因。\n- 提供 CLI 入口（`--trajectories`、`--baseline-policy`、`--candidates`、`--held-out`、`--out-dir`、`--json`）及可单测纯函数。\n\n### 2. `scripts/evolution/ablation-matrix.mjs`（零外部依赖 Node ESM）\n- 确定性评估标准 **4 臂消融矩阵**：\n  1. `arm0_baseline_strong`：固定强模型基准\n  2. `arm1_routing_only`：仅开启智能路由（不含上下文裁剪与 Swarm 并行）\n  3. `arm2_routing_context`：路由 + 上下文优化（`symbol_pack` / `output_fold` / `read_delta`）\n  4. `arm3_full_swarm`：路由 + 上下文 + Swarm 并行隔离\n- 严格对齐 `audit.mjs` 可比性纪律：\n  - 逐任务对齐 `taskId`、`inputDigest`、`budget`、`verifier`，缺项/重复/窗口混杂即标 `comparable: false` 与具体原因，**严禁**计算节省百分比。\n  - 针对上下文优化，单独计算**净字节收益** = `savedInputBytes - missedDependencyReworkBytes` 与**净成本收益**，显式暴露“省了字节却因漏依赖返工反而更贵”的反例。\n  - `dataKind === 'simulated'` 时输出强制标记 `realSavingsClaimAllowed: false`，绝不伪造真实省钱结论。\n- 产出机器可读 JSON 与简洁中文 Markdown 消融报告表。\n\n### 3. 完整离线单元测试（`.test.mjs`）\n- `policy-evo.test.mjs`：覆盖参数越界拒绝、`train`/`heldOut` 泄露拦截、帕累托支配（双优/单优不恶化/权衡入前沿/退化拒晋级）、过拟合误导经验反向计分与自动回退、`dataKind` 校验、确定性排序与 JSON 输出。\n- `ablation-matrix.test.mjs`：覆盖 4 臂完整配对计算、错配/缺题/重复题阻断、漏依赖返工净负收益反例、`simulated` 禁宣称真实节省、Markdown 表格渲染完整性。\n\n## 阶段验收命令（本线必跑）\n\n```powershell\nnode --test scripts/evolution/policy-evo.test.mjs scripts/evolution/ablation-matrix.test.mjs\n# 用仓库现有 archive/select 回归确认零兼容破坏（只读运行）\nnode --test scripts/evolution/archive.test.mjs scripts/evolution/select.test.mjs\ngit diff --check\ngit status --short --untracked-files=all\n```\n\n## 交付与交接（`handoff.md`）\n\n1. 通过后仅 `git add -- scripts/evolution/policy-evo.mjs scripts/evolution/policy-evo.test.mjs scripts/evolution/ablation-matrix.mjs scripts/evolution/ablation-matrix.test.mjs`，核对 `git diff --cached --name-only` 与 `--check` 后在 `boot-v2/l2-policy-evolution` 提交。**严禁**推送或合入 `main`。\n2. 调用 `Invoke-AxonRecord log <ID> --actor \"...\" --status 已完成 --change \"...\" --check \"...\" --next \"交 Z 在 Window 2 合入并接真实 pool.db/消融账单实跑\" --file ... --commit ...`，收尾执行 `pending` 与 `verify`。\n3. 在 `.local/runs/L2-<ID>/handoff.md` 记录：基线、分支、提交 SHA、4 文件清单、实测命令与通过/失败数、与 `archive.mjs`/`select.mjs` 的契约复用说明、待 Z Window 1/2 接入真实商业账单与 `pool.db` 轨迹的缺口、可否合入。\n",
+    "resume": "继续本会话在 boot-v2 的原任务 L2（路由/上下文策略帕累托进化 + 四臂消融矩阵）。\n先核对工作树路径 D:/DSH program/axon-rs/.local/boot-v2/L2、分支 boot-v2/l2-policy-evolution、基线提交 56df4c667b119c5d39ae3ac06d8d41728a61c4b3、迭代 ID、Git 状态、项目记忆与上次验证停顿点。\n保留现有改动，不重建工作树，不重复 start，不碰主仓脏文件或裁判黑名单，不重启线上 :4771。\n回到本树后重载 Invoke-AxonRecord 与环境变量（CARGO_TARGET_DIR、CARGO_BUILD_JOBS=1、RUST_TEST_THREADS=1、PYTHONDONTWRITEBYTECODE=1）。\n按原独占文件边界完成剩余实现与离线验证，沿用原 ID 留证并更新 handoff.md。"
+  },
+  {
+    "k": "L3",
+    "wave": "Wave B",
+    "title": "axon-soma 对接 :4771 v0.2.1/v0.2.2 与故障回灌",
+    "short": "跨仓对接",
+    "lead": "在独立仓 axon-soma 新增零 unsafe 类型化客户端，打通用量/资源档位/强停回执与 JSONL 故障谱系回灌。",
+    "compare": "产品易用性 8→9 · 自动进化 8→9",
+    "branch": "boot-v2/l3-soma-feedback",
+    "scope": [
+      "axon-soma: crates/soma-core/src/engine/v022_bridge.rs",
+      "axon-soma: crates/soma-core/src/engine/mod.rs",
+      "axon-soma: crates/soma-core/tests/engine_v022_bridge_e2e.rs"
+    ],
+    "metric": "Mock E2E、clippy -D warnings、axon-soma 健康检查全绿且 JSONL 兼容 archive.mjs",
+    "body": "# L3（Wave B）｜ 独立仓 `axon-soma` 对接 `:4771` v0.2.1/v0.2.2 接口与故障谱系回灌\n\n你是 Axon 自举 2.0 的并行开发会话 **L3**。本线工作在**独立仓库 `axon-soma`** 中，与 `axon-rs` 各线文件零重叠，完全可并行开工。请直接完成实现、离线 Mock E2E 单测、clippy、健康检查与本地交接。\n\n- **撬动维度（参考，严禁自动涨分）**：`产品易用性 8→9`、`自动版本进化 8→9`（真实外部负载反哺引擎谱系）、`商业化成熟度` 底座\n- **目标**：在 `axon-soma` 的 `soma-core` 中新增纯 Rust、零 `unsafe`、零生产 `unwrap()` 的 `:4771` v0.2.1/v0.2.2 类型化桥接客户端，打通：\n  1. 逐调用用量透明 API（`/api/usage/calls`、`/api/usage/summary`）\n  2. 三档资源模式（`/api/resource-profile`：`light` / `balanced` / `full`）\n  3. 独立强停 CLI（`axon emergency-stop --json`）安全调用与 fail-closed 回执解析\n  4. 脱敏故障事件 JSONL 导出器（直接兼容 `axon-rs` 的 `scripts/evolution/archive.mjs` `loadFailuresFromJsonl`），让 `axon-soma` 的大仓真实失败反哺 `axon-rs` 自进化！\n\n## 首次启动（PowerShell 7）\n\n> **跨仓边界**：代码修改仅限 `D:\\DSH program\\axon-soma\\.local\\boot-v2\\L3`；仅在调用 `Invoke-AxonRecord` 登记里程碑时临时切换目录至 `D:\\DSH program\\axon-rs` 执行记忆脚本，**绝不修改 `axon-rs` 任何源码文件**。\n\n```powershell\n$ErrorActionPreference = \"Stop\"\n$somaRoot = 'D:\\DSH program\\axon-soma'\n$somaBase = '7af651441055222316067c32ec738cfc1fe5008c'\n$tree = 'D:\\DSH program\\axon-soma\\.local\\boot-v2\\L3'\n$branch = 'boot-v2/l3-soma-feedback'\nSet-Location -LiteralPath $somaRoot\nfunction Invoke-AxonRecord {\n    $prev = Get-Location\n    $mutex = [System.Threading.Mutex]::new($false, 'Local\\AxonBootV2Memory')\n    $held = $false\n    try {\n        try { $held = $mutex.WaitOne(180000) }\n        catch [System.Threading.AbandonedMutexException] { $held = $true }\n        if (-not $held) { throw \"memory busy\" }\n        Set-Location -LiteralPath 'D:\\DSH program\\axon-rs'\n        python -I -B -X utf8 scripts/axon_memory.py @args\n        if ($LASTEXITCODE -ne 0) { throw \"check memory history\" }\n    } finally {\n        Set-Location -LiteralPath $prev\n        if ($held) { $mutex.ReleaseMutex() }\n        $mutex.Dispose()\n    }\n}\ngit cat-file -e \"$somaBase^{commit}\"\nif ($LASTEXITCODE -ne 0) { throw \"missing soma base\" }\ngit show-ref --verify --quiet \"refs/heads/$branch\"\nif ($LASTEXITCODE -eq 0) { throw \"occupied branch\" }\nif (Test-Path -LiteralPath $tree) { throw \"occupied worktree\" }\ngit worktree add -b $branch $tree $somaBase\nif ($LASTEXITCODE -ne 0) { throw \"worktree creation failed\" }\nSet-Location -LiteralPath $tree\n$env:CARGO_TARGET_DIR = Join-Path $tree \"target\"\n$env:CARGO_BUILD_JOBS = \"1\"\n$env:RUST_TEST_THREADS = \"1\"\n$env:PYTHONDONTWRITEBYTECODE = \"1\"\nInvoke-AxonRecord start \"boot-v2 L3 axon-soma 对接 :4771 v0.2.1/v0.2.2 接口与故障谱系回灌\" --area \"soma-bridge\" --actor \"未知\"\n```\n\n> 可靠知道自身身份时把 `\"未知\"` 换成实际标签。保存返回的 `$iterId`。\n\n## 写入边界（独占，仅限 `axon-soma` 以下 3 个文件）\n\n- `crates/soma-core/src/engine/v022_bridge.rs`（新增）\n- `crates/soma-core/src/engine/mod.rs`（仅新增 `pub mod v022_bridge;` 与最小重导出）\n- `crates/soma-core/tests/engine_v022_bridge_e2e.rs`（新增）\n\n**只读契约参考（`axon-rs` 侧，严禁修改）**：\n- `D:\\DSH program\\axon-rs\\crates\\axon-pool\\src\\daemon\\resource_profile_api.rs`\n- `D:\\DSH program\\axon-rs\\crates\\axon-pool\\tests\\usage_api_and_soma_bridge.rs`\n- `D:\\DSH program\\axon-rs\\crates\\axon-cli\\src\\emergency_stop_cmd.rs`\n- `D:\\DSH program\\axon-rs\\scripts\\evolution\\archive.mjs`（核对 `loadFailuresFromJsonl` 读取字段）\n- 本仓：`crates/soma-core/src/engine/client.rs`、`crates/soma-core/src/engine/types.rs`\n\n**严禁触碰**：`axon-rs` 任何文件、`axon-soma` 的 `apps/*` UI 层（留给下一波接入）、`Cargo.toml` / `Cargo.lock`（仅复用现有依赖，零新外部依赖）、线上 `:4771` 守护进程。\n\n## 免费池 MCP 分工规则\n\n若接入 `axon-rs_pool`：先查 `axon_status`，确认空闲 `free_pool` 槽位。`workspaceKey` 指向 `D:\\DSH program\\axon-soma\\.local\\boot-v2\\L3`，`maxCostTier=\"free_pool\"`。禁止外发凭据与递归派工。\n\n## 具体交付物\n\n### 1. `crates/soma-core/src/engine/v022_bridge.rs`（`#![forbid(unsafe_code)]`，生产零 `unwrap()`）\n严格先读完上述 4 份只读契约文件，确保字段名、HTTP method、query 参数、状态码与 JSON 结构 **100% 与 `axon-rs` 实际代码一致**（不要猜测字段名！）：\n1. **逐调用用量客户端**：\n   - `fetch_usage_calls(...)`：`GET /api/usage/calls`（支持可选过滤参数与分页，拒绝超大响应体/截断 JSON）。\n   - `fetch_usage_summary(...)`：`GET /api/usage/summary`。\n2. **三档资源模式客户端**：\n   - `ResourceProfileMode` 枚举（`Light` / `Balanced` / `Full`）。\n   - `get_resource_profile(...)` / `set_resource_profile(...)`：读写 `/api/resource-profile`，非 2xx 或未知模式 fail-closed 返回结构化错误。\n3. **独立强停 CLI 调用器**：\n   - `invoke_emergency_stop(...)`：以超时限制安全执行 `axon emergency-stop --json`（可注入二进制路径与 runner 以便离线测试，**测试严禁执行真实全局强停**），严格解析 JSON 回执，非零退出/损坏 JSON/超时均 fail-closed。\n4. **脱敏故障谱系回灌导出器**：\n   - `SomaFailureLineageEvent`：记录 `timeout` / `context_truncated` / `lock_contention` / `sandbox_denied` / `empty_receipt` 等真实故障类别、失败签名、目标模块提示、发生时间与脱敏摘要。\n   - 对摘要和报错字段执行凭据/Token 脱敏（过滤 `Bearer ...`、`sk-...`、`api_key=...`、`token=...` 等常见密钥模式，严禁明文落盘）。\n   - `append_failure_lineage_jsonl(path, event)`：原子/追加写出单行 JSONL，字段严格兼容 `axon-rs/scripts/evolution/archive.mjs` 的 `loadFailuresFromJsonl`。\n\n### 2. `crates/soma-core/tests/engine_v022_bridge_e2e.rs`\n使用本地 `127.0.0.1:0` 动态端口 Mock HTTP Server（**绝不连接线上 `:4771`**）：\n- 逐调用 `/api/usage/calls` 与 `/api/usage/summary` 正常解析 + 截断/畸形 JSON fail-closed。\n- `/api/resource-profile` 读取与 `light`/`balanced`/`full` 切换 + 非法值/500 错误拦截。\n- `emergency-stop` 回执解析（正常 JSON、损坏 JSON、非零退出码、注入 fake stub 可执行文件/命令校验）。\n- 故障谱系 JSONL 导出：验证敏感凭据已脱敏、字段齐全、重复追加行格式合法且不包含换行注入。\n\n## 阶段验收命令（本线必跑）\n\n```powershell\ncargo test --locked --offline -p soma-core --test engine_v022_bridge_e2e\ncargo clippy --locked --offline -p soma-core --tests -- -D warnings\npython -I -B -X utf8 scripts/check_code_health.py\ngit diff --check\ngit status --short --untracked-files=all\n```\n\n> 若 `scripts/check_code_health.py` 对新文件报行预算或命名问题，优先拆分本模块内部结构或确认符合 `soma-core` 健康棘轮规则，不要改动健康检查脚本本身。\n\n## 交付与交接（`handoff.md`）\n\n1. 通过后仅 `git add -- crates/soma-core/src/engine/v022_bridge.rs crates/soma-core/src/engine/mod.rs crates/soma-core/tests/engine_v022_bridge_e2e.rs`，在 `axon-soma` 的 `boot-v2/l3-soma-feedback` 分支本地提交。**严禁**推送或合入 `main`。\n2. 经 `Invoke-AxonRecord log <ID> --actor \"...\" --status 已完成 ...` 登记（注意 `--file` 说明是 `axon-soma` 跨仓路径或放 `--ref`），收尾运行 `pending` 与 `verify`。\n3. 在 `D:\\DSH program\\axon-soma\\.local\\runs\\L3-<ID>\\handoff.md` 写明：基线 `7af6514`、分支、提交 SHA、3 文件清单、实测命令与通过/失败数、JSONL 字段与 `archive.mjs` 对齐表、待 Z Window 2 对线上 `:4771` 实测联调项、可否合入。\n",
+    "resume": "继续本会话在 boot-v2 的原任务 L3（axon-soma 对接 :4771 v0.2.1/v0.2.2 与故障谱系回灌）。\n先核对工作树路径 D:/DSH program/axon-soma/.local/boot-v2/L3、分支 boot-v2/l3-soma-feedback、基线提交 7af651441055222316067c32ec738cfc1fe5008c、迭代 ID、Git 状态与上次验证停顿点。\n保留现有改动，不重建工作树，不重复 start，不修改 axon-rs 任何源码或触碰线上 :4771。\n重载 Invoke-AxonRecord（登记时切至 D:\\DSH program\\axon-rs，完成后切回本树）与环境变量（CARGO_TARGET_DIR、CARGO_BUILD_JOBS=1、RUST_TEST_THREADS=1、PYTHONDONTWRITEBYTECODE=1）。\n按独占 3 文件边界继续完成实现与验收，沿用原 ID 留证并更新 handoff.md。"
+  },
+  {
+    "k": "L4",
+    "wave": "Wave C",
+    "title": "形式化外推 (Staging/Lease) + 混沌故障回归台",
+    "short": "形式化与混沌",
+    "lead": "把证明防线外推至 staging/merge_queue/mission_leases，并建设零触碰线上 :4771 的隔离混沌回归套。",
+    "compare": "形式化验证 8→9 · 故障恢复 9→10 · 沙箱 8→9",
+    "branch": "boot-v2/l4-formal-chaos",
+    "scope": [
+      "verification/StagingLeaseModel.lean（禁止外派）",
+      "crates/axon-store/tests/lease_staging_model_check.rs",
+      "crates/axon-pool/tests/chaos_recovery_v2.rs"
+    ],
+    "metric": "BFS 可达状态零重叠/零幽灵租约、4 类混沌回归全绿、Lean 模型无 sorry/axiom",
+    "body": "# L4（Wave C）｜ `staging`/`merge_queue`/`mission_leases` 形式化外推 + 混沌故障回归台\n\n你是 Axon 自举 2.0 的并行开发会话 **L4**。请直接完成形式化模型、有界 BFS 模型检查、隔离混沌故障测试套和本地交接，不止写方案。本任务自包含，可与 L1–L3、L5 并行开发。\n\n- **撬动维度（参考，严禁自动涨分）**：`形式化验证 8→9`、`故障恢复 9→10`、`Windows 沙箱 8→9`\n- **目标**：把当前集中在 `axon-core` 的形式化证明防线外推到最容易出并发事故的三块——`staging`、`merge_queue` 与 `mission_leases`——并建立零触碰线上 `:4771` 的隔离混沌故障回归测试套。\n\n## 首次启动（PowerShell 7）\n\n先只读核对 `D:\\DSH program\\axon-rs\\AGENTS.md` 与 `git worktree list`。确认分支 `boot-v2/l4-formal-chaos` 与目录空闲后再建树。\n\n```powershell\n$ErrorActionPreference = \"Stop\"\n$root = 'D:\\DSH program\\axon-rs'\n$base = '56df4c667b119c5d39ae3ac06d8d41728a61c4b3'\n$tree = 'D:\\DSH program\\axon-rs\\.local\\boot-v2\\L4'\n$branch = 'boot-v2/l4-formal-chaos'\nSet-Location -LiteralPath $root\nfunction Invoke-AxonRecord {\n    $mutex = [System.Threading.Mutex]::new($false, 'Local\\AxonBootV2Memory')\n    $held = $false\n    try {\n        try { $held = $mutex.WaitOne(180000) }\n        catch [System.Threading.AbandonedMutexException] { $held = $true }\n        if (-not $held) { throw \"memory busy\" }\n        python -I -B -X utf8 scripts/axon_memory.py @args\n        if ($LASTEXITCODE -ne 0) { throw \"check memory history\" }\n    } finally {\n        if ($held) { $mutex.ReleaseMutex() }\n        $mutex.Dispose()\n    }\n}\nInvoke-AxonRecord list\ngit cat-file -e \"$base^{commit}\"\nif ($LASTEXITCODE -ne 0) { throw \"missing base\" }\ngit show-ref --verify --quiet \"refs/heads/$branch\"\nif ($LASTEXITCODE -eq 0) { throw \"occupied branch\" }\nif (Test-Path -LiteralPath $tree) { throw \"occupied worktree\" }\ngit worktree add -b $branch $tree $base\nif ($LASTEXITCODE -ne 0) { throw \"worktree creation failed\" }\nSet-Location -LiteralPath $tree\n$env:CARGO_TARGET_DIR = Join-Path $tree \"target\"\n$env:CARGO_BUILD_JOBS = \"1\"\n$env:RUST_TEST_THREADS = \"1\"\n$env:PYTHONDONTWRITEBYTECODE = \"1\"\nInvoke-AxonRecord start \"boot-v2 L4 staging/merge_queue/mission_leases 形式化外推与混沌故障回归台\" --area \"formal-chaos\" --actor \"未知\"\n```\n\n> 可靠知道自身身份时把 `\"未知\"` 换成实际标签。保存返回的 `$iterId`。此后所有操作限定在 `$tree` 内；换终端时重新 `Set-Location` 并恢复环境变量与 `Invoke-AxonRecord`。\n\n## 写入边界（独占，仅限以下 3 个新文件）\n\n- `verification/StagingLeaseModel.lean`\n- `crates/axon-store/tests/lease_staging_model_check.rs`\n- `crates/axon-pool/tests/chaos_recovery_v2.rs`\n\n> **关键安全警示**：`verification/*.lean` 匹配裁判只读黑名单规则，**严禁**将 `verification/StagingLeaseModel.lean` 派发给 `:4771` 自动 writer！必须由本会话主执行者直接编写并严格自审（且绝不改动既有 `BudgetModel.lean` 与 `DeliveryModel.lean`）。\n\n**严禁触碰（只读 / 禁止）**：\n- `verification/BudgetModel.lean`、`verification/DeliveryModel.lean`\n- `crates/axon-core/src/kani_proofs.rs`、`crates/axon-store/tests/protocol_model_check.rs`\n- 所有生产 `src/*.rs` 文件（如在模型检查或混沌测试中**真的发现生产代码缺陷**，不要擅自扩大范围修改 `src/`，而是保留最小复现测试或 `#[ignore = \"repro: ...\"]` 说明并精确写入 `handoff.md` 交 Z 安排修复波次！）\n- 线上 `:4771` 守护进程及宿主全局进程（严禁执行真实 `axon emergency-stop` 杀宿主任务！）\n\n## 免费池 MCP 分工规则\n\n两个 Rust 测试文件（`lease_staging_model_check.rs`、`chaos_recovery_v2.rs`）允许在核查 `axon_status` 后派 `free_pool` 辅助（`workspaceKey` 指向 L4 工作树）；`verification/StagingLeaseModel.lean` **禁止**外派，由本会话直接完成。禁止外发凭据与递归派工。\n\n## 具体交付物\n\n### 1. `verification/StagingLeaseModel.lean`（Lean 4.37.1 仅核心库）\n只读参考：`verification/DeliveryModel.lean`、`crates/axon-store/src/mission_leases.rs`、`crates/axon-pool/src/staging.rs`、`crates/axon-pool/src/merge_queue.rs`。\n建立轻量、无外部依赖的 Lean 4 模型（禁止 `sorry` / `axiom` 走捷径），机器证明至少 3 类核心定理：\n1. **字典序波次文件租约无死锁性**：任意两个 Mission 按字典序一次性原子获取不相交/有交集文件集合，不存在循环等待（wait-for graph 无环 / 必有一方获锁或全不持有）。\n2. **`daemon_epoch` 租约围栏单调性**：守护进程重启递增 `epoch` 后，旧 `epoch` 的迟到续租或释放操作不能覆盖/破坏新 `epoch` 持有的活跃租约。\n3. **Staging 引用在回滚/脏主仓下零污染**：`main` 工作区脏或合并校验失败时，主分支 `HEAD` 与已提交树保持不变，结果安全落入独立分支或保持原状。\n\n### 2. `crates/axon-store/tests/lease_staging_model_check.rs`\n只读参考：`crates/axon-store/tests/protocol_model_check.rs`、`crates/axon-store/src/mission_leases.rs`、`crates/axon-store/src/managed_jobs.rs`。\n- 构建**有界 BFS 穷举状态空间检查器**（直接在真实 `axon-store` SQLite 租约/恢复 API 上验证或与严格状态转移镜像交叉校验）：\n  - 场景覆盖：2 个并发 Mission、多文件字典序租约获取/冲突拒接、守护进程重启 `daemon_epoch` 递增、取消/过期租约回收与重复恢复幂等性。\n  - 核心不变量：任意可达状态**零重叠活跃文件租约**、旧 `epoch` 释放被拒、恢复终止后**零幽灵租约**。\n- 打印实测可达状态数（`states_explored`），保证在常规 CPU 上数秒内确定性完成。\n\n### 3. `crates/axon-pool/tests/chaos_recovery_v2.rs`\n全部使用隔离临时目录、`127.0.0.1:0` 动态端口 Mock Server 与本测专属 DB（**绝不碰线上 `:4771` 或全局进程**）：\n1. **SQLite 写事务故障回滚**：模拟写锁竞争/只读/错误注入场景，断言账本事务保持原子、无半成品状态泄漏。\n2. **损坏 Worktree 锁恢复**：在隔离临时 Git 仓中制造 stale `index.lock` / 悬空 worktree 元数据，验证清理/安全失败关闭且不破坏主仓 `HEAD`。\n3. **上游 SSE 半包断流 fail-closed**：Mock HTTP 服务在 SSE 流中途截断 EOF（无 `data: [DONE]` / 损坏 JSON 块），验证调用端严格 fail-closed 报错而非静默返回半截“成功”。\n4. **`managed_jobs` `user_cancelled` 重启防复活**：写入已取消受管任务记录后重建存储/模拟守护重启恢复，断言该任务**绝不**被自动重新调度复活。\n\n## 阶段验收命令（本线必跑）\n\n```powershell\ncargo test --locked --offline -p axon-store --test lease_staging_model_check -- --nocapture\ncargo test --locked --offline -p axon-pool --test chaos_recovery_v2 -- --nocapture\n# 若本机装有 lean 4.37.1 则实跑；缺失则诚实标为「待 Z 在 axon-lab / Linux CI 实跑」\nif (Get-Command lean -ErrorAction SilentlyContinue) {\n    lean -DwarningAsError=true verification/StagingLeaseModel.lean\n} else {\n    Write-Host \"lean not installed locally; defer machine-check to axon-lab / Linux CI\"\n}\ngit diff --check\ngit status --short --untracked-files=all\n```\n\n## 交付与交接（`handoff.md`）\n\n1. 通过后仅 `git add -- verification/StagingLeaseModel.lean crates/axon-store/tests/lease_staging_model_check.rs crates/axon-pool/tests/chaos_recovery_v2.rs`，核对暂存清单与 `--check` 后在 `boot-v2/l4-formal-chaos` 分支提交。**严禁**推送或合入 `main`。\n2. 调用 `Invoke-AxonRecord log <ID> --actor \"...\" --status 已完成 ...`，收尾运行 `pending` 与 `verify`。\n3. 在 `.local/runs/L4-<ID>/handoff.md` 记录：基线、分支、提交 SHA、3 文件清单、实测可达状态数与测试通过数、Lean 是否已在本机实跑（或待 `axon-lab` 机检）、是否抓到任何生产源码 bug（如有，附精确复现步骤供 Z 排修复）、待 Z Window 3 真实强停与 64 并发混沌项、可否合入。\n",
+    "resume": "继续本会话在 boot-v2 的原任务 L4（形式化外推 (Staging/Lease) + 混沌故障回归台）。\n先核对工作树路径 D:/DSH program/axon-rs/.local/boot-v2/L4、分支 boot-v2/l4-formal-chaos、基线提交 56df4c667b119c5d39ae3ac06d8d41728a61c4b3、迭代 ID、Git 状态、项目记忆与上次验证停顿点。\n保留现有改动，不重建工作树，不重复 start，不碰主仓脏文件或裁判黑名单，不重启线上 :4771。\n回到本树后重载 Invoke-AxonRecord 与环境变量（CARGO_TARGET_DIR、CARGO_BUILD_JOBS=1、RUST_TEST_THREADS=1、PYTHONDONTWRITEBYTECODE=1）。\n按原独占文件边界完成剩余实现与离线验证，沿用原 ID 留证并更新 handoff.md。"
+  },
+  {
+    "k": "L5",
+    "wave": "Wave C+A",
+    "title": "冷启动验收 + 第 3 家消融计划 + v0.2.1 预检",
+    "short": "冷启动与发版",
+    "lead": "隔离模拟干净外部用户冷启动，生成第 3 家同供应商消融 A/B 计划并出具只读 v0.2.1 发版检查单。",
+    "compare": "产品易用性 8→9 · 商业化 4→6+ · 成本 7→9 准备",
+    "branch": "boot-v2/l5-release-coldstart",
+    "scope": [
+      "scripts/tests/test_cold_start_onboarding.py",
+      "scripts/cost-audit/ablation-vendor-plan.mjs",
+      "scripts/cost-audit/ablation-vendor-plan.test.mjs"
+    ],
+    "metric": "安装脚本 SHA-256 拒篡改、消融污染预检 4 类反例与 v0.2.1 只读核对报告完成",
+    "body": "# L5（Wave C + Wave A 准备）｜ 外部冷启动自动化验收 + 第 3 家同供应商消融计划生成器 + v0.2.1 预检\n\n你是 Axon 自举 2.0 的并行开发会话 **L5**。请直接完成冷启动验收测试套、第 3 家同供应商消融 A/B 计划生成器、只读 v0.2.1 发版预检报告与本地交接，不止写方案。本任务自包含，可与 L1–L4 并行开发。\n\n- **撬动维度（参考，严禁自动涨分）**：`产品易用性 8→9`、`商业化成熟度 4→6+`、`真实成本收益证明 7→9`（准备 Window 1 实验弹药）\n- **目标**：自动化验收干净外部用户按 `docs/QUICKSTART-EXTERNAL.md` 从零安装与冷启动的每一步，产出可直接供 **Z 的 Window 1** 独占执行的第 3 家同供应商消融 A/B 计划生成器，并出具只读 v0.2.1 四平台发版核对清单（**绝不自动点击 Publish**）。\n\n## 首次启动（PowerShell 7）\n\n先只读核对 `D:\\DSH program\\axon-rs\\AGENTS.md` 与 `git worktree list`。确认分支 `boot-v2/l5-release-coldstart` 与目录空闲后再建树。\n\n```powershell\n$ErrorActionPreference = \"Stop\"\n$root = 'D:\\DSH program\\axon-rs'\n$base = '56df4c667b119c5d39ae3ac06d8d41728a61c4b3'\n$tree = 'D:\\DSH program\\axon-rs\\.local\\boot-v2\\L5'\n$branch = 'boot-v2/l5-release-coldstart'\nSet-Location -LiteralPath $root\nfunction Invoke-AxonRecord {\n    $mutex = [System.Threading.Mutex]::new($false, 'Local\\AxonBootV2Memory')\n    $held = $false\n    try {\n        try { $held = $mutex.WaitOne(180000) }\n        catch [System.Threading.AbandonedMutexException] { $held = $true }\n        if (-not $held) { throw \"memory busy\" }\n        python -I -B -X utf8 scripts/axon_memory.py @args\n        if ($LASTEXITCODE -ne 0) { throw \"check memory history\" }\n    } finally {\n        if ($held) { $mutex.ReleaseMutex() }\n        $mutex.Dispose()\n    }\n}\nInvoke-AxonRecord list\ngit cat-file -e \"$base^{commit}\"\nif ($LASTEXITCODE -ne 0) { throw \"missing base\" }\ngit show-ref --verify --quiet \"refs/heads/$branch\"\nif ($LASTEXITCODE -eq 0) { throw \"occupied branch\" }\nif (Test-Path -LiteralPath $tree) { throw \"occupied worktree\" }\ngit worktree add -b $branch $tree $base\nif ($LASTEXITCODE -ne 0) { throw \"worktree creation failed\" }\nSet-Location -LiteralPath $tree\n$env:CARGO_TARGET_DIR = Join-Path $tree \"target\"\n$env:CARGO_BUILD_JOBS = \"1\"\n$env:RUST_TEST_THREADS = \"1\"\n$env:PYTHONDONTWRITEBYTECODE = \"1\"\nInvoke-AxonRecord start \"boot-v2 L5 外部冷启动验收与第 3 家同供应商消融计划生成器\" --area \"release-onboarding\" --actor \"未知\"\n```\n\n> 可靠知道自身身份时把 `\"未知\"` 换成实际标签。保存返回的 `$iterId`。此后所有操作限定在 `$tree` 内；换终端时重新 `Set-Location` 并恢复环境变量与 `Invoke-AxonRecord`。\n\n## 写入边界（独占，仅限以下 3 个新文件）\n\n- `scripts/tests/test_cold_start_onboarding.py`\n- `scripts/cost-audit/ablation-vendor-plan.mjs`\n- `scripts/cost-audit/ablation-vendor-plan.test.mjs`\n\n**严禁触碰（只读 / 禁止）**：\n- `scripts/cost-audit/audit.mjs`、`scripts/cost-audit/reconcile-track2-day2.mjs`、`scripts/cost-audit/import-gfg-logs.mjs`\n- `scripts/install.ps1`、`scripts/install.sh`、`docs/QUICKSTART-EXTERNAL.md`、`scripts/dashboard/data/*`\n- `.github/workflows/*`、任何 Rust 源码、用户真实 `~/.axon-rs`、线上 `:4771` 及其他线工作树\n- **严禁**执行 `gh release edit --draft=false` 或任何发布/推送操作！**严禁**在本线调用任何商业供应商 API（账单实验留给 Z Window 1 独占窗口）！\n\n## 免费池 MCP 分工规则\n\n若接入 `axon-rs_pool`：先查 `axon_status`，确认空闲 `free_pool` 槽位。`workspaceKey` 指向 `D:\\DSH program\\axon-rs\\.local\\boot-v2\\L5`，`maxCostTier=\"free_pool\"`。禁止外发凭据、账单与递归派工。\n\n## 具体交付物\n\n### 1. `scripts/tests/test_cold_start_onboarding.py`（Python 3.10+ 仅标准库 unittest）\n只读参考：`docs/QUICKSTART-EXTERNAL.md`、`scripts/install.ps1`、`scripts/install.sh`、`scripts/tests/test_install_scripts.py`。\n- 模拟完全干净的外部用户环境（隔离临时 `HOME` / `USERPROFILE` / `PATH` / 临时安装目录，**绝不触碰用户真实 `~/.axon-rs` 或 `:4771`**）：\n  - 解析 `docs/QUICKSTART-EXTERNAL.md` 中的命令与 CLI 子命令，核对与本仓 `axon` CLI 实际命令/参数契约一致（无过期 flag 或失效脚本路径；若本树无预编 `axon.exe`，支持环境变量指向已有二进制或对文档/源码枚举做确定性静态核验并诚实标明跳过的运行时项）。\n  - 校验 `scripts/install.ps1` / `scripts/install.sh` 在隔离离线目录中的语法、参数帮助、SHA-256 正常包校验通过与篡改 1 字节拒装（fail-closed）。\n  - 统计外部冷启动必经步骤数与潜在摩擦点清单（如缺少环境变量、未明示依赖），输出可读摘要。\n\n### 2. `scripts/cost-audit/ablation-vendor-plan.mjs`（零外部依赖 Node ESM）\n只读参考：`scripts/cost-audit/audit.mjs`、`scripts/cost-audit/run-paired-audit.mjs`、`scripts/cost-audit/benchmark/`。\n- 为 **第 3 家商业供应商同供应商内消融 A/B**（例如 DeepSeek 官方强模型 vs 快/低价模型，或任意传入的同供应商双档配置）生成零混杂实验计划与预检器：\n  - 输出冻结的 4 臂（或 2 臂配对）任务清单、确定性 `manifestDigest`（SHA-256）与时间窗隔离检查表（UTC/PST/供应商账单时区对齐提示）。\n  - 提供**窗口污染预检函数**：接收窗口内导出的调用摘要 JSON，断言 `crossVendorContamination === 0`、`freeCreditsUsed === 0`、`windowOverlap === false`、`missingUsageCount === 0`，任何一条不满足即 `comparableReady: false`。\n  - 生成严格兼容未改动 `scripts/cost-audit/audit.mjs` 的空模板 `observed-plan.template.json`（**严禁**填伪造实付数字）。\n- 配套 `scripts/cost-audit/ablation-vendor-plan.test.mjs`：覆盖 `manifestDigest` 确定性、同供应商强/快双档校验、拒绝跨供应商混配、污染预检 4 类阻断反例、模板不含伪造已结算金额。\n\n### 3. 只读 v0.2.1 发版预检报告（写入 `.local/runs/L5-<ID>/release-readiness.md`）\n- 若本机 `gh` 已认证且可访问，**只读**运行 `gh release view v0.2.1 -R DongLiKVK/AXON --json tagName,isDraft,isPrerelease,assets,url`（无网络或未认证则诚实记录「只读跳过，待人工核对」）。\n- 核对 4 平台资产完整性（Win / Linux / macOS arm64 / macOS x86_64 + `SHA256SUMS.txt`）与当前 `origin/main` 差异，列出人工点击 Publish 前的最后检查项。\n\n## 阶段验收命令（本线必跑）\n\n```powershell\npython -I -B -X utf8 -m unittest scripts/tests/test_cold_start_onboarding.py -v\nnode --test scripts/cost-audit/ablation-vendor-plan.test.mjs\n# 只读复核既有安装脚本单测无冲突\npython -I -B -X utf8 -m unittest scripts/tests/test_install_scripts.py -v\ngit diff --check\ngit status --short --untracked-files=all\n```\n\n## 交付与交接（`handoff.md`）\n\n1. 通过后仅 `git add -- scripts/tests/test_cold_start_onboarding.py scripts/cost-audit/ablation-vendor-plan.mjs scripts/cost-audit/ablation-vendor-plan.test.mjs`，核对暂存清单与 `--check` 后在 `boot-v2/l5-release-coldstart` 分支提交。**严禁**推送、发布或合入 `main`。\n2. 调用 `Invoke-AxonRecord log <ID> --actor \"...\" --status 已完成 ...`，收尾运行 `pending` 与 `verify`。\n3. 在 `.local/runs/L5-<ID>/handoff.md` 写明：基线、分支、提交 SHA、3 文件清单、实测命令与通过/失败数、冷启动步骤核对结果、消融计划生成的模板位置、v0.2.1 只读发版核对结论（需人工决定 Publish）、发现的只读文档/脚本缺陷（如有）、可否合入。\n",
+    "resume": "继续本会话在 boot-v2 的原任务 L5（冷启动验收 + 第 3 家消融计划 + v0.2.1 预检）。\n先核对工作树路径 D:/DSH program/axon-rs/.local/boot-v2/L5、分支 boot-v2/l5-release-coldstart、基线提交 56df4c667b119c5d39ae3ac06d8d41728a61c4b3、迭代 ID、Git 状态、项目记忆与上次验证停顿点。\n保留现有改动，不重建工作树，不重复 start，不碰主仓脏文件或裁判黑名单，不重启线上 :4771。\n回到本树后重载 Invoke-AxonRecord 与环境变量（CARGO_TARGET_DIR、CARGO_BUILD_JOBS=1、RUST_TEST_THREADS=1、PYTHONDONTWRITEBYTECODE=1）。\n按原独占文件边界完成剩余实现与离线验证，沿用原 ID 留证并更新 handoff.md。"
+  },
+  {
+    "k": "Z",
+    "wave": "验收收口",
+    "title": "总控合入与三窗口串行实测",
+    "short": "总控验收",
+    "lead": "仅在 L1–L5 全部交接后启动：审计零重叠与黑名单，按 Window 1→2→3 串行独占完成终审。",
+    "compare": "17 维实测复核（严禁自动涨分）",
+    "branch": "boot-v2/z-integrate",
+    "scope": [
+      "按序合入 L1 / L2 / L4 / L5",
+      "执行 --tighten / --sync-map",
+      "独占 Window 1 账单 / Window 2 热切 / Window 3 压测"
+    ],
+    "metric": "零越界、三窗口真实证据齐全、产出 Z-handoff.md 与 17 维人工拍板建议表",
+    "body": "# Z（验收收口）｜ 总控合入与三窗口串行实测\n\n你是 Axon 自举 2.0 的总控合入与验收会话 **Z**。**仅在 L1–L5 全部交接完成后启动！** 你负责审计五线产物边界、在三个**严格串行且独占**的窗口内完成真实账单终审、合入与 `:4771` 热切、自举 2.0 实跑以及 64 并发/混沌验收。\n\n> **铁律**：严禁自动涨分（17 维分数变更须附真实终审证据并由人工拍板）、严禁无授权推送 `main` 或公开 Release、严禁覆盖主仓既有未提交文件。\n\n## 首次启动（PowerShell 7）\n\n先核对 L1–L5 五份 `handoff.md` 均已落盘且状态为「可合入」，再建立 Z 的独立集成工作树。\n\n```powershell\n$ErrorActionPreference = \"Stop\"\n$root = 'D:\\DSH program\\axon-rs'\n$base = '56df4c667b119c5d39ae3ac06d8d41728a61c4b3'\n$tree = 'D:\\DSH program\\axon-rs\\.local\\boot-v2\\Z'\n$branch = 'boot-v2/z-integrate'\nSet-Location -LiteralPath $root\nfunction Invoke-AxonRecord {\n    $mutex = [System.Threading.Mutex]::new($false, 'Local\\AxonBootV2Memory')\n    $held = $false\n    try {\n        try { $held = $mutex.WaitOne(180000) }\n        catch [System.Threading.AbandonedMutexException] { $held = $true }\n        if (-not $held) { throw \"memory busy\" }\n        python -I -B -X utf8 scripts/axon_memory.py @args\n        if ($LASTEXITCODE -ne 0) { throw \"check memory history\" }\n    } finally {\n        if ($held) { $mutex.ReleaseMutex() }\n        $mutex.Dispose()\n    }\n}\nInvoke-AxonRecord list\ngit show-ref --verify --quiet \"refs/heads/$branch\"\nif ($LASTEXITCODE -eq 0) { throw \"occupied branch\" }\nif (Test-Path -LiteralPath $tree) { throw \"occupied worktree\" }\ngit worktree add -b $branch $tree $base\nif ($LASTEXITCODE -ne 0) { throw \"worktree creation failed\" }\nSet-Location -LiteralPath $tree\n$env:CARGO_TARGET_DIR = Join-Path $tree \"target\"\n$env:CARGO_BUILD_JOBS = \"2\"\n$env:RUST_TEST_THREADS = \"2\"\n$env:PYTHONDONTWRITEBYTECODE = \"1\"\nInvoke-AxonRecord start \"boot-v2 Z 总控合入与三窗口串行验收\" --area \"integration\" --actor \"未知\"\n```\n\n## Preflight：五线边界与裁判黑名单审计\n\n在进入任何串行窗口前逐项核验：\n1. 读取 L1、L2、L3（`axon-soma`）、L4、L5 的 `handoff.md` 与 `git diff --stat $base..<branch>`。\n2. 断言 L1/L2/L4/L5 之间 **零文件重叠**，且全部提交未触碰以下黑名单：\n   - `crates/axon-pool/src/file_budget.rs`、`crates/axon-pool/src/test_guard.rs`\n   - `crates/axon-core/src/kani_proofs.rs`、`crates/axon-store/tests/protocol_model_check.rs`\n   - `scripts/check_code_health.py`、`scripts/file_budget.json`、`scripts/module_manifest.json`\n   - `scripts/evolution/select.mjs`、`scripts/self-repair/trial.mjs`\n   - `verification/BudgetModel.lean`、`verification/DeliveryModel.lean`\n3. 核验 L4 新增 `verification/StagingLeaseModel.lean` 不含 `sorry` / `axiom`（并在 Linux / `axon-lab` 跑通 `lean -DwarningAsError=true`）。\n4. 核验 L3 仅改动 `axon-soma` 的 3 个独占文件且 `cargo clippy -D warnings` 与 `check_code_health.py` 全绿。\n5. 检查主仓 `D:\\DSH program\\axon-rs` 既有未提交改动（dashboard JSON 与 `reconcile-track2-day2.*`）完好无损。\n\n## Window 1（独占干净账单窗 · 严禁并行商业请求）\n\n1. 确认本机及所有会话在实验窗口内**停止向目标商业供应商发任何其它请求**。\n2. 若 Google Cloud `2026/12/26` Settled 列已转正：用用户导出的已结算 CSV 运行 `node scripts/cost-audit/reconcile-track2-day2.mjs ...` 终审 Day 2 Track 2（保留未结算/已结算口径对比）。\n3. 使用 L5 产出的 `scripts/cost-audit/ablation-vendor-plan.mjs` 在独占窗口跑第 3 家同供应商内消融 A/B（如 DeepSeek 官方强 vs 快档），导出账单 CSV 后经 **未改动** 的 `scripts/cost-audit/audit.mjs` 复核 `comparable=true`、`savingsClaimAllowed` 与零混杂；同时校验 `/api/usage/summary` 本地估算 vs 供应商已结算 CSV 偏差（目标 `< 1%`）。\n\n## Window 2（按序合入 + 健康同步 + 热切 `:4771` + 自举 2.0 实跑）\n\n1. 在 `boot-v2/z-integrate` 中按序合入 `L1 → L2 → L4 → L5`（保留清晰线性提交，遇冲突立即停下定位）。\n2. 全量回归与健康同步：\n   ```powershell\n   python -I -B -X utf8 scripts/check_code_health.py --tighten\n   python -I -B -X utf8 scripts/check_code_health.py --sync-map\n   python -I -B -X utf8 -m unittest discover -s scripts/tests -p \"test_*.py\" -v\n   node --test scripts/self-repair/*.test.mjs scripts/evolution/*.test.mjs scripts/cost-audit/*.test.mjs\n   cargo test --locked --offline -p axon-store --test lease_staging_model_check -- --nocapture\n   cargo test --locked --offline -p axon-pool --test chaos_recovery_v2 -- --nocapture\n   ```\n3. 按需将 `axon-rs` 集成提交合入 `main` 并重编 Release 二进制热切 `:4771`（**热切前先确认 `:4771` 空闲无活跃作业，并备份旧二进制哈希**）。\n4. 对热切后的 `:4771` 实跑：\n   - L1：`harvest-bugs.mjs` 产出 ≥20 道真历史盲修题并实跑盲修通过率与逃逸突变扫描（严禁把隐藏测试喂给模型）。\n   - L2：`policy-evo.mjs` 消费真实 `pool.db` 轨迹与冻结留出集跑一轮策略帕累托评估 + `ablation-matrix.mjs` 接入 Window 1 真实账单报告。\n   - L3：在 `axon-soma` 对接热切后的 `:4771` 跑通 `/api/usage/*`、`/api/resource-profile` 实机冒烟与故障谱系 JSONL 回灌。\n   - Linux / `axon-lab` 跑通 `lean -DwarningAsError=true verification/StagingLeaseModel.lean` 与既有 Lean4/Kani 回归。\n\n## Window 3（独占 64 并发满载与混沌强停验收 · 严禁并行重负载）\n\n1. 确认 LAN 7 节点与本机独占空闲，停止其他重负载任务与账单实验。\n2. 在多仓混合负载（`axon-rs` + `axon-soma` + `axon-soma-site`）下跑 64 并发稳态压力曲线（记录吞吐、P50/P95、失败率、CPU/内存/句柄峰值）。\n3. 注入单节点掉线与受管任务满载时的真实 `axon emergency-stop --json` 强停验收，断言：\n   - 活动受管进程归零、无孤儿残留；\n   - `user_cancelled` 任务重启后零复活；\n   - SQLite 账本一致性与 `axon replay` 全通过。\n\n## 最终交接与汇报（`Z-handoff.md`）\n\n在 `.local/runs/Z-<ID>/Z-handoff.md` 产出总验收报告，包含：\n- L1–L5 各自合入提交 SHA 与边界审计结果；\n- Window 1（真实账单核对 & 偏差 %）、Window 2（20 题盲修 / 突变逃逸率 / 策略前沿 / L3 联调 / Lean 机检）、Window 3（64 并发曲线 & 强停零复活）全部实测原始证据路径；\n- **17 维能力逐项建议表**（标明“仅建议，未经人工确认不修改看板 JSON、不自动涨分”）；\n- 待人工决策项：是否推送 `main`、是否点击公开 v0.2.1 Draft Release、是否按实测数据刷新看板。\n\n收尾运行 `Invoke-AxonRecord log <ID> ...`、`pending` 与 `verify`。\n",
+    "resume": "继续本会话在 boot-v2 的原任务 Z（总控合入与三窗口串行实测）。\n先核对工作树路径 D:/DSH program/axon-rs/.local/boot-v2/Z、分支 boot-v2/z-integrate、基线提交 56df4c667b119c5d39ae3ac06d8d41728a61c4b3、迭代 ID、Git 状态、项目记忆与上次验证停顿点。\n保留现有改动，不重建工作树，不重复 start，不碰主仓脏文件或裁判黑名单，不重启线上 :4771。\n回到本树后重载 Invoke-AxonRecord 与环境变量（CARGO_TARGET_DIR、CARGO_BUILD_JOBS=1、RUST_TEST_THREADS=1、PYTHONDONTWRITEBYTECODE=1）。\n按原独占文件边界完成剩余实现与离线验证，沿用原 ID 留证并更新 handoff.md。"
+  }
+]
+</script>
+<script>
+(function () {
+  var tasks = JSON.parse(document.getElementById("tasks").textContent);
+  var nav = document.getElementById("nav");
+  var badge = document.getElementById("badge");
+  var comp = document.getElementById("comp");
+  var title = document.getElementById("title");
+  var lead = document.getElementById("lead");
+  var branch = document.getElementById("branch");
+  var scope = document.getElementById("scope");
+  var metric = document.getElementById("metric");
+  var body = document.getElementById("body");
+  var freshBtn = document.getElementById("fresh");
+  var resumeBtn = document.getElementById("resume");
+  var labelEl = document.getElementById("label");
+  var stateEl = document.getElementById("state");
+  var copyBtn = document.getElementById("copy");
+  var ctaEl = document.getElementById("cta");
+
+  var activeIndex = 0;
+  var mode = "fresh";
+  var buttons = [];
+
+  function renderScope(items) {
+    while (scope.firstChild) scope.removeChild(scope.firstChild);
+    for (var i = 0; i < items.length; i++) {
+      var code = document.createElement("code");
+      code.textContent = items[i];
+      scope.appendChild(code);
+    }
+  }
+
+  function render() {
+    var t = tasks[activeIndex];
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].setAttribute("aria-pressed", i === activeIndex ? "true" : "false");
+    }
+    badge.textContent = t.k + " · " + t.wave;
+    comp.textContent = t.compare;
+    title.textContent = t.title;
+    lead.textContent = t.lead;
+    branch.textContent = t.branch;
+    renderScope(t.scope);
+    metric.textContent = t.metric;
+
+    var isFresh = mode === "fresh";
+    freshBtn.setAttribute("aria-pressed", isFresh ? "true" : "false");
+    resumeBtn.setAttribute("aria-pressed", isFresh ? "false" : "true");
+    labelEl.textContent = isFresh ? "完整任务书（首次开工）" : "专属续跑短指令（原会话）";
+    ctaEl.textContent = isFresh ? "复制完整任务书" : "复制续跑指令";
+    body.textContent = isFresh ? t.body : t.resume;
+    body.scrollTop = 0;
+    stateEl.textContent = "";
+    copyBtn.classList.remove("done");
+  }
+
+  for (var i = 0; i < tasks.length; i++) {
+    (function (idx) {
+      var t = tasks[idx];
+      var wrap = document.createElement("div");
+      if (t.k === "Z") wrap.className = "sep";
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "select";
+      var letter = document.createElement("span");
+      letter.className = "letter";
+      letter.textContent = t.k;
+      var text = document.createElement("span");
+      text.textContent = t.short;
+      var wave = document.createElement("span");
+      wave.className = "wave";
+      wave.textContent = t.wave;
+      btn.appendChild(letter);
+      btn.appendChild(text);
+      btn.appendChild(wave);
+      btn.addEventListener("click", function () {
+        activeIndex = idx;
+        render();
+      });
+      wrap.appendChild(btn);
+      nav.appendChild(wrap);
+      buttons.push(btn);
+    })(i);
+  }
+
+  freshBtn.addEventListener("click", function () { mode = "fresh"; render(); });
+  resumeBtn.addEventListener("click", function () { mode = "resume"; render(); });
+
+  function fallbackCopy(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+    return ok;
+  }
+
+  function showCopied(ok) {
+    if (ok) {
+      copyBtn.classList.add("done");
+      stateEl.textContent = "已复制到剪贴板（" + tasks[activeIndex].k + " · " + (mode === "fresh" ? "完整任务书" : "续跑指令") + "）。";
+      setTimeout(function () { copyBtn.classList.remove("done"); }, 1800);
+    } else {
+      stateEl.textContent = "自动复制失败，请点击下方文本框全选复制。";
+    }
+  }
+
+  copyBtn.addEventListener("click", function () {
+    var txt = mode === "fresh" ? tasks[activeIndex].body : tasks[activeIndex].resume;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(function () {
+        showCopied(true);
+      }, function () {
+        showCopied(fallbackCopy(txt));
+      });
+    } else {
+      showCopied(fallbackCopy(txt));
+    }
+  });
+
+  render();
+})();
+</script></body></html>
