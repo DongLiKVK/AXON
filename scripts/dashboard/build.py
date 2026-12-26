@@ -414,7 +414,6 @@ def merge_architecture(
         entry["deps"] = deps
         entry["dependents"] = dependents
         entry["verifyCmd"] = live.get("fast_verify_cmd", entry.get("verifyCmd", ""))
-        entry["protectedTests"] = protected_tests
         entry["protectedTestCount"] = len(protected_tests)
         entry["invariants"] = invariants
         merged_crates.append(entry)
@@ -471,18 +470,34 @@ def merge_architecture(
 
 
 def _compact_css(css: str) -> str:
-    stripped = re.sub(r"/\*[\s\S]*?\*/", "", css)
-    return "\n".join(ln.strip() for ln in stripped.splitlines() if ln.strip())
+    s = re.sub(r"/\*[\s\S]*?\*/", "", css)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"\s*([{};,])\s*", r"\1", s)
+    s = re.sub(r":\s+", ":", s)
+    return s.replace(";}", "}")
 
 
 def _compact_js_unit(js_text: str) -> str:
-    if "`" in js_text:
-        return js_text.rstrip()
-    return "\n".join(
-        ln.lstrip(" ")
-        for ln in js_text.splitlines()
-        if ln.strip() and not ln.lstrip().startswith("//")
-    )
+    out: list[str] = []
+    in_block_comment = False
+    for raw in js_text.splitlines():
+        ln = raw.lstrip(" \t")
+        if in_block_comment:
+            if "*/" in ln:
+                in_block_comment = False
+                ln = ln.split("*/", 1)[1].lstrip(" \t")
+            else:
+                continue
+        if ln.startswith("/*"):
+            if "*/" in ln:
+                ln = ln.split("*/", 1)[1].lstrip(" \t")
+            else:
+                in_block_comment = True
+                continue
+        if not ln or ln.startswith("//"):
+            continue
+        out.append(ln.rstrip())
+    return "\n".join(out)
 
 
 def check_js_syntax(js_code: str) -> None:

@@ -3,64 +3,88 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Axon 三线并行项目看板</title>
+  <title>Axon · 引擎核 / 客户端 / 官网 三域架构与研发看板</title>
   <style>
 {{STYLES}}
   </style>
 </head>
-<body>
-  <header class="topbar">
-    <div class="topbar-inner">
-      <a href="#overview" class="brand" data-nav="overview">
-        <svg class="ico" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"></polygon>
-          <polyline points="3.3 7 12 12 20.7 7"></polyline>
-          <line x1="12" y1="22" x2="12" y2="12"></line>
-        </svg>
-        AXON <span>3-Track</span>
-      </a>
+<body data-domain="hub">
+  <header class="site-shell-head">
+    <div class="topbar">
+      <div class="topbar-inner">
+        <a href="#hub/overview" class="brand" data-domain-nav="hub" aria-current="page">
+          <span class="brand-mark" aria-hidden="true">
+            <svg class="ico" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"></polygon>
+              <polyline points="3.3 7 12 12 20.7 7"></polyline>
+              <line x1="12" y1="22" x2="12" y2="12"></line>
+            </svg>
+          </span>
+          <span class="brand-word">AXON</span>
+          <span class="brand-pill">全景总览</span>
+        </a>
 
-      <nav class="nav-tabs" aria-label="主导航">
-        <button type="button" data-nav="overview" aria-current="true">三线主页</button>
-        <button type="button" data-nav="architecture" aria-current="false">架构</button>
-        <button type="button" data-nav="quality" aria-current="false">健康与能力</button>
-        <button type="button" data-nav="soma" aria-current="false">Soma Harness</button>
-        <button type="button" data-nav="journal" aria-current="false">迭代与想法</button>
-        <button type="button" data-nav="archive" aria-current="false">历史档案</button>
-      </nav>
+        <nav class="domain-nav" aria-label="Axon 三大独立主页">
+          <a href="#engine/overview" class="domain-link d-engine" data-domain-nav="engine">
+            <span class="domain-dot engine" aria-hidden="true"></span>
+            <span class="domain-name">引擎核</span>
+            <span class="domain-repo">axon-rs</span>
+            <span class="domain-meta" id="navBadge-engine">v0.2.1</span>
+          </a>
+          <a href="#client/overview" class="domain-link d-client" data-domain-nav="client">
+            <span class="domain-dot client" aria-hidden="true"></span>
+            <span class="domain-name">客户端</span>
+            <span class="domain-repo">axon-soma</span>
+            <span class="domain-meta" id="navBadge-client">v0.1.0</span>
+          </a>
+          <a href="#site/overview" class="domain-link d-site" data-domain-nav="site">
+            <span class="domain-dot site" aria-hidden="true"></span>
+            <span class="domain-name">官网</span>
+            <span class="domain-repo">axonsoma.com</span>
+            <span class="domain-meta" id="navBadge-site">静态门户</span>
+          </a>
+        </nav>
 
-      <div class="topbar-right">
-        <button type="button" id="syncPill" class="sync-pill snapshot" data-action="help" title="查看数据来源与同步说明">
-          <span class="dot" aria-hidden="true"></span>
-          <span id="syncText">离线快照</span>
-        </button>
-        <button id="refreshBtn" type="button" class="icon-btn" data-action="refresh" title="重新读取" aria-label="重新读取">
-          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <polyline points="23 4 23 10 17 10"></polyline>
-            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
-          </svg>
-        </button>
-        <button id="connectBtn" type="button" class="btn btn-primary btn-sm" data-action="connect" title="连接本地仓库">
-          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
-            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
-          </svg>
-          <span class="connect-label">连接本地</span>
-        </button>
+        <div class="topbar-right">
+          <div id="topSvcWrap" class="top-svc-wrap" hidden></div>
+          <button type="button" id="syncPill" class="sync-pill snapshot" data-action="help" title="查看数据来源与同步说明">
+            <span class="dot" aria-hidden="true"></span>
+            <span id="syncText">离线快照</span>
+          </button>
+          <button id="refreshBtn" type="button" class="icon-btn" data-action="refresh" title="重新读取" aria-label="重新读取">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="23 4 23 10 17 10"></polyline>
+              <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+            </svg>
+          </button>
+          <button id="connectBtn" type="button" class="btn btn-primary btn-sm" data-action="connect" title="连接本地仓库">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+              <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+            </svg>
+            <span class="connect-label">连接本地</span>
+          </button>
+        </div>
       </div>
+    </div>
+
+    <div class="domain-subbar">
+      <div class="domain-subbar-inner" id="domainSubbar"></div>
     </div>
   </header>
 
   <main class="container">
     <section id="tab-overview" data-panel="overview"></section>
     <section id="tab-architecture" data-panel="architecture" hidden></section>
+    <section id="tab-client-arch" data-panel="client-arch" hidden></section>
+    <section id="tab-site-arch" data-panel="site-arch" hidden></section>
     <section id="tab-quality" data-panel="quality" hidden></section>
     <section id="tab-soma" data-panel="soma" hidden></section>
     <section id="tab-journal" data-panel="journal" hidden></section>
     <section id="tab-archive" data-panel="archive" hidden></section>
 
     <footer class="site-foot">
-      <span>Axon 三线并行统一看板（引擎 · 客户端 · 官网）· 离线/实时双模</span>
+      <span>Axon 三域独立架构看板（引擎核 axon-rs · 客户端 axon-soma · 官网 axonsoma.com）· 离线/实时双模</span>
       <button type="button" id="footStamp" class="link num" data-action="help"></button>
     </footer>
   </main>

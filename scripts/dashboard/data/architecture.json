@@ -1,233 +1,37 @@
 {
   "edition": "Rust 2024 · MSRV 1.89",
-  "unsafePolicy": "unsafe_code = \"forbid\"（唯一 FFI 舱：axon-sandbox 34 处）",
-  "nodeTests": 172,
+  "unsafePolicy": "unsafe_code = \"forbid\"（唯一 FFI 舱：axon-sandbox 55 处）",
+  "nodeTests": 178,
   "crateMeta": {
     "axon-cli": {
       "layer": "L0 / L1 接入与编排入口",
-      "role": "统一 `axon` 可执行文件入口（20 个子命令）、跨宿主 Fail-Open Hook 门禁、stdio MCP harness、离线/路由执行管线、Git CAS 写回与恢复/压测。",
+      "role": "统一 `axon` 可执行文件入口（23 个子命令，含 `sandbox-probe` / `sandbox-exec` / 独立 `emergency-stop`）、跨宿主 Fail-Open Hook 门禁、stdio MCP harness、离线/路由执行管线与 Git CAS 写回。",
       "badges": [
-        "20 CLI",
+        "23 CLI",
         "Hook 门禁",
-        "CAS 交付"
+        "独立强停"
       ],
-      "tier": 0,
-      "topModules": [
-        {
-          "name": "setup.rs",
-          "lines": 1104,
-          "role": "io_shell"
-        },
-        {
-          "name": "hook_cmd.rs",
-          "lines": 1046,
-          "role": "cli_entry"
-        },
-        {
-          "name": "cli_dispatch.rs",
-          "lines": 812,
-          "role": "io_shell"
-        },
-        {
-          "name": "hook_cmd/source_guard/shell_inspect.rs",
-          "lines": 784,
-          "role": "pure_core"
-        },
-        {
-          "name": "harness/pool.rs",
-          "lines": 765,
-          "role": "pure_core"
-        },
-        {
-          "name": "inspect.rs",
-          "lines": 720,
-          "role": "pure_core"
-        },
-        {
-          "name": "harness/phase.rs",
-          "lines": 673,
-          "role": "pure_core"
-        },
-        {
-          "name": "setup/hosts/hook_json.rs",
-          "lines": 650,
-          "role": "pure_core"
-        },
-        {
-          "name": "demo.rs",
-          "lines": 599,
-          "role": "io_shell"
-        },
-        {
-          "name": "setup/hosts/fs_safety.rs",
-          "lines": 580,
-          "role": "io_shell"
-        },
-        {
-          "name": "inspect_bundle.rs",
-          "lines": 509,
-          "role": "pure_core"
-        },
-        {
-          "name": "main.rs",
-          "lines": 469,
-          "role": "cli_entry"
-        }
-      ]
+      "tier": 0
     },
     "axon-pool": {
       "layer": "L1–L3 算力池与 Mission 守护进程",
-      "role": "纯 Rust 回环守护进程（`127.0.0.1:4771`）：21 路由 HTTP/SSE/OpenAI 兼容网关 + 10 工具 JSON-RPC 2.0 `/mcp`、v4.1 Mission 运行时、极速对冲/竞速 Writer 调度、Standby 工作树池与槽位 Token 账本抽屉看板。",
+      "role": "纯 Rust 回环守护进程（`127.0.0.1:4771`）：28 路由 HTTP/SSE/OpenAI 兼容网关（含逐调用 `/api/usage/*`、三档 `/api/resource-profile`、`/api/sandbox/*`）+ 10 工具 `/mcp`、外写回执对账与槽位 Token 账本抽屉看板。",
       "badges": [
         "10 MCP",
-        "21 HTTP/SSE",
-        "极速运行时"
+        "28 HTTP/SSE",
+        "三档资源"
       ],
-      "tier": 1,
-      "topModules": [
-        {
-          "name": "worktree.rs",
-          "lines": 1191,
-          "role": "io_shell"
-        },
-        {
-          "name": "cli_driver.rs",
-          "lines": 1179,
-          "role": "io_shell"
-        },
-        {
-          "name": "daemon/dispatch.rs",
-          "lines": 1175,
-          "role": "io_shell"
-        },
-        {
-          "name": "daemon/dispatch_race.rs",
-          "lines": 1158,
-          "role": "io_shell"
-        },
-        {
-          "name": "http.rs",
-          "lines": 1126,
-          "role": "io_shell"
-        },
-        {
-          "name": "dashboard.rs",
-          "lines": 1084,
-          "role": "pure_core"
-        },
-        {
-          "name": "mission_exec.rs",
-          "lines": 995,
-          "role": "pure_core"
-        },
-        {
-          "name": "merge_queue.rs",
-          "lines": 914,
-          "role": "io_shell"
-        },
-        {
-          "name": "file_budget.rs",
-          "lines": 863,
-          "role": "io_shell"
-        },
-        {
-          "name": "daemon/http_api.rs",
-          "lines": 818,
-          "role": "io_shell"
-        },
-        {
-          "name": "scheduler.rs",
-          "lines": 816,
-          "role": "io_shell"
-        },
-        {
-          "name": "scheduler/routing.rs",
-          "lines": 777,
-          "role": "pure_core"
-        },
-        {
-          "name": "daemon/jobs_api.rs",
-          "lines": 769,
-          "role": "io_shell"
-        },
-        {
-          "name": "scheduler/slot_exec/openai_exec.rs",
-          "lines": 694,
-          "role": "pure_core"
-        },
-        {
-          "name": "scheduler/slot_exec/cli_readonly_exec.rs",
-          "lines": 596,
-          "role": "pure_core"
-        },
-        {
-          "name": "scheduler/types.rs",
-          "lines": 499,
-          "role": "pure_core"
-        }
-      ]
+      "tier": 1
     },
     "axon-store": {
       "layer": "L5 SQLite WAL 账本与租约",
-      "role": "事件溯源 SQLite WAL 存储、检查点与只读重放投影、崩溃恢复租约、算力池冷却表、v4.1 波次文件租约与脱敏负反馈存储。",
+      "role": "事件溯源 SQLite WAL 存储、检查点与只读重放投影、崩溃恢复租约、`managed_jobs` 与 `user_cancelled` 重启防复活守卫、算力池冷却表及脱敏负反馈存储。",
       "badges": [
         "Lean4",
         "BFS 模型检查",
         "WAL 账本"
       ],
-      "tier": 3,
-      "topModules": [
-        {
-          "name": "store.rs",
-          "lines": 931,
-          "role": "io_shell"
-        },
-        {
-          "name": "scheduler/recovery.rs",
-          "lines": 801,
-          "role": "io_shell"
-        },
-        {
-          "name": "negative_results.rs",
-          "lines": 735,
-          "role": "io_shell"
-        },
-        {
-          "name": "scheduler.rs",
-          "lines": 678,
-          "role": "io_shell"
-        },
-        {
-          "name": "replay_projection.rs",
-          "lines": 600,
-          "role": "io_shell"
-        },
-        {
-          "name": "pool_ledger/queries.rs",
-          "lines": 580,
-          "role": "io_shell"
-        },
-        {
-          "name": "replay_projection/table_checks.rs",
-          "lines": 553,
-          "role": "io_shell"
-        },
-        {
-          "name": "pool_ledger.rs",
-          "lines": 549,
-          "role": "io_shell"
-        },
-        {
-          "name": "mission_leases.rs",
-          "lines": 345,
-          "role": "io_shell"
-        },
-        {
-          "name": "replay_projection/command_group.rs",
-          "lines": 299,
-          "role": "io_shell"
-        }
-      ]
+      "tier": 3
     },
     "axon-swarm": {
       "layer": "L3 多波次 DAG 编排",
@@ -237,59 +41,7 @@
         "多 Worktree",
         "波次准入"
       ],
-      "tier": 1,
-      "topModules": [
-        {
-          "name": "orchestrator.rs",
-          "lines": 1082,
-          "role": "pure_core"
-        },
-        {
-          "name": "worktree.rs",
-          "lines": 857,
-          "role": "io_shell"
-        },
-        {
-          "name": "orchestrator/wave_merge.rs",
-          "lines": 748,
-          "role": "io_shell"
-        },
-        {
-          "name": "orchestrator/dag_merge.rs",
-          "lines": 670,
-          "role": "io_shell"
-        },
-        {
-          "name": "orchestrator/dag_wave.rs",
-          "lines": 669,
-          "role": "io_shell"
-        },
-        {
-          "name": "git_support.rs",
-          "lines": 543,
-          "role": "io_shell"
-        },
-        {
-          "name": "orchestrator/dag.rs",
-          "lines": 484,
-          "role": "io_shell"
-        },
-        {
-          "name": "dag.rs",
-          "lines": 463,
-          "role": "pure_core"
-        },
-        {
-          "name": "orchestrator/wave_exec.rs",
-          "lines": 336,
-          "role": "io_shell"
-        },
-        {
-          "name": "orchestrator/wave.rs",
-          "lines": 295,
-          "role": "io_shell"
-        }
-      ]
+      "tier": 1
     },
     "axon-core": {
       "layer": "L5 零 IO 证明内核",
@@ -300,121 +52,17 @@
         "Lean4",
         "裁判只读"
       ],
-      "tier": 4,
-      "topModules": [
-        {
-          "name": "kani_proofs.rs",
-          "lines": 1005,
-          "role": "test_helper"
-        },
-        {
-          "name": "state.rs",
-          "lines": 652,
-          "role": "pure_core"
-        },
-        {
-          "name": "state_plan.rs",
-          "lines": 631,
-          "role": "pure_core"
-        },
-        {
-          "name": "state_apply.rs",
-          "lines": 622,
-          "role": "pure_core"
-        },
-        {
-          "name": "state_plan_delivery.rs",
-          "lines": 608,
-          "role": "pure_core"
-        },
-        {
-          "name": "budget.rs",
-          "lines": 471,
-          "role": "pure_core"
-        },
-        {
-          "name": "events.rs",
-          "lines": 349,
-          "role": "pure_core"
-        },
-        {
-          "name": "path.rs",
-          "lines": 182,
-          "role": "pure_core"
-        },
-        {
-          "name": "types.rs",
-          "lines": 168,
-          "role": "pure_core"
-        },
-        {
-          "name": "error.rs",
-          "lines": 151,
-          "role": "pure_core"
-        }
-      ]
+      "tier": 4
     },
     "axon-context": {
       "layer": "L2 上下文索引与降噪",
-      "role": "Rust/JS 符号级索引、CLI 输出折叠（output_fold）、SHA-256 哈希差分读文件（read_delta）与前缀冻结缓存。",
+      "role": "Rust/JS 符号级索引、CLI 输出折叠（output_fold）、SHA-256 哈希差分读文件（read_delta）、前缀冻结缓存与撤权墓碑（revocation tombstones）。",
       "badges": [
         "符号索引",
-        "输出折叠",
+        "撤权墓碑",
         "差分读"
       ],
-      "tier": 2,
-      "topModules": [
-        {
-          "name": "rust_index.rs",
-          "lines": 795,
-          "role": "pure_core"
-        },
-        {
-          "name": "symbol_pack.rs",
-          "lines": 621,
-          "role": "io_shell"
-        },
-        {
-          "name": "rust_index/lexer.rs",
-          "lines": 394,
-          "role": "pure_core"
-        },
-        {
-          "name": "cache.rs",
-          "lines": 374,
-          "role": "io_shell"
-        },
-        {
-          "name": "index.rs",
-          "lines": 353,
-          "role": "pure_core"
-        },
-        {
-          "name": "output_fold.rs",
-          "lines": 318,
-          "role": "pure_core"
-        },
-        {
-          "name": "eval.rs",
-          "lines": 303,
-          "role": "pure_core"
-        },
-        {
-          "name": "packer.rs",
-          "lines": 280,
-          "role": "pure_core"
-        },
-        {
-          "name": "read_delta.rs",
-          "lines": 191,
-          "role": "io_shell"
-        },
-        {
-          "name": "prefix.rs",
-          "lines": 184,
-          "role": "pure_core"
-        }
-      ]
+      "tier": 2
     },
     "axon-router": {
       "layer": "L2 正交池与在线路由",
@@ -423,39 +71,7 @@
         "v4.1 无倒挂",
         "在线路由"
       ],
-      "tier": 4,
-      "topModules": [
-        {
-          "name": "online.rs",
-          "lines": 1180,
-          "role": "pure_core"
-        },
-        {
-          "name": "v41_pool.rs",
-          "lines": 735,
-          "role": "pure_core"
-        },
-        {
-          "name": "engine.rs",
-          "lines": 405,
-          "role": "pure_core"
-        },
-        {
-          "name": "types.rs",
-          "lines": 247,
-          "role": "pure_core"
-        },
-        {
-          "name": "fixture.rs",
-          "lines": 188,
-          "role": "pure_core"
-        },
-        {
-          "name": "lib.rs",
-          "lines": 32,
-          "role": "pure_core"
-        }
-      ]
+      "tier": 4
     },
     "axon-security": {
       "layer": "L4 安全预检与脱敏",
@@ -464,80 +80,16 @@
         "L0 预检",
         "密钥脱敏"
       ],
-      "tier": 3,
-      "topModules": [
-        {
-          "name": "l0_preflight/lexical.rs",
-          "lines": 718,
-          "role": "pure_core"
-        },
-        {
-          "name": "l0_command.rs",
-          "lines": 621,
-          "role": "pure_core"
-        },
-        {
-          "name": "l0_redact.rs",
-          "lines": 553,
-          "role": "pure_core"
-        },
-        {
-          "name": "l0_preflight/anti_tamper.rs",
-          "lines": 466,
-          "role": "pure_core"
-        },
-        {
-          "name": "l0_preflight.rs",
-          "lines": 303,
-          "role": "io_shell"
-        },
-        {
-          "name": "lib.rs",
-          "lines": 256,
-          "role": "pure_core"
-        }
-      ]
+      "tier": 3
     },
     "axon-bench": {
       "layer": "L4 冻结题库与执行验收",
-      "role": "冻结题库身份与顺序校验、安全约束验证及真实 `node --test --test-reporter=tap` 沙箱执行器。",
+      "role": "冻结题库身份与顺序校验、`leak_guard.rs` 防答案穿越基线守卫及真实 `node --test --test-reporter=tap` 沙箱执行器。",
       "badges": [
         "TAP 判分",
-        "题库锁指纹"
+        "防穿越守卫"
       ],
-      "tier": 3,
-      "topModules": [
-        {
-          "name": "runner.rs",
-          "lines": 893,
-          "role": "io_shell"
-        },
-        {
-          "name": "schema.rs",
-          "lines": 431,
-          "role": "io_shell"
-        },
-        {
-          "name": "validator.rs",
-          "lines": 325,
-          "role": "io_shell"
-        },
-        {
-          "name": "sandbox.rs",
-          "lines": 262,
-          "role": "io_shell"
-        },
-        {
-          "name": "builtin.rs",
-          "lines": 80,
-          "role": "pure_core"
-        },
-        {
-          "name": "lib.rs",
-          "lines": 20,
-          "role": "pure_core"
-        }
-      ]
+      "tier": 3
     },
     "axon-provider": {
       "layer": "L3/L5 HTTP/SSE 协议与熔断",
@@ -546,70 +98,17 @@
         "SSE 容错",
         "熔断限流"
       ],
-      "tier": 4,
-      "topModules": [
-        {
-          "name": "http_client.rs",
-          "lines": 644,
-          "role": "io_shell"
-        },
-        {
-          "name": "mockllm.rs",
-          "lines": 565,
-          "role": "io_shell"
-        },
-        {
-          "name": "resilience.rs",
-          "lines": 305,
-          "role": "pure_core"
-        },
-        {
-          "name": "replay.rs",
-          "lines": 213,
-          "role": "pure_core"
-        },
-        {
-          "name": "types.rs",
-          "lines": 176,
-          "role": "pure_core"
-        },
-        {
-          "name": "legacy.rs",
-          "lines": 119,
-          "role": "pure_core"
-        }
-      ]
+      "tier": 4
     },
     "axon-sandbox": {
       "layer": "L4 Windows FFI 隔离舱",
-      "role": "全仓唯一允许 `unsafe` 的 FFI 隔离舱（28 处 Windows API 调用）：LPAC 低权限容器与 Job Object 进程树资源限制。",
+      "role": "全仓唯一允许 `unsafe` 的 FFI 隔离舱（55 处 Windows API 调用）：LPAC 低权限容器、Job Object 进程树限制与创建时间戳指纹强停（`emergency_stop.rs`）。",
       "badges": [
-        "唯一 FFI (28)",
-        "LPAC + Job"
+        "唯一 FFI (55)",
+        "LPAC + Job",
+        "指纹强停"
       ],
-      "tier": 4,
-      "topModules": [
-        {
-          "name": "windows.rs",
-          "lines": 1022,
-          "role": "io_shell"
-        },
-        {
-          "name": "lib.rs",
-          "lines": 384,
-          "role": "io_shell"
-        },
-        {
-          "name": "cargo_tools.rs",
-          "lines": 245,
-          "role": "io_shell"
-        },
-        {
-          "name": "platform.rs",
-          "lines": 47,
-          "role": "io_shell"
-        }
-      ]
+      "tier": 4
     },
     "axon-monty": {
       "layer": "L4 实验性子进程（受控封存）",
@@ -618,169 +117,7 @@
         "默认阻断",
         "实验封存"
       ],
-      "tier": 3,
-      "topModules": [
-        {
-          "name": "bin/axon_monty_runner.rs",
-          "lines": 528,
-          "role": "cli_entry"
-        },
-        {
-          "name": "subprocess.rs",
-          "lines": 209,
-          "role": "io_shell"
-        },
-        {
-          "name": "lib.rs",
-          "lines": 102,
-          "role": "io_shell"
-        }
-      ]
-    },
-    "axon-ops-adapter": {
-      "layer": "客户端基础层 (ACF/Soma)",
-      "role": "纯 Rust 可插拔运维与策略适配器，负责工具适配边界封装。",
-      "badges": [
-        "零耦合",
-        "协议边界"
-      ],
-      "tier": 3,
-      "topModules": [
-        {
-          "name": "lib.rs",
-          "lines": 905,
-          "role": "pure_core"
-        }
-      ]
-    },
-    "axon-session": {
-      "layer": "客户端基础层 (ACF/Soma)",
-      "role": "客户端会话账本与确认水位线（ConfirmedWatermark）重放追踪。",
-      "badges": [
-        "零耦合",
-        "会话账本"
-      ],
-      "tier": 3,
-      "topModules": [
-        {
-          "name": "tests.rs",
-          "lines": 470,
-          "role": "test_helper"
-        },
-        {
-          "name": "ledger.rs",
-          "lines": 439,
-          "role": "io_shell"
-        },
-        {
-          "name": "lib.rs",
-          "lines": 204,
-          "role": "pure_core"
-        }
-      ]
-    },
-    "axon-protocol": {
-      "layer": "客户端基础层 (ACF/Soma)",
-      "role": "零 IO 客户端与 Ops Adapter 协议契约 `v1.0.0`（TrustTier、PromptPlan、UsageProvenance）。",
-      "badges": [
-        "零 IO",
-        "协议 v1.0.0"
-      ],
-      "tier": 4,
-      "topModules": [
-        {
-          "name": "lib.rs",
-          "lines": 608,
-          "role": "pure_core"
-        }
-      ]
-    },
-    "axon-cache": {
-      "layer": "客户端基础层 (ACF/Soma)",
-      "role": "确定性前缀规范化、SHA-256 指纹与缓存断点规划组件。",
-      "badges": [
-        "零耦合",
-        "前缀缓存"
-      ],
-      "tier": 3,
-      "topModules": [
-        {
-          "name": "lib.rs",
-          "lines": 344,
-          "role": "pure_core"
-        },
-        {
-          "name": "tests.rs",
-          "lines": 282,
-          "role": "test_helper"
-        }
-      ]
-    },
-    "axon-budget": {
-      "layer": "客户端基础层 (ACF/Soma)",
-      "role": "双轨限额与来源门禁（UsageProvenance）费用控制组件。",
-      "badges": [
-        "零耦合",
-        "预算门禁"
-      ],
-      "tier": 3,
-      "topModules": [
-        {
-          "name": "lib.rs",
-          "lines": 305,
-          "role": "pure_core"
-        },
-        {
-          "name": "tests.rs",
-          "lines": 235,
-          "role": "test_helper"
-        }
-      ]
-    },
-    "axon-memory": {
-      "layer": "客户端基础层 (ACF/Soma)",
-      "role": "客户端结构化记忆与碎片归因检索（内容摘要校验）。",
-      "badges": [
-        "零耦合",
-        "记忆检索"
-      ],
       "tier": 3
-    },
-    "axon-observability": {
-      "layer": "客户端基础层 (ACF/Soma)",
-      "role": "厂商无关的 JSONL Trace 与 Rollout 审计接收端。",
-      "badges": [
-        "零耦合",
-        "可观测审计"
-      ],
-      "tier": 3
-    },
-    "axon-live-cut": {
-      "layer": "客户端基础层 (ACF/Soma)",
-      "role": "三层动态压缩与流式折叠（Live Compact）引擎，减少未缓存输入 Token。",
-      "badges": [
-        "零耦合",
-        "动态压缩"
-      ],
-      "tier": 2
-    },
-    "axon-client-context": {
-      "layer": "客户端基础层 (ACF/Soma)",
-      "role": "客户端侧 Prompt 编排、附件内容寻址存储、TrustTier 防提权与预算硬预检。",
-      "badges": [
-        "零耦合",
-        "上下文编排"
-      ],
-      "tier": 1
-    },
-    "axon-gateway": {
-      "layer": "客户端基础层 (ACF/Soma)",
-      "role": "纯 Rust HTTP/1.1 + rustls 网关传输、增量 SSE 解码与缓存能力探测。",
-      "badges": [
-        "零耦合",
-        "纯 Rust TLS"
-      ],
-      "tier": 0
     }
   },
   "layers": [
@@ -826,10 +163,10 @@
           "x": 559,
           "w": 168,
           "title": "axon CLI 二进制",
-          "sub": "20 子命令 · 单文件",
+          "sub": "23 子命令 · 单文件",
           "tone": "blue",
           "crate": "axon-cli",
-          "desc": "单一 Rust 可执行文件承载离线执行、守护进程、恢复/重放、上下文折叠、Swarm 与浸泡压测。",
+          "desc": "单一 Rust 可执行文件承载离线执行、守护进程、恢复/重放、上下文折叠、Swarm、沙箱受管 exec 与独立 emergency-stop。",
           "paths": [
             "crates/axon-cli/src/main.rs"
           ]
@@ -877,10 +214,10 @@
           "x": 185,
           "w": 212,
           "title": "daemon/http_api",
-          "sub": "21 路由 REST/SSE/v1",
+          "sub": "28 路由 REST/SSE/v1",
           "tone": "blue",
           "crate": "axon-pool",
-          "desc": "纯 Rust 回环 HTTP/1.1 服务（无外网暴露），承载看板、槽位账本抽屉、/v1/chat/completions 兼容网关、端点管理、任务切片/归档/取消与 Mission SSE。",
+          "desc": "纯 Rust 回环 HTTP/1.1 服务（无外网暴露），承载看板、槽位账本抽屉、/api/usage/{calls,summary}、/api/resource-profile、/api/sandbox/*、/v1/chat/completions 兼容网关、端点管理、任务切片/归档/取消与 Mission SSE。",
           "paths": [
             "crates/axon-pool/src/daemon/http_api.rs",
             "crates/axon-pool/src/daemon/jobs_api.rs"
@@ -918,13 +255,12 @@
           "id": "acfproto",
           "x": 863,
           "w": 236,
-          "title": "客户端底座 · 10 Crate",
-          "sub": "真源已迁 axon-soma",
+          "title": "客户端底座（已独立）",
+          "sub": "真源唯一在 axon-soma",
           "tone": "dashed",
           "crate": "axon-protocol",
-          "desc": "protocol ~ gateway 共 10 个零耦合客户端基础 Crate。独立客户端真源已在 `axon-soma/crates/*` 演进，`axon-rs/axon-client-foundation/` 副本待核对收口。",
+          "desc": "原冻结副本 axon-client-foundation/ 已于 v0.2.0 物理移除；客户端基础层 10 Crate 唯一真源位于独立仓库 `axon-soma/crates/*`，零双份副本。",
           "paths": [
-            "axon-client-foundation/Cargo.toml",
             "axon-soma/crates/"
           ]
         }
@@ -1091,13 +427,14 @@
           "x": 411,
           "w": 212,
           "title": "axon-sandbox",
-          "sub": "LPAC + Job (唯一 FFI)",
+          "sub": "LPAC + Job + 强停 (55 FFI)",
           "tone": "amber",
           "crate": "axon-sandbox",
-          "desc": "全仓唯一允许 unsafe（28 处）的 Windows 原生隔离舱，限制子进程权限与进程树资源。",
+          "desc": "全仓唯一允许 unsafe（55 处）的 Windows 原生隔离舱，限制子进程权限、进程树资源并提供基于创建时间戳指纹的独立强停。",
           "paths": [
             "crates/axon-sandbox/src/windows.rs",
-            "crates/axon-sandbox/src/cargo_tools.rs"
+            "crates/axon-sandbox/src/cargo_tools.rs",
+            "crates/axon-sandbox/src/emergency_stop.rs"
           ]
         },
         {
@@ -1119,10 +456,10 @@
           "x": 863,
           "w": 236,
           "title": "axon-bench / monty",
-          "sub": "冻结题库 · 实验封存",
+          "sub": "防穿越题库 · 实验封存",
           "tone": "slate",
           "crate": "axon-bench",
-          "desc": "axon-bench 执行冻结题库与 TAP 判分；axon-monty 为 L3 实验解释器（默认阻断）。",
+          "desc": "axon-bench 执行冻结题库、TAP 判分与 leak_guard.rs 防答案穿越基线守卫；axon-monty 为 L3 实验解释器（默认阻断）。",
           "paths": [
             "crates/axon-bench/src/runner.rs",
             "crates/axon-monty/src/lib.rs"
@@ -1176,7 +513,7 @@
           "sub": "Lean4 · Kani · BFS",
           "tone": "teal",
           "crate": "axon-core",
-          "desc": "BudgetModel/DeliveryModel.lean + 1,005L Kani 位级证明 + protocol_model_check BFS + 906 Rust / 174 Node 测试（GitHub CI 与 axon-lab 双绿）。",
+          "desc": "BudgetModel/DeliveryModel.lean + 1,005L Kani 位级证明 + protocol_model_check BFS + 893 Rust #[test] / 178 Node / 42 Python（GitHub CI 与 axon-lab 双绿）。",
           "paths": [
             "verification/BudgetModel.lean",
             "verification/DeliveryModel.lean",
@@ -1613,6 +950,48 @@
       },
       {
         "method": "GET",
+        "path": "/api/usage/calls",
+        "src": "daemon/usage_api.rs",
+        "desc": "按时间/槽位/状态分页查询逐调用 Token、缓存、耗时与费用明细（自动脱敏）"
+      },
+      {
+        "method": "GET",
+        "path": "/api/usage/summary",
+        "src": "daemon/usage_api.rs",
+        "desc": "聚合查询逐调用用量、缓存命中率、费用与耗时分位数汇总（供 Soma 桥接）"
+      },
+      {
+        "method": "GET",
+        "path": "/api/resource-profile",
+        "src": "daemon/resource_profile_api.rs",
+        "desc": "只读查询当前三档资源模式（light/balanced/full）、槽位配额与可执行并发上限"
+      },
+      {
+        "method": "POST",
+        "path": "/api/resource-profile",
+        "src": "daemon/resource_profile_api.rs",
+        "desc": "鉴权热切换守护进程资源档位（light/balanced/full）并即时更新准入上限"
+      },
+      {
+        "method": "GET",
+        "path": "/api/sandbox/probe",
+        "src": "daemon/sandbox_api.rs",
+        "desc": "探测本机 Windows LPAC + Job Object 受管沙箱就绪状态与默认资源限制"
+      },
+      {
+        "method": "POST",
+        "path": "/api/sandbox/exec",
+        "src": "daemon/sandbox_api.rs",
+        "desc": "鉴权且限流地在 LPAC + Job Object 沙箱内执行受管工作区命令"
+      },
+      {
+        "method": "POST",
+        "path": "/api/sandbox/cancel",
+        "src": "daemon/sandbox_api.rs",
+        "desc": "鉴权取消正在运行的受管沙箱执行任务并触发进程树回收"
+      },
+      {
+        "method": "GET",
         "path": "/v1/models",
         "src": "daemon/openai_gateway.rs",
         "desc": "OpenAI 兼容模型目录（聚合算力池可用槽位模型）"
@@ -1734,6 +1113,18 @@
       {
         "name": "soak",
         "desc": "多批次离线浸泡压测（工作树/锁/余额/SQLite 重放）"
+      },
+      {
+        "name": "sandbox-probe",
+        "desc": "探测原生 OS 内核沙箱就绪状态（Windows LPAC + Job Object）"
+      },
+      {
+        "name": "sandbox-exec",
+        "desc": "在原生 LPAC + Job Object 沙箱内执行单条工作区受管命令"
+      },
+      {
+        "name": "emergency-stop",
+        "desc": "不依赖守护进程独立强停受管长作业进程组（校验创建时间戳指纹）"
       }
     ]
   },
@@ -1754,7 +1145,7 @@
       "title": "SQLite WAL 事件溯源账本",
       "tag": "持久化",
       "tone": "done",
-      "desc": "统一记录 `events`（检查点与重放投影）、`pool_ledger`（冷却/额度）、`mission_leases`（波次字典序文件租约）与 `negative_results`（脱敏负反馈）。"
+      "desc": "统一记录 `events`（检查点与重放投影）、`managed_jobs`（长作业登记与 `user_cancelled` 重启防复活）、`pool_ledger`（冷却/额度）、`mission_leases`（波次字典序文件租约）与 `negative_results`（脱敏负反馈）。"
     },
     {
       "title": "配置与密钥分离",
@@ -1772,7 +1163,7 @@
       "title": "Windows LPAC + Job Object",
       "tag": "唯一 FFI",
       "tone": "doing",
-      "desc": "`axon-sandbox/src/windows.rs` 承载全仓唯一 28 处 `unsafe` FFI，对受控命令与基准测试实施权限收敛与资源回收。"
+      "desc": "`axon-sandbox/` 承载全仓唯一 55 处 `unsafe` FFI（含 `emergency_stop.rs` 创建时间戳指纹强停），对受控命令与基准测试实施权限收敛与资源回收。"
     }
   ],
   "verification": [
@@ -1793,29 +1184,28 @@
     },
     {
       "layer": "L4 · 回归测试与健康棘轮",
-      "scope": "906 Rust #[test] + 174 Node 测试 + check_code_health.py + axon-lab",
-      "detail": "配合 `docs/REPO_MAP.md`、10 项裁判黑名单、7 代自进化（+33 测例）、Swarm v0→v2 波次评测台与 `axon-lab` 远程全套验证。"
+      "scope": "893 Rust #[test] + 178 Node + 42 Python + check_code_health.py + axon-lab",
+      "detail": "配合 `docs/REPO_MAP.md`、10 项裁判黑名单、`leak_guard` 防答案穿越守卫、误导经验反向计分与 `axon-lab` 远程全套验证。"
     }
   ],
   "boundaries": {
     "live": [
-      "12 个 `axon-rs` 引擎 Crate（极速对冲调度、Standby Worktree 池、硬核增强 v3、沙箱与单二进制 `axon`）",
-      "独立客户端仓 `axon-soma`（13 Crate / 35,936 行 / 294 测试：`soma-core` + `soma-tui` + `soma-desktop` + 扩展契约 v1 / `mcp.stdio.v1`）",
-      "`127.0.0.1:4771` 守护进程（PID 23052）、10 MCP 工具、21 HTTP/SSE/OpenAI 路由与槽位 Token 账本抽屉看板",
+      "12 个 `axon-rs` 纯引擎 Crate（`v0.2.1` + `v0.2.2` 基线 `bc5d7bd`，`prod=0 / inline_test=0 / unwrap=0`）",
+      "`127.0.0.1:4771` 守护进程（PID 73468，SHA256 `ea26c11698d3...`）、10 MCP、28 HTTP/SSE/OpenAI 路由、23 CLI（含独立 `emergency-stop`）",
+      "`v0.2.0` 已正式公开（`DongLiKVK/AXON` PUBLIC），`v0.2.1` 四平台 Draft Release `#51988639290` 6/6 全绿（9 资产待 Publish）",
       "v3 12 题长程纯商业付费 API（`relay-tier`）Gfg CSV 终审通过（`12/12`、`-80.25%` 实付、`0` 强脑、`-15.7%` 耗时）",
-      "4 层验证护栏（GitHub CI + `axon-lab` 双重 Lean4 / Kani 6/6 / BFS / 906+174 测试全绿）、0 违规健康棘轮与 Swarm 波次自进化"
+      "4 层验证护栏（GitHub CI + `axon-lab` 双重 Lean4 / Kani 6/6 / BFS / 893 Rust + 178 Node + 42 Python）与 0 违规健康棘轮"
     ],
     "paused": [
-      "`axon-rs/axon-client-foundation/`（10 Crate 副本）与 `axon-soma/crates/` 双份真源待核对收口",
-      "Swarm v0→v2 波次 Gfg CSV 真实账单终审与跨多家商业供应商多日复测",
-      "`wt_standby_*` 预热工作树留存对 3 条旧集成测试工作树目录计数断言（2!=1）的过滤收口",
-      "余下 9 个棘轮上限文件（最大 1,488 行）继续压降至 1,200 行以下并收紧 13 条 `ratchet_warns`"
+      "`v0.2.1` Draft Release `#51988639290` 待人工复核点 Publish，`v0.2.2` 基线 `bc5d7bd` 领先 `origin/main` 1 个提交待推送",
+      "Day 2 Google 官方账单 CSV 终审（7→8）与 Swarm v0→v2 / 多商业供应商长周期核账",
+      "余 18 项 `long_fn_budgets` 与 31 条 >800L 软告警持续收敛（`prod_line_ceilings` 已归零）"
     ],
     "deferred": [
       "`axon-monty` L3 实验解释器（默认阻断，受控封存）",
       "网页端非官方 DOM/Cookie 桥接（禁止进入自动化 Swarm 算力池，仅限人工只读参谋）",
       "跨机公网远端算力节点池（当前本机已接通局域网 `axon-lab` Linux 编译/形式化验证卸载节点）",
-      "L3 虚拟机级隔离后端、跨进程全局硬急停与主动 CLI 探针（明确禁止）"
+      "L3 虚拟机级隔离后端、跨运行磁盘写入配额与物理断电级故障注入（独立 `emergency-stop` 已于 `bc5d7bd` 落地）"
     ]
   },
   "evolutionCompare": [
@@ -1880,13 +1270,13 @@
     "edition": "Rust 2024 · MSRV 1.89",
     "unsafePolicy": "unsafe_code = \"forbid\"（全仓零 unsafe）",
     "protocolBoundary": "MCP (10 工具) + HTTP/SSE :4771 · 零代码耦合",
-    "commit": "6a1609e",
-    "branch": "feat/soma-harness-v3",
+    "commit": "cf73c73",
+    "branch": "main",
     "totals": {
       "crates": 13,
-      "files": 68,
-      "prodLines": 35936,
-      "tests": 294,
+      "files": 169,
+      "prodLines": 78557,
+      "tests": 713,
       "unsafeCount": 0
     },
     "crates": [
@@ -1894,92 +1284,92 @@
         "name": "axon-budget",
         "path": "crates/axon-budget",
         "layer": "L1",
-        "role": "双轨预算上限与 UsageProvenance 费用门禁",
+        "role": "双轨预算上限、外部 CSV/JSON 账单对账与 UsageProvenance 费用门禁",
         "badges": [
           "预算门禁"
         ],
-        "files": 2,
-        "prodLines": 302,
-        "tests": 7,
+        "files": 4,
+        "prodLines": 2378,
+        "tests": 30,
         "unsafeCount": 0
       },
       {
         "name": "axon-cache",
         "path": "crates/axon-cache",
         "layer": "L1",
-        "role": "前缀规范化、SHA-256 指纹与缓存断点规划",
+        "role": "前缀规范化、SHA-256 指纹、缓存键漂移监测与断点规划",
         "badges": [
           "前缀缓存"
         ],
-        "files": 2,
-        "prodLines": 356,
-        "tests": 7,
+        "files": 4,
+        "prodLines": 708,
+        "tests": 14,
         "unsafeCount": 0
       },
       {
         "name": "axon-client-context",
         "path": "crates/axon-client-context",
         "layer": "L3",
-        "role": "Prompt 编排、附件寻址、防提权与预算硬预检",
+        "role": "Prompt 编排、渐进式工具加载、附件寻址与预算硬预检",
         "badges": [
           "上下文"
         ],
-        "files": 3,
-        "prodLines": 339,
-        "tests": 9,
+        "files": 4,
+        "prodLines": 537,
+        "tests": 11,
         "unsafeCount": 0
       },
       {
         "name": "axon-gateway",
         "path": "crates/axon-gateway",
         "layer": "L4",
-        "role": "纯 Rust HTTP/1.1 + rustls 网关、SSE 解码与缓存探测",
+        "role": "纯 Rust HTTP/1.1 + rustls 四协议网关、分层路由、pre-delta 回退与 SSE EOF fail-closed",
         "badges": [
           "纯 Rust TLS"
         ],
-        "files": 4,
-        "prodLines": 1140,
-        "tests": 14,
+        "files": 10,
+        "prodLines": 8281,
+        "tests": 81,
         "unsafeCount": 0
       },
       {
         "name": "axon-live-cut",
         "path": "crates/axon-live-cut",
         "layer": "L2",
-        "role": "三层动态压缩与折叠（Live Compact）引擎",
+        "role": "三层动态压缩（Live Compact）与语义折叠引擎",
         "badges": [
           "省 Token",
           "压缩"
         ],
-        "files": 7,
-        "prodLines": 2530,
-        "tests": 17,
+        "files": 12,
+        "prodLines": 3873,
+        "tests": 26,
         "unsafeCount": 0
       },
       {
         "name": "axon-memory",
         "path": "crates/axon-memory",
         "layer": "L1",
-        "role": "客户端结构化记忆与碎片归因检索",
+        "role": "跨会话结构化记忆（auto_memory_recall）与轨迹自进化器",
         "badges": [
           "记忆"
         ],
-        "files": 3,
-        "prodLines": 453,
-        "tests": 8,
+        "files": 5,
+        "prodLines": 1894,
+        "tests": 16,
         "unsafeCount": 0
       },
       {
         "name": "axon-observability",
         "path": "crates/axon-observability",
         "layer": "L1",
-        "role": "厂商无关 JSONL Trace 与 Rollout 审计接收端",
+        "role": "厂商无关 JSONL Trace 与 Real/Simulated 溯源核账接收端",
         "badges": [
           "审计"
         ],
-        "files": 3,
-        "prodLines": 351,
-        "tests": 11,
+        "files": 4,
+        "prodLines": 1391,
+        "tests": 17,
         "unsafeCount": 0
       },
       {
@@ -1991,8 +1381,8 @@
           "适配层"
         ],
         "files": 2,
-        "prodLines": 594,
-        "tests": 8,
+        "prodLines": 1290,
+        "tests": 16,
         "unsafeCount": 0
       },
       {
@@ -2005,61 +1395,61 @@
           "协议"
         ],
         "files": 1,
-        "prodLines": 666,
-        "tests": 7,
+        "prodLines": 1008,
+        "tests": 12,
         "unsafeCount": 0
       },
       {
         "name": "axon-session",
         "path": "crates/axon-session",
         "layer": "L1",
-        "role": "会话账本、SessionMode 与确认水位线重放",
+        "role": "追加式 JSONL 会话账本、截断尾恢复与确认水位线重放",
         "badges": [
           "会话账本"
         ],
-        "files": 3,
-        "prodLines": 451,
-        "tests": 6,
+        "files": 4,
+        "prodLines": 1195,
+        "tests": 13,
         "unsafeCount": 0
       },
       {
         "name": "soma-core",
         "path": "crates/soma-core",
         "layer": "Core",
-        "role": "回环本地会话桥接守护进程、原生 OpenAI 工具循环与热交接运行时",
+        "role": "单核会话桥(:4780)、W4–W8 零摩擦执行(Git Bash/Niubash)、异构 DAG 竞速与稳定性治理",
         "badges": [
           "单核",
           "MCP/HTTP"
         ],
-        "files": 10,
-        "prodLines": 8013,
-        "tests": 53,
+        "files": 90,
+        "prodLines": 43365,
+        "tests": 401,
         "unsafeCount": 0
       },
       {
         "name": "soma-desktop",
         "path": "apps/soma-desktop",
         "layer": "App",
-        "role": "纯 Rust 双模桌面工作台服务与原生 Webview 启动壳",
+        "role": "纯 Rust 双模桌面工作台（12 UI / 12,460 行，0 innerHTML）与代码审查/时间线",
         "badges": [
           "Desktop"
         ],
-        "files": 6,
-        "prodLines": 1192,
-        "tests": 9,
+        "files": 10,
+        "prodLines": 2334,
+        "tests": 20,
         "unsafeCount": 0
       },
       {
         "name": "soma-tui",
         "path": "apps/soma-tui",
         "layer": "App",
-        "role": "原生纯 Rust 终端界面（ratatui）：并排 Diff、缓存/TPS 条、@file 补全与 /doctor",
+        "role": "原生纯 Rust 终端（ratatui）+ 统一 soma CLI / doctor / migrate / resume",
         "badges": [
           "TUI"
         ],
-        "files": 8,
-        "prodLines": 3546,
-        "tests": 16,
+        "files": 19,
+        "prodLines": 10303,
+        "tests": 56,
         "unsafeCount": 0
       }
     ],

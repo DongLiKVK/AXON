@@ -1086,6 +1086,69 @@
           "subject": "feat(scripts): add axon-lab remote test and formal verification runner"
         }
       ]
+    },
+    {
+      "name": "v0.2.0 公开版与 30 轮自举",
+      "hash": "1252117",
+      "title": "30 轮免费池自举清零巨石与 unwrap、物理移除 ACF、v3 核账 -80.25% 并正式公开",
+      "change": "完成 30 轮 free_pool 自举（prod=0/inline_test=0/unwrap=0），物理剥离冻结 ACF 收口 12 纯引擎 Crate，落地 release.yml 与安装器并修复排除槽位 pending 竞速。",
+      "test": "Release #51958731252 4/4 全绿 · LAN 50 并发 100%",
+      "proof": "v3 纯商业 A/B 12/12 实付 -80.25% · 仓库切 PUBLIC",
+      "detail": "Win/Linux 安装包与 SHA256SUMS.txt 已上线；LAN 7 节点峰值 513.52 tok/s（P95 6.74s）。",
+      "commits": [
+        {
+          "id": "1252117",
+          "time": 1798293988000,
+          "subject": "fix(pool): account for excluded-slot free capacity in pending writer admission"
+        }
+      ]
+    },
+    {
+      "name": "v0.2.1 四平台与用量透明化",
+      "hash": "76a230d",
+      "title": "macOS 双架构发布矩阵、逐调用用量 API、严格 FIFO 与 Draft Release",
+      "change": "新增 macos-latest 双架构（arm64/x86_64）4 平台发布矩阵、/api/usage/{calls,summary} 逐调用用量接口、同槽严格 FIFO、Lean elan 下载重试与 install.sh 回归测试。",
+      "test": "Release #51988639290 6/6 全绿（9 资产）",
+      "proof": "test_install_scripts 6/6 · 严格 FIFO 回归绿",
+      "detail": "Draft Release 已挂载 4 平台包 + 4 build-identity.json + SHA256SUMS.txt，待人工复核 Publish。",
+      "commits": [
+        {
+          "id": "b35b037",
+          "time": 1798297453000,
+          "subject": "fix(pool,ci): enforce strict same-slot FIFO under lock and retry Lean elan install"
+        },
+        {
+          "id": "3345a61",
+          "time": 1798305104000,
+          "subject": "ci(release): add macOS dual-arch matrix and cold-start install checks"
+        },
+        {
+          "id": "95fb0e0",
+          "time": 1798305368000,
+          "subject": "feat(pool): add per-call usage and summary APIs for Soma bridge"
+        },
+        {
+          "id": "76a230d",
+          "time": 1798309073000,
+          "subject": "chore(release): bump workspace version to 0.2.1 and update CHANGELOG"
+        }
+      ]
+    },
+    {
+      "name": "v0.2.2 韧性与防穿越基线",
+      "hash": "bc5d7bd",
+      "title": "三档资源模式、独立强停 CLI、外写回执对账与防穿越评测",
+      "change": "WP-1 三档 ResourceProfile 与 /api/resource-profile；WP-2 managed_jobs、user_cancelled 防复活与独立 axon emergency-stop CLI；WP-3 外写回执对账与 axon-context 撤权墓碑；WP-4 axon-bench 防穿越守卫与进化误导经验反向计分。",
+      "test": "Rust 131 套件 876/876 过 · 进化单测 20/20",
+      "proof": ":4771 热切 PID 73468 · check_code_health 0 违规",
+      "detail": "cli=23、http=28、mcp=10、unsafe=55（仅 axon-sandbox）、unwrap=0；领先 origin/main 1 个提交。",
+      "commits": [
+        {
+          "id": "bc5d7bd",
+          "time": 1798313870000,
+          "subject": "feat(v0.2.2): add resource profiles, emergency-stop, write receipt reconciliation, and anti-leakage eval"
+        }
+      ]
     }
   ],
   "fixes": [
@@ -1096,14 +1159,14 @@
     "c4b9fc8　按请求预算运行同批任务对照，补充进程中断测试。"
   ],
   "seed": {
-    "stamp": 1798243500000,
-    "version": "v0.2.0-rc.1",
-    "head": "d0aad64",
+    "stamp": 1798313870000,
+    "version": "v0.2.1",
+    "head": "bc5d7bd",
     "branch": "main",
     "pm": 1797904597493,
     "mm": 1797904597928,
     "qm": 1797931093800,
-    "rs": 344,
+    "rs": 370,
     "runCount": 850,
     "dirty": 0,
     "gitOK": true,

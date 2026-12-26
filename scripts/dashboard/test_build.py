@@ -146,6 +146,15 @@ class DashboardBuildTests(unittest.TestCase):
 
         html = self.output_html.read_text(encoding="utf-8")
         self.assertEqual(html.count('id="axonIterations"'), 1)
+        for token in (
+            'data-domain-nav="engine"',
+            'data-domain-nav="client"',
+            'data-domain-nav="site"',
+            'id="domainSubbar"',
+            'id="tab-client-arch"',
+            'id="tab-site-arch"',
+        ):
+            self.assertIn(token, html, f"Expected three-domain token {token} in generated HTML")
 
         iter_match = ITERATIONS_RE.search(html)
         self.assertIsNotNone(iter_match, "Missing axonIterations script tag")
@@ -182,7 +191,7 @@ class DashboardBuildTests(unittest.TestCase):
         self.assertEqual(len(peers), 8, f"Expected 8 peers, got {len(peers)}")
         self.assertEqual(len(idea_nodes), 76, f"Expected 76 idea journal nodes, got {len(idea_nodes)}")
         self.assertEqual(len(rounds), 4, f"Expected 4 QA rounds, got {len(rounds)}")
-        self.assertEqual(len(releases), 32, f"Expected 32 releases, got {len(releases)}")
+        self.assertEqual(len(releases), 35, f"Expected 35 releases, got {len(releases)}")
 
         health_crates = _pick_list(app_data.get("health", {}), "crates")
         self.assertEqual(len(health_crates), expected_crates, f"Expected {expected_crates} health crates, got {len(health_crates)}")
@@ -204,14 +213,14 @@ class DashboardBuildTests(unittest.TestCase):
             self.assertIn("metrics", tk)
             self.assertIn("dirtyFiles", tk)
 
-        # Assert total HTML size excluding events.jsonl payload is < 680_000 bytes
+        # Assert total HTML size excluding events.jsonl payload is < 720_000 bytes
         html_size = len(html.encode("utf-8"))
         events_payload_size = len(iterations_raw.encode("utf-8"))
         net_size = html_size - events_payload_size
         self.assertLess(
             net_size,
-            680_000,
-            f"HTML size excluding events payload ({net_size} bytes) must be < 680,000 bytes",
+            720_000,
+            f"HTML size excluding events payload ({net_size} bytes) must be < 720,000 bytes",
         )
 
     def test_assembled_js_syntax(self) -> None:

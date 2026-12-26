@@ -1,4 +1,4 @@
-/* 01-core.js — Shared utilities, routing, state, live sync & global delegation */
+/* 01-core.js — Two-tier Three-Domain Router, shared utilities, live sync & global delegation */
 
 const $ = id => document.getElementById(String(id || "").replace(/^#/, ""));
 const APP = JSON.parse($("axonAppData").textContent);
@@ -17,7 +17,7 @@ const put = (id, v) => {
   if (el) el.textContent = v ?? "";
 };
 
-const fmtCode = s => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>");
+const fmtCode = s => esc(s).replace(/\x60([^\x60]+)\x60/g, "<code>$1</code>");
 
 const fmtDate = v => {
   if (!v) return "—";
@@ -57,18 +57,22 @@ const fmtRelTime = v => {
   return fmtStamp(ts);
 };
 
+function classifyIterationTrack(ev) {
+  if (!ev) return "engine";
+  const blob = `${ev.area || ""} ${ev.title || ""} ${ev.change || ""} ${ev.ref || ""}`.toLowerCase();
+  if (/axon-soma-site|axonsoma\.com|官网|leaderboard\.v1|releases\.json|publish_site_data|i18n\.js|og-card|nginx-soma/.test(blob)) return "site";
+  if (/axon-soma|soma-core|soma-tui|soma-desktop|soma harness|eval_suite|harnesstax|head_to_head|\bsoma\b/.test(blob)) return "client";
+  return "engine";
+}
+
 let _toastTimer = null;
 function toast(msg) {
   const el = $("toast");
   if (!el) return;
   el.textContent = String(msg ?? "");
   el.hidden = false;
-  el.classList.add("show");
-  el.classList.remove("hidden");
   if (_toastTimer) clearTimeout(_toastTimer);
   _toastTimer = setTimeout(() => {
-    el.classList.remove("show");
-    el.classList.add("hidden");
     el.hidden = true;
     _toastTimer = null;
   }, 2600);
@@ -123,26 +127,103 @@ async function copyText(str) {
   return false;
 }
 
-const TABS = ["overview", "architecture", "quality", "soma", "journal", "archive"];
+const PANELS = ["overview", "architecture", "client-arch", "site-arch", "quality", "soma", "journal", "archive"];
 
-const LEGACY_HASH_MAP = {
-  home: ["overview", "all"],
-  all: ["overview", "all"],
-  tracks: ["overview", "all"],
-  engine: ["overview", "engine"],
-  client: ["overview", "client"],
-  site: ["overview", "site"],
-  currentArch: ["architecture", "layers"],
-  health: ["quality", "overview"],
-  abilities: ["quality", "abilities"],
-  iterations: ["journal", "iterations"],
-  ideas: ["journal", "ideas"],
-  rounds: ["archive", "rounds"],
-  versions: ["archive", "versions"],
-  records: ["archive", "records"],
-  soma: ["soma", "peers"],
-  somaPeers: ["soma", "peers"],
-  harness: ["soma", "peers"]
+const DOMAIN_CONFIG = {
+  hub: {
+    title: "AXON 全景门户",
+    tag: "三域总览",
+    sub: "引擎核 · 客户端 · 官网 协同视图",
+    defaultPage: "overview",
+    pages: [
+      { id: "overview", label: "三大主页总览", panel: "overview", makeArg: () => "hub", badge: () => "3 域" },
+      { id: "ideas", label: "初心、想法地图与试算", panel: "journal", makeArg: v => ({ mode: "ideas", view: v || "" }), badge: () => `${(APP.ideas && Array.isArray(APP.ideas.journal) ? APP.ideas.journal.length : 76)}` },
+      { id: "iterations", label: "三线全量迭代", panel: "journal", makeArg: () => ({ mode: "iterations", track: "all" }), badge: () => `${uniqueLatestIterations(state.iterations).length}` }
+    ]
+  },
+  engine: {
+    title: "引擎核 · Axon Rust",
+    tag: "引擎核",
+    repoKey: "engine",
+    defaultPage: "overview",
+    pages: [
+      { id: "overview", label: "引擎概览", panel: "overview", makeArg: () => "engine" },
+      { id: "arch", label: "引擎架构", panel: "architecture", makeArg: v => v || "layers", badge: () => `${(APP.architecture && APP.architecture.totals && APP.architecture.totals.crates) || 12} Crates` },
+      { id: "quality", label: "健康与 17 维", panel: "quality", makeArg: v => v || "overview", badge: () => `${(APP.health && APP.health.overallScore) || "91.5"}` },
+      { id: "iterations", label: "引擎迭代", panel: "journal", makeArg: () => ({ mode: "iterations", track: "engine" }), badge: () => `${countIterationsFor("engine")}` },
+      { id: "archive", label: "验收与版本档案", panel: "archive", makeArg: v => v || "rounds", badge: () => `${(APP.archive && Array.isArray(APP.archive.versions) ? APP.archive.versions.length : 32)} 版` }
+    ]
+  },
+  client: {
+    title: "客户端 · Axon Soma",
+    tag: "客户端",
+    repoKey: "client",
+    defaultPage: "overview",
+    pages: [
+      { id: "overview", label: "客户端概览", panel: "overview", makeArg: () => "client" },
+      { id: "arch", label: "客户端架构", panel: "client-arch", makeArg: v => v || "layers", badge: () => `${((APP.architecture && APP.architecture.clientRepo && Array.isArray(APP.architecture.clientRepo.crates)) ? APP.architecture.clientRepo.crates.length : 13)} Crates` },
+      { id: "harness", label: "Harness 14 维评测", panel: "soma", makeArg: v => v || "peers", badge: () => `${(APP.somaHarness && APP.somaHarness.meta && APP.somaHarness.meta.overallScore) || "84.2"}` },
+      { id: "iterations", label: "客户端迭代", panel: "journal", makeArg: () => ({ mode: "iterations", track: "client" }), badge: () => `${countIterationsFor("client")}` }
+    ]
+  },
+  site: {
+    title: "官网 · axonsoma.com",
+    tag: "官网",
+    repoKey: "site",
+    defaultPage: "overview",
+    pages: [
+      { id: "overview", label: "官网概览", panel: "overview", makeArg: () => "site" },
+      { id: "arch", label: "官网架构", panel: "site-arch", makeArg: v => v || "layers", badge: () => "4 层静态" },
+      { id: "data", label: "榜单与四平台分发", panel: "overview", makeArg: () => "site-data", badge: () => "H2H · 4 端" },
+      { id: "iterations", label: "官网迭代", panel: "journal", makeArg: () => ({ mode: "iterations", track: "site" }), badge: () => `${countIterationsFor("site")}` }
+    ]
+  }
+};
+
+const LEGACY_ROUTE_MAP = {
+  home: ["hub", "overview", ""],
+  all: ["hub", "overview", ""],
+  tracks: ["hub", "overview", ""],
+  overview: ["hub", "overview", ""],
+  "overview:all": ["hub", "overview", ""],
+  "overview:engine": ["engine", "overview", ""],
+  "overview:client": ["client", "overview", ""],
+  "overview:site": ["site", "overview", ""],
+  engine: ["engine", "overview", ""],
+  client: ["client", "overview", ""],
+  site: ["site", "overview", ""],
+  architecture: ["engine", "arch", "layers"],
+  currentArch: ["engine", "arch", "layers"],
+  "architecture:layers": ["engine", "arch", "layers"],
+  "architecture:pipeline": ["engine", "arch", "pipeline"],
+  "architecture:dag": ["engine", "arch", "dag"],
+  "architecture:compare": ["engine", "arch", "compare"],
+  "architecture:client": ["client", "arch", "layers"],
+  quality: ["engine", "quality", "overview"],
+  health: ["engine", "quality", "overview"],
+  abilities: ["engine", "quality", "abilities"],
+  "quality:overview": ["engine", "quality", "overview"],
+  "quality:abilities": ["engine", "quality", "abilities"],
+  "quality:peers": ["engine", "quality", "peers"],
+  soma: ["client", "harness", "peers"],
+  somaPeers: ["client", "harness", "peers"],
+  harness: ["client", "harness", "peers"],
+  "soma:peers": ["client", "harness", "peers"],
+  "soma:overview": ["client", "harness", "overview"],
+  "soma:dims": ["client", "harness", "dims"],
+  journal: ["hub", "iterations", ""],
+  iterations: ["hub", "iterations", ""],
+  "journal:iterations": ["hub", "iterations", ""],
+  ideas: ["hub", "ideas", ""],
+  "journal:ideas": ["hub", "ideas", ""],
+  "journal:calc": ["hub", "ideas", "calc"],
+  archive: ["engine", "archive", "rounds"],
+  rounds: ["engine", "archive", "rounds"],
+  versions: ["engine", "archive", "versions"],
+  records: ["engine", "archive", "records"],
+  "archive:rounds": ["engine", "archive", "rounds"],
+  "archive:versions": ["engine", "archive", "versions"],
+  "archive:records": ["engine", "archive", "records"]
 };
 
 const _tabRegistry = Object.create(null);
@@ -174,91 +255,15 @@ const state = {
   abilityRuns: [],
   memoryScan: "",
   dirHandle: null,
-  route: { tab: "overview", sub: "" },
+  route: { domain: "hub", page: "overview", view: "", panel: "overview" },
   lastSyncAt: null
 };
 
-function registerTab(name, api) {
-  if (!name || !api) return;
-  _tabRegistry[name] = (typeof api === "function") ? { render: api, onLive: null, onShow: null } : api;
-}
-
-function parseRoute(rawHash) {
-  let clean = String(rawHash ?? location.hash ?? "").replace(/^#\/?/, "").trim();
-  try {
-    clean = decodeURIComponent(clean);
-  } catch (_) {
-    // keep raw string
-  }
-  if (!clean) return ["overview", ""];
-
-  if (Object.prototype.hasOwnProperty.call(LEGACY_HASH_MAP, clean)) {
-    return LEGACY_HASH_MAP[clean].slice();
-  }
-
-  if (/^milestone-[0-9a-fA-F]+$/i.test(clean)) {
-    window._pendingMilestone = clean;
-    return ["archive", "versions"];
-  }
-
-  const slashIdx = clean.indexOf("/");
-  const tabPart = slashIdx >= 0 ? clean.slice(0, slashIdx) : clean;
-  const subPart = slashIdx >= 0 ? clean.slice(slashIdx + 1) : "";
-
-  if (TABS.includes(tabPart)) {
-    return [tabPart, subPart];
-  }
-
-  if (Object.prototype.hasOwnProperty.call(LEGACY_HASH_MAP, tabPart)) {
-    const mapped = LEGACY_HASH_MAP[tabPart];
-    return [mapped[0], subPart || mapped[1]];
-  }
-
-  return ["overview", ""];
-}
-
-function applyRoute() {
-  const [tab, sub] = parseRoute(location.hash);
-  const prevTab = state.route.tab;
-  state.route = { tab, sub };
-
-  document.querySelectorAll(".nav-tabs button[data-nav]").forEach(btn => {
-    const active = btn.dataset.nav === tab;
-    if (active) {
-      btn.setAttribute("aria-current", "true");
-    } else {
-      btn.removeAttribute("aria-current");
-    }
-    btn.classList.toggle("active", active);
-  });
-
-  for (const name of TABS) {
-    const panel = $(`tab-${name}`);
-    if (panel) { const hide = (name !== tab); panel.hidden = hide; panel.classList.toggle("hidden", hide); }
-  }
-
-  const api = _tabRegistry[tab];
-  if (api && typeof api.render === "function") {
-    api.render(sub);
-  }
-  if (api && typeof api.onShow === "function") {
-    api.onShow(sub);
-  }
-
-  if (prevTab !== tab && typeof window.scrollTo === "function") {
-    window.scrollTo({ top: 0, behavior: "instant" });
-  }
-}
-
-function navigate(tab, sub = "") {
-  const targetTab = TABS.includes(tab) ? tab : "overview";
-  const targetSub = sub ? String(sub) : "";
-  const nextHash = `#${targetTab}${targetSub ? "/" + targetSub : ""}`;
-  if (location.hash !== nextHash) {
-    location.hash = nextHash;
-  } else {
-    applyRoute();
-  }
+function getTrackData(key) {
+  const live = (state.live.tracks && state.live.tracks[key]) || null;
+  const base = (APP.tracks && APP.tracks.items && APP.tracks.items[key]) || {};
+  if (!live) return { ...base, id: key, metrics: base.metrics || {} };
+  return { ...base, ...live, id: key, metrics: { ...(base.metrics || {}), ...(live.metrics || {}) } };
 }
 
 function uniqueLatestIterations(list) {
@@ -268,44 +273,211 @@ function uniqueLatestIterations(list) {
     const ev = items[i];
     if (!ev || !ev.id) continue;
     const prev = byId.get(ev.id);
-    if (!prev) {
-      byId.set(ev.id, ev);
-      continue;
-    }
-    const prevTime = Date.parse(prev.time || 0) || 0;
-    const curTime = Date.parse(ev.time || 0) || 0;
-    if (curTime >= prevTime) {
+    if (!prev || (Date.parse(ev.time || 0) || 0) >= (Date.parse(prev.time || 0) || 0)) {
       byId.set(ev.id, ev);
     }
   }
-  return Array.from(byId.values()).sort((a, b) => {
-    const ta = Date.parse(a.time || 0) || 0;
-    const tb = Date.parse(b.time || 0) || 0;
-    return tb - ta;
+  return Array.from(byId.values()).sort((a, b) => (Date.parse(b.time || 0) || 0) - (Date.parse(a.time || 0) || 0));
+}
+
+function countIterationsFor(trackKey) {
+  const list = uniqueLatestIterations(state.iterations);
+  if (!trackKey || trackKey === "all") return list.length;
+  return list.filter(ev => classifyIterationTrack(ev) === trackKey).length;
+}
+
+function registerTab(name, api) {
+  if (!name || !api) return;
+  _tabRegistry[name] = (typeof api === "function") ? { render: api, onLive: null, onShow: null } : api;
+}
+
+function parseRoute(rawInput) {
+  let clean = String(rawInput ?? location.hash ?? "").replace(/^#\/?/, "").trim();
+  try { clean = decodeURIComponent(clean); } catch (_) { /* keep raw */ }
+  if (!clean) return { domain: "hub", page: "overview", view: "" };
+
+  if (Object.prototype.hasOwnProperty.call(LEGACY_ROUTE_MAP, clean)) {
+    const [d, p, v] = LEGACY_ROUTE_MAP[clean];
+    return { domain: d, page: p, view: v };
+  }
+
+  const normalized = clean.replace(/^([a-zA-Z]+):([a-zA-Z0-9_-]+)$/, "$1/$2");
+  if (Object.prototype.hasOwnProperty.call(LEGACY_ROUTE_MAP, clean.replace("/", ":"))) {
+    const [d, p, v] = LEGACY_ROUTE_MAP[clean.replace("/", ":")];
+    return { domain: d, page: p, view: v };
+  }
+
+  if (/^milestone-[0-9a-fA-F]+$/i.test(clean)) {
+    window._pendingMilestone = clean;
+    return { domain: "engine", page: "archive", view: "versions" };
+  }
+
+  const slashIdx = normalized.indexOf("/");
+  const first = slashIdx >= 0 ? normalized.slice(0, slashIdx) : normalized;
+  const rest = slashIdx >= 0 ? normalized.slice(slashIdx + 1) : "";
+
+  if (Object.prototype.hasOwnProperty.call(DOMAIN_CONFIG, first)) {
+    const cfg = DOMAIN_CONFIG[first];
+    const colonIdx = rest.indexOf(":");
+    const rawPage = colonIdx >= 0 ? rest.slice(0, colonIdx) : rest;
+    const view = colonIdx >= 0 ? rest.slice(colonIdx + 1) : "";
+    const matched = cfg.pages.find(p => p.id === rawPage) || cfg.pages[0];
+    return { domain: first, page: matched.id, view };
+  }
+
+  return { domain: "hub", page: "overview", view: "" };
+}
+
+function formatRouteHash(domain, page, view) {
+  const cfg = DOMAIN_CONFIG[domain] || DOMAIN_CONFIG.hub;
+  const matched = cfg.pages.find(p => p.id === page) || cfg.pages[0];
+  return `#${domain}/${matched.id}${view ? ":" + view : ""}`;
+}
+
+function formatNavTrackBadge(key) {
+  const t = getTrackData(key);
+  if (t.online === false) return { text: "离线", cls: "warn" };
+  const parts = [];
+  let cls = "ok";
+  if (t.ahead > 0) { parts.push(`+${t.ahead}未推`); cls = "warn"; }
+  if (t.dirty > 0) { parts.push(`${t.dirty}改`); cls = "warn"; }
+  if (parts.length) return { text: parts.join("·"), cls };
+  if (t.head) return { text: String(t.head).slice(0, 7), cls: "ok" };
+  return { text: key === "site" ? "静态门户" : `v${(t.metrics && t.metrics.version) || "0.1"}`, cls: "" };
+}
+
+function updateDomainChrome() {
+  const { domain, page } = state.route;
+  document.body.dataset.domain = domain;
+
+  document.querySelectorAll("[data-domain-nav]").forEach(el => {
+    const active = el.dataset.domainNav === domain;
+    if (active) el.setAttribute("aria-current", "page");
+    else el.removeAttribute("aria-current");
   });
+
+  for (const key of ["engine", "client", "site"]) {
+    const badgeEl = $(`navBadge-${key}`);
+    if (badgeEl) {
+      const b = formatNavTrackBadge(key);
+      badgeEl.textContent = b.text;
+      badgeEl.className = `domain-meta${b.cls ? " " + b.cls : ""}`;
+    }
+  }
+
+  const svc = state.live.services || {};
+  const svcWrap = $("topSvcWrap");
+  if (svcWrap) {
+    const hasSvc = typeof svc.pool4771 === "boolean" || typeof svc.soma4780 === "boolean";
+    svcWrap.hidden = !hasSvc;
+    if (hasSvc) {
+      svcWrap.innerHTML =
+        `<span class="svc-pill ${svc.pool4771 ? "up" : ""}" title="引擎核 :4771 算力池与沙箱服务"><span class="sdot"></span>:4771 ${svc.pool4771 ? "UP" : "OFF"}</span>` +
+        `<span class="svc-pill ${svc.soma4780 ? "up" : ""}" title="客户端 :4780 会话桥服务"><span class="sdot"></span>:4780 ${svc.soma4780 ? "UP" : "OFF"}</span>`;
+    }
+  }
+
+  const cfg = DOMAIN_CONFIG[domain] || DOMAIN_CONFIG.hub;
+  const subbar = $("domainSubbar");
+  if (!subbar) return;
+
+  let gitInfo = cfg.sub || "";
+  if (cfg.repoKey) {
+    const t = getTrackData(cfg.repoKey);
+    const repoLabel = t.repoName || cfg.repoKey;
+    const sha = t.head ? String(t.head).slice(0, 7) : "—";
+    gitInfo = `${repoLabel} · ${t.branch || "main"}@${sha}`;
+  }
+
+  subbar.innerHTML =
+    `<div class="subbar-crumb">` +
+      `<span class="subbar-tag">${domain !== "hub" ? `<span class="domain-dot ${esc(domain)}" aria-hidden="true"></span>` : ""}${esc(cfg.tag)}</span>` +
+      `<span class="subbar-git">${esc(gitInfo)}</span>` +
+    `</div>` +
+    `<nav class="subbar-nav" aria-label="${esc(cfg.title)} 子页导航">` +
+      cfg.pages.map(p => {
+        const isCur = p.id === page;
+        const badgeTxt = typeof p.badge === "function" ? p.badge() : "";
+        return `<a href="${esc(formatRouteHash(domain, p.id, ""))}" class="subbar-link" data-route="${esc(`${domain}/${p.id}`)}"${isCur ? ' aria-current="page"' : ""}>` +
+          `<span>${esc(p.label)}</span>` +
+          (badgeTxt ? `<span class="subbar-count">${esc(badgeTxt)}</span>` : "") +
+        `</a>`;
+      }).join("") +
+    `</nav>`;
+
+  const activeLink = subbar.querySelector('.subbar-link[aria-current="page"]');
+  if (activeLink && typeof activeLink.scrollIntoView === "function") {
+    try { activeLink.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (_) { /* ignore */ }
+  }
+}
+
+function applyRoute() {
+  const parsed = parseRoute(location.hash);
+  const cfg = DOMAIN_CONFIG[parsed.domain] || DOMAIN_CONFIG.hub;
+  const pageDef = cfg.pages.find(p => p.id === parsed.page) || cfg.pages[0];
+  const prevKey = `${state.route.domain}/${state.route.page}`;
+  const nextKey = `${parsed.domain}/${pageDef.id}`;
+
+  state.route = {
+    domain: parsed.domain,
+    page: pageDef.id,
+    view: parsed.view,
+    panel: pageDef.panel
+  };
+
+  updateDomainChrome();
+
+  for (const name of PANELS) {
+    const panelEl = $(`tab-${name}`);
+    if (panelEl) {
+      const hide = name !== pageDef.panel;
+      panelEl.hidden = hide;
+      panelEl.classList.toggle("hidden", hide);
+    }
+  }
+
+  const api = _tabRegistry[pageDef.panel];
+  const renderArg = typeof pageDef.makeArg === "function" ? pageDef.makeArg(parsed.view) : parsed.view;
+  if (api && typeof api.render === "function") {
+    api.render(renderArg);
+  }
+  if (api && typeof api.onShow === "function") {
+    api.onShow(renderArg);
+  }
+
+  if (prevKey !== nextKey && typeof window.scrollTo === "function") {
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }
+}
+
+function navigate(targetOrTab, sub = "") {
+  const combined = sub ? `${targetOrTab}${String(targetOrTab).includes("/") ? ":" : ":"}${sub}` : String(targetOrTab || "");
+  const parsed = parseRoute(combined);
+  const nextHash = formatRouteHash(parsed.domain, parsed.page, parsed.view);
+  if (location.hash !== nextHash) {
+    location.hash = nextHash;
+  } else {
+    applyRoute();
+  }
 }
 
 function handoffText() {
   const meta = APP.meta || {};
   const health = APP.health || {};
   const latest = uniqueLatestIterations(state.iterations)[0] || null;
-  const head = state.live.head || meta.commit || "unknown";
-  const branch = state.live.branch || meta.branch || "main";
-  const describe = meta.describe || "";
-  const tracks = state.live.tracks || {};
   const tSum = ["engine", "client", "site"].map(k => {
-    const t = tracks[k];
+    const t = getTrackData(k);
     if (!t) return null;
     const tag = t.ahead ? ` +${t.ahead}未推` : "";
     const dirty = t.dirty != null ? ` · ${t.dirty}改` : "";
     return `- **${t.shortName || k}** (\`${t.repoName || k}\`): \`${t.branch || "main"}\` @ \`${t.head || "—"}\`${tag}${dirty}`;
   }).filter(Boolean);
   const lines = [
-    `# Axon 三线并行续开发交接`,
+    `# Axon 三域并行续开发交接`,
     ``,
     ...tSum,
-    `- **引擎健康**: ${health.overallScore ?? "—"} / ${health.grade ?? "—"} — ${health.verdict || ""}`,
-    `- **同步状态**: ${state.syncMode} (${fmtStamp(state.lastSyncAt || meta.builtAt || meta.evaluatedAt || meta.generatedAt || meta.updatedAt)})`
+    `- **引擎核健康**: ${health.overallScore ?? "—"} / ${health.grade ?? "—"} — ${health.verdict || ""}`,
+    `- **同步状态**: ${state.syncMode} (${fmtStamp(state.lastSyncAt || meta.builtAt || meta.evaluatedAt)})`
   ];
 
   if (latest) {
@@ -373,9 +545,7 @@ function openHandleDB() {
     const req = indexedDB.open(IDB_NAME, 1);
     req.onupgradeneeded = () => {
       const db = req.result;
-      if (!db.objectStoreNames.contains(IDB_STORE)) {
-        db.createObjectStore(IDB_STORE);
-      }
+      if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error || new Error("IndexedDB open failed"));
@@ -405,9 +575,7 @@ async function loadDirHandle() {
 async function readTextAtPath(rootHandle, parts) {
   try {
     let dir = rootHandle;
-    for (let i = 0; i < parts.length - 1; i++) {
-      dir = await dir.getDirectoryHandle(parts[i]);
-    }
+    for (let i = 0; i < parts.length - 1; i++) dir = await dir.getDirectoryHandle(parts[i]);
     const fh = await dir.getFileHandle(parts[parts.length - 1]);
     const file = await fh.getFile();
     return await file.text();
@@ -427,11 +595,7 @@ async function collectRustFiles(rootHandle) {
       } else if (entry.kind === "file" && name.endsWith(".rs")) {
         try {
           const f = await entry.getFile();
-          files.push({
-            path: rel,
-            size: f.size,
-            modified: new Date(f.lastModified).toISOString()
-          });
+          files.push({ path: rel, size: f.size, modified: new Date(f.lastModified).toISOString() });
         } catch (_) {
           files.push({ path: rel, size: 0, modified: "" });
         }
@@ -441,9 +605,7 @@ async function collectRustFiles(rootHandle) {
   try {
     const cratesDir = await rootHandle.getDirectoryHandle("crates");
     await walk(cratesDir, "crates");
-  } catch (_) {
-    // crates/ not found
-  }
+  } catch (_) { /* crates/ optional */ }
   files.sort((a, b) => (Date.parse(b.modified || 0) || 0) - (Date.parse(a.modified || 0) || 0));
   return files;
 }
@@ -457,11 +619,7 @@ async function collectLocalRuns(rootHandle) {
       if (entry.kind === "file") {
         try {
           const f = await entry.getFile();
-          runs.push({
-            name,
-            size: f.size,
-            modified: new Date(f.lastModified).toISOString()
-          });
+          runs.push({ name, size: f.size, modified: new Date(f.lastModified).toISOString() });
         } catch (_) {
           runs.push({ name, size: 0, modified: "" });
         }
@@ -469,9 +627,7 @@ async function collectLocalRuns(rootHandle) {
         runs.push({ name, kind: "directory", modified: "" });
       }
     }
-  } catch (_) {
-    // .local/runs/ optional
-  }
+  } catch (_) { /* optional */ }
   runs.sort((a, b) => (Date.parse(b.modified || 0) || 0) - (Date.parse(a.modified || 0) || 0));
   return runs;
 }
@@ -502,7 +658,7 @@ async function readGitHeadFromDir(repoHandle) {
 
 function mergeTrackLive(kind, patch) {
   if (!patch || typeof patch !== "object") return;
-  const cur = (state.live.tracks && state.live.tracks[kind]) || ((APP.tracks && APP.tracks.items && APP.tracks.items[kind]) || {});
+  const cur = getTrackData(kind);
   const merged = { ...cur, ...patch };
   if (cur.metrics || patch.metrics) merged.metrics = { ...(cur.metrics || {}), ...(patch.metrics || {}) };
   state.live.tracks = state.live.tracks || {};
@@ -593,25 +749,22 @@ async function connectRepo() {
     openModal(
       "浏览器不支持本地目录连接",
       `<p>当前浏览器未提供 File System Access API（<code>showDirectoryPicker</code>）。</p>` +
-      `<p class="muted">请使用桌面版 Chrome / Edge 打开，或运行 <code>Axon-Live.cmd</code> 开启实时同步服务。</p>`
+      `<p class="muted">请使用桌面版 Chrome / Edge 打开，或运行 <code>Axon-Live.cmd</code> 开启三域实时同步服务。</p>`
     );
     return;
   }
   try {
     const handle = await window.showDirectoryPicker({ id: "axon-rs-repo", mode: "read" });
     state.dirHandle = handle;
-    try {
-      await saveDirHandle(handle);
-    } catch (_) {
-      // ignore IDB persistence errors in private browsing
-    }
+    try { await saveDirHandle(handle); } catch (_) { /* private mode */ }
     await readLocalRepo(handle);
     updateSyncPill();
+    updateDomainChrome();
     notifyTabsLive();
-    toast(`已连接本地仓库：${handle.name}`);
+    toast(`已连接本地目录：${handle.name}`);
   } catch (err) {
     if (err && err.name === "AbortError") return;
-    toast(`连接本地仓库失败：${err && err.message ? err.message : "未知错误"}`);
+    toast(`连接本地目录失败：${err && err.message ? err.message : "未知错误"}`);
   }
 }
 
@@ -625,10 +778,9 @@ async function restoreRepoHandle() {
     state.dirHandle = handle;
     await readLocalRepo(handle);
     updateSyncPill();
+    updateDomainChrome();
     notifyTabsLive();
-  } catch (_) {
-    // stay silently in snapshot mode
-  }
+  } catch (_) { /* keep snapshot mode */ }
 }
 
 function updateSyncPill() {
@@ -653,14 +805,11 @@ function updateSyncPill() {
 }
 
 function notifyTabsLive() {
-  for (const name of TABS) {
+  updateDomainChrome();
+  for (const name of PANELS) {
     const api = _tabRegistry[name];
     if (api && typeof api.onLive === "function") {
-      try {
-        api.onLive(state);
-      } catch (_) {
-        // isolate tab live handler errors
-      }
+      try { api.onLive(state); } catch (_) { /* isolate */ }
     }
   }
 }
@@ -672,15 +821,9 @@ async function refreshLive(force = false) {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       if (data && typeof data === "object") {
-        if (Array.isArray(data.iterations)) {
-          state.iterations = data.iterations;
-        }
-        if (Array.isArray(data.abilityRuns)) {
-          state.abilityRuns = data.abilityRuns;
-        }
-        if (typeof data.memoryScan === "string") {
-          state.memoryScan = data.memoryScan;
-        }
+        if (Array.isArray(data.iterations)) state.iterations = data.iterations;
+        if (Array.isArray(data.abilityRuns)) state.abilityRuns = data.abilityRuns;
+        if (typeof data.memoryScan === "string") state.memoryScan = data.memoryScan;
         const livePatch = data.live && typeof data.live === "object" ? data.live : data;
         const { tracks: incomingTracks, services: incomingServices, ...restPatch } = livePatch;
         state.live = { ...state.live, ...restPatch };
@@ -697,7 +840,7 @@ async function refreshLive(force = false) {
       state.lastSyncAt = Date.now();
       updateSyncPill();
       notifyTabsLive();
-      if (force) toast("已刷新实时状态");
+      if (force) toast("已刷新三域实时状态");
       return true;
     } catch (_) {
       state.syncMode = "stale";
@@ -724,73 +867,35 @@ async function refreshLive(force = false) {
 
   state.syncMode = "snapshot";
   updateSyncPill();
-  if (force) {
-    toast("当前为静态快照模式，可点击“连接本地仓库”或使用 Axon-Live.cmd");
-  }
+  if (force) toast("当前为静态快照模式，可点击“连接本地”或运行 Axon-Live.cmd");
   return false;
 }
 
-/* --- Global Actions & Event Delegation --- */
-
 function showHelpModal() {
   openModal(
-    "使用说明与同步模式",
-    `<div class="stack" style="display:grid;gap:12px;">` +
-      `<p>本看板为三线并行单文件离线/实时双模控制中心，顶部「三线主页」下包含 <strong>三线并行总控</strong>、<strong>① 引擎线 (axon-rs)</strong>、<strong>② 客户端线 (axon-soma)</strong>、<strong>③ 官网线 (axon-soma-site)</strong> 三个独立主页，同时保留架构、健康、Soma Harness、迭代与历史档案视图。</p>` +
-      `<ul style="margin:0;padding-left:18px;display:grid;gap:6px;">` +
-        `<li><strong>静态快照模式</strong>：直接双击打开 HTML，完整展示构建时三仓快照数据。</li>` +
-        `<li><strong>本地父目录连接</strong>：在桌面 Chrome / Edge 中点击「连接本地」选择父目录 <code>D:\\DSH program</code>（或单个仓库），自动读取三仓 Git HEAD、提交历史与官网 JSON 指标。</li>` +
-        `<li><strong>Axon-Live 三仓实时模式</strong>：运行 <code>Axon-Live.cmd</code> 启动本地安全服务，每 15 秒自动同步三仓提交、未提交文件、:4771/:4780 存活与记忆流水。</li>` +
-        `<li><strong>快速交接</strong>：点击「复制续开发指令」或导出 Markdown 生成含三线基线的交接摘要。</li>` +
+    "三域独立架构与同步说明",
+    `<div class="stack">` +
+      `<p>本看板按物理仓库与职责边界划分为 <strong>三大独立主页</strong>，每个主页下拥有对称的专属子页体系，互不混排：</p>` +
+      `<ul style="margin:0;padding-left:18px;display:grid;gap:7px;">` +
+        `<li><strong>① 引擎核（axon-rs）</strong>：引擎概览 · 纯引擎六层/Mission/12-Crate 架构 · 健康与 17 维评测 · 引擎迭代 · 四轮验收与版本档案。</li>` +
+        `<li><strong>② 客户端（axon-soma）</strong>：客户端概览 · 双端同核与 13-Crate 客户端架构（含 :4780↔:4771 协议边界） · Harness 14 维与 HF 同行矩阵 · 客户端迭代。</li>` +
+        `<li><strong>③ 官网（axonsoma.com）</strong>：官网概览 · 零构建双语静态门户与 Commit-Reveal 发布管线架构 · 榜单与四平台分发矩阵 · 官网迭代。</li>` +
+        `<li><strong>AXON 全景总览</strong>：左上角品牌入口，提供三域协同门户、项目初心/想法脉络图与省钱试算器。</li>` +
       `</ul>` +
+      `<p class="small muted">支持直接双击离线查阅、桌面 Chrome/Edge 连接父目录 <code>D:\\DSH program</code>，或运行 <code>Axon-Live.cmd</code> 开启 15 秒实时同步。</p>` +
     `</div>`
-  );
-}
-
-function showProjectModal() {
-  const meta = APP.meta || {};
-  const totals = (APP.architecture && APP.architecture.totals) || {};
-  const head = state.live.head || meta.commit || "—";
-  const branch = state.live.branch || meta.branch || "—";
-  openModal(
-    "项目信息与快照元数据",
-    `<dl style="display:grid;grid-template-columns:auto 1fr;gap:8px 16px;margin:0;">` +
-      `<dt class="muted">项目</dt><dd style="margin:0"><strong>${esc(meta.project || "Axon Rust")}</strong></dd>` +
-      `<dt class="muted">分支 / HEAD</dt><dd style="margin:0"><code>${esc(branch)}</code> @ <code>${esc(head)}</code></dd>` +
-      `<dt class="muted">版本描述</dt><dd style="margin:0"><code>${esc(meta.describe || "—")}</code></dd>` +
-      `<dt class="muted">Rust 版本</dt><dd style="margin:0">${esc((APP.architecture && APP.architecture.edition) || "Edition 2024")}</dd>` +
-      `<dt class="muted">代码规模</dt><dd style="margin:0">${esc(totals.crates ?? "—")}${totals.somaCrates ? ` + ${esc(totals.somaCrates)} Soma` : ""} Crates · ${esc(fmtNum(totals.prodLines ?? totals.prodLoc ?? totals.productionLines ?? "—"))} 生产行</dd>` +
-      `<dt class="muted">快照生成</dt><dd style="margin:0">${esc(fmtStamp(meta.builtAt || meta.evaluatedAt || meta.generatedAt || meta.updatedAt))}</dd>` +
-      `<dt class="muted">当前模式</dt><dd style="margin:0">${esc(state.syncMode)}</dd>` +
-    `</dl>`
   );
 }
 
 function handleAction(action) {
   switch (action) {
-    case "help":
-      showHelpModal();
-      break;
-    case "refresh":
-      refreshLive(true);
-      break;
-    case "connect":
-      connectRepo();
-      break;
-    case "close":
-      closeModal();
-      break;
-    case "handoff":
-      copyText(handoffText());
-      break;
-    case "export":
-      saveMarkdownExport();
-      break;
-    case "project":
-      showProjectModal();
-      break;
-    default:
-      break;
+    case "help": showHelpModal(); break;
+    case "refresh": refreshLive(true); break;
+    case "connect": connectRepo(); break;
+    case "close": closeModal(); break;
+    case "handoff": copyText(handoffText()); break;
+    case "export": saveMarkdownExport(); break;
+    default: break;
   }
 }
 
@@ -823,21 +928,25 @@ function bindGlobalDelegation() {
       return;
     }
 
-    const goSubEl = target.closest("[data-go-sub]");
-    if (goSubEl) {
+    const routeEl = target.closest("[data-route]");
+    if (routeEl) {
       ev.preventDefault();
-      const raw = goSubEl.dataset.goSub || "";
-      const sep = raw.indexOf(":");
-      const tab = sep >= 0 ? raw.slice(0, sep) : raw;
-      const sub = sep >= 0 ? raw.slice(sep + 1) : "";
-      navigate(tab, sub);
+      navigate(routeEl.dataset.route || "");
       return;
     }
 
-    const navEl = target.closest("[data-nav]");
-    if (navEl) {
+    const goSubEl = target.closest("[data-go-sub]");
+    if (goSubEl) {
       ev.preventDefault();
-      navigate(navEl.dataset.nav, navEl.dataset.sub || "");
+      navigate(goSubEl.dataset.goSub || "");
+      return;
+    }
+
+    const domNavEl = target.closest("[data-domain-nav]");
+    if (domNavEl) {
+      ev.preventDefault();
+      const dom = domNavEl.dataset.domainNav || "hub";
+      navigate(`${dom}/overview`);
     }
   });
 }
@@ -845,9 +954,6 @@ function bindGlobalDelegation() {
 let _pollTimer = null;
 function boot() {
   const meta = APP.meta || {};
-  put("metaCommit", meta.commit || "");
-  put("metaDescribe", meta.describe || "");
-  put("metaUpdated", fmtStamp(meta.builtAt || meta.evaluatedAt || meta.generatedAt || meta.updatedAt));
   put(
     "footStamp",
     [meta.commit ? `HEAD ${meta.commit}` : "", meta.describe || meta.version || "", meta.evaluatedAt || fmtStamp(meta.builtAt)]

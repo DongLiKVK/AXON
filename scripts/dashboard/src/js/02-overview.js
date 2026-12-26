@@ -1,8 +1,7 @@
-/* 02-overview.js — Three-track parallel control center + dedicated Engine / Client / Site homepages */
+/* 02-overview.js — Panoramic Hub + Dedicated Engine / Client / Site Homepages + Site Leaderboard/Releases Data Page */
 
 (function () {
   const TRACK_ORDER = ["engine", "client", "site"];
-  const VALID_SUBS = ["all", "engine", "client", "site"];
 
   function statusTone(status) {
     const s = String(status || "");
@@ -20,35 +19,11 @@
     return "info";
   }
 
-  function getTrack(key) {
-    const live = (state.live.tracks && state.live.tracks[key]) || null;
-    const base = (APP.tracks && APP.tracks.items && APP.tracks.items[key]) || {};
-    if (!live) return { ...base, id: key, metrics: base.metrics || {} };
-    return { ...base, ...live, id: key, metrics: { ...(base.metrics || {}), ...(live.metrics || {}) } };
-  }
-
   function calcMilestonePct(track) {
     const list = Array.isArray(track.milestones) ? track.milestones : [];
     if (!list.length) return 0;
     const sum = list.reduce((a, m) => a + Math.max(0, Math.min(100, Number(m.progress) || 0)), 0);
     return Math.round(sum / list.length);
-  }
-
-  function trackTabBadge(t) {
-    if (!t.online && t.online !== undefined) return { text: "离线", cls: "warn" };
-    const parts = [];
-    let warn = false;
-    if (t.ahead > 0) { parts.push(`+${t.ahead}未推`); warn = true; }
-    if (t.dirty > 0) { parts.push(`${t.dirty}改`); warn = true; }
-    if (!parts.length) return { text: t.head ? t.head.slice(0, 7) : "clean", cls: "ok" };
-    return { text: parts.join("·"), cls: warn ? "warn" : "ok" };
-  }
-
-  function classifyIterationTrack(ev) {
-    const blob = `${ev.area || ""} ${ev.title || ""} ${ev.ref || ""}`.toLowerCase();
-    if (/axon-soma-site|axonsoma\.com|官网|leaderboard\.v1|releases\.json|i18n\.js|og-card|nginx-soma/.test(blob)) return "site";
-    if (/axon-soma|soma-core|soma-tui|soma-desktop|soma harness|eval_suite|harnesstax|head_to_head/.test(blob)) return "client";
-    return "engine";
   }
 
   function computeAbilitySummary() {
@@ -70,52 +45,19 @@
 
   function renderScoreRing(score, grade, label = "总分") {
     const clamped = Math.max(0, Math.min(100, Number(score) || 0));
-    const r = 46;
+    const r = 45;
     const c = 2 * Math.PI * r;
     const offset = c * (1 - clamped / 100);
     return `
       <div class="score-ring" aria-label="${esc(label)} ${esc(clamped)}，等级 ${esc(grade)}">
-        <svg viewBox="0 0 112 112" width="112" height="112" role="img">
-          <circle class="ring-track" cx="56" cy="56" r="${r}" fill="none" stroke-width="9"></circle>
-          <circle class="ring-fill" cx="56" cy="56" r="${r}" fill="none" stroke-width="9"
-            stroke-dasharray="${c.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}" transform="rotate(-90 56 56)"></circle>
+        <svg viewBox="0 0 110 110" width="110" height="110" role="img">
+          <circle class="ring-track" cx="55" cy="55" r="${r}" fill="none" stroke-width="8.5"></circle>
+          <circle class="ring-fill" cx="55" cy="55" r="${r}" fill="none" stroke-width="8.5"
+            stroke-dasharray="${c.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}"></circle>
         </svg>
         <div class="score-ring-center">
           <div class="score-ring-num">${esc(clamped)}</div>
           <div class="score-ring-grade">${esc(grade)}</div>
-        </div>
-      </div>
-    `;
-  }
-
-  function renderTrackHubBar(activeSub) {
-    const svc = state.live.services || {};
-    const eng = getTrack("engine"), cli = getTrack("client"), sit = getTrack("site");
-    const tabs = [
-      { id: "all", cls: "", label: "三线并行总控", dot: "", badge: { text: "3 线", cls: "" } },
-      { id: "engine", cls: "t-engine", label: "① 引擎线 · axon-rs", dot: "engine", badge: trackTabBadge(eng) },
-      { id: "client", cls: "t-client", label: "② 客户端线 · axon-soma", dot: "client", badge: trackTabBadge(cli) },
-      { id: "site", cls: "t-site", label: "③ 官网线 · axonsoma.com", dot: "site", badge: trackTabBadge(sit) }
-    ];
-    const hasSvc = typeof svc.pool4771 === "boolean" || typeof svc.soma4780 === "boolean";
-    const syncTime = state.lastSyncAt ? new Date(state.lastSyncAt).toLocaleTimeString("zh-CN", { hour12: false }) : "";
-
-    return `
-      <div class="track-hub-bar">
-        <div class="track-tablist" role="tablist" aria-label="三线并行主页切换">
-          ${tabs.map(tb => {
-            const sel = tb.id === activeSub;
-            return `<button type="button" role="tab" class="track-tab ${tb.cls}" data-track-tab="${tb.id}" aria-selected="${sel}" tabindex="${sel ? "0" : "-1"}">` +
-              `${tb.dot ? `<span class="track-dot ${tb.dot}" aria-hidden="true"></span>` : ""}` +
-              `<span>${esc(tb.label)}</span>` +
-              `<span class="track-tab-meta ${tb.badge.cls}">${esc(tb.badge.text)}</span>` +
-            `</button>`;
-          }).join("")}
-        </div>
-        <div class="track-hub-status">
-          ${hasSvc ? `<span class="svc-pill ${svc.pool4771 ? "up" : ""}" title="axon-rs 算力池回环服务"><span class="sdot"></span>:4771 ${svc.pool4771 ? "UP" : "OFF"}</span>` : ""}
-          ${hasSvc ? `<span class="svc-pill ${svc.soma4780 ? "up" : ""}" title="soma-core 会话桥服务"><span class="sdot"></span>:4780 ${svc.soma4780 ? "UP" : "OFF"}</span>` : ""}
-          <span class="muted mono">${state.syncMode === "live" ? `同步 ${esc(syncTime)}` : "快照模式"}</span>
         </div>
       </div>
     `;
@@ -130,7 +72,8 @@
     } else if (entry && typeof entry === "object") {
       sha = entry.hash || entry.sha || ""; when = entry.date || entry.time || entry.timestamp || 0; msg = entry.subject || entry.message || "";
     }
-    const badge = trackKey ? `<span class="track-badge ${trackKey}">${trackKey === "engine" ? "引擎" : trackKey === "client" ? "客户" : "官网"}</span>` : "";
+    const labelMap = { engine: "引擎核", client: "客户端", site: "官网" };
+    const badge = trackKey ? `<span class="track-badge ${trackKey}">${labelMap[trackKey] || trackKey}</span>` : "";
     return `<li>${badge}${sha ? `<code class="commit-sha">${esc(String(sha).slice(0, 7))}</code>` : ""}<span class="commit-msg">${esc(msg)}</span>${when ? `<span class="commit-time muted mono">${esc(fmtRelTime(when))}</span>` : ""}</li>`;
   }
 
@@ -160,18 +103,18 @@
     return `<div class="track-git-strip"><span>${esc(t.repoName || t.path || t.id)}</span><span>·</span><span>${esc(t.branch || "main")}@${esc((t.head || "—").slice(0, 7))}</span>${upTag}${dirtyTag}</div>`;
   }
 
-  function renderMilestonesCard(t, title = "里程碑实时进度") {
+  function renderMilestonesCard(t, title = "里程碑进度") {
     const list = Array.isArray(t.milestones) ? t.milestones : [];
     const avg = calcMilestonePct(t);
     const fillCls = t.id === "client" ? "client" : t.id === "site" ? "site" : "";
     return `
-      <section class="card">
+      <section class="card mb-16">
         <div class="card-head">
           <div>
             <h2>${esc(title)}</h2>
-            <p class="muted">整体加权完成度 ${esc(avg)}% · ${esc(t.focus || "")}</p>
+            <p>${esc(t.focus || "")}</p>
           </div>
-          <span class="badge ${avg >= 80 ? "done" : "doing"} num">${esc(avg)}%</span>
+          <span class="badge ${avg >= 80 ? "done" : "doing"} num">加权完成度 ${esc(avg)}%</span>
         </div>
         <div class="prog-wrap mb-16">
           <div class="prog-bar"><div class="prog-fill ${fillCls}" style="width:${avg}%"></div></div>
@@ -197,7 +140,7 @@
     return `
       <section class="card">
         <div class="card-head">
-          <div><h2>${esc(title)}</h2><p class="muted">${esc(sub)}</p></div>
+          <div><h2>${esc(title)}</h2><p>${esc(sub)}</p></div>
         </div>
         <div class="roadmap-list">
           ${list.length ? list.map(a => {
@@ -220,8 +163,8 @@
       <section class="card repo-card">
         <div class="card-head">
           <div>
-            <h2>${esc(heading || `${t.repoName} 实时动态`)}</h2>
-            <p class="muted">${state.syncMode === "live" ? "15s 自动同步中" : "构建快照数据"} · 最近提交 ${esc(fmtRelTime(t.latestCommitTime))}</p>
+            <h2>${esc(heading || `${t.repoName} 仓库动态`)}</h2>
+            <p>${state.syncMode === "live" ? "15s 实时同步中" : "快照数据"} · 最近提交 ${esc(fmtRelTime(t.latestCommitTime))}</p>
           </div>
           <button type="button" class="btn xs ghost" data-action="refresh">刷新</button>
         </div>
@@ -232,31 +175,31 @@
         </div>
         <div class="repo-subblock">
           <h3>最近提交 (${commits.length})</h3>
-          ${commits.length ? `<ul class="compact-list commits-list">${commits.map(c => renderGitCommit(c, "")).join("")}</ul>` : `<p class="muted">暂无提交记录。</p>`}
+          ${commits.length ? `<ul class="compact-list">${commits.map(c => renderGitCommit(c, "")).join("")}</ul>` : `<p class="muted">暂无提交记录。</p>`}
         </div>
         <div class="repo-subblock">
           <h3>近期活跃文件</h3>
-          ${files.length ? `<ul class="compact-list files-list">${files.map(renderRecentFile).join("")}</ul>` : `<p class="muted">连接本地目录或启动 Axon-Live.cmd 后显示。</p>`}
+          ${files.length ? `<ul class="compact-list">${files.map(renderRecentFile).join("")}</ul>` : `<p class="muted">连接本地目录或启动 Axon-Live.cmd 后显示。</p>`}
         </div>
       </section>
     `;
   }
 
-  function renderRecentIterations(uniqueIters, title = "近期迭代动态", sub = "") {
+  function renderRecentIterations(uniqueIters, targetRoute, title = "近期迭代流水", sub = "") {
     const recent = uniqueIters.slice(0, 6);
     return `
       <section class="card">
         <div class="card-head">
-          <div><h2>${esc(title)}</h2><p class="muted">${esc(sub || `按迭代 ID 去重取最新状态，共 ${uniqueIters.length} 项`)}</p></div>
-          <button type="button" class="btn sm ghost" data-go-sub="journal:iterations">全部流水 →</button>
+          <div><h2>${esc(title)}</h2><p>${esc(sub || `按迭代 ID 去重取最新状态，共 ${uniqueIters.length} 项`)}</p></div>
+          <button type="button" class="btn sm ghost" data-route="${esc(targetRoute)}">全部流水 →</button>
         </div>
         <div class="iter-list">
           ${recent.length ? recent.map(ev => `
-            <button type="button" class="iter-row" data-go-sub="journal:iterations">
+            <button type="button" class="iter-row" data-route="${esc(targetRoute)}">
               <div class="iter-row-top"><span class="pill ${statusTone(ev.status)}">${esc(ev.status || "未知")}</span><span class="iter-row-title">${esc(ev.title || ev.id)}</span></div>
               <div class="iter-row-meta muted"><span>${esc(ev.actor || "未知")} · ${esc(ev.area || "Axon")}</span><span class="mono">${esc(fmtStamp(ev.time))}</span></div>
             </button>
-          `).join("") : `<p class="muted">该研发线暂无匹配迭代记录。</p>`}
+          `).join("") : `<p class="muted">该域暂无匹配迭代记录。</p>`}
         </div>
       </section>
     `;
@@ -264,13 +207,13 @@
 
   function renderPurposeCard() {
     return `
-      <section class="card purpose-card">
-        <div class="card-head"><div><h2>开发初衷</h2><p class="muted">产品取舍与成本原则</p></div></div>
+      <section class="card">
+        <div class="card-head"><div><h2>产品初心与取舍准则</h2><p>统领三域的工程与成本边界</p></div></div>
         <blockquote class="purpose-quote">少花套餐费，也能享受顶尖模型的开发效果。</blockquote>
         <div class="priority-chain" aria-label="优先级顺序"><span>安全</span><span class="sep">›</span><span>质量</span><span class="sep">›</span><span>成本</span><span class="sep">›</span><span>速度</span></div>
         <div class="purpose-actions">
-          <button type="button" class="btn sm" data-go-sub="journal:ideas">读原话演进</button>
-          <button type="button" class="btn sm ghost" data-go-sub="journal:calc">省钱试算器</button>
+          <button type="button" class="btn sm" data-route="hub/ideas">想法脉络地图</button>
+          <button type="button" class="btn sm ghost" data-route="hub/ideas:calc">省钱试算器</button>
         </div>
       </section>
     `;
@@ -284,10 +227,10 @@
     const benches = Array.isArray(retro.benchmarks) ? retro.benchmarks : [];
     if (!wins.length && !gaps.length && !benches.length) return "";
     return `
-      <section class="card mb-16" aria-label="阶段复盘诊断">
+      <section class="card mb-16" aria-label="引擎阶段复盘诊断">
         <div class="card-head">
-          <div><h2>阶段复盘诊断：核心突破 vs 待解短板</h2><p class="muted">复盘快照：${esc(retro.updatedAt || "")} · 严守实测回执与反例护栏，零虚高评分</p></div>
-          <button type="button" class="btn sm ghost" data-go-sub="quality:abilities">17 维逐项依据 →</button>
+          <div><h2>引擎阶段复盘：核心突破 vs 诚实短板</h2><p>复盘快照：${esc(retro.updatedAt || "")} · 严守实测回执与反例护栏</p></div>
+          <button type="button" class="btn sm ghost" data-route="engine/quality:abilities">17 维逐项依据 →</button>
         </div>
         <div class="grid-2">
           <div class="stack">
@@ -308,23 +251,22 @@
     `;
   }
 
-  /* --- View 0: Three-Track Overview Hub --- */
   function buildTrackKpis(t, ability) {
     const m = t.metrics || {};
     if (t.id === "engine") {
       return [
         ["健康总评", `${m.score ?? 91.5} / ${m.grade || "A"}`],
         ["17 维能力", `${ability.current} / ${ability.max}`],
-        ["规模", `${m.crates ?? 12} Crates · ${fmtNum(m.prodLines ?? 0)} 行`],
-        ["棘轮 / 长函", `prod=${m.prodLineCeilings ?? 0} · fn=${m.longFnBudgets ?? 18}`]
+        ["纯引擎规模", `${m.crates ?? 12} Crates · ${fmtNum(m.prodLines ?? 0)} 行`],
+        ["回环与棘轮", `:4771 · prod=${m.prodLineCeilings ?? 0}`]
       ];
     }
     if (t.id === "client") {
       return [
-        ["Harness 评分", `${m.score ?? 84.2} / ${m.grade || "A-"}`],
-        ["14 维评测", `${m.dimTotal ?? 108} / ${m.dimMax ?? 140}`],
-        ["规模 / 测试", `${m.crates ?? 13} Crates · ${m.tests ?? 599} 测`],
-        ["安全 / 协议", `${m.unsafeCount ?? 0} unsafe · v${m.version || "0.1.0"}`]
+        ["Harness 评分", `${m.score ?? 89.2} / ${m.grade || "A-"}`],
+        ["14 维评测", `${m.dimTotal ?? 118} / ${m.dimMax ?? 140}`],
+        ["双端规模", `${m.crates ?? 13} Crates · ${m.tests ?? 724} 测`],
+        ["安全与桥接", `:4780 · ${m.unsafeCount ?? 0} unsafe`]
       ];
     }
     const lb = m.leaderboard || {};
@@ -332,76 +274,90 @@
     const plats = Array.isArray(rel.platforms) ? rel.platforms : [];
     const avail = plats.filter(p => p[2]).length;
     return [
-      ["榜单等级", lb.isRealVerified ? "REAL_VERIFIED" : (lb.tier || "OFFLINE_MOCK")],
-      ["轨迹 / 单测", `${lb.trajectories ?? 30} 轨迹 · ${m.pyTests ?? 20} 测`],
-      ["分发状态", `${rel.status || "source_only"} (${avail}/${plats.length || 4})`],
-      ["静态文件", `${m.publicFiles ?? 0} 文件 · v${m.version || "0.2.0"}`]
+      ["榜单验证等级", lb.isRealVerified ? "REAL_VERIFIED" : (lb.tier || "OFFLINE_MOCK")],
+      ["轨迹与单测", `${lb.trajectories ?? 30} 轨迹 · ${m.pyTests ?? 20} 测`],
+      ["四端分发", `${rel.status || "source_only"} (${avail}/${plats.length || 4})`],
+      ["静态门户", `${m.publicFiles ?? 0} 文件 · 0 CDN`]
     ];
   }
 
-  function renderAllHub(uniqueIters, ability) {
-    const tracks = TRACK_ORDER.map(getTrack);
+  /* --- View 0: AXON Panoramic Three-Domain Portal (#hub/overview) --- */
+  function renderHubPortal(uniqueIters, ability) {
+    const tracks = TRACK_ORDER.map(getTrackData);
     const totalAhead = tracks.reduce((a, t) => a + (Number(t.ahead) || 0), 0);
     const totalDirty = tracks.reduce((a, t) => a + (Number(t.dirty) || 0), 0);
     const noRemote = tracks.filter(t => t.online && !t.hasUpstream).map(t => t.shortName);
     const alerts = [];
     if (totalAhead > 0) alerts.push(`${totalAhead} 个提交未推送`);
     if (totalDirty > 0) alerts.push(`${totalDirty} 项工作区未提交`);
-    if (noRemote.length) alerts.push(`${noRemote.join("、")} 未绑定远端`);
+    if (noRemote.length) alerts.push(`${noRemote.join("、")} 未绑远端`);
 
-    const alertBar = `
-      <div class="track-alert-bar ${state.syncMode === "live" ? "live" : "snapshot"}">
-        <div class="row wrap" style="gap:8px">
-          <span class="badge ${state.syncMode === "live" ? "done" : "doing"}">${state.syncMode === "live" ? "三仓实时监控中" : "静态快照（可连实时）"}</span>
-          <span>${alerts.length ? `当前待同步：<strong>${esc(alerts.join(" · "))}</strong>` : "三仓状态清晰可控，无未处理告警。"}</span>
-        </div>
-        <div class="row wrap" style="gap:8px">
-          ${state.syncMode !== "live" ? `<button type="button" class="btn xs ghost" data-action="connect">连接本地父目录</button><button type="button" class="btn xs primary" data-copy="c:\\Users\\Administrator\\Desktop\\AXON\\Axon-rs\\Axon-Live.cmd">复制实时启动命令</button>` : `<button type="button" class="btn xs ghost" data-action="refresh">立即刷新三仓</button>`}
-          <button type="button" class="btn xs ghost" data-action="handoff">复制三线交接</button>
-        </div>
-      </div>
-    `;
+    const subpageDefs = {
+      engine: [
+        ["引擎架构", "engine/arch"],
+        ["健康与 17 维", "engine/quality"],
+        ["引擎迭代", "engine/iterations"],
+        ["验收档案", "engine/archive"]
+      ],
+      client: [
+        ["客户端架构", "client/arch"],
+        ["Harness 14 维", "client/harness"],
+        ["客户端迭代", "client/iterations"]
+      ],
+      site: [
+        ["官网架构", "site/arch"],
+        ["榜单与分发", "site/data"],
+        ["官网迭代", "site/iterations"]
+      ]
+    };
+
+    const titleMap = {
+      engine: "① 引擎核 · Axon Rust",
+      client: "② 客户端 · Axon Soma",
+      site: "③ 官网 · axonsoma.com"
+    };
+    const ctaMap = {
+      engine: "进入引擎核主页 →",
+      client: "进入客户端主页 →",
+      site: "进入官网主页 →"
+    };
 
     const cards = tracks.map(t => {
       const pct = calcMilestonePct(t);
       const kpis = buildTrackKpis(t, ability);
       const fillCls = t.id === "client" ? "client" : t.id === "site" ? "site" : "";
-      const nextAct = (t.actions && t.actions[0]) || null;
-      const commits = (t.git || []).slice(0, 3);
+      const subs = subpageDefs[t.id] || [];
       return `
         <article class="track-card t-${t.id}">
           <div class="track-card-head">
             <div>
-              <div class="track-card-title">${esc(t.name)}</div>
+              <div class="track-card-title">${esc(titleMap[t.id] || t.name)}</div>
               <div class="track-card-sub">${esc(t.subtitle)}</div>
             </div>
             <span class="track-badge ${t.id}">${esc(t.license || "")}</span>
           </div>
           ${renderGitStrip(t)}
           <div class="prog-wrap">
-            <div class="row between small"><span class="muted">当前阶段进度</span><strong class="num">${esc(pct)}%</strong></div>
+            <div class="row between small"><span class="muted">当前里程碑完成度</span><strong class="num">${esc(pct)}%</strong></div>
             <div class="prog-bar"><div class="prog-fill ${fillCls}" style="width:${pct}%"></div></div>
           </div>
           <div class="track-kpis">
             ${kpis.map(([k, v]) => `<div class="track-kpi"><span>${esc(k)}</span><strong title="${esc(v)}">${esc(v)}</strong></div>`).join("")}
           </div>
-          ${nextAct ? `<div class="list-item" style="padding:8px 10px;flex-direction:column;gap:3px"><div class="row" style="gap:6px"><span class="pill ${priorityTone(nextAct.prio)}">${esc(nextAct.prio)}</span><strong class="small">${esc(nextAct.title)}</strong></div></div>` : ""}
           <div>
-            <div class="row between small muted" style="margin-bottom:4px"><span>最新提交</span><span>${esc(fmtRelTime(t.latestCommitTime))}</span></div>
-            <ul class="track-mini-list">${commits.length ? commits.map(c => renderGitCommit(c, "")).join("") : `<li class="muted">暂无提交</li>`}</ul>
-          </div>
-          ${t.dirty > 0 ? `<div><div class="small muted" style="margin-bottom:4px">未提交预览 (${esc(t.dirty)})</div>${renderDirtyList(t.dirtyFiles, t.dirty, 3)}</div>` : ""}
-          <div class="track-card-foot">
-            <button type="button" class="btn sm primary" data-go-sub="overview:${t.id}">进入${esc(t.shortName)}主页 →</button>
-            <div class="row" style="gap:6px">
-              ${(t.deepLinks || []).slice(0, 1).map(dl => `<button type="button" class="btn xs ghost" data-go-sub="${esc(dl.goSub)}">${esc(dl.label)}</button>`).join("")}
+            <div class="small muted" style="margin-bottom:6px">直达专属子页</div>
+            <div class="track-subpage-pills">
+              ${subs.map(([lbl, rt]) => `<button type="button" class="chip" data-route="${esc(rt)}">${esc(lbl)}</button>`).join("")}
             </div>
+          </div>
+          <div class="track-card-foot">
+            <button type="button" class="btn sm primary" data-route="${esc(`${t.id}/overview`)}">${esc(ctaMap[t.id])}</button>
+            <span class="small muted mono">更新于 ${esc(fmtRelTime(t.latestCommitTime))}</span>
           </div>
         </article>
       `;
     }).join("");
 
-    // Merged cross-track git timeline
     const mergedCommits = [];
     for (const t of tracks) {
       for (const c of (t.git || []).slice(0, 6)) {
@@ -409,28 +365,67 @@
       }
     }
     mergedCommits.sort((a, b) => b.ts - a.ts);
-
     const crossLinks = Array.isArray(APP.tracks && APP.tracks.crossLinks) ? APP.tracks.crossLinks : [];
 
     return `
-      ${alertBar}
-      <section class="track-grid" aria-label="三条并行研发线概览">${cards}</section>
+      <section class="hub-intro">
+        <div>
+          <h1 class="hub-intro-title">Axon 三大独立域总览：引擎核 · 客户端 · 官网</h1>
+          <p class="hub-intro-sub">${alerts.length ? `三仓同步提示：${esc(alerts.join(" · "))}` : "三大仓库架构职责彻底解耦，点击任一域卡片或顶部主导航进入专属主页与子页。"}</p>
+        </div>
+        <div class="row wrap" style="gap:8px">
+          ${state.syncMode !== "live"
+            ? `<button type="button" class="btn sm" data-action="connect">连接本地父目录</button><button type="button" class="btn sm ghost" data-copy="c:\\Users\\Administrator\\Desktop\\AXON\\Axon-rs\\Axon-Live.cmd">复制实时服务命令</button>`
+            : `<button type="button" class="btn sm" data-action="refresh">刷新三仓状态</button>`}
+          <button type="button" class="btn sm ghost" data-action="handoff">复制三域交接</button>
+        </div>
+      </section>
+
+      <section class="track-grid" aria-label="三大独立主页入口">${cards}</section>
+
+      <section class="card mb-16">
+        <div class="card-head">
+          <div>
+            <h2>三域物理隔离与协议协同拓扑</h2>
+            <p>每个仓库拥有独立架构与发布节奏，仅通过显式回环协议与可校验 JSON 契约衔接</p>
+          </div>
+        </div>
+        <div class="synergy-flow">
+          <button type="button" class="synergy-node" data-route="engine/arch">
+            <div class="row between"><span class="track-badge engine">底层引擎核 · axon-rs</span><code class="small">:4771</code></div>
+            <strong>12 Crates 纯引擎与形式化内核</strong>
+            <span class="small muted">提供免费算力池路由、Git Worktree 并发编排、Windows LPAC+Job 原生沙箱与 WAL 账本。</span>
+          </button>
+          <div class="synergy-arrow" aria-hidden="true"><span>MCP + HTTP/SSE</span><span>⇄</span><span>零源码耦合</span></div>
+          <button type="button" class="synergy-node" data-route="client/arch">
+            <div class="row between"><span class="track-badge client">交互客户端 · axon-soma</span><code class="small">:4780</code></div>
+            <strong>13 Crates 同核 CLI / TUI / Desktop</strong>
+            <span class="small muted">全仓 0 unsafe，承载会话编排、上下文压缩、权限门禁与 30 题多 Harness 真实盲测基准。</span>
+          </button>
+          <div class="synergy-arrow" aria-hidden="true"><span>Commit-Reveal</span><span>→</span><span>脱敏轨迹 &amp; 包</span></div>
+          <button type="button" class="synergy-node" data-route="site/arch">
+            <div class="row between"><span class="track-badge site">官方门户 · axonsoma.com</span><code class="small">Strict CSP</code></div>
+            <strong>零构建双语静态榜单与四端分发</strong>
+            <span class="small muted">Python 标准库脱敏发布、SHA-256 防刷榜校验、0 innerHTML / 0 CDN、韩国源站 + CF。</span>
+          </button>
+        </div>
+      </section>
+
       <div class="grid-main">
         <div class="stack-col">
           <section class="card">
             <div class="card-head">
-              <div><h2>三线合并实时提交时间线</h2><p class="muted">按时间倒序汇总三仓最近 12 次提交，一眼掌控推进节奏</p></div>
+              <div><h2>三仓合并提交时间线</h2><p>按时间倒序汇总引擎核、客户端、官网最近 12 次提交</p></div>
               <button type="button" class="btn xs ghost" data-action="refresh">刷新</button>
             </div>
-            <ul class="compact-list commits-list">
+            <ul class="compact-list">
               ${mergedCommits.slice(0, 12).map(x => renderGitCommit(x.entry, x.track)).join("")}
             </ul>
           </section>
-          ${renderRecentIterations(uniqueIters, "近期跨线迭代流水")}
         </div>
         <div class="stack-col">
           <section class="card">
-            <div class="card-head"><div><h2>跨线依赖与联动门禁</h2><p class="muted">三线协作边界与发布顺序</p></div></div>
+            <div class="card-head"><div><h2>跨域协同发布门禁</h2><p>三线接口状态与上线前置条件</p></div></div>
             <div class="stack">
               ${crossLinks.map(lk => `<div class="list-item" style="flex-direction:column;gap:4px">
                 <div class="row between wrap" style="gap:6px"><strong style="font-size:13.2px">${esc(lk.label)}</strong><span class="badge ${esc(lk.tone || "info")}">${esc(lk.status)}</span></div>
@@ -444,9 +439,9 @@
     `;
   }
 
-  /* --- View 1: Engine Homepage --- */
+  /* --- View 1: Engine Core Homepage (#engine/overview) --- */
   function renderEnginePage(uniqueIters, ability) {
-    const t = getTrack("engine");
+    const t = getTrackData("engine");
     const m = t.metrics || {};
     const health = APP.health || {};
     const arch = APP.architecture || {};
@@ -458,55 +453,67 @@
       <section class="hero card mb-16">
         <div class="hero-left">
           <div class="badge-row">
-            <span class="badge mono">${esc(t.branch || "main")} @ ${esc(head)}</span>
-            ${t.ahead ? `<span class="badge warn">+${esc(t.ahead)} 未推送</span>` : `<span class="badge ok">已同步远端</span>`}
+            <span class="badge mono">axon-rs · ${esc(t.branch || "main")}@${esc(head)}</span>
+            ${t.ahead ? `<span class="badge warn">+${esc(t.ahead)} 未推送</span>` : `<span class="badge ok">远端已同步</span>`}
             <span class="badge">${esc(arch.edition || "Rust 2024")}</span>
             <span class="badge ${(health.violations ?? 0) === 0 ? "ok" : "warn"}">${esc(health.violations ?? 0)} 违规健康棘轮</span>
           </div>
-          <h1 class="hero-title">${esc(health.headline || "Axon Rust 引擎线")}</h1>
-          <p class="hero-summary muted">${fmtCode(health.verdict || t.goal || "")}</p>
+          <h1 class="hero-title">引擎核 · ${esc(health.headline || "Axon Rust 算力池与形式化底座")}</h1>
+          <p class="hero-summary">${fmtCode(health.verdict || t.goal || "")}</p>
           <div class="hero-actions">
-            <button type="button" class="btn primary" data-go-sub="architecture:layers">查看架构全景</button>
-            <button type="button" class="btn" data-go-sub="quality:overview">健康评估详情</button>
-            <button type="button" class="btn ghost" data-go-sub="overview:all">← 返回三线总控</button>
+            <button type="button" class="btn primary" data-route="engine/arch">查看引擎架构 →</button>
+            <button type="button" class="btn" data-route="engine/quality">健康与 17 维评测</button>
+            <button type="button" class="btn ghost" data-route="engine/archive">四轮验收与版本档案</button>
           </div>
         </div>
         <div class="hero-right">
           ${renderScoreRing(health.overallScore ?? 91.5, health.grade || "A")}
           <div class="hero-stats">
-            <div class="hero-stat"><span class="hero-stat-val">${esc(m.crates ?? 12)} Crates</span><span class="hero-stat-lbl muted">纯引擎底座</span></div>
-            <div class="hero-stat"><span class="hero-stat-val">${esc(fmtNum(m.prodLines ?? totals.prodLines ?? 0))} 行</span><span class="hero-stat-lbl muted">Rust 生产源码</span></div>
-            <div class="hero-stat"><span class="hero-stat-val">${esc(fmtNum(m.rustTests ?? totals.rustTests ?? 0))} 测</span><span class="hero-stat-lbl muted">Rust 单元测试</span></div>
-            <div class="hero-stat"><span class="hero-stat-val">${esc(ability.current)}/${esc(ability.max)}</span><span class="hero-stat-lbl muted">${esc(ability.count)} 维能力总分</span></div>
+            <div class="hero-stat"><span class="hero-stat-val">${esc(m.crates ?? 12)} Crates</span><span class="hero-stat-lbl">纯引擎工作区</span></div>
+            <div class="hero-stat"><span class="hero-stat-val">${esc(fmtNum(m.prodLines ?? totals.prodLines ?? 0))} 行</span><span class="hero-stat-lbl">Rust 生产源码</span></div>
+            <div class="hero-stat"><span class="hero-stat-val">${esc(fmtNum(m.rustTests ?? totals.rustTests ?? 0))} 测</span><span class="hero-stat-lbl">Rust 单元测试</span></div>
+            <div class="hero-stat"><span class="hero-stat-val">${esc(ability.current)}/${esc(ability.max)}</span><span class="hero-stat-lbl">${esc(ability.count)} 维能力总分</span></div>
           </div>
         </div>
       </section>
-      <section class="grid-4 kpi-strip">
-        <button type="button" class="card kpi-card" data-go-sub="quality:overview"><div class="kpi-label">健康总评</div><div class="kpi-value">${esc(health.overallScore ?? 91.5)} <span class="kpi-unit">/ ${esc(health.grade || "A")}</span></div><div class="kpi-sub muted">prod=${esc(m.prodLineCeilings ?? 0)} · fn=${esc(m.longFnBudgets ?? 18)}</div></button>
-        <button type="button" class="card kpi-card" data-go-sub="quality:abilities"><div class="kpi-label">17 维能力</div><div class="kpi-value">${esc(ability.current)} <span class="kpi-unit">/ ${esc(ability.max)}</span></div><div class="kpi-sub muted">较初版 ${esc(ability.initial)} (+${esc(ability.delta)})</div></button>
-        <button type="button" class="card kpi-card" data-go-sub="architecture:layers"><div class="kpi-label">接口规模</div><div class="kpi-value">${esc(totals.cliCount ?? 20)} / ${esc(totals.mcpCount ?? 10)} <span class="kpi-unit">CLI/MCP</span></div><div class="kpi-sub muted">${esc(totals.httpCount ?? 17)} HTTP · :4771 回环</div></button>
-        <button type="button" class="card kpi-card" data-go-sub="journal:iterations"><div class="kpi-label">引擎线迭代</div><div class="kpi-value">${esc(engineIters.length)} <span class="kpi-unit">次迭代</span></div><div class="kpi-sub muted">${esc(t.dirty ?? 0)} 项改动 · v${esc(m.version || "0.2.0")}</div></button>
+      <section class="kpi-strip">
+        <button type="button" class="kpi-card" data-route="engine/quality"><div class="kpi-label">健康总评</div><div class="kpi-value">${esc(health.overallScore ?? 91.5)} <span class="kpi-unit">/ ${esc(health.grade || "A")}</span></div><div class="kpi-sub">棘轮 prod=${esc(m.prodLineCeilings ?? 0)} · fn=${esc(m.longFnBudgets ?? 18)}</div></button>
+        <button type="button" class="kpi-card" data-route="engine/quality:abilities"><div class="kpi-label">17 维能力</div><div class="kpi-value">${esc(ability.current)} <span class="kpi-unit">/ ${esc(ability.max)}</span></div><div class="kpi-sub">较初版 ${esc(ability.initial)} (+${esc(ability.delta)})</div></button>
+        <button type="button" class="kpi-card" data-route="engine/arch"><div class="kpi-label">对外接口面</div><div class="kpi-value">${esc(totals.cliCount ?? 20)} / ${esc(totals.mcpCount ?? 10)} <span class="kpi-unit">CLI/MCP</span></div><div class="kpi-sub">${esc(totals.httpCount ?? 21)} HTTP/SSE · :4771 守护</div></button>
+        <button type="button" class="kpi-card" data-route="engine/iterations"><div class="kpi-label">引擎核迭代</div><div class="kpi-value">${esc(engineIters.length)} <span class="kpi-unit">次迭代</span></div><div class="kpi-sub">${esc(t.dirty ?? 0)} 项未提交 · v${esc(m.version || "0.2.0")}</div></button>
       </section>
-      ${renderMilestonesCard(t, "引擎线里程碑实时进度")}
-      <div class="mt-16">${renderRetrospective()}</div>
+      ${renderMilestonesCard(t, "引擎核里程碑进度")}
+      ${renderRetrospective()}
       <div class="grid-main">
         <div class="stack-col">
-          ${renderActionsCard(t.actions || health.actions, "引擎线优先收敛路线")}
-          ${renderRecentIterations(engineIters, "引擎线近期迭代流水")}
+          ${renderActionsCard(t.actions || health.actions, "引擎核优先收敛行动")}
+          ${renderRecentIterations(engineIters, "engine/iterations", "引擎核近期迭代", "仅展示归属 axon-rs 引擎核的迭代记录")}
         </div>
         <div class="stack-col">
-          ${renderTrackRepoCard(t, "axon-rs 实时仓库动态")}
-          ${renderPurposeCard()}
+          ${renderTrackRepoCard(t, "axon-rs 仓库实时状态")}
         </div>
       </div>
     `;
   }
 
-  /* --- View 2: Client Homepage --- */
+  /* --- View 2: Client Homepage (#client/overview) --- */
   function renderClientPage(uniqueIters) {
-    const t = getTrack("client");
+    const t = getTrackData("client");
     const m = t.metrics || {};
-    const somaMeta = (APP.somaHarness && APP.somaHarness.meta) || {};
+    const somaData = APP.somaHarness || {};
+    const somaMeta = somaData.meta || {};
+    const somaDims = Array.isArray(somaData.dims) ? somaData.dims : [];
+    const somaPeerRef = somaData.peerRef || {};
+    let sAhead = 0, sTie = 0, sBehind = 0;
+    for (const d of somaDims) {
+      const pr = somaPeerRef[d.name];
+      if (!Array.isArray(pr) || pr[0] == null) continue;
+      if (d.score > pr[0]) sAhead++;
+      else if (d.score < pr[0]) sBehind++;
+      else sTie++;
+    }
+    const standingLabel = somaDims.length ? `${sAhead} 领先 · ${sTie} 同分 · ${sBehind} 落后 (vs 8 家 HF)` : "—";
+    const msCount = (t.milestones || []).length || 8;
     const clientIters = uniqueIters.filter(ev => classifyIterationTrack(ev) === "client");
     const svc = state.live.services || {};
 
@@ -514,63 +521,54 @@
       <section class="hero hero-client card mb-16">
         <div class="hero-left">
           <div class="badge-row">
-            <span class="badge mono">${esc(t.branch || "main")} @ ${esc(t.head || "—")}</span>
-            ${t.ahead ? `<span class="badge warn">+${esc(t.ahead)} 未推送远端</span>` : `<span class="badge ok">已同步</span>`}
+            <span class="badge mono">axon-soma · ${esc(t.branch || "main")}@${esc(t.head || "—")}</span>
+            ${t.ahead ? `<span class="badge warn">+${esc(t.ahead)} 未推送远端</span>` : `<span class="badge ok">远端已同步</span>`}
             <span class="badge">${esc(t.license || "MITNC-1.1")}</span>
             <span class="badge ok">OS 沙箱 9/10 · ${esc(m.unsafeCount ?? 0)} unsafe</span>
           </div>
-          <h1 class="hero-title">${esc(t.name)} · v${esc(m.version || "0.1.0")}</h1>
-          <p class="hero-summary muted">${fmtCode(somaMeta.headline || t.focus || t.goal || "")}</p>
+          <h1 class="hero-title">客户端 · Axon Soma 双端同核工作台 v${esc(m.version || "0.1.0")}</h1>
+          <p class="hero-summary">${fmtCode(somaMeta.headline || t.focus || t.goal || "")}</p>
           <div class="hero-actions">
-            <button type="button" class="btn primary" data-go-sub="soma:peers">Soma 14 维评测</button>
-            <button type="button" class="btn" data-go-sub="soma:overview">Harness 概览</button>
-            <button type="button" class="btn ghost" data-go-sub="overview:all">← 返回三线总控</button>
+            <button type="button" class="btn primary" data-route="client/arch">查看客户端架构 →</button>
+            <button type="button" class="btn" data-route="client/harness">Harness 14 维与 HF 对照</button>
+            <button type="button" class="btn ghost" data-route="client/arch:boundary">:4780 ↔ :4771 协议边界</button>
           </div>
         </div>
         <div class="hero-right">
-          ${renderScoreRing(m.score ?? 84.2, m.grade || "A-")}
+          ${renderScoreRing(m.score ?? 89.2, m.grade || "A-")}
           <div class="hero-stats">
-            <div class="hero-stat"><span class="hero-stat-val">${esc(m.crates ?? 13)} Crates</span><span class="hero-stat-lbl muted">纯 Rust 同核双端</span></div>
-            <div class="hero-stat"><span class="hero-stat-val">${esc(fmtNum(m.prodLines ?? 0))} 行</span><span class="hero-stat-lbl muted">${esc(m.rsFiles ?? 0)} .rs · ${esc(m.uiFiles ?? 0)} UI</span></div>
-            <div class="hero-stat"><span class="hero-stat-val">${esc(m.tests ?? 599)} 测</span><span class="hero-stat-lbl muted">#[test] 属性计数</span></div>
-            <div class="hero-stat"><span class="hero-stat-val">${esc(m.dimTotal ?? 108)}/${esc(m.dimMax ?? 140)}</span><span class="hero-stat-lbl muted">14 维 Harness 总分</span></div>
+            <div class="hero-stat"><span class="hero-stat-val">${esc(m.crates ?? 13)} Crates</span><span class="hero-stat-lbl">CLI / TUI / Desktop</span></div>
+            <div class="hero-stat"><span class="hero-stat-val">${esc(fmtNum(m.prodLines ?? 0))} 行</span><span class="hero-stat-lbl">${esc(m.rsFiles ?? 0)} .rs · ${esc(m.uiFiles ?? 0)} UI</span></div>
+            <div class="hero-stat"><span class="hero-stat-val">${esc(m.tests ?? 724)} 测</span><span class="hero-stat-lbl">Rust 测试用例</span></div>
+            <div class="hero-stat"><span class="hero-stat-val">${esc(m.dimTotal ?? 118)}/${esc(m.dimMax ?? 140)}</span><span class="hero-stat-lbl">14 维 Harness 总分</span></div>
           </div>
         </div>
       </section>
-      <section class="grid-4 kpi-strip">
-        <button type="button" class="card kpi-card" data-go-sub="soma:peers"><div class="kpi-label">Harness 14 维</div><div class="kpi-value">${esc(m.dimTotal ?? 108)} <span class="kpi-unit">/ ${esc(m.dimMax ?? 140)}</span></div><div class="kpi-sub muted">6 领先 · 4 同分 · 4 落后</div></button>
-        <div class="card kpi-card"><div class="kpi-label">安全纯净度</div><div class="kpi-value">${esc(m.unsafeCount ?? 0)} <span class="kpi-unit">unsafe</span></div><div class="kpi-sub muted">LPAC+Job 零降级 · 三平台 CI 绿</div></div>
-        <div class="card kpi-card"><div class="kpi-label">Git 同步状态</div><div class="kpi-value">${t.ahead ? `+${esc(t.ahead)}` : "0"} <span class="kpi-unit">未推</span></div><div class="kpi-sub muted">${esc(t.dirty ?? 0)} 项未提交改动</div></div>
-        <div class="card kpi-card"><div class="kpi-label">双端会话桥</div><div class="kpi-value">:4780 <span class="kpi-unit">${svc.soma4780 ? "UP" : "OFF"}</span></div><div class="kpi-sub muted">:4771 算力池 ${svc.pool4771 ? "已在线" : "未探测/离线"}</div></div>
+      <section class="kpi-strip">
+        <button type="button" class="kpi-card" data-route="client/harness"><div class="kpi-label">Harness 14 维</div><div class="kpi-value">${esc(m.dimTotal ?? 118)} <span class="kpi-unit">/ ${esc(m.dimMax ?? 140)}</span></div><div class="kpi-sub">${esc(standingLabel)}</div></button>
+        <button type="button" class="kpi-card" data-route="client/arch:crates"><div class="kpi-label">安全与模块化</div><div class="kpi-value">${esc(m.unsafeCount ?? 0)} <span class="kpi-unit">unsafe</span></div><div class="kpi-sub">13 Crate 纯 Rust · 健康门禁 0 违规</div></button>
+        <button type="button" class="kpi-card" data-route="client/arch:boundary"><div class="kpi-label">会话与沙箱桥</div><div class="kpi-value">:4780 <span class="kpi-unit">${svc.soma4780 ? "UP" : "待命"}</span></div><div class="kpi-sub">直连 :4771 LPAC+Job 零降级</div></button>
+        <button type="button" class="kpi-card" data-route="client/iterations"><div class="kpi-label">客户端迭代</div><div class="kpi-value">${esc(clientIters.length)} <span class="kpi-unit">次迭代</span></div><div class="kpi-sub">${t.ahead ? `+${esc(t.ahead)} 未推 · ` : ""}${esc(t.dirty ?? 0)} 项未提交</div></button>
       </section>
-      ${renderMilestonesCard(t, "客户端线 7 阶段里程碑进度")}
-      <div class="grid-main mt-16">
+      ${renderMilestonesCard(t, `客户端 ${msCount} 阶段里程碑进度`)}
+      <div class="grid-main">
         <div class="stack-col">
-          ${renderActionsCard(t.actions, "客户端线 P0/P1 推进项")}
-          ${renderRecentIterations(clientIters, "客户端线相关迭代流水", "自动筛选包含 axon-soma / soma-core / tui / desktop 的记录")}
+          ${renderActionsCard(t.actions, "客户端 P0 / P1 推进路线")}
+          ${renderRecentIterations(clientIters, "client/iterations", "客户端近期迭代", "仅展示归属 axon-soma 客户端的迭代记录")}
         </div>
         <div class="stack-col">
-          ${renderTrackRepoCard(t, "axon-soma 实时仓库动态")}
-          <section class="card">
-            <div class="card-head"><div><h2>双端与引擎协作边界</h2></div></div>
-            <p class="small muted">统一 <code>soma</code> CLI、<code>soma-tui</code> 与 <code>soma-desktop</code> 共享同一 <code>soma-core</code>（:4780），通过 Stage-2 回环协议直连 <code>axon-rs</code>（:4771）获取原生 Windows LPAC+Job 隔离与免费池子代理。</p>
-            <div class="row wrap mt-12" style="gap:8px">
-              <button type="button" class="btn xs ghost" data-go-sub="overview:engine">查看引擎线主页 →</button>
-              <button type="button" class="btn xs ghost" data-go-sub="overview:site">查看官网线主页 →</button>
-            </div>
-          </section>
+          ${renderTrackRepoCard(t, "axon-soma 仓库实时状态")}
         </div>
       </div>
     `;
   }
 
-  /* --- View 3: Site Homepage --- */
+  /* --- View 3: Website Homepage (#site/overview) --- */
   function renderSitePage(uniqueIters) {
-    const t = getTrack("site");
+    const t = getTrackData("site");
     const m = t.metrics || {};
     const lb = m.leaderboard || {};
     const rel = m.releases || {};
-    const entries = Array.isArray(lb.entries) ? lb.entries : [];
     const platforms = Array.isArray(rel.platforms) ? rel.platforms : [];
     const availPlats = platforms.filter(p => p[2]).length;
     const pct = calcMilestonePct(t);
@@ -581,129 +579,167 @@
       <section class="hero hero-site card mb-16">
         <div class="hero-left">
           <div class="badge-row">
-            <span class="badge mono">${esc(t.branch || "main")} @ ${esc(t.head || "—")}</span>
+            <span class="badge mono">axon-soma-site · ${esc(t.branch || "main")}@${esc(t.head || "—")}</span>
             ${t.dirty > 0 ? `<span class="badge warn">${esc(t.dirty)} 项待提交</span>` : `<span class="badge ok">工作区干净</span>`}
             <span class="badge">${esc(t.license || "MITNC-1.1")}</span>
             <span class="badge ${lb.isRealVerified ? "ok" : "warn"}">${esc(lb.tier || "OFFLINE_MOCK_SMOKE")}</span>
           </div>
-          <h1 class="hero-title">${esc(t.name)} · ${esc(t.domain || "https://axonsoma.com")}</h1>
-          <p class="hero-summary muted">${fmtCode(t.subtitle || "")} · 严格 CSP（0 <code>innerHTML</code> / 0 CDN）· 韩国源站 + Cloudflare Full(strict)。</p>
+          <h1 class="hero-title">官网 · ${esc(t.domain || "https://axonsoma.com")} 双语透明榜单门户</h1>
+          <p class="hero-summary">${fmtCode(t.subtitle || "")} · 严格 CSP（0 <code>innerHTML</code> / 0 CDN）· 韩国源站 Nginx + Cloudflare Full(strict)。</p>
           <div class="hero-actions">
-            <button type="button" class="btn primary" data-copy="python -I -B -X utf8 -m http.server --directory &quot;D:\\DSH program\\axon-soma-site\\public&quot; 8080">复制预览命令</button>
-            <button type="button" class="btn" data-copy="python -I -B -X utf8 -m unittest discover -s &quot;D:\\DSH program\\axon-soma-site\\tests&quot; -p &quot;test_*.py&quot; -v">复制测试命令</button>
-            <button type="button" class="btn ghost" data-go-sub="overview:all">← 返回三线总控</button>
+            <button type="button" class="btn primary" data-route="site/arch">查看官网架构 →</button>
+            <button type="button" class="btn" data-route="site/data">榜单与四平台分发</button>
+            <button type="button" class="btn ghost" data-copy="python -I -B -X utf8 -m http.server --directory &quot;D:\\DSH program\\axon-soma-site\\public&quot; 8080">复制本地预览命令</button>
           </div>
         </div>
         <div class="hero-right">
           ${renderScoreRing(pct, `v${m.version || "0.2.0"}`, "就绪度")}
           <div class="hero-stats">
-            <div class="hero-stat"><span class="hero-stat-val">${esc(m.pyTests ?? 20)} 测</span><span class="hero-stat-lbl muted">Python 单测通过</span></div>
-            <div class="hero-stat"><span class="hero-stat-val">${esc(m.publicFiles ?? 0)} 文件</span><span class="hero-stat-lbl muted">public/ 静态产物</span></div>
-            <div class="hero-stat"><span class="hero-stat-val">${esc(lb.trajectories ?? 30)} 条</span><span class="hero-stat-lbl muted">H2H 脱敏轨迹</span></div>
-            <div class="hero-stat"><span class="hero-stat-val">${availPlats}/${platforms.length || 4}</span><span class="hero-stat-lbl muted">平台二进制就绪</span></div>
+            <div class="hero-stat"><span class="hero-stat-val">${esc(m.pyTests ?? 20)} 测</span><span class="hero-stat-lbl">Python 门禁单测</span></div>
+            <div class="hero-stat"><span class="hero-stat-val">${esc(m.publicFiles ?? 0)} 文件</span><span class="hero-stat-lbl">public/ 纯静态产物</span></div>
+            <div class="hero-stat"><span class="hero-stat-val">${esc(lb.trajectories ?? 30)} 条</span><span class="hero-stat-lbl">H2H 脱敏轨迹</span></div>
+            <div class="hero-stat"><span class="hero-stat-val">${availPlats}/${platforms.length || 4}</span><span class="hero-stat-lbl">四平台发布包</span></div>
           </div>
         </div>
       </section>
-      <section class="grid-4 kpi-strip">
-        <div class="card kpi-card"><div class="kpi-label">Leaderboard 口径</div><div class="kpi-value" style="font-size:15px">${esc(lb.isRealVerified ? "REAL_VERIFIED" : "OFFLINE_MOCK")}</div><div class="kpi-sub muted">${esc(lb.somaSha ? `soma @ ${lb.somaSha}` : "诚实标示非真实API")}</div></div>
-        <div class="card kpi-card"><div class="kpi-label">评测题集 / 轨迹</div><div class="kpi-value">${esc(lb.totalTasks ?? 15)} <span class="kpi-unit">题 · ${esc(lb.trajectories ?? 30)} 轨迹</span></div><div class="kpi-sub muted">dev ${esc(splits.dev ?? 8)} / holdout ${esc(splits.holdout_blind ?? 7)}</div></div>
-        <div class="card kpi-card"><div class="kpi-label">分发状态</div><div class="kpi-value" style="font-size:16px">${esc(rel.status || "source_only")}</div><div class="kpi-sub muted">${availPlats}/${platforms.length || 4} 平台 · tag ${esc(rel.latestTag || "无")}</div></div>
-        <div class="card kpi-card"><div class="kpi-label">工作区改动</div><div class="kpi-value">${esc(t.dirty ?? "—")} <span class="kpi-unit">项</span></div><div class="kpi-sub muted">${t.hasUpstream ? "已绑远端" : "尚未绑定 remote origin"}</div></div>
+      <section class="kpi-strip">
+        <button type="button" class="kpi-card" data-route="site/data"><div class="kpi-label">Leaderboard 口径</div><div class="kpi-value" style="font-size:17px">${esc(lb.isRealVerified ? "REAL_VERIFIED" : "OFFLINE_MOCK")}</div><div class="kpi-sub">${esc(lb.somaSha ? `soma @ ${lb.somaSha}` : "诚实标示非真实 API")}</div></button>
+        <button type="button" class="kpi-card" data-route="site/arch:pipeline"><div class="kpi-label">Commit-Reveal 题集</div><div class="kpi-value">${esc(lb.totalTasks ?? 15)} <span class="kpi-unit">题 · ${esc(lb.trajectories ?? 30)} 轨迹</span></div><div class="kpi-sub">dev ${esc(splits.dev ?? 8)} / holdout ${esc(splits.holdout_blind ?? 7)}</div></button>
+        <button type="button" class="kpi-card" data-route="site/data"><div class="kpi-label">四端分发矩阵</div><div class="kpi-value" style="font-size:18px">${esc(rel.status || "source_only")}</div><div class="kpi-sub">${availPlats}/${platforms.length || 4} 平台 · tag ${esc(rel.latestTag || "待打标")}</div></button>
+        <button type="button" class="kpi-card" data-route="site/iterations"><div class="kpi-label">官网迭代与工作区</div><div class="kpi-value">${esc(siteIters.length)} <span class="kpi-unit">次迭代</span></div><div class="kpi-sub">${esc(t.dirty ?? "—")} 项改动 · ${t.hasUpstream ? "已绑远端" : "待绑 origin"}</div></button>
       </section>
-      ${renderMilestonesCard(t, "官网线里程碑进度")}
-      <div class="grid-2 mt-16">
-        <section class="card">
-          <div class="card-head">
-            <div><h2>Leaderboard 实时快照</h2><p class="muted">Commit-Reveal SHA-256: <code>${esc(lb.suiteSha || "—")}</code> · 过拟合告警：${lb.overfitAlert ? "有" : "无"}</p></div>
-            <span class="badge ${lb.isRealVerified ? "done" : "warn"}">${lb.isRealVerified ? "真实 API" : "离线烟雾"}</span>
-          </div>
-          <div class="table-wrap"><table class="tbl"><thead><tr><th>Runner</th><th>通过率</th><th>缓存命中</th><th>P50 耗时</th></tr></thead>
-            <tbody>${entries.length ? entries.map(en => `<tr><td><strong>${esc(en.name)}</strong><div class="small muted mono">${esc(en.model)}</div></td><td class="num">${esc(en.passed)}/${esc(en.total)} (${en.passAt1 != null ? Math.round(en.passAt1 * 100) + "%" : "—"})</td><td class="num">${en.cacheHitPct != null ? esc(en.cacheHitPct) + "%" : "—"}</td><td class="num">${en.p50Ms != null ? esc(en.p50Ms) + " ms" : "—"}</td></tr>`).join("") : `<tr><td colspan="4" class="muted">未读取到 leaderboard.v1.json</td></tr>`}</tbody>
-          </table></div>
-        </section>
-        <section class="card">
-          <div class="card-head">
-            <div><h2>四平台分发矩阵（releases.json）</h2><p class="muted">镜像：${esc(rel.mirror || "Korea Origin + Cloudflare CDN")}</p></div>
-            <span class="badge ${availPlats > 0 ? "done" : "warn"}">${esc(rel.status || "source_only")}</span>
-          </div>
-          <div class="table-wrap"><table class="tbl"><thead><tr><th>平台</th><th>产物名</th><th>状态</th></tr></thead>
-            <tbody>${platforms.length ? platforms.map(p => `<tr><td><strong>${esc(p[1])}</strong></td><td><code class="small">${esc(p[3])}</code></td><td><span class="badge ${p[2] ? "done" : "warn"}">${p[2] ? "已就绪" : "源码构建"}</span></td></tr>`).join("") : `<tr><td colspan="3" class="muted">未读取到 releases.json</td></tr>`}</tbody>
-          </table></div>
-        </section>
-      </div>
-      <section class="card mt-16">
-        <div class="card-head"><div><h2>官网核心目录与模块职责</h2><p class="muted">零构建纯静态架构（Python stdlib 发布与测试）</p></div></div>
-        <div class="grid-3">${(t.modules || []).map(mod => `<div class="purpose-card"><h4 class="mono">${esc(mod.path)}</h4><p>${esc(mod.role)}</p></div>`).join("")}</div>
-      </section>
-      <div class="grid-main mt-16">
+      ${renderMilestonesCard(t, "官网 6 阶段里程碑进度")}
+      <div class="grid-main">
         <div class="stack-col">
-          ${renderActionsCard(t.actions, "官网线 P0/P1 推进项")}
-          ${renderRecentIterations(siteIters, "官网线相关迭代流水", "自动筛选包含 axon-soma-site / 官网 / leaderboard / releases 的记录")}
+          ${renderActionsCard(t.actions, "官网 P0 / P1 上线推进项")}
+          ${renderRecentIterations(siteIters, "site/iterations", "官网近期迭代", "仅展示归属 axon-soma-site 官网的迭代记录")}
         </div>
         <div class="stack-col">
-          ${renderTrackRepoCard(t, "axon-soma-site 实时仓库动态")}
+          ${renderTrackRepoCard(t, "axon-soma-site 仓库实时状态")}
         </div>
       </div>
     `;
   }
 
-  let _eventsBound = false;
-  function bindTrackEvents(container) {
-    if (_eventsBound || !container) return;
-    _eventsBound = true;
-    container.addEventListener("click", ev => {
-      const btn = ev.target instanceof Element ? ev.target.closest("[data-track-tab]") : null;
-      if (!btn) return;
-      ev.preventDefault();
-      navigate("overview", btn.dataset.trackTab);
-    });
-    container.addEventListener("keydown", ev => {
-      const btn = ev.target instanceof Element ? ev.target.closest("[data-track-tab]") : null;
-      if (!btn) return;
-      const list = Array.from(container.querySelectorAll("[data-track-tab]"));
-      const idx = list.indexOf(btn);
-      if (idx < 0) return;
-      let next = -1;
-      if (ev.key === "ArrowRight") next = (idx + 1) % list.length;
-      else if (ev.key === "ArrowLeft") next = (idx - 1 + list.length) % list.length;
-      else if (ev.key === "Home") next = 0;
-      else if (ev.key === "End") next = list.length - 1;
-      if (next >= 0) {
-        ev.preventDefault();
-        const target = list[next];
-        navigate("overview", target.dataset.trackTab);
-        const refreshed = container.querySelector(`[data-track-tab="${target.dataset.trackTab}"]`);
-        if (refreshed) {
-          refreshed.focus();
-          if (refreshed.scrollIntoView) refreshed.scrollIntoView({ block: "nearest", inline: "nearest" });
-        }
-      }
-    });
+  /* --- View 4: Website Leaderboard & 4-Platform Distribution (#site/data) --- */
+  function renderSiteDataPage() {
+    const t = getTrackData("site");
+    const m = t.metrics || {};
+    const lb = m.leaderboard || {};
+    const rel = m.releases || {};
+    const entries = Array.isArray(lb.entries) ? lb.entries : [];
+    const platforms = Array.isArray(rel.platforms) ? rel.platforms : [];
+    const availPlats = platforms.filter(p => p[2]).length;
+    const splits = lb.splits || {};
+
+    return `
+      <header class="page-head">
+        <div>
+          <h1>榜单快照与四平台分发矩阵</h1>
+          <p>数据源：<code>public/data/leaderboard.v1.json</code> &amp; <code>releases.json</code> · Commit-Reveal SHA-256: <code>${esc(lb.suiteSha || "—")}</code></p>
+        </div>
+        <div class="page-actions">
+          <button type="button" class="btn sm" data-route="site/arch:pipeline">查看脱敏发布管线 →</button>
+          <button type="button" class="btn sm primary" data-copy="python -I -B -X utf8 &quot;D:\\DSH program\\axon-soma-site\\scripts\\publish_site_data.py&quot; --input ./real-h2h-out --soma-repo &quot;D:\\DSH program\\axon-soma&quot; --output-dir &quot;D:\\DSH program\\axon-soma-site\\public\\data&quot; --append-history">复制榜单发布命令</button>
+        </div>
+      </header>
+
+      <section class="kpi-strip">
+        <div class="kpi-card"><div class="kpi-label">当前验证层级</div><div class="kpi-value" style="font-size:16px">${esc(lb.tier || "OFFLINE_MOCK_SMOKE")}</div><div class="kpi-sub">${lb.isRealVerified ? "已通过真实 API 核验" : "框架烟雾快照（待真机实跑翻绿）"}</div></div>
+        <div class="kpi-card"><div class="kpi-label">防过拟合拆分</div><div class="kpi-value">${esc(splits.dev ?? 8)} / ${esc(splits.holdout_blind ?? 7)} <span class="kpi-unit">dev/blind</span></div><div class="kpi-sub">过拟合告警：${lb.overfitAlert ? "触发告警" : "正常（0 告警）"}</div></div>
+        <div class="kpi-card"><div class="kpi-label">配对脱敏轨迹</div><div class="kpi-value">${esc(lb.trajectories ?? 30)} <span class="kpi-unit">条 JSON</span></div><div class="kpi-sub">单文件 &lt;= 128 KiB · 历史批次 ${esc(lb.historyCount ?? 1)}</div></div>
+        <div class="kpi-card"><div class="kpi-label">多平台二进制</div><div class="kpi-value">${availPlats} / ${platforms.length || 4} <span class="kpi-unit">就绪</span></div><div class="kpi-sub">${esc(rel.mirror || "Korea Origin + Cloudflare CDN")}</div></div>
+      </section>
+
+      <div class="grid-2 mb-16">
+        <section class="card card-flush">
+          <div class="card-head">
+            <div>
+              <h2>分层排行榜快照（leaderboard.v1.json）</h2>
+              <p>生成时间：${esc(lb.generatedAt || "构建快照")} · 关联客户端 SHA：<code>${esc(lb.somaSha || "—")}</code></p>
+            </div>
+            <span class="badge ${lb.isRealVerified ? "done" : "warn"}">${lb.isRealVerified ? "REAL_VERIFIED" : "诚实标示烟雾"}</span>
+          </div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th>Runner / Harness</th><th>通过率 (Pass@1)</th><th>缓存命中</th><th>P50 耗时</th></tr></thead>
+              <tbody>
+                ${entries.length ? entries.map(en => `<tr>
+                  <td><strong>${esc(en.name)}</strong><div class="small muted mono">${esc(en.model)}</div></td>
+                  <td class="num"><strong>${esc(en.passed)}/${esc(en.total)}</strong> (${en.passAt1 != null ? Math.round(en.passAt1 * 100) + "%" : "—"})</td>
+                  <td class="num">${en.cacheHitPct != null ? esc(en.cacheHitPct) + "%" : "—"}</td>
+                  <td class="num">${en.p50Ms != null ? fmtNum(en.p50Ms) + " ms" : "—"}</td>
+                </tr>`).join("") : `<tr><td colspan="4" class="muted">未读取到 leaderboard.v1.json 数据</td></tr>`}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card card-flush">
+          <div class="card-head">
+            <div>
+              <h2>四平台分发矩阵（releases.json）</h2>
+              <p>版本标签：<code>${esc(rel.latestTag || "尚未打 tag")}</code> · 客户端基线：<code>${esc(rel.somaSha || "—")}</code></p>
+            </div>
+            <span class="badge ${availPlats > 0 ? "done" : "warn"}">${esc(rel.status || "source_only")}</span>
+          </div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th>目标平台</th><th>安装产物标识</th><th>分发状态</th></tr></thead>
+              <tbody>
+                ${platforms.length ? platforms.map(p => `<tr>
+                  <td><strong>${esc(p[1])}</strong><div class="small muted mono">${esc(p[0])}</div></td>
+                  <td><code class="small">${esc(p[3] || "—")}</code></td>
+                  <td><span class="badge ${p[2] ? "done" : "warn"}">${p[2] ? "二进制已就绪" : "源码构建兜底"}</span></td>
+                </tr>`).join("") : `<tr><td colspan="3" class="muted">未读取到 releases.json 数据</td></tr>`}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <section class="card">
+        <div class="card-head"><div><h2>官网数据更新与门禁核验手册</h2><p>全部命令零第三方依赖，仅依赖 Python 3.10+ 标准库</p></div></div>
+        <div class="grid-3">
+          <div class="purpose-card">
+            <h4>1. 门禁审计（20 项单测）</h4>
+            <p>校验 JSON Schema、凭据脱敏、CSP 合规、中英双语键值对称与 OG 图片头。</p>
+            <div class="cmd-box mt-12"><code>python -I -B -X utf8 -m unittest discover -s "D:\\DSH program\\axon-soma-site\\tests" -p "test_*.py" -v</code><button type="button" class="btn xs" data-copy="python -I -B -X utf8 -m unittest discover -s &quot;D:\\DSH program\\axon-soma-site\\tests&quot; -p &quot;test_*.py&quot; -v">复制</button></div>
+          </div>
+          <div class="purpose-card">
+            <h4>2. 写入真实 H2H 评测轨迹</h4>
+            <p>读取客户端 <code>real-h2h-out</code> 产出，自动脱敏并翻绿 <code>REAL_VERIFIED</code>。</p>
+            <div class="cmd-box mt-12"><code>python -I -B -X utf8 "D:\\DSH program\\axon-soma-site\\scripts\\publish_site_data.py" --input ./real-h2h-out --soma-repo "D:\\DSH program\\axon-soma" --output-dir "D:\\DSH program\\axon-soma-site\\public\\data" --append-history</code><button type="button" class="btn xs" data-copy="python -I -B -X utf8 &quot;D:\\DSH program\\axon-soma-site\\scripts\\publish_site_data.py&quot; --input ./real-h2h-out --soma-repo &quot;D:\\DSH program\\axon-soma&quot; --output-dir &quot;D:\\DSH program\\axon-soma-site\\public\\data&quot; --append-history">复制</button></div>
+          </div>
+          <div class="purpose-card">
+            <h4>3. 本地零构建静态预览</h4>
+            <p>启动本地只读 HTTP 预览，检查中英文切换、轨迹 Diff 与下载兜底展示。</p>
+            <div class="cmd-box mt-12"><code>python -I -B -X utf8 -m http.server --directory "D:\\DSH program\\axon-soma-site\\public" 8080</code><button type="button" class="btn xs" data-copy="python -I -B -X utf8 -m http.server --directory &quot;D:\\DSH program\\axon-soma-site\\public&quot; 8080">复制</button></div>
+          </div>
+        </div>
+      </section>
+    `;
   }
 
-  function render(requestedSub) {
+  let _currentMode = "hub";
+  function render(mode) {
     const container = $("tab-overview");
     if (!container) return;
-    bindTrackEvents(container);
-
-    const activeSub = VALID_SUBS.includes(requestedSub) ? requestedSub : "all";
-    state.route.sub = activeSub;
-
+    _currentMode = mode || "hub";
     const ability = computeAbilitySummary();
     const uniqueIters = uniqueLatestIterations(state.iterations);
-    let body = "";
-    if (activeSub === "engine") body = renderEnginePage(uniqueIters, ability);
-    else if (activeSub === "client") body = renderClientPage(uniqueIters);
-    else if (activeSub === "site") body = renderSitePage(uniqueIters);
-    else body = renderAllHub(uniqueIters, ability);
 
-    container.innerHTML = `${renderTrackHubBar(activeSub)}<div role="tabpanel" aria-label="${esc(activeSub)} 主页">${body}</div>`;
+    if (_currentMode === "engine") container.innerHTML = renderEnginePage(uniqueIters, ability);
+    else if (_currentMode === "client") container.innerHTML = renderClientPage(uniqueIters);
+    else if (_currentMode === "site") container.innerHTML = renderSitePage(uniqueIters);
+    else if (_currentMode === "site-data") container.innerHTML = renderSiteDataPage();
+    else container.innerHTML = renderHubPortal(uniqueIters, ability);
   }
 
   registerTab("overview", {
     render,
     onLive() {
-      if (state.route && state.route.tab === "overview") render(state.route.sub);
+      if (state.route && state.route.panel === "overview") render(_currentMode);
     }
   });
 })();

@@ -496,12 +496,12 @@
     const html = `
       <div class="page-head">
         <div>
-          <h2>历史档案</h2>
-          <p class="subtitle">四轮独立验收、${versions.length || 28} 个里程碑提交、交接快照与原始报告</p>
+          <h1>引擎核 · 四轮独立验收与版本档案</h1>
+          <p class="subtitle">axon-rs 四轮独立验收、${versions.length || 28} 个里程碑提交、交接快照与原始报告</p>
         </div>
         <div class="page-actions">
-          <button type="button" class="btn" data-action="export">导出交接 Markdown</button>
-          <button type="button" class="btn btn-primary" data-action="handoff">复制续开发指令</button>
+          <button type="button" class="btn sm" data-action="export">导出交接 Markdown</button>
+          <button type="button" class="btn sm primary" data-action="handoff">复制续开发指令</button>
         </div>
       </div>
       <div class="subtabs" role="tablist" aria-label="历史档案子视图">

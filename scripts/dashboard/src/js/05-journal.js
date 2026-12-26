@@ -34,6 +34,7 @@
   var ui = {
     rendered: false,
     subtab: 'iterations',
+    trackScope: 'all',
     // Iterations subview state
     iterSearch: '',
     iterStatus: '',
@@ -159,6 +160,8 @@
       actorSet.forEach(function (a) { bucket.actors.push(a); });
       statusSet.forEach(function (s) { bucket.statuses.push(s); });
       buckets.push(bucket);
+      var sampleEv = bucket.latest || bucket.first;
+      bucket.track = typeof classifyIterationTrack === 'function' ? classifyIterationTrack(sampleEv) : 'engine';
     });
 
     buckets.sort(function (a, b) {
@@ -509,17 +512,34 @@
   function updateHeadSubtitle() {
     var root = getTabRoot();
     if (!root) return;
+    var titleEl = root.querySelector('#jHeadTitle');
     var sub = root.querySelector('#jHeadSub');
-    if (!sub) return;
     var events = getIterations();
     var buckets = groupIterations(events);
     var journal = getMergedJournal();
     var liveIdeaCount = journal.filter(function (it) { return it && it.isLiveIdea; }).length;
-    var text = '共 ' + buckets.length + ' 个迭代（' + events.length + ' 条记录）· ' + journal.length + ' 条想法节点';
-    if (liveIdeaCount > 0) {
-      text += '（含 ' + liveIdeaCount + ' 条实时续记）';
+    var titleMap = {
+      engine: '引擎核 · 迭代流水',
+      client: '客户端 · 迭代流水',
+      site: '官网 · 迭代流水',
+      all: '三线全量迭代总表'
+    };
+    if (titleEl) {
+      titleEl.textContent = ui.subtab === 'ideas'
+        ? '初心、想法地图与省钱试算'
+        : (titleMap[ui.trackScope] || '迭代流水');
     }
-    sub.textContent = text;
+    if (!sub) return;
+    if (ui.subtab === 'ideas') {
+      var ideaTxt = '统领引擎核、客户端、官网三大域的产品初心 · 共 ' + journal.length + ' 条想法节点';
+      if (liveIdeaCount > 0) ideaTxt += '（含 ' + liveIdeaCount + ' 条迭代实时续记）';
+      sub.textContent = ideaTxt;
+    } else {
+      var scopedCount = ui.trackScope === 'all'
+        ? buckets.length
+        : buckets.filter(function (b) { return b.track === ui.trackScope; }).length;
+      sub.textContent = (ui.trackScope === 'all' ? '汇总三域全部 ' : '当前域匹配 ') + scopedCount + ' 个迭代（总库 ' + buckets.length + ' 个迭代 / ' + events.length + ' 条记录）';
+    }
   }
 
   // ---- Iterations Subview ----
@@ -580,7 +600,10 @@
     });
   }
 
-  function bucketMatchesFilter(bucket, q, statusFilter, actorFilter) {
+  function bucketMatchesFilter(bucket, q, statusFilter, actorFilter, trackScope) {
+    if (trackScope && trackScope !== 'all' && bucket.track !== trackScope) {
+      return false;
+    }
     if (statusFilter) {
       var hasStatus = bucket.status === statusFilter || bucket.statuses.indexOf(statusFilter) >= 0;
       if (!hasStatus) return false;
@@ -638,8 +661,23 @@
 
     var buckets = groupIterations(events);
     var q = ui.iterSearch.trim().toLowerCase();
+    var chipsEl = root.querySelector('#jTrackChips');
+    if (chipsEl) {
+      var counts = { all: buckets.length, engine: 0, client: 0, site: 0 };
+      buckets.forEach(function (b) { if (counts[b.track] != null) counts[b.track]++; });
+      var defs = [
+        ['all', '全部三域 (' + counts.all + ')'],
+        ['engine', '引擎核 (' + counts.engine + ')'],
+        ['client', '客户端 (' + counts.client + ')'],
+        ['site', '官网 (' + counts.site + ')']
+      ];
+      safePut(chipsEl, defs.map(function (d) {
+        var act = ui.trackScope === d[0] ? ' active' : '';
+        return '<button type="button" class="chip' + act + '" data-jtrack="' + d[0] + '">' + safeEsc(d[1]) + '</button>';
+      }).join(''));
+    }
     var filtered = buckets.filter(function (b) {
-      return bucketMatchesFilter(b, q, ui.iterStatus, ui.iterActor);
+      return bucketMatchesFilter(b, q, ui.iterStatus, ui.iterActor, ui.trackScope);
     });
 
     var countEl = root.querySelector('#jCount');
@@ -665,9 +703,11 @@
     for (var i = 0; i < visible.length; i++) {
       var b = visible[i];
       var isOpen = ui.openIds.has(b.id);
+      var tBadgeLabel = b.track === 'client' ? '客户端' : b.track === 'site' ? '官网' : '引擎核';
       html += '<details class="entry" data-entry-id="' + safeEsc(b.id) + '"' + (isOpen ? ' open' : '') + '>';
       html += '<summary class="entry-head">';
       html += statusBadgeHtml(b.status);
+      html += '<span class="track-badge ' + safeEsc(b.track) + '">' + tBadgeLabel + '</span>';
       html += '<span class="entry-title">' + safeEsc(b.title) + '</span>';
       if (b.area) {
         html += '<span class="entry-area">' + safeEsc(b.area) + '</span>';
@@ -1297,11 +1337,6 @@
     if (iterPane) iterPane.hidden = ui.subtab !== 'iterations';
     if (ideasPane) ideasPane.hidden = ui.subtab !== 'ideas';
 
-    var btns = root.querySelectorAll('.journal-subtabs [data-subtab]');
-    btns.forEach(function (btn) {
-      btn.classList.toggle('active', btn.getAttribute('data-subtab') === ui.subtab);
-    });
-
     if (ui.subtab === 'ideas') {
       renderIdeasSubview(root);
       scheduleVeinDraw(root);
@@ -1315,14 +1350,16 @@
       var target = ev.target;
       if (!target || !target.closest) return;
 
-      // Top subtabs
-      var subBtn = target.closest('.journal-subtabs [data-subtab]');
-      if (subBtn) {
-        var nextSub = subBtn.getAttribute('data-subtab');
-        if (nextSub && nextSub !== ui.subtab) {
-          if (ui.subtab === 'iterations') captureOpenEntryIds(root);
-          ui.subtab = nextSub;
-          applySubtabVisibility(root);
+      // Track scope filter pill
+      var trackBtn = target.closest('[data-jtrack]');
+      if (trackBtn) {
+        var nextTrack = trackBtn.getAttribute('data-jtrack') || 'all';
+        if (nextTrack !== ui.trackScope) {
+          captureOpenEntryIds(root);
+          ui.trackScope = nextTrack;
+          ui.iterLimit = 20;
+          updateHeadSubtitle();
+          renderIterationsList(root);
         }
         return;
       }
@@ -1514,21 +1551,18 @@
   function scaffold(root) {
     var html = '';
     html += '<div class="page-head">';
-    html += '<div><h1 class="page-title">迭代与想法</h1><p class="page-sub" id="jHeadSub"></p></div>';
-    html += '<div class="subtabs journal-subtabs">';
-    html += '<button type="button" class="subtab active" data-subtab="iterations">迭代流水</button>';
-    html += '<button type="button" class="subtab" data-subtab="ideas">想法地图与初衷</button>';
-    html += '</div>';
+    html += '<div><h1 class="page-title" id="jHeadTitle">迭代流水</h1><p class="page-sub" id="jHeadSub"></p></div>';
     html += '</div>';
 
     // Subview 1: Iterations
     html += '<section class="journal-pane" id="jPaneIterations">';
-    html += '<div class="card">';
+    html += '<div class="card card-flush">';
     html += '<div class="card-bar">';
+    html += '<div class="chips" id="jTrackChips"></div>';
     html += '<input type="search" id="jSearch" class="input" placeholder="搜索标题、模块、改动、验证、证据或 ID…">';
     html += '<select id="jStatus" class="select"><option value="">全部状态</option></select>';
     html += '<select id="jActor" class="select"><option value="">全部执行者</option></select>';
-    html += '<span class="muted" id="jCount"></span>';
+    html += '<span class="muted small" id="jCount"></span>';
     html += '<span class="scan-status" id="jScan" hidden></span>';
     html += '</div>';
     html += '<div class="entry-list" id="jList"></div>';
@@ -1539,7 +1573,7 @@
     html += '<section class="journal-pane" id="jPaneIdeas" hidden>';
     html += '<div class="card card-flush" id="jMindHost"></div>';
     html += '<div class="card" id="jIdeaJournalHost"></div>';
-    html += '<div class="card purpose-card" id="jPurposeHost"></div>';
+    html += '<div class="card card-flush" id="jPurposeHost"></div>';
     html += '</section>';
 
     safePut(root, html);
@@ -1550,10 +1584,22 @@
   function render(requestedSub) {
     var root = (requestedSub && requestedSub.nodeType === 1) ? requestedSub : getTabRoot();
     if (!root) return;
-    if (typeof requestedSub === 'string' && requestedSub) {
+    var wantCalc = false;
+    if (requestedSub && typeof requestedSub === 'object' && !requestedSub.nodeType) {
+      ui.subtab = requestedSub.mode === 'ideas' ? 'ideas' : 'iterations';
+      if (requestedSub.track) {
+        ui.trackScope = requestedSub.track;
+        ui.iterLimit = 20;
+      }
+      if (requestedSub.view === 'calc' || requestedSub.view === 'turns' || requestedSub.view === 'cases') {
+        ui.purposeTab = requestedSub.view;
+        wantCalc = true;
+      }
+    } else if (typeof requestedSub === 'string' && requestedSub) {
       if (requestedSub === 'calc') {
         ui.subtab = 'ideas';
         ui.purposeTab = 'calc';
+        wantCalc = true;
       } else if (requestedSub === 'ideas' || requestedSub === 'iterations') {
         ui.subtab = requestedSub;
       }
@@ -1562,7 +1608,7 @@
       ui.lastStatusKey = '';
       ui.lastActorKey = '';
       scaffold(root);
-    } else if (requestedSub === 'calc') {
+    } else if (wantCalc) {
       renderPurposeCard(root);
     }
     updateHeadSubtitle();

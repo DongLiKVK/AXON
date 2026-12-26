@@ -1128,12 +1128,15 @@
     else if (qs.subtab === "peers") bodyHtml = renderPeers(latestModel, qs);
     else bodyHtml = renderOverview(latestModel, qs);
 
-    const html = `<div class="page-head" style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:14px">
+    const html = `<div class="page-head">
       <div>
-        <h2 style="margin:0">健康与能力评估</h2>
-        <div class="muted" style="font-size:13px;margin-top:4px">${esc(subtitleParts.join(" · "))}</div>
+        <h1>引擎核 · 健康与 17 维能力评估</h1>
+        <p>${esc(subtitleParts.join(" · "))}</p>
       </div>
-      <button type="button" class="btn" id="qCopyReportBtn">复制评估报告</button>
+      <div class="page-actions">
+        <button type="button" class="btn sm ghost" data-route="engine/arch">引擎架构 →</button>
+        <button type="button" class="btn sm" id="qCopyReportBtn">复制评估报告</button>
+      </div>
     </div>
     <div class="subtabs" role="tablist" style="margin-bottom:14px">
       ${subtabs

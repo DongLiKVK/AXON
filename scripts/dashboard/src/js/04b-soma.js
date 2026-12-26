@@ -356,7 +356,7 @@
       </div>
 
       <div class="muted" style="margin-top:12px;font-size:12px;line-height:1.55;border-top:1px solid var(--line);padding-top:10px">
-        免责声明：以上 8 家编码 Agent Harness 同行能力评分为基于 <strong>Hugging Face Harness Hub</strong>（Harness Leaderboard、Harness Lens）及 UC Berkeley/HF《HarnessTax》公开资料（截至 <strong>2026-12-26</strong>）的结构化估算，仅供参考，不代表同题同模型正式跑分。Soma 当前快照对应 <strong>${esc(m.branch)} @ ${esc(m.commit)}</strong>（${m.testsPassed}/${m.testsPassed} 测试全绿，0 unsafe）；点击单元格查看评估依据与链接。
+        免责声明：以上 8 家编码 Agent Harness 同行能力评分为基于 <strong>Hugging Face Harness Hub</strong>（Harness Leaderboard、Harness Lens）及 UC Berkeley/HF《HarnessTax》公开资料（截至 <strong>${esc(m.evaluatedAt || "2026-12-27")}</strong>）的结构化估算，仅供参考，不代表同题同模型正式跑分。Soma 当前快照对应 <strong>${esc(m.branch)} @ ${esc(m.commit)}</strong>（${m.testsPassed}/${m.testsPassed} 测试全绿，0 unsafe）；点击单元格查看评估依据与链接。
       </div>
     </div>`;
   }
@@ -545,7 +545,7 @@
     </div>`;
 
     const layerDefs = [
-      ["prev", `上轮基线 (${m.prevCommit || "6a1609e"})`],
+      ["prev", `上轮基线 (${m.prevCommit || "8bdcc10"})`],
       ["peerRef", "HF 同行中位"],
       ["leaderRef", "同行最高分"],
       ["nextGate", "下阶段目标"],
@@ -723,7 +723,7 @@
     const crateTable = `<div class="card mt-16">
       <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin-bottom:8px">
         <h3 style="margin:0">Axon Soma 13+1 Workspace 健康表</h3>
-        <span class="muted" style="font-size:12px">点击表头排序 · 合计 ${m.rsFiles} .rs / ${Number(m.totalRsLoc).toLocaleString()} LOC（另含 desktop UI 5 文件 ${Number(m.uiLoc).toLocaleString()} 行 + packaging/tauri + benchmarks/）· cargo test --workspace 共 ${m.testsPassed}/${m.testsPassed} 项全绿</span>
+        <span class="muted" style="font-size:12px">点击表头排序 · 合计 ${m.rsFiles} .rs / ${Number(m.totalRsLoc).toLocaleString()} LOC（另含 desktop UI ${m.uiFiles || 12} 文件 ${Number(m.uiLoc).toLocaleString()} 行 + packaging/tauri + benchmarks/）· cargo test --workspace 共 ${m.testsPassed}/${m.testsPassed} 项全绿</span>
       </div>
       <div class="table-wrap" style="overflow-x:auto">
         <table class="tbl">
@@ -758,7 +758,50 @@
       </div>
     </div>`;
 
-    return `${indexStrip}<div class="grid-main mt-16">${radarCard}${pillarsCard}</div>${winsAndGaps}${crateTable}`;
+    const realBenchHtml = renderSomaRealBenchmarks(data);
+    return `${indexStrip}<div class="grid-main mt-16">${radarCard}${pillarsCard}</div>${realBenchHtml}${winsAndGaps}${crateTable}`;
+  }
+
+  function renderSomaRealBenchmarks(data) {
+    const rb = data && data.realBenchmarks;
+    if (!rb || typeof rb !== "object") return "";
+    const renderTable = (rows) => {
+      if (!Array.isArray(rows) || !rows.length) return "";
+      return `<div class="table-wrap" style="overflow-x:auto"><table class="tbl">
+        <thead><tr><th>Harness / 版本</th><th>通过</th><th>Pass@1</th><th>有效计费</th><th>估算费用</th><th>首轮 Prompt</th><th>轮次</th><th>耗时</th><th>工具错</th></tr></thead>
+        <tbody>${rows.map((r) => {
+          const cls = r[9] === "highlight" ? ' style="background:rgba(11,122,108,0.06)"' : r[9] === "muted" ? ' class="muted"' : "";
+          return `<tr${cls}><td><strong>${esc(r[0])}</strong></td><td class="num">${esc(r[1])}</td><td class="num"><strong>${esc(r[2])}</strong></td><td class="num">${esc(r[3])}</td><td class="num">${esc(r[4])}</td><td class="num">${esc(r[5])}</td><td class="num">${esc(r[6])}</td><td class="num">${esc(r[7])}</td><td class="num">${esc(r[8])}</td></tr>`;
+        }).join("")}</tbody>
+      </table></div>`;
+    };
+    const v2 = rb.v2;
+    const v3 = rb.v3;
+    const splits = Array.isArray(v3?.splits) ? v3.splits : [];
+    return `<section class="card mt-16">
+      <div class="card-head">
+        <div>
+          <h3>真机多 Harness 盲测实证（${esc(rb.model || "deepseek-chat")} · ${esc(rb.tier || "REAL_MULTI_HARNESS")}）</h3>
+          <p>${esc(rb.date || "")} · 合计 ${esc(rb.totalReceipts ?? 0)} 条真实回执 · ${esc(rb.secretScan || "")} · ${esc(rb.formula || "")}</p>
+        </div>
+        <span class="badge done">${esc(rb.totalReceipts ?? 0)} 真实回执</span>
+      </div>
+      ${v2 ? `<div style="margin-bottom:16px">
+        <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:6px;margin-bottom:6px">
+          <strong style="font-size:13.5px">${esc(v2.title)}</strong>
+        </div>
+        ${renderTable(v2.rows)}
+        <p class="small muted" style="margin-top:6px">${esc(v2.note || "")}</p>
+      </div>` : ""}
+      ${v3 ? `<div>
+        <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:6px;margin-bottom:6px">
+          <strong style="font-size:13.5px">${esc(v3.title)}</strong>
+        </div>
+        ${renderTable(v3.rows)}
+        ${splits.length ? `<div class="chips" style="margin-top:8px">${splits.map((s) => `<span class="chip">${esc(s[0])}: Soma ${esc(s[1])} vs Pi ${esc(s[2])}</span>`).join("")}</div>` : ""}
+        <p class="small muted" style="margin-top:6px">${esc(v3.note || "")}</p>
+      </div>` : ""}
+    </section>`;
   }
 
   // ---------- 14-Dim Details & Local Rating Subtab ----------
@@ -976,12 +1019,15 @@
     else if (ss.subtab === "dims") bodyHtml = renderSomaDims(model, ss);
     else bodyHtml = renderSomaPeers(model, ss);
 
-    root.innerHTML = `<div class="page-head" style="display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap;margin-bottom:14px">
+    root.innerHTML = `<div class="page-head">
       <div style="flex:1;min-width:260px">
-        <h2 style="margin:0">Axon Soma · Harness 复盘与同行对比</h2>
-        <div class="muted" style="font-size:13px;margin-top:4px">${esc(`${m.branch} @ ${m.commit} · ${m.overallScore} / ${m.grade} (vs ${m.prevCommit}: +${Math.round((m.overallScore - m.prevOverallScore) * 10) / 10}) · 14 维 ${model.total}/${model.max} (+${model.total - model.prevTotal}) · ${m.testsPassed}/${m.testsPassed} 测试全绿 · ${m.verdict}`)}</div>
+        <h1>客户端 · Soma Harness 14 维评测与同行对比</h1>
+        <p>${esc(`${m.branch} @ ${m.commit} · ${m.overallScore} / ${m.grade} (vs ${m.prevCommit}: +${Math.round((m.overallScore - m.prevOverallScore) * 10) / 10}) · 14 维 ${model.total}/${model.max} (+${model.total - model.prevTotal}) · ${m.testsPassed}/${m.testsPassed} 测试全绿`)}</p>
       </div>
-      <button type="button" class="btn btn-line" id="somaCopyReportBtn" style="flex:0 0 auto">复制 Soma 复盘报告</button>
+      <div class="page-actions">
+        <button type="button" class="btn sm ghost" data-route="client/arch">客户端架构 →</button>
+        <button type="button" class="btn sm" id="somaCopyReportBtn">复制 Soma 复盘报告</button>
+      </div>
     </div>
     <div class="subtabs" role="tablist" style="margin-bottom:14px">
       ${subtabs

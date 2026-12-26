@@ -213,6 +213,11 @@
       "path": ".local/runs/overnight-30iter/MORNING-REPORT.md",
       "time": 1798273800000,
       "body": "AXON evaluation \"run_review_ca8afe6_20261226\" main_ca8afe6_30iter_free_pool_prod0_unwrap0_blind_4of4_evo_3gen"
+    },
+    {
+      "path": "CHANGELOG.md",
+      "time": 1798313870000,
+      "body": "AXON evaluation \"run_review_bc5d7bd_20261227\" main_bc5d7bd_v021_4plat_draft_v022_resilience_eval"
     }
   ],
   "peers": [
@@ -1189,6 +1194,45 @@
         "自动化验证": {
           "score": 9,
           "evidence": "维持 9 分。main@ca8afe6 全仓回归全绿（Rust 852 passed/0 failed/8 ignored、ACF 83/83、Node 172/172、Python 36/36，净增 +32 测），check_code_health violations=0。"
+        }
+      }
+    },
+    {
+      "runId": "run_review_bc5d7bd_20261227",
+      "time": "2026-12-27T05:25:00+09:00",
+      "note": "main@bc5d7bd 复盘（严守 136/170 零自动涨分）：v0.2.0 已公开、v0.2.1 四平台 Draft #51988639290 6/6 全绿、v0.2.2 韧性与防穿越四件套合入并热切 :4771（PID 73468）",
+      "changes": {
+        "整体架构设计": {
+          "score": 9,
+          "evidence": "维持 9 分。ACF 已于 v0.2.0 物理移除收口为 12 纯引擎 Crate（249 源码 .rs / 115,906 生产行），prod=0、inline_test=0、long_fn=18、violations=0。"
+        },
+        "多模型接入": {
+          "score": 8,
+          "evidence": "维持 8 分。v0.2.1 新增 /api/usage/{calls,summary} 逐调用用量透明化接口，v0.2.2 新增三档 ResourceProfile 与 /api/resource-profile 热切换。"
+        },
+        "故障恢复": {
+          "score": 9,
+          "evidence": "维持 9 分。v0.2.2（bc5d7bd）落地 managed_jobs 表、user_cancelled 重启防复活、外写回执丢失 lease 失效与 Indeterminate 禁盲重试、axon-context 撤权墓碑。"
+        },
+        "Windows 沙箱": {
+          "score": 8,
+          "evidence": "维持 8 分。axon-sandbox 新增 emergency_stop.rs 创建时间戳指纹强停并暴露独立 axon emergency-stop CLI（55 处 Win32 FFI 严格隔离于单 crate）。"
+        },
+        "自动化验证": {
+          "score": 9,
+          "evidence": "维持 9 分。main@bc5d7bd 全仓 893 个 Rust #[test]（实跑 131 套件 876/876 过）、178 Node、42 Python（含 test_install_scripts 6/6），新增 leak_guard.rs 防答案穿越守卫。"
+        },
+        "自动版本进化": {
+          "score": 8,
+          "evidence": "维持 8 分。archive.mjs/funnel.mjs 新增误导经验反向计分（20/20 单测通过），降低不良候选污染谱系概率。"
+        },
+        "产品易用性": {
+          "score": 8,
+          "evidence": "维持 8 分。v0.2.1 新增 macOS 双架构（arm64/x86_64）4 平台矩阵与 install.sh 严格 SHA-256 校验，CLI 增至 23 子命令。"
+        },
+        "商业化成熟度": {
+          "score": 4,
+          "evidence": "维持 4 分。v0.2.0 Release #51958731252 已公开，v0.2.1 四平台 Draft #51988639290（9 资产）待点 Publish；缺 EV 签名与外部长期留存。"
         }
       }
     }
