@@ -255,6 +255,7 @@ struct DaemonState {
     #[allow(dead_code)]
     merge_queues: Arc<crate::merge_queue::RepoMergeQueueRegistry>,
     missions: Arc<crate::mission::MissionManager>,
+    policy_profile: Arc<crate::policy_profile::PolicyProfileStore>,
     startup_reaped_worktrees: usize,
     shutdown: Arc<AtomicBool>,
     in_flight_http: Arc<std::sync::atomic::AtomicUsize>,
@@ -655,6 +656,7 @@ fn prepare_daemon(
         worktree_pool,
         merge_queues,
         missions: Arc::new(crate::mission::MissionManager::new()),
+        policy_profile: Arc::new(crate::policy_profile::PolicyProfileStore::new()),
         startup_reaped_worktrees,
         shutdown: Arc::new(AtomicBool::new(false)),
         in_flight_http: Arc::new(std::sync::atomic::AtomicUsize::new(0)),

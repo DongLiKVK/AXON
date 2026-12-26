@@ -29,6 +29,7 @@ pub mod merge_queue;
 pub mod mission;
 pub mod mission_audit;
 pub mod mission_exec;
+pub mod policy_profile;
 pub mod prefill_heartbeat;
 pub mod retry_after;
 pub mod retry_support;
