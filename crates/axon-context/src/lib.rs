@@ -13,7 +13,8 @@ pub mod symbol_pack;
 pub mod tools;
 
 pub use cache::{
-    CACHE_SCHEMA_VERSION, CacheEnvelope, CacheLoadOutcome, SyncStats, escape_fence_delimiters,
+    CACHE_SCHEMA_VERSION, CacheEnvelope, CacheLoadOutcome, RevocationTombstone, SyncStats,
+    escape_fence_delimiters, revocation_tombstone_path,
 };
 pub use eval::{
     ContextEvalReport, ContextModeEval, MultiFileComparisonReport, MultiFileTargetSpec,

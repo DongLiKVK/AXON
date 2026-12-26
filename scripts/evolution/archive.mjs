@@ -118,6 +118,25 @@ function validateMinimalReproObject(repro) {
   if (!isNonNegSafeInt(repro.createdAtMs)) throw new Error('minimalRepro.createdAtMs must be a non-negative safe integer')
 }
 
+function validateExperienceMetrics(metrics) {
+  if (typeof metrics !== 'object' || metrics === null || Array.isArray(metrics)) {
+    throw new Error('experienceMetrics must be an object when provided')
+  }
+  if (!isNonNegSafeInt(metrics.helpful_experience_count)) {
+    throw new Error('experienceMetrics.helpful_experience_count must be a non-negative safe integer')
+  }
+  if (!isNonNegSafeInt(metrics.misleading_experience_count)) {
+    throw new Error('experienceMetrics.misleading_experience_count must be a non-negative safe integer')
+  }
+  const expectedNet = metrics.helpful_experience_count - metrics.misleading_experience_count
+  if (!Number.isSafeInteger(metrics.net_experience_gain) || metrics.net_experience_gain !== expectedNet) {
+    throw new Error('experienceMetrics.net_experience_gain must equal helpful_experience_count - misleading_experience_count')
+  }
+  if (metrics.evaluated_experience_tasks !== undefined && !isNonNegSafeInt(metrics.evaluated_experience_tasks)) {
+    throw new Error('experienceMetrics.evaluated_experience_tasks must be a non-negative safe integer')
+  }
+}
+
 export function validateArchiveNode(node) {
   if (typeof node !== 'object' || node === null || Array.isArray(node)) {
     throw new Error('Archive node must be a plain object')
@@ -145,6 +164,9 @@ export function validateArchiveNode(node) {
   if (node.minimalRepro !== undefined && node.minimalRepro !== null) {
     validateMinimalReproObject(node.minimalRepro)
   }
+  if (node.experienceMetrics !== undefined && node.experienceMetrics !== null) {
+    validateExperienceMetrics(node.experienceMetrics)
+  }
   return node
 }
 
@@ -156,6 +178,9 @@ function cloneArchiveNode(node, childrenCount) {
       ...node.minimalRepro,
       violatedInvariants: [...(node.minimalRepro.violatedInvariants ?? [])],
     }
+  }
+  if (node.experienceMetrics && typeof node.experienceMetrics === 'object') {
+    cloned.experienceMetrics = { ...node.experienceMetrics }
   }
   return cloned
 }
@@ -229,6 +254,7 @@ export function computeParentWeights(nodes, options = {}) {
   const uniqueTagBoost = options.uniqueTagBoost ?? 0.5
   const promotedMultiplier = options.promotedMultiplier ?? 1.0
   const archivedMultiplier = options.archivedMultiplier ?? 0.9
+  const misleadingPenalty = options.misleadingPenalty ?? 0.5
 
   const tagCounts = new Map()
   for (const node of eligible) {
@@ -247,9 +273,14 @@ export function computeParentWeights(nodes, options = {}) {
     const scarcity = 1 / (1 + node.childrenCount)
     const steppingStoneBoost = 1 + uniqueTagCount * uniqueTagBoost
     const statusMultiplier = node.status === 'promoted' ? promotedMultiplier : archivedMultiplier
+    const exp = node.experienceMetrics
+    const netMisleading = exp
+      ? Math.max(0, (exp.misleading_experience_count ?? 0) - (exp.helpful_experience_count ?? 0))
+      : 0
+    const experienceMultiplier = netMisleading > 0 ? 1 / (1 + netMisleading * misleadingPenalty) : 1
     return {
       id: node.id,
-      weight: baseScore * scarcity * steppingStoneBoost * statusMultiplier,
+      weight: baseScore * scarcity * steppingStoneBoost * statusMultiplier * experienceMultiplier,
       probability: 0,
       status: node.status,
       score: node.score,
@@ -520,14 +551,29 @@ function parseCliArgs(argv) {
   return { command, flags }
 }
 
-function summarizeArchive(nodes) {
+export function summarizeArchive(nodes) {
   const byStatus = { archived: 0, promoted: 0, rejected: 0, tamper_vetoed: 0 }
   let best = null
+  let helpful = 0
+  let misleading = 0
   for (const node of nodes) {
     byStatus[node.status] = (byStatus[node.status] ?? 0) + 1
     if (ELIGIBLE_PARENT_STATUS_SET.has(node.status) && (!best || node.score > best.score)) best = node
+    if (node.experienceMetrics && typeof node.experienceMetrics === 'object') {
+      helpful += node.experienceMetrics.helpful_experience_count ?? 0
+      misleading += node.experienceMetrics.misleading_experience_count ?? 0
+    }
   }
-  return { totalNodes: nodes.length, byStatus, bestEligible: best ? { id: best.id, score: best.score, status: best.status } : null }
+  return {
+    totalNodes: nodes.length,
+    byStatus,
+    bestEligible: best ? { id: best.id, score: best.score, status: best.status } : null,
+    experienceSummary: {
+      helpful_experience_count: helpful,
+      misleading_experience_count: misleading,
+      net_experience_gain: helpful - misleading,
+    },
+  }
 }
 
 function runCli(argv) {

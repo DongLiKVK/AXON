@@ -37,6 +37,7 @@ fn host_guard_policy_validation_and_conversion() {
         cfg.policy.host_guard_policy(),
         crate::host_guard::HostGuardPolicy {
             enabled: false,
+            resource_profile: crate::host_guard::ResourceProfile::Balanced,
             max_cpu_percent: 85,
             max_memory_percent: 88,
             min_free_memory_mb: 2048,

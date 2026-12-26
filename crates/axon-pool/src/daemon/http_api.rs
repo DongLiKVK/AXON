@@ -16,6 +16,8 @@ use super::jobs_api::{
 };
 use super::mcp::handle_mcp_request;
 use super::slot_ledger_api::try_handle_slot_ledger_route;
+#[path = "resource_profile_api.rs"]
+mod resource_profile_api;
 #[path = "usage_api.rs"]
 mod usage_api;
 use super::{
@@ -39,6 +41,14 @@ fn try_handle_subrouters(
     super::mission_http::try_handle_mission_route(&req.method, route_path, stream, state)
         || try_handle_slot_ledger_route(&req.method, route_path, &req.path, stream, state)
         || usage_api::try_handle_usage_route(&req.method, route_path, &req.path, stream, state)
+        || resource_profile_api::try_handle_resource_profile_route(
+            &req.method,
+            route_path,
+            &req.headers,
+            &req.body,
+            stream,
+            state,
+        )
         || super::sandbox_api::try_handle_sandbox_route(
             &req.method,
             route_path,

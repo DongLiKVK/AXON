@@ -54,7 +54,9 @@ pub const DEFAULT_INLINE_UTF16_LIMIT: usize = 16_000;
 
 mod lifecycle;
 
-pub use lifecycle::ServerBlockingState;
+pub use lifecycle::{
+    ServerBlockingState, StartupReconciliationReport, reconcile_managed_jobs_on_startup,
+};
 
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -547,10 +549,11 @@ fn spawn_startup_probe(state: &Arc<DaemonState>) {
 }
 
 fn reap_startup_state(worktree_dir: &Path, scheduler: &PoolScheduler, daemon_epoch: &str) -> usize {
-    if let Ok(ledger) = scheduler.ledger.lock() {
-        let _ = ledger.reap_stale_epoch_leases(daemon_epoch);
-    }
     let now = wall_now_ms();
+    if let Ok(mut ledger) = scheduler.ledger.lock() {
+        let _ = ledger.reap_stale_epoch_leases(daemon_epoch);
+        let _ = lifecycle::reconcile_managed_jobs_on_startup(&mut ledger, now);
+    }
     let mut removed = scheduler
         .reap_abandoned_worktrees(worktree_dir, now)
         .map(|items| items.iter().filter(|o| o.worktree_removed).count())

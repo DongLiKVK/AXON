@@ -236,6 +236,10 @@ fn run_bench_stage(bench_cfg: &BenchConfig) -> (usize, UnifiedBatchStageSummary)
             files: BTreeMap::from([("src/calc_add.mjs".into(), ADD_STARTER.into())]),
             tests: BTreeMap::from([("test/calc_add.test.mjs".into(), ADD_TEST.into())]),
             reference_solution: BTreeMap::from([("src/calc_add.mjs".into(), ADD_REF.into())]),
+            baseline_timestamp_ms: None,
+            baseline_commit: None,
+            future_commits: Vec::new(),
+            experience_entries: Vec::new(),
         },
         BenchTask {
             id: "calc_mul".into(),
@@ -246,6 +250,10 @@ fn run_bench_stage(bench_cfg: &BenchConfig) -> (usize, UnifiedBatchStageSummary)
             files: BTreeMap::from([("src/calc_mul.mjs".into(), MUL_STARTER.into())]),
             tests: BTreeMap::from([("test/calc_mul.test.mjs".into(), MUL_TEST.into())]),
             reference_solution: BTreeMap::from([("src/calc_mul.mjs".into(), MUL_REF.into())]),
+            baseline_timestamp_ms: None,
+            baseline_commit: None,
+            future_commits: Vec::new(),
+            experience_entries: Vec::new(),
         },
     ];
     let mut verified = 0usize;

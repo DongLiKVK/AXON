@@ -21,6 +21,7 @@ struct ReapTxOutcome {
     failed_exhausted_tasks: Vec<String>,
     reconciliation_pending_tasks: Vec<String>,
     to_mark_unknown: Vec<(String, u64, String)>,
+    skipped_user_cancelled_tasks: Vec<String>,
 }
 
 #[derive(Default)]
@@ -46,6 +47,26 @@ fn reap_single_expired_lease(
     (task_id, epoch, dispatched, res_id): (String, i64, i64, Option<String>),
     outcome: &mut ReapTxOutcome,
 ) -> Result<(), StoreError> {
+    let cancel_state: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT status, COALESCE(user_cancelled, 0) FROM task_queue WHERE run_id = ?1 AND task_id = ?2",
+            params![run_id, task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if cancel_state
+        .is_some_and(|(st, uc)| uc == 1 || matches!(st.as_str(), "user_cancelled" | "cancelled"))
+    {
+        tx.execute(
+            "UPDATE worker_leases
+             SET released_at_ms = ?1, outcome = 'expired_user_cancelled'
+             WHERE run_id = ?2 AND task_id = ?3 AND fencing_epoch = ?4 AND released_at_ms IS NULL",
+            params![now_i, run_id, task_id, epoch],
+        )?;
+        outcome.skipped_user_cancelled_tasks.push(task_id);
+        return Ok(());
+    }
+
     if dispatched == 1 {
         tx.execute(
             "UPDATE worker_leases
@@ -236,6 +257,7 @@ impl SqliteStore {
                 failed_exhausted_tasks: Vec::new(),
                 reconciliation_pending_tasks: Vec::new(),
                 to_mark_unknown: Vec::new(),
+                skipped_user_cancelled_tasks: Vec::new(),
             };
 
             for row in expired {
@@ -381,7 +403,8 @@ impl SqliteStore {
                          last_error = 'orphaned active reservation recovered to reconciliation_pending',
                          updated_at_ms = ?1
                      WHERE run_id = ?2 AND task_id = ?3
-                       AND status NOT IN ('reconciliation_pending', 'completed', 'failed', 'cancelled')",
+                       AND COALESCE(user_cancelled, 0) = 0
+                       AND status NOT IN ('reconciliation_pending', 'completed', 'failed', 'cancelled', 'user_cancelled')",
                     params![now_i, run_id, tid],
                 );
                 reservations_marked_unknown.push(rid);
@@ -447,6 +470,7 @@ impl SqliteStore {
             failed_exhausted_tasks: tx_outcome.failed_exhausted_tasks,
             reconciliation_pending_tasks: tx_outcome.reconciliation_pending_tasks,
             reservations_marked_unknown,
+            skipped_user_cancelled_tasks: tx_outcome.skipped_user_cancelled_tasks,
         })
     }
 
@@ -458,7 +482,7 @@ impl SqliteStore {
         let mut snapshot = SchedulerSnapshot::default();
         let mut stmt = self.conn.prepare(
             "SELECT run_id, task_id, priority, status, fencing_epoch, attempt_count, max_attempts,
-                    reservation_id, last_error, updated_at_ms
+                    reservation_id, last_error, updated_at_ms, COALESCE(user_cancelled, 0)
              FROM task_queue WHERE run_id = ?1 ORDER BY priority DESC, task_id ASC",
         )?;
         let rows = stmt
@@ -468,6 +492,7 @@ impl SqliteStore {
                     task_id: r.get(1)?,
                     priority: r.get(2)?,
                     status: r.get(3)?,
+                    user_cancelled: r.get::<_, i64>(10)? == 1,
                     fencing_epoch: r.get::<_, i64>(4)? as u64,
                     attempt_count: r.get::<_, i64>(5)? as u64,
                     max_attempts: r.get::<_, i64>(6)? as u64,
@@ -478,6 +503,9 @@ impl SqliteStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         for row in rows {
+            if row.user_cancelled || row.status == "user_cancelled" {
+                continue;
+            }
             match row.status.as_str() {
                 "queued" => snapshot.queued_tasks.push(row),
                 "reconciliation_pending" => snapshot.reconciliation_pending_tasks.push(row),

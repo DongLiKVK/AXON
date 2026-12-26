@@ -2,9 +2,14 @@
 #![cfg(windows)]
 #[cfg(all(target_env = "gnu", target_arch = "x86_64"))]
 mod cargo_tools;
+pub mod emergency_stop;
 pub mod platform;
 pub mod probe;
 pub mod workspace_exec;
+pub use emergency_stop::{
+    EmergencyStopOutcome, EmergencyStopState, assign_process_to_job, create_named_managed_job,
+    current_process_create_time_100ns, emergency_stop_process_group, process_create_time_100ns,
+};
 pub use probe::{
     SandboxCleanupState, SandboxProbeReport, evaluate_probe_outcome, probe_native_sandbox_cached,
     probe_native_sandbox_fresh, reset_sandbox_probe_cache,

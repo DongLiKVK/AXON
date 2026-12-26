@@ -82,11 +82,42 @@ impl HostPressureState {
     }
 }
 
+/// Three-tier local host resource mode balancing foreground responsiveness and parallelism.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceProfile {
+    Light,
+    #[default]
+    Balanced,
+    Full,
+}
+
+impl ResourceProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Balanced => "balanced",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "light" => Some(Self::Light),
+            "balanced" => Some(Self::Balanced),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
 /// Thresholds and sizing parameters for [`HostGuard`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostGuardPolicy {
     pub enabled: bool,
+    #[serde(default)]
+    pub resource_profile: ResourceProfile,
     pub max_cpu_percent: u8,
     pub max_memory_percent: u8,
     pub min_free_memory_mb: u64,
@@ -98,6 +129,7 @@ impl Default for HostGuardPolicy {
     fn default() -> Self {
         Self {
             enabled: true,
+            resource_profile: ResourceProfile::Balanced,
             max_cpu_percent: 90,
             max_memory_percent: 90,
             min_free_memory_mb: 1024,
@@ -112,6 +144,8 @@ impl Default for HostGuardPolicy {
 #[serde(rename_all = "camelCase")]
 pub struct HostGuardStatus {
     pub enabled: bool,
+    #[serde(default)]
+    pub resource_profile: ResourceProfile,
     pub state: HostPressureState,
     pub reason: Option<String>,
     pub cpu_cores: usize,
@@ -124,11 +158,29 @@ pub struct HostGuardStatus {
     pub min_free_memory_mb: u64,
     pub hardware_global_cap: usize,
     pub hardware_writer_cap: usize,
+    #[serde(default)]
+    pub configured_global_slots: usize,
+    #[serde(default)]
+    pub configured_writer_slots: usize,
+    #[serde(default)]
+    pub configured_cli_slots: usize,
     pub effective_global_concurrency: usize,
     pub effective_writer_concurrency: usize,
     pub effective_cli_concurrency: usize,
+    #[serde(default = "default_true_bool")]
+    pub allow_readonly_admission: bool,
+    #[serde(default = "default_true_bool")]
+    pub allow_heavy_writer_admission: bool,
+    #[serde(default = "default_true_bool")]
+    pub control_plane_reserved: bool,
+    #[serde(default = "default_true_bool")]
+    pub cost_tier_is_observational_only: bool,
     pub source: String,
     pub sampled_at_ms: u64,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 /// Compute hardware-derived `(global_cap, writer_cap)` from host CPU cores and total RAM.
@@ -208,6 +260,31 @@ impl HostGuard {
         )
     }
 
+    pub fn resource_profile(&self) -> ResourceProfile {
+        self.policy.resource_profile
+    }
+
+    /// Hot-switch the active [`ResourceProfile`] and return `(new_status, should_wake)`.
+    pub fn set_resource_profile(&mut self, profile: ResourceProfile) -> (HostGuardStatus, bool) {
+        let prev_state = self.state;
+        let prev_caps = self.effective_caps();
+        let prev_ro = self.status.allow_readonly_admission;
+        let prev_wr = self.status.allow_heavy_writer_admission;
+        self.policy.resource_profile = profile;
+        self.recompute();
+
+        let new_caps = self.effective_caps();
+        let state_improved = self.state.severity() < prev_state.severity();
+        let caps_increased =
+            new_caps.0 > prev_caps.0 || new_caps.1 > prev_caps.1 || new_caps.2 > prev_caps.2;
+        let admission_opened = (!prev_ro && self.status.allow_readonly_admission)
+            || (!prev_wr && self.status.allow_heavy_writer_admission);
+        (
+            self.status.clone(),
+            state_improved || caps_increased || admission_opened,
+        )
+    }
+
     /// Update the guard with a fresh resource snapshot.
     ///
     /// Returns `(new_status, should_wake)` where `should_wake` is `true` when effective
@@ -239,6 +316,142 @@ impl HostGuard {
     }
 }
 
+struct ProfileThresholds {
+    max_cpu_percent: u8,
+    max_memory_percent: u8,
+    min_free_memory_mb: u64,
+}
+
+fn effective_profile_thresholds(policy: &HostGuardPolicy) -> ProfileThresholds {
+    match policy.resource_profile {
+        ResourceProfile::Light => ProfileThresholds {
+            max_cpu_percent: policy.max_cpu_percent.min(75),
+            max_memory_percent: policy.max_memory_percent.min(80),
+            min_free_memory_mb: policy.min_free_memory_mb.max(2048),
+        },
+        ResourceProfile::Balanced => ProfileThresholds {
+            max_cpu_percent: policy.max_cpu_percent,
+            max_memory_percent: policy.max_memory_percent,
+            min_free_memory_mb: policy.min_free_memory_mb,
+        },
+        ResourceProfile::Full => ProfileThresholds {
+            max_cpu_percent: policy.max_cpu_percent.clamp(95, 98),
+            max_memory_percent: policy.max_memory_percent.clamp(94, 96),
+            min_free_memory_mb: policy.min_free_memory_mb.min(512),
+        },
+    }
+}
+
+fn compute_profile_hardware_caps(
+    snapshot: &HostResourceSnapshot,
+    policy: &HostGuardPolicy,
+    thresholds: &ProfileThresholds,
+) -> (usize, usize) {
+    let effective_policy = HostGuardPolicy {
+        max_cpu_percent: thresholds.max_cpu_percent,
+        max_memory_percent: thresholds.max_memory_percent,
+        min_free_memory_mb: thresholds.min_free_memory_mb,
+        ..policy.clone()
+    };
+    if policy.resource_profile == ResourceProfile::Full {
+        // Reserve one core for control-plane responsiveness when 4+ cores are present.
+        let mut reserved = snapshot.clone();
+        if reserved.cpu_cores >= 4 {
+            reserved.cpu_cores -= 1;
+        }
+        compute_hardware_caps(&reserved, &effective_policy)
+    } else {
+        compute_hardware_caps(snapshot, &effective_policy)
+    }
+}
+
+fn evaluate_pressure_reasons(
+    snapshot: &HostResourceSnapshot,
+    thresholds: &ProfileThresholds,
+    hysteresis: u8,
+) -> (Vec<String>, Vec<String>) {
+    let cpu_warn = thresholds.max_cpu_percent.saturating_sub(hysteresis);
+    let mem_warn = thresholds.max_memory_percent.saturating_sub(hysteresis);
+    let free_warn = thresholds.min_free_memory_mb.saturating_mul(3) / 2;
+
+    let mut hard_reasons = Vec::new();
+    if let Some(cpu) = snapshot.cpu_used_percent
+        && cpu >= thresholds.max_cpu_percent
+    {
+        hard_reasons.push(format!("cpu {cpu}% >= {}%", thresholds.max_cpu_percent));
+    }
+    if let Some(mem) = snapshot.memory_used_percent
+        && mem >= thresholds.max_memory_percent
+    {
+        hard_reasons.push(format!("mem {mem}% >= {}%", thresholds.max_memory_percent));
+    }
+    if let Some(free) = snapshot.free_memory_mb
+        && free < thresholds.min_free_memory_mb
+    {
+        hard_reasons.push(format!(
+            "free_mem {free}MB < {}MB",
+            thresholds.min_free_memory_mb
+        ));
+    }
+
+    let mut warn_reasons = Vec::new();
+    if let Some(cpu) = snapshot.cpu_used_percent
+        && cpu >= cpu_warn
+    {
+        warn_reasons.push(format!("cpu {cpu}% >= {cpu_warn}% (hysteresis)"));
+    }
+    if let Some(mem) = snapshot.memory_used_percent
+        && mem >= mem_warn
+    {
+        warn_reasons.push(format!("mem {mem}% >= {mem_warn}% (hysteresis)"));
+    }
+    if let Some(free) = snapshot.free_memory_mb
+        && free < free_warn
+    {
+        warn_reasons.push(format!("free_mem {free}MB < {free_warn}MB (hysteresis)"));
+    }
+    (hard_reasons, warn_reasons)
+}
+
+fn apply_profile_caps(
+    profile: ResourceProfile,
+    state: HostPressureState,
+    hw_global: usize,
+    base_global: usize,
+    base_writer: usize,
+    base_cli: usize,
+) -> (usize, usize, usize, bool, bool) {
+    if state == HostPressureState::Paused {
+        return (0, 0, 0, false, false);
+    }
+    match profile {
+        ResourceProfile::Light => {
+            let eff_global = if state == HostPressureState::Throttled {
+                1
+            } else {
+                base_global.min((hw_global / 2).max(1)).max(1)
+            };
+            (eff_global, 0, 0, eff_global > 0, false)
+        }
+        ResourceProfile::Balanced | ResourceProfile::Full => {
+            if state == HostPressureState::Throttled {
+                let g = (base_global / 2).max(1);
+                let w = (base_writer / 2).max(1);
+                let c = (base_cli / 2).max(1);
+                (g, w, c, g > 0, w > 0)
+            } else {
+                (
+                    base_global,
+                    base_writer,
+                    base_cli,
+                    base_global > 0,
+                    base_writer > 0,
+                )
+            }
+        }
+    }
+}
+
 fn evaluate_status(
     policy: &HostGuardPolicy,
     cfg_global: usize,
@@ -247,106 +460,75 @@ fn evaluate_status(
     snapshot: &HostResourceSnapshot,
     prev_state: HostPressureState,
 ) -> (HostPressureState, HostGuardStatus) {
-    let (hw_global, hw_writer) = compute_hardware_caps(snapshot, policy);
+    let thresholds = effective_profile_thresholds(policy);
+    let (hw_global, hw_writer) = compute_profile_hardware_caps(snapshot, policy, &thresholds);
 
-    let (state, reason, effective_global, effective_writer, effective_cli) = if !policy.enabled {
+    let (
+        state,
+        reason,
+        effective_global,
+        effective_writer,
+        effective_cli,
+        allow_readonly,
+        allow_heavy_writer,
+    ) = if !policy.enabled {
         let eff_global = cfg_global.max(1);
         let eff_writer = cfg_writer.min(cfg_global).max(1);
         let eff_cli = cfg_cli.min(cfg_writer).min(cfg_global).max(1);
-        (
-            HostPressureState::Normal,
-            None,
-            eff_global,
-            eff_writer,
-            eff_cli,
-        )
-    } else {
-        let base_global = cfg_global.min(hw_global).max(1);
-        let base_writer = cfg_writer.min(base_global).min(hw_writer).max(1);
-        let base_cli = cfg_cli.min(base_writer).max(1);
-
-        let cpu_warn = policy
-            .max_cpu_percent
-            .saturating_sub(policy.resume_hysteresis_percent);
-        let mem_warn = policy
-            .max_memory_percent
-            .saturating_sub(policy.resume_hysteresis_percent);
-        let free_warn = policy.min_free_memory_mb.saturating_mul(3) / 2;
-
-        let mut hard_reasons = Vec::new();
-        if let Some(cpu) = snapshot.cpu_used_percent
-            && cpu >= policy.max_cpu_percent
-        {
-            hard_reasons.push(format!("cpu {cpu}% >= {}%", policy.max_cpu_percent));
-        }
-        if let Some(mem) = snapshot.memory_used_percent
-            && mem >= policy.max_memory_percent
-        {
-            hard_reasons.push(format!("mem {mem}% >= {}%", policy.max_memory_percent));
-        }
-        if let Some(free) = snapshot.free_memory_mb
-            && free < policy.min_free_memory_mb
-        {
-            hard_reasons.push(format!(
-                "free_mem {free}MB < {}MB",
-                policy.min_free_memory_mb
-            ));
-        }
-
-        let mut warn_reasons = Vec::new();
-        if let Some(cpu) = snapshot.cpu_used_percent
-            && cpu >= cpu_warn
-        {
-            warn_reasons.push(format!("cpu {cpu}% >= {cpu_warn}% (hysteresis)"));
-        }
-        if let Some(mem) = snapshot.memory_used_percent
-            && mem >= mem_warn
-        {
-            warn_reasons.push(format!("mem {mem}% >= {mem_warn}% (hysteresis)"));
-        }
-        if let Some(free) = snapshot.free_memory_mb
-            && free < free_warn
-        {
-            warn_reasons.push(format!("free_mem {free}MB < {free_warn}MB (hysteresis)"));
-        }
-
-        if !hard_reasons.is_empty() {
+        if policy.resource_profile == ResourceProfile::Light {
             (
-                HostPressureState::Paused,
-                Some(hard_reasons.join("; ")),
+                HostPressureState::Normal,
+                None,
+                eff_global.clamp(1, 2),
                 0,
                 0,
-                0,
-            )
-        } else if prev_state == HostPressureState::Paused && !warn_reasons.is_empty() {
-            (
-                HostPressureState::Paused,
-                Some(format!("cooling down: {}", warn_reasons.join("; "))),
-                0,
-                0,
-                0,
-            )
-        } else if !warn_reasons.is_empty() {
-            (
-                HostPressureState::Throttled,
-                Some(warn_reasons.join("; ")),
-                (base_global / 2).max(1),
-                (base_writer / 2).max(1),
-                (base_cli / 2).max(1),
+                true,
+                false,
             )
         } else {
             (
                 HostPressureState::Normal,
                 None,
-                base_global,
-                base_writer,
-                base_cli,
+                eff_global,
+                eff_writer,
+                eff_cli,
+                true,
+                true,
             )
         }
+    } else {
+        let base_global = cfg_global.min(hw_global).max(1);
+        let base_writer = cfg_writer.min(base_global).min(hw_writer).max(1);
+        let base_cli = cfg_cli.min(base_writer).max(1);
+        let (hard_reasons, warn_reasons) =
+            evaluate_pressure_reasons(snapshot, &thresholds, policy.resume_hysteresis_percent);
+
+        let (state, reason) = if !hard_reasons.is_empty() {
+            (HostPressureState::Paused, Some(hard_reasons.join("; ")))
+        } else if prev_state == HostPressureState::Paused && !warn_reasons.is_empty() {
+            (
+                HostPressureState::Paused,
+                Some(format!("cooling down: {}", warn_reasons.join("; "))),
+            )
+        } else if !warn_reasons.is_empty() {
+            (HostPressureState::Throttled, Some(warn_reasons.join("; ")))
+        } else {
+            (HostPressureState::Normal, None)
+        };
+        let (g, w, c, allow_ro, allow_wr) = apply_profile_caps(
+            policy.resource_profile,
+            state,
+            hw_global,
+            base_global,
+            base_writer,
+            base_cli,
+        );
+        (state, reason, g, w, c, allow_ro, allow_wr)
     };
 
     let status = HostGuardStatus {
         enabled: policy.enabled,
+        resource_profile: policy.resource_profile,
         state,
         reason,
         cpu_cores: snapshot.cpu_cores,
@@ -354,14 +536,21 @@ fn evaluate_status(
         total_memory_mb: snapshot.total_memory_mb,
         free_memory_mb: snapshot.free_memory_mb,
         memory_used_percent: snapshot.memory_used_percent,
-        max_cpu_percent: policy.max_cpu_percent,
-        max_memory_percent: policy.max_memory_percent,
-        min_free_memory_mb: policy.min_free_memory_mb,
+        max_cpu_percent: thresholds.max_cpu_percent,
+        max_memory_percent: thresholds.max_memory_percent,
+        min_free_memory_mb: thresholds.min_free_memory_mb,
         hardware_global_cap: hw_global,
         hardware_writer_cap: hw_writer,
+        configured_global_slots: cfg_global,
+        configured_writer_slots: cfg_writer,
+        configured_cli_slots: cfg_cli,
         effective_global_concurrency: effective_global,
         effective_writer_concurrency: effective_writer,
         effective_cli_concurrency: effective_cli,
+        allow_readonly_admission: allow_readonly,
+        allow_heavy_writer_admission: allow_heavy_writer,
+        control_plane_reserved: true,
+        cost_tier_is_observational_only: true,
         source: snapshot.source.clone(),
         sampled_at_ms: snapshot.sampled_at_ms,
     };

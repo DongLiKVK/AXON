@@ -606,6 +606,8 @@ fn build_writer_retry_meta(
         failure_reason: None,
         verify_output: None,
         failed_worktree_expires_ms: None,
+        reconciliation_verdict: None,
+        operation_id: None,
     }
 }
 
@@ -1067,12 +1069,14 @@ pub(super) fn handle_writer_failure(
                 meta.failed_worktree_expires_ms = Some(expires_ms);
             }
             record_failed_writer_result(job, diag.as_ref(), reason, &err_msg);
+            super::retry::apply_reconcile_diag_to_job(job, diag.as_ref());
         }
     } else {
         wt.cleanup();
         let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(job) = jobs.map.get_mut(job_id) {
             record_failed_writer_result(job, diag.as_ref(), reason, &err_msg);
+            super::retry::apply_reconcile_diag_to_job(job, diag.as_ref());
         }
     }
     finish_failed(state, job_id, err_msg);

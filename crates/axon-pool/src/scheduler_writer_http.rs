@@ -11,6 +11,120 @@ use crate::scheduler_writer_policy::{
     decide_http_writer_failure, extract_cost_visibility, format_route_summary,
 };
 
+fn apply_http_receipt_reconciliation(
+    ledger: &mut PoolLedger,
+    ctx: &WriterDispatchContext<'_>,
+    attempt_id: &str,
+    kernel_attempt: Option<&ActiveKernelAttempt>,
+    mutated: bool,
+    finish_ms: u64,
+    decision: &mut crate::scheduler_writer_policy::HttpWriterFailureDecision,
+) -> crate::write_receipt_reconcile::WriteReceiptReconciliation {
+    let rec = crate::write_receipt_reconcile::reconcile_lost_write_receipt(
+        ledger,
+        ctx.worktree_path,
+        ctx.base_head,
+        &ctx.req.request_id,
+        attempt_id,
+        kernel_attempt.map(|k| k.run_id.as_str()),
+        kernel_attempt.map(|k| k.task_id.as_str()),
+        mutated,
+        mutated,
+        finish_ms,
+    );
+    if matches!(
+        rec.verdict,
+        crate::write_receipt_reconcile::WriteReceiptVerdict::Indeterminate
+            | crate::write_receipt_reconcile::WriteReceiptVerdict::AlreadyCommitted
+    ) {
+        decision.failover = FailoverDirective::StopAndReturnError;
+    }
+    if rec.verdict == crate::write_receipt_reconcile::WriteReceiptVerdict::Indeterminate {
+        decision.failure_reason = "write_receipt_indeterminate";
+    }
+    rec
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_http_failure_finish(
+    ledger: &PoolLedger,
+    attempt_id: &str,
+    decision: &crate::scheduler_writer_policy::HttpWriterFailureDecision,
+    werr: &HttpWriterError,
+    cost_known: bool,
+    cost_unit: Option<&str>,
+    cost_amount: Option<u64>,
+    timings: StageTimings,
+    redaction_cats_csv: Option<&str>,
+    route: RouteMetaRef<'_>,
+    finish_ms: u64,
+) {
+    if let Some(sig) = werr.failure_signature.as_deref() {
+        let _ = ledger.record_failure_signature(attempt_id, sig, true);
+    }
+    let _ = ledger.record_finish(&DispatchFinish {
+        request_id: attempt_id,
+        status: decision.status_label,
+        prompt_tokens: werr.usage.prompt_tokens,
+        completion_tokens: werr.usage.completion_tokens,
+        total_tokens: werr.usage.total_tokens,
+        cached_prompt_tokens: werr.usage.cached_tokens,
+        finish_reason: None,
+        cost_known,
+        cost_unit,
+        cost_amount,
+        latency_ms: werr.latency_ms,
+        error_code: Some(&decision.err_code),
+        finished_at_ms: finish_ms,
+        empty_output: false,
+        failure_class: Some(decision.failure_class.as_str()),
+        failure_reason: Some(decision.failure_reason),
+        timings,
+        redaction_hits: Some(werr.redaction_hits),
+        redaction_categories: redaction_cats_csv,
+        routing_reason: route.reason,
+        routing_snapshot_sha256: route.snapshot_sha256,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_and_cool_http_failure(
+    ledger: &mut PoolLedger,
+    ep_id: &str,
+    decision: &crate::scheduler_writer_policy::HttpWriterFailureDecision,
+    kernel_attempt: Option<&ActiveKernelAttempt>,
+    reconciled: Option<&crate::write_receipt_reconcile::WriteReceiptReconciliation>,
+    cost_unit: Option<&str>,
+    cost_amount: Option<u64>,
+    finish_ms: u64,
+) {
+    let skip_kernel_release = reconciled.is_some_and(|r| {
+        r.verdict == crate::write_receipt_reconcile::WriteReceiptVerdict::Indeterminate
+            && matches!(
+                decision.kernel,
+                KernelSettlementAction::ReleaseUnbilled { .. }
+            )
+    });
+    if !skip_kernel_release {
+        let _ = settle_kernel_attempt(
+            ledger,
+            kernel_attempt,
+            &decision.kernel,
+            cost_unit,
+            cost_amount,
+            finish_ms,
+        );
+    }
+    if let CooldownAction::ApplyCooldown { cooldown_ms } = decision.cooldown {
+        let _ = ledger.record_slot_failure(
+            ep_id,
+            &decision.err_code,
+            finish_ms.saturating_add(cooldown_ms),
+            finish_ms,
+        );
+    }
+}
+
 impl PoolScheduler {
     pub(super) fn execute_http_writer_candidate(
         &self,
@@ -262,16 +376,22 @@ impl PoolScheduler {
         finish_ms: u64,
         werr: HttpWriterError,
     ) -> CandidateOutcome {
-        let _ = crate::retry_support::write_writer_failure_diag(
-            ctx.worktree_path,
-            &crate::retry_support::WriterFailureDiag {
+        let (mut diag, verdict_override) = (
+            crate::retry_support::WriterFailureDiag {
                 slot_id: Some(ep.id.clone()),
                 failure_reason: werr.failure_reason.to_string(),
                 failure_signature: werr.failure_signature.clone(),
                 verify_output: werr.verify_output.clone(),
                 model: Some(ctx.req.model.as_deref().unwrap_or(&ep.model).to_string()),
                 usage: Some(werr.usage.clone()),
+                reconciliation_verdict: None,
+                operation_id: Some(attempt_id.to_string()),
             },
+            crate::write_receipt_reconcile::is_receipt_loss_error(
+                &werr.error,
+                werr.mutated_worktree,
+                werr.mutated_worktree,
+            ),
         );
         let (cost_known, cost_unit, cost_amount) = extract_cost_visibility(&werr.usage);
         let redaction_cats_csv =
@@ -284,14 +404,14 @@ impl PoolScheduler {
             ..StageTimings::default()
         };
 
-        let decision = {
+        let (decision, reconciled) = {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             let prev_failures = ledger
                 .load_slot_health()
                 .ok()
                 .and_then(|m| m.get(&ep.id).map(|h| h.consecutive_failures))
                 .unwrap_or(0);
-            let decision = decide_http_writer_failure(
+            let mut decision = decide_http_writer_failure(
                 werr.failure_reason,
                 &werr.error,
                 werr.mutated_worktree,
@@ -300,32 +420,30 @@ impl PoolScheduler {
                 prev_failures,
                 route.event_tag,
             );
-            if let Some(sig) = werr.failure_signature.as_deref() {
-                let _ = ledger.record_failure_signature(attempt_id, sig, true);
-            }
-            let _ = ledger.record_finish(&DispatchFinish {
-                request_id: attempt_id,
-                status: decision.status_label,
-                prompt_tokens: werr.usage.prompt_tokens,
-                completion_tokens: werr.usage.completion_tokens,
-                total_tokens: werr.usage.total_tokens,
-                cached_prompt_tokens: werr.usage.cached_tokens,
-                finish_reason: None,
+            let reconciled = verdict_override.then(|| {
+                apply_http_receipt_reconciliation(
+                    &mut ledger,
+                    ctx,
+                    attempt_id,
+                    kernel_attempt,
+                    werr.mutated_worktree,
+                    finish_ms,
+                    &mut decision,
+                )
+            });
+            record_http_failure_finish(
+                &ledger,
+                attempt_id,
+                &decision,
+                &werr,
                 cost_known,
                 cost_unit,
                 cost_amount,
-                latency_ms: werr.latency_ms,
-                error_code: Some(&decision.err_code),
-                finished_at_ms: finish_ms,
-                empty_output: false,
-                failure_class: Some(decision.failure_class.as_str()),
-                failure_reason: Some(decision.failure_reason),
                 timings,
-                redaction_hits: Some(werr.redaction_hits),
-                redaction_categories: redaction_cats_csv.as_deref(),
-                routing_reason: route.reason,
-                routing_snapshot_sha256: route.snapshot_sha256,
-            });
+                redaction_cats_csv.as_deref(),
+                route,
+                finish_ms,
+            );
             record_negative_result_if_needed(
                 &ledger,
                 &decision.negative_result,
@@ -336,27 +454,25 @@ impl PoolScheduler {
                 &ep.id,
                 finish_ms,
             );
-            let _ = settle_kernel_attempt(
+            settle_and_cool_http_failure(
                 &mut ledger,
+                &ep.id,
+                &decision,
                 kernel_attempt,
-                &decision.kernel,
+                reconciled.as_ref(),
                 cost_unit,
                 cost_amount,
                 finish_ms,
             );
-            match decision.cooldown {
-                CooldownAction::None => {}
-                CooldownAction::ApplyCooldown { cooldown_ms } => {
-                    let _ = ledger.record_slot_failure(
-                        &ep.id,
-                        &decision.err_code,
-                        finish_ms.saturating_add(cooldown_ms),
-                        finish_ms,
-                    );
-                }
-            }
-            decision
+            (decision, reconciled)
         };
+        if let Some(ref rec) = reconciled {
+            diag.reconciliation_verdict = Some(rec.verdict);
+            if rec.verdict == crate::write_receipt_reconcile::WriteReceiptVerdict::Indeterminate {
+                diag.failure_reason = "write_receipt_indeterminate".to_string();
+            }
+        }
+        let _ = crate::retry_support::write_writer_failure_diag(ctx.worktree_path, &diag);
 
         apply_breaker_action(guards, is_probe, decision.breaker);
         match decision.failover {

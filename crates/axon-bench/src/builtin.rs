@@ -25,6 +25,10 @@ pub fn builtin_tasks() -> Vec<BenchTask> {
                 "src/solution.mjs".into(),
                 "export function clamp(value, min, max) {\n  if (value < min) return min\n  if (value > max) return max\n  return value\n}\n".into(),
             )]),
+            baseline_timestamp_ms: None,
+            baseline_commit: None,
+            future_commits: Vec::new(),
+            experience_entries: Vec::new(),
         },
         BenchTask {
             id: "builtin-02-multi-config-timeout".into(),
@@ -56,6 +60,10 @@ pub fn builtin_tasks() -> Vec<BenchTask> {
                     "import { loadConfig } from './config.mjs'\nexport function createClient(opts = {}) {\n  const cfg = loadConfig(opts.env)\n  return { timeoutMs: opts.timeoutMs ?? cfg.timeoutMs, cfg }\n}\n".into(),
                 ),
             ]),
+            baseline_timestamp_ms: None,
+            baseline_commit: None,
+            future_commits: Vec::new(),
+            experience_entries: Vec::new(),
         },
         BenchTask {
             id: "builtin-03-zero-safe-sum".into(),
@@ -75,6 +83,10 @@ pub fn builtin_tasks() -> Vec<BenchTask> {
                 "src/solution.mjs".into(),
                 "export function sum(nums) {\n  let total = 0\n  for (let i = 0; i < nums.length; i++) total += nums[i]\n  return total\n}\n".into(),
             )]),
+            baseline_timestamp_ms: None,
+            baseline_commit: None,
+            future_commits: Vec::new(),
+            experience_entries: Vec::new(),
         },
     ]
 }

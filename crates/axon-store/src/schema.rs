@@ -140,7 +140,8 @@ CREATE TABLE IF NOT EXISTS task_queue (
     run_id TEXT NOT NULL,
     task_id TEXT NOT NULL,
     priority INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL CHECK (status IN ('queued', 'leased', 'dispatched', 'reconciliation_pending', 'completed', 'failed', 'cancelled')),
+    status TEXT NOT NULL CHECK (status IN ('queued', 'leased', 'dispatched', 'reconciliation_pending', 'completed', 'failed', 'cancelled', 'user_cancelled')),
+    user_cancelled INTEGER NOT NULL DEFAULT 0 CHECK (user_cancelled IN (0, 1)),
     fencing_epoch INTEGER NOT NULL DEFAULT 0 CHECK (fencing_epoch >= 0),
     attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
     max_attempts INTEGER NOT NULL DEFAULT 1 CHECK (max_attempts >= 1),
@@ -263,6 +264,18 @@ CREATE TABLE IF NOT EXISTS mission_checkpoints (
     status TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS managed_jobs (
+    run_id TEXT PRIMARY KEY,
+    pid INTEGER NOT NULL CHECK (pid > 0),
+    process_create_time INTEGER NOT NULL CHECK (process_create_time >= 0),
+    job_object_name TEXT,
+    workspace_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('running', 'stopped', 'still_alive', 'unknown', 'exited')),
+    stop_reason TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
 "#;
 
 const DISPATCH_LOG_ADDITIVE_COLS: &[(&str, &str)] = &[
@@ -371,6 +384,18 @@ pub fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
     if table_exists(conn, "mission_checkpoints")? {
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_mission_checkpoints_status ON mission_checkpoints(status, updated_at_ms DESC);",
+        )?;
+    }
+    if table_exists(conn, "task_queue")? && !table_has_column(conn, "task_queue", "user_cancelled")?
+    {
+        conn.execute(
+            "ALTER TABLE task_queue ADD COLUMN user_cancelled INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if table_exists(conn, "managed_jobs")? {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_managed_jobs_status ON managed_jobs(status, updated_at_ms DESC);",
         )?;
     }
     Ok(())

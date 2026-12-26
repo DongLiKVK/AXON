@@ -96,10 +96,11 @@ pub struct FileIndex {
     pub symbols: BTreeMap<String, SymbolDef>,
 }
 
-/// Incremental repository index tracking SHA-256 cache hits and invalidations.
+/// Incremental repository index tracking SHA-256 cache hits, invalidations, and revoked tombstones.
 #[derive(Debug, Default, Clone)]
 pub struct RepoIndex {
     pub files: BTreeMap<String, FileIndex>,
+    pub revoked_paths: BTreeSet<String>,
     pub cache_hits: u64,
     pub cache_invalidations: u64,
 }
@@ -107,6 +108,22 @@ pub struct RepoIndex {
 impl RepoIndex {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Return `true` when `rel_path` matches an exact or prefix entry in `revoked_paths`.
+    pub fn is_path_revoked(&self, rel_path: &str) -> bool {
+        if self.revoked_paths.is_empty() {
+            return false;
+        }
+        let Some(norm) = crate::cache::normalize_revocation_path(rel_path) else {
+            return false;
+        };
+        self.revoked_paths.iter().any(|rev| {
+            norm == *rev
+                || norm
+                    .strip_prefix(rev.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
     }
 
     /// Build a fresh index from scratch without reusing prior entries.
@@ -118,9 +135,13 @@ impl RepoIndex {
         Ok(idx)
     }
 
-    /// Incrementally insert or update a single file. Skips reparsing when SHA-256 is unchanged.
+    /// Incrementally insert or update a single file. Skips reparsing when SHA-256 is unchanged
+    /// and refuses to re-insert paths present in `revoked_paths`.
     pub fn upsert_file(&mut self, rel_path: &str, content: &str) -> Result<bool, ContextError> {
         let norm_path = rel_path.replace('\\', "/");
+        if self.is_path_revoked(&norm_path) {
+            return Ok(false);
+        }
         let hash = sha256_hex(content.as_bytes());
         if let Some(existing) = self.files.get(&norm_path)
             && existing.content_sha256 == hash

@@ -32,6 +32,7 @@ pub enum QueueStatus {
     Completed,
     Failed,
     Cancelled,
+    UserCancelled,
 }
 
 impl QueueStatus {
@@ -44,6 +45,7 @@ impl QueueStatus {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::UserCancelled => "user_cancelled",
         }
     }
 }
@@ -70,6 +72,8 @@ pub struct QueueTaskRow {
     pub task_id: String,
     pub priority: i64,
     pub status: String,
+    #[serde(default)]
+    pub user_cancelled: bool,
     pub fencing_epoch: u64,
     pub attempt_count: u64,
     pub max_attempts: u64,
@@ -89,6 +93,8 @@ pub struct ReclaimReport {
     pub failed_exhausted_tasks: Vec<String>,
     pub reconciliation_pending_tasks: Vec<String>,
     pub reservations_marked_unknown: Vec<String>,
+    #[serde(default)]
+    pub skipped_user_cancelled_tasks: Vec<String>,
 }
 
 /// Actionable diagnostic report emitted by `axon recover --json`.
@@ -270,7 +276,7 @@ impl SqliteStore {
             let next_row: Option<(String, i64, i64)> = tx
                 .query_row(
                     "SELECT task_id, fencing_epoch, attempt_count FROM task_queue
-                     WHERE run_id = ?1 AND status = 'queued'
+                     WHERE run_id = ?1 AND status = 'queued' AND COALESCE(user_cancelled, 0) = 0
                      ORDER BY priority DESC, created_at_ms ASC, task_id ASC
                      LIMIT 1",
                     params![run_id],
@@ -306,7 +312,7 @@ impl SqliteStore {
             let updated = tx.execute(
                 "UPDATE task_queue
                  SET status = 'leased', fencing_epoch = ?1, attempt_count = ?2, updated_at_ms = ?3
-                 WHERE run_id = ?4 AND task_id = ?5 AND status = 'queued' AND fencing_epoch = ?6",
+                 WHERE run_id = ?4 AND task_id = ?5 AND status = 'queued' AND COALESCE(user_cancelled, 0) = 0 AND fencing_epoch = ?6",
                 params![new_epoch, new_attempts, now_i, run_id, task_id, old_epoch],
             )?;
             if updated != 1 {

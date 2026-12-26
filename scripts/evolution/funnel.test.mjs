@@ -7,6 +7,7 @@ import { test } from 'node:test'
 import { loadArchive, loadFailuresFromJsonl } from './archive.mjs'
 import {
   buildSelectionReports,
+  computeExperienceImpact,
   isMapStaleOnlyHealthResult,
   recordNegativeSample,
   runEvolutionFunnel,
@@ -696,6 +697,68 @@ test('runL1Gate with allowMapStaleOnly keeps referee veto strict and allows only
     assert.equal(rejected.ok, false)
     assert.equal(rejected.status, 'rejected')
     assert.deepEqual(rejected.violatedInvariants, ['code_health'])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('WP-4B computes helpful vs misleading experience reverse scoring without touching select.mjs', async () => {
+  const dir = makeTempDir('axon-funnel-exp-')
+  try {
+    const manifestPath = makeManifest(dir)
+    const archivePath = join(dir, 'exp-archive.jsonl')
+    const tasks = baseTasks()
+    const conditions = baseConditions()
+
+    const { previousReport, candidateReport } = buildSelectionReports({
+      previousVersion: PREV_SHA,
+      candidateVersion: CAND_SHA,
+      tasks,
+      previousResults: [
+        { id: 't1', status: 'delivered', safe: true, cost: 10 },
+        { id: 't2', status: 'failed', safe: true, cost: 10 },
+      ],
+      candidateResults: [
+        { id: 't1', status: 'failed', safe: true, cost: 10, experienceInjected: true, experienceIds: ['e-bad'] },
+        { id: 't2', status: 'delivered', safe: true, cost: 10, experienceInjected: true, experienceIds: ['e-good'] },
+      ],
+      conditions,
+      dataKind: 'simulated',
+    })
+
+    const impact = computeExperienceImpact(previousReport, candidateReport)
+    assert.equal(impact.evaluated_experience_tasks, 2)
+    assert.equal(impact.helpful_experience_count, 1)
+    assert.equal(impact.misleading_experience_count, 1)
+    assert.equal(impact.net_experience_gain, 0)
+    assert.deepEqual(impact.helpfulTaskIds, ['t2'])
+    assert.deepEqual(impact.misleadingTaskIds, ['t1'])
+
+    const res = await runEvolutionFunnel({
+      id: 'evo-exp-1',
+      baseCommit: BASE_COMMIT,
+      targetModule: 'crates/axon-provider/src/resilience.rs',
+      proposalSummary: 'Experience A/B with one helpful and one misleading hint',
+      changedFiles: ['crates/axon-provider/src/resilience.rs'],
+      worktreePath: dir,
+      evidenceDir: join(dir, 'ev-exp'),
+      archivePath,
+      manifestPath,
+      previousReport,
+      candidateReport,
+      healthRunner: () => ({ ok: true, status: 0 }),
+      verifyRunner: () => ({ ok: true, status: 0 }),
+      l2Runner: () => ({ ok: true, status: 0 }),
+    })
+    assert.equal(res.status, 'rejected')
+    assert.equal(res.experienceMetrics.helpful_experience_count, 1)
+    assert.equal(res.experienceMetrics.misleading_experience_count, 1)
+    assert.equal(res.experienceMetrics.net_experience_gain, 0)
+    assert.equal(existsSync(join(dir, 'ev-exp', 'experience_metrics.json')), true)
+
+    const loaded = loadArchive(archivePath)
+    assert.equal(loaded.length, 1)
+    assert.equal(loaded[0].experienceMetrics.misleading_experience_count, 1)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

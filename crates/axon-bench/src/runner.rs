@@ -119,6 +119,30 @@ pub struct SelfCheckReport {
     pub sources: Vec<CorpusSourceInfo>,
     pub results: Vec<TaskCheckResult>,
     pub anomalies: Vec<BenchAnomaly>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experience_metrics: Option<crate::leak_guard::ExperienceEvalSummary>,
+}
+
+/// Evaluate paired baseline vs. experience-injected outcomes, failing closed when
+/// anti-leakage verification flags any task entry.
+pub fn evaluate_experience_comparison(
+    tasks: &[BenchTask],
+    policy: &crate::leak_guard::BaselineGuardPolicy,
+    outcomes: &[crate::leak_guard::ExperienceTaskOutcome],
+) -> Result<crate::leak_guard::ExperienceEvalSummary, Vec<crate::leak_guard::LeakageViolation>> {
+    let mut violations = Vec::new();
+    for task in tasks {
+        if !task.experience_entries.is_empty()
+            && let Err(mut leaks) =
+                crate::leak_guard::check_experience_leakage(task, &task.experience_entries, policy)
+        {
+            violations.append(&mut leaks);
+        }
+    }
+    if !violations.is_empty() {
+        return Err(violations);
+    }
+    Ok(crate::leak_guard::score_experience_outcomes(outcomes))
 }
 
 /// Run real `node --test` self-check across all tasks in parallel, preserving original order.
@@ -185,6 +209,7 @@ pub fn run_loaded_self_check(loaded: &LoadedSuite, config: &BenchConfig) -> Self
         sources: loaded.sources.clone(),
         results,
         anomalies,
+        experience_metrics: None,
     }
 }
 

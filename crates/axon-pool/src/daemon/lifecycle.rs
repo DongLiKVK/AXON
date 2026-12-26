@@ -14,6 +14,90 @@ use super::dispatch::{finish_cancelled, remove_from_queue};
 use super::http_api::check_ui_or_control_auth;
 use super::{DaemonHardeningConfig, DaemonState};
 
+/// Startup reconciliation summary for persisted managed jobs and task queue rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupReconciliationReport {
+    pub checked_managed_jobs: usize,
+    pub marked_exited_runs: Vec<String>,
+    pub live_in_flight_runs: Vec<String>,
+    pub reclaimed_expired_leases: usize,
+    pub skipped_user_cancelled_tasks: Vec<String>,
+}
+
+fn is_pid_currently_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let filter = format!("PID eq {pid}");
+        let Ok(out) = std::process::Command::new("tasklist")
+            .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+            .creation_flags(0x0800_0000)
+            .output()
+        else {
+            // Fail safe: if we cannot probe liveness, treat as potentially alive.
+            return true;
+        };
+        if !out.status.success() {
+            return true;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let marker = format!(",\"{pid}\",");
+        text.lines().any(|line| line.contains(&marker))
+    }
+    #[cfg(unix)]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Reconcile persisted `managed_jobs` and expired leases on daemon startup.
+/// Tasks marked `user_cancelled` are never automatically re-enqueued.
+pub fn reconcile_managed_jobs_on_startup(
+    ledger: &mut crate::ledger::PoolLedger,
+    now_ms: u64,
+) -> StartupReconciliationReport {
+    let mut report = StartupReconciliationReport::default();
+    let store = ledger.store_mut();
+    let active_jobs = store.list_managed_jobs(true).unwrap_or_default();
+    let mut run_ids = BTreeSet::new();
+    for job in active_jobs {
+        report.checked_managed_jobs += 1;
+        run_ids.insert(job.run_id.clone());
+        if is_pid_currently_alive(job.pid) {
+            report.live_in_flight_runs.push(job.run_id);
+        } else {
+            let _ = store.update_managed_job_status(
+                &job.run_id,
+                axon_store::ManagedJobStatus::Exited,
+                Some("process no longer alive during daemon startup reconciliation"),
+                now_ms,
+            );
+            report.marked_exited_runs.push(job.run_id);
+        }
+    }
+    if let Ok(queue_runs) = store.list_queue_run_ids() {
+        run_ids.extend(queue_runs);
+    }
+    for run_id in run_ids {
+        if let Ok(reclaim) = store.reclaim_expired_leases(&run_id, now_ms) {
+            report.reclaimed_expired_leases += reclaim.expired_leases;
+            report
+                .skipped_user_cancelled_tasks
+                .extend(reclaim.skipped_user_cancelled_tasks);
+        }
+    }
+    report
+}
+
 /// Authoritative server-side blocking state surfaced on job snapshots and dashboard cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

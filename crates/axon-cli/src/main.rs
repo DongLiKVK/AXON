@@ -5,6 +5,7 @@
 mod cli_dispatch;
 mod context_cmd;
 mod daemon_cmd;
+mod emergency_stop_cmd;
 #[cfg(windows)]
 mod governed;
 mod harness;
@@ -143,6 +144,8 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Independently force-stop managed long-running process groups without requiring `axon daemon`.
+    EmergencyStop(emergency_stop_cmd::EmergencyStopArgs),
     /// Open a run database strictly read-only and verify event/checkpoint replay consistency.
     Replay {
         #[arg(long)]
@@ -372,7 +375,7 @@ impl Commands {
     fn operation(&self) -> Operation {
         use Commands::*;
         match self {
-            Setup(_) | Hook(_) | SandboxExec(_) => Operation::TrustedTool,
+            Setup(_) | Hook(_) | SandboxExec(_) | EmergencyStop(_) => Operation::TrustedTool,
             Mcp(options) if options.connects_to_pool() => Operation::TrustedTool,
             Mcp(_) | Topology(_) => Operation::ReadOnly,
             Version { .. }

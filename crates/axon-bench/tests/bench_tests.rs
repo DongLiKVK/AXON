@@ -181,6 +181,10 @@ fn p0_5_synthetic_fixtures_reject_skipped_todo_cancelled_and_module_load_failure
         files: BTreeMap::from([("calc.mjs".into(), starter.into())]),
         tests: BTreeMap::from([("calc.test.mjs".into(), test.into())]),
         reference_solution: BTreeMap::from([("calc.mjs".into(), reference.into())]),
+        baseline_timestamp_ms: None,
+        baseline_commit: None,
+        future_commits: Vec::new(),
+        experience_entries: Vec::new(),
     };
 
     let base_test = "import test from 'node:test';import assert from 'node:assert/strict';import {x} from './calc.mjs';test('value',()=>assert.equal(x,1));";

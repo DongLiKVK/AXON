@@ -220,6 +220,7 @@ pub struct PoolPolicy {
     pub max_http_writer_turns: usize,
     pub max_writer_concurrency: Option<usize>,
     pub host_guard_enabled: bool,
+    pub resource_profile: crate::host_guard::ResourceProfile,
     pub host_max_cpu_percent: u8,
     pub host_max_memory_percent: u8,
     pub host_min_free_memory_mb: u64,
@@ -249,6 +250,7 @@ impl Default for PoolPolicy {
             max_http_writer_turns: default_max_http_writer_turns(),
             max_writer_concurrency: None,
             host_guard_enabled: true,
+            resource_profile: crate::host_guard::ResourceProfile::Balanced,
             host_max_cpu_percent: default_host_max_cpu_percent(),
             host_max_memory_percent: default_host_max_memory_percent(),
             host_min_free_memory_mb: default_host_min_free_memory_mb(),
@@ -272,6 +274,7 @@ impl PoolPolicy {
     pub fn host_guard_policy(&self) -> crate::host_guard::HostGuardPolicy {
         crate::host_guard::HostGuardPolicy {
             enabled: self.host_guard_enabled,
+            resource_profile: self.resource_profile,
             max_cpu_percent: self.host_max_cpu_percent,
             max_memory_percent: self.host_max_memory_percent,
             min_free_memory_mb: self.host_min_free_memory_mb,

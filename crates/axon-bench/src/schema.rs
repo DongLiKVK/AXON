@@ -137,6 +137,30 @@ pub struct BenchTask {
     pub tests: BTreeMap<String, String>,
     #[serde(rename = "referenceSolution")]
     pub reference_solution: BTreeMap<String, String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "baselineTimestampMs"
+    )]
+    pub baseline_timestamp_ms: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "baselineCommit"
+    )]
+    pub baseline_commit: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        rename = "futureCommits"
+    )]
+    pub future_commits: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        rename = "experienceEntries"
+    )]
+    pub experience_entries: Vec<crate::leak_guard::ExperienceEntry>,
 }
 
 /// Sanitized task view exposed to future model workers.
@@ -150,6 +174,12 @@ pub struct ModelTaskInput {
     pub title: String,
     pub prompt: String,
     pub files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_timestamp_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub experience_entries: Vec<crate::leak_guard::ExperienceEntry>,
 }
 
 impl BenchTask {
@@ -161,7 +191,23 @@ impl BenchTask {
             title: self.title.clone(),
             prompt: self.prompt.clone(),
             files: self.files.clone(),
+            baseline_timestamp_ms: self.baseline_timestamp_ms,
+            baseline_commit: self.baseline_commit.clone(),
+            experience_entries: Vec::new(),
         }
+    }
+
+    /// Build a sanitized model input view with experience entries ONLY after passing
+    /// anti-leakage baseline timestamp/commit and hidden fingerprint validation.
+    pub fn model_input_view_with_experiences(
+        &self,
+        entries: &[crate::leak_guard::ExperienceEntry],
+        policy: &crate::leak_guard::BaselineGuardPolicy,
+    ) -> Result<ModelTaskInput, Vec<crate::leak_guard::LeakageViolation>> {
+        crate::leak_guard::check_experience_leakage(self, entries, policy)?;
+        let mut view = self.model_input_view();
+        view.experience_entries = entries.to_vec();
+        Ok(view)
     }
 }
 

@@ -304,7 +304,8 @@ impl PoolScheduler {
                 )
             }
             Err(err) => {
-                let decision = decide_cli_driver_error(&err, route_event_tag);
+                let mut decision = decide_cli_driver_error(&err, route_event_tag);
+                self.reconcile_cli_receipt_loss(ctx, acc, &meta, &err, &mut decision, finish_ms);
                 let elapsed_ms = finish_ms.saturating_sub(start_ms);
                 self.handle_cli_writer_failure(
                     acc, guards, is_probe, &meta, &decision, elapsed_ms, finish_ms, *timings, err,
@@ -312,6 +313,64 @@ impl PoolScheduler {
             }
         };
         Ok(outcome)
+    }
+
+    fn reconcile_cli_receipt_loss(
+        &self,
+        ctx: &WriterDispatchContext<'_>,
+        acc: &CliAccountConfig,
+        meta: &CliAttemptMeta<'_>,
+        err: &PoolError,
+        decision: &mut CliWriterFailureDecision,
+        finish_ms: u64,
+    ) {
+        if !crate::write_receipt_reconcile::is_receipt_loss_error(err, true, false) {
+            return;
+        }
+        let rec = {
+            let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            crate::write_receipt_reconcile::reconcile_lost_write_receipt(
+                &mut ledger,
+                ctx.worktree_path,
+                ctx.base_head,
+                &ctx.req.request_id,
+                &meta.attempt_id,
+                meta.kernel_attempt.as_ref().map(|k| k.run_id.as_str()),
+                meta.kernel_attempt.as_ref().map(|k| k.task_id.as_str()),
+                true,
+                false,
+                finish_ms,
+            )
+        };
+        let is_indet =
+            rec.verdict == crate::write_receipt_reconcile::WriteReceiptVerdict::Indeterminate;
+        let _ = crate::retry_support::write_writer_failure_diag(
+            ctx.worktree_path,
+            &crate::retry_support::WriterFailureDiag {
+                slot_id: Some(meta.slot_id.clone()),
+                model: Some(acc.model.clone()),
+                failure_reason: if is_indet {
+                    "write_receipt_indeterminate".to_string()
+                } else {
+                    decision.failure_reason.to_string()
+                },
+                failure_signature: Some(rec.reason.clone()),
+                verify_output: None,
+                usage: None,
+                reconciliation_verdict: Some(rec.verdict),
+                operation_id: Some(meta.attempt_id.clone()),
+            },
+        );
+        if matches!(
+            rec.verdict,
+            crate::write_receipt_reconcile::WriteReceiptVerdict::Indeterminate
+                | crate::write_receipt_reconcile::WriteReceiptVerdict::AlreadyCommitted
+        ) {
+            decision.failover = FailoverDirective::StopAndReturnError;
+        }
+        if is_indet {
+            decision.failure_reason = "write_receipt_indeterminate";
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

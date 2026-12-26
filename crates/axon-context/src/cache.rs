@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use axon_bench::validate_relative_path;
@@ -19,6 +19,32 @@ pub struct CacheEnvelope {
     pub schema_version: u32,
     pub payload_sha256: String,
     pub files: BTreeMap<String, FileIndex>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub revoked_paths: BTreeSet<String>,
+}
+
+/// Durable sidecar tombstone file recording revoked paths so stale cache snapshots
+/// cannot resurrect previously revoked file fragments on reload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevocationTombstone {
+    pub schema_version: u32,
+    pub revoked_paths: BTreeSet<String>,
+    pub tombstone_sha256: String,
+}
+
+/// Return the canonical sidecar revocation tombstone path for a cache snapshot file.
+pub fn revocation_tombstone_path(cache_path: &Path) -> PathBuf {
+    let mut name = cache_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "axon-cache".into());
+    name.push(".revoked.json");
+    cache_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join(name)
 }
 
 /// Statistics produced by [`RepoIndex::sync_repo_dir`].
@@ -40,6 +66,7 @@ pub struct CacheLoadOutcome {
     pub loaded_from_cache: bool,
     pub rebuilt_from_corrupt: bool,
     pub reason: Option<String>,
+    pub revoked_filtered_count: usize,
 }
 
 /// Escape triple-backtick or XML-like prompt fence delimiters inside untrusted repository text.
@@ -78,7 +105,7 @@ fn is_excluded_path(rel_norm: &str, custom_excludes: &[String]) -> bool {
     })
 }
 
-fn normalize_cache_prefix(prefix: &str) -> Option<String> {
+pub(crate) fn normalize_revocation_path(prefix: &str) -> Option<String> {
     let mut norm = prefix.trim().replace('\\', "/");
     while let Some(stripped) = norm.strip_prefix("./") {
         norm = stripped.to_string();
@@ -89,6 +116,65 @@ fn normalize_cache_prefix(prefix: &str) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+fn normalize_cache_prefix(prefix: &str) -> Option<String> {
+    normalize_revocation_path(prefix)
+}
+
+fn load_revocation_tombstone(cache_path: &Path) -> Result<BTreeSet<String>, ContextError> {
+    let tomb_path = revocation_tombstone_path(cache_path);
+    if !tomb_path.exists() {
+        return Ok(BTreeSet::new());
+    }
+    let raw = fs::read(&tomb_path)?;
+    let tomb: RevocationTombstone = serde_json::from_slice(&raw)
+        .map_err(|e| ContextError::CorruptCache(format!("invalid revocation tombstone: {e}")))?;
+    if tomb.schema_version != CACHE_SCHEMA_VERSION {
+        return Err(ContextError::CorruptCache(format!(
+            "unsupported revocation tombstone schema {}",
+            tomb.schema_version
+        )));
+    }
+    let bytes = serde_json::to_vec(&tomb.revoked_paths)
+        .map_err(|e| ContextError::CorruptCache(format!("tombstone re-serialize failed: {e}")))?;
+    let actual_sha = sha256_hex(&bytes);
+    if actual_sha != tomb.tombstone_sha256 {
+        return Err(ContextError::CorruptCache(format!(
+            "revocation tombstone sha256 mismatch: expected {}, got {actual_sha}",
+            tomb.tombstone_sha256
+        )));
+    }
+    let normalized = tomb
+        .revoked_paths
+        .iter()
+        .filter_map(|p| normalize_revocation_path(p))
+        .collect();
+    Ok(normalized)
+}
+
+fn write_atomic_bytes(target_path: &Path, encoded: &[u8]) -> Result<(), ContextError> {
+    if let Some(parent) = target_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        target_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "axon-cache".into()),
+        std::process::id()
+    );
+    let tmp_path = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name);
+    fs::write(&tmp_path, encoded)?;
+    fs::rename(&tmp_path, target_path)?;
+    Ok(())
 }
 
 fn path_matches_prefix(path: &str, normalized_prefix: &str) -> bool {
@@ -106,44 +192,71 @@ fn is_indexable_source(rel_norm: &str) -> bool {
 }
 
 impl RepoIndex {
-    /// Atomically persist the current index to `cache_path` with a SHA-256 integrity envelope.
+    /// Atomically persist the current index and any revocation tombstones to `cache_path`.
     pub fn save_cache(&self, cache_path: &Path) -> Result<(), ContextError> {
-        if let Some(parent) = cache_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
         let payload_bytes = serde_json::to_vec(&self.files)
             .map_err(|e| ContextError::Parser(format!("cache serialize failed: {e}")))?;
         let env = CacheEnvelope {
             schema_version: CACHE_SCHEMA_VERSION,
             payload_sha256: sha256_hex(&payload_bytes),
             files: self.files.clone(),
+            revoked_paths: self.revoked_paths.clone(),
         };
         let encoded = serde_json::to_vec(&env)
             .map_err(|e| ContextError::Parser(format!("cache envelope serialize failed: {e}")))?;
-
-        let tmp_name = format!(
-            ".{}.tmp.{}",
-            cache_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "axon-cache".into()),
-            std::process::id()
-        );
-        let tmp_path = cache_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .join(tmp_name);
-        fs::write(&tmp_path, encoded)?;
-        fs::rename(&tmp_path, cache_path)?;
+        write_atomic_bytes(cache_path, &encoded)?;
+        if !self.revoked_paths.is_empty() {
+            self.persist_revocations(cache_path)?;
+        }
         Ok(())
     }
 
-    /// Load and strictly validate a persistent index cache. Rejects bad JSON, schema mismatch,
-    /// envelope digest mismatch, or per-file SHA-256/path inconsistencies.
-    pub fn load_cache(cache_path: &Path) -> Result<Self, ContextError> {
+    /// Persist the monotonic union of in-memory `revoked_paths` and any existing sidecar tombstone.
+    pub fn persist_revocations(&self, cache_path: &Path) -> Result<(), ContextError> {
+        let mut merged = load_revocation_tombstone(cache_path).unwrap_or_default();
+        for p in &self.revoked_paths {
+            if let Some(norm) = normalize_revocation_path(p) {
+                merged.insert(norm);
+            }
+        }
+        let payload_bytes = serde_json::to_vec(&merged)
+            .map_err(|e| ContextError::Parser(format!("tombstone serialize failed: {e}")))?;
+        let tomb = RevocationTombstone {
+            schema_version: CACHE_SCHEMA_VERSION,
+            tombstone_sha256: sha256_hex(&payload_bytes),
+            revoked_paths: merged,
+        };
+        let encoded = serde_json::to_vec(&tomb).map_err(|e| {
+            ContextError::Parser(format!("tombstone envelope serialize failed: {e}"))
+        })?;
+        write_atomic_bytes(&revocation_tombstone_path(cache_path), &encoded)
+    }
+
+    /// Revoke a path or prefix immediately in memory, evict matching entries, and record its tombstone.
+    pub fn revoke_path(&mut self, path_or_prefix: &str) -> Vec<String> {
+        let Some(norm) = normalize_revocation_path(path_or_prefix) else {
+            return Vec::new();
+        };
+        self.revoked_paths.insert(norm.clone());
+        self.evict_prefix(&norm)
+    }
+
+    /// Revoke a path or prefix in memory, persist the sidecar tombstone, and update any existing cache snapshot.
+    pub fn revoke_path_and_persist(
+        &mut self,
+        cache_path: &Path,
+        path_or_prefix: &str,
+    ) -> Result<Vec<String>, ContextError> {
+        let evicted = self.revoke_path(path_or_prefix);
+        self.persist_revocations(cache_path)?;
+        if cache_path.exists() {
+            self.save_cache(cache_path)?;
+        }
+        Ok(evicted)
+    }
+
+    fn load_cache_internal(cache_path: &Path) -> Result<(Self, usize), ContextError> {
+        let sidecar_revoked = load_revocation_tombstone(cache_path)?;
         let raw = fs::read(cache_path)?;
         if raw.iter().all(|b| b.is_ascii_whitespace()) {
             return Err(ContextError::CorruptCache(
@@ -190,36 +303,76 @@ impl RepoIndex {
                 )));
             }
         }
-        Ok(Self {
-            files: env.files,
-            cache_hits: 0,
-            cache_invalidations: 0,
-        })
+        let mut effective_revoked = sidecar_revoked;
+        for p in &env.revoked_paths {
+            if let Some(norm) = normalize_revocation_path(p) {
+                effective_revoked.insert(norm);
+            }
+        }
+        let mut filtered_files = BTreeMap::new();
+        let mut revoked_filtered_count = 0usize;
+        for (key, fi) in env.files {
+            let revoked = effective_revoked
+                .iter()
+                .any(|rev| path_matches_prefix(&key, rev));
+            if revoked {
+                revoked_filtered_count += 1;
+            } else {
+                filtered_files.insert(key, fi);
+            }
+        }
+        Ok((
+            Self {
+                files: filtered_files,
+                revoked_paths: effective_revoked,
+                cache_hits: 0,
+                cache_invalidations: 0,
+            },
+            revoked_filtered_count,
+        ))
+    }
+
+    /// Load and strictly validate a persistent index cache. Rejects bad JSON, schema mismatch,
+    /// envelope digest mismatch, or per-file SHA-256/path inconsistencies.
+    /// Always filters out entries matching envelope or sidecar `revoked_paths` tombstones.
+    pub fn load_cache(cache_path: &Path) -> Result<Self, ContextError> {
+        Self::load_cache_internal(cache_path).map(|(idx, _)| idx)
     }
 
     /// Load a cache file if valid, or fall back cleanly to an empty index when missing/corrupt.
+    /// Preserves any valid revocation tombstones even when rebuilding from scratch.
     pub fn load_cache_or_rebuild(cache_path: &Path) -> CacheLoadOutcome {
+        let sidecar_revoked = load_revocation_tombstone(cache_path).unwrap_or_default();
         if !cache_path.exists() {
+            let mut index = Self::new();
+            index.revoked_paths = sidecar_revoked;
             return CacheLoadOutcome {
-                index: Self::new(),
+                index,
                 loaded_from_cache: false,
                 rebuilt_from_corrupt: false,
                 reason: Some("cache file absent".into()),
+                revoked_filtered_count: 0,
             };
         }
-        match Self::load_cache(cache_path) {
-            Ok(index) => CacheLoadOutcome {
+        match Self::load_cache_internal(cache_path) {
+            Ok((index, revoked_filtered_count)) => CacheLoadOutcome {
                 index,
                 loaded_from_cache: true,
                 rebuilt_from_corrupt: false,
                 reason: None,
+                revoked_filtered_count,
             },
-            Err(err) => CacheLoadOutcome {
-                index: Self::new(),
-                loaded_from_cache: false,
-                rebuilt_from_corrupt: true,
-                reason: Some(err.to_string()),
-            },
+            Err(err) => {
+                let mut index = Self::new();
+                index.revoked_paths = sidecar_revoked;
+                CacheLoadOutcome {
+                    index,
+                    loaded_from_cache: false,
+                    rebuilt_from_corrupt: true,
+                    reason: Some(err.to_string()),
+                    revoked_filtered_count: 0,
+                }
+            }
         }
     }
 
@@ -347,7 +500,7 @@ fn sync_walk(
             .to_string_lossy()
             .replace('\\', "/");
 
-        if is_excluded_path(&rel, excludes) {
+        if is_excluded_path(&rel, excludes) || index.is_path_revoked(&rel) {
             stats.excluded += 1;
             continue;
         }
@@ -472,6 +625,7 @@ mod tests {
             schema_version: CACHE_SCHEMA_VERSION,
             payload_sha256: sha256_hex(&payload_bytes),
             files,
+            revoked_paths: BTreeSet::new(),
         };
         fs::write(&cache, serde_json::to_vec(&env).unwrap()).unwrap();
         assert!(matches!(

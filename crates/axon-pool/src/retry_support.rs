@@ -30,6 +30,10 @@ pub struct WriterFailureDiag {
     pub verify_output: Option<String>,
     #[serde(default)]
     pub usage: Option<axon_provider::UsageReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciliation_verdict: Option<crate::write_receipt_reconcile::WriteReceiptVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
 }
 
 pub fn write_writer_failure_diag(
@@ -52,6 +56,8 @@ pub fn write_writer_failure_diag(
             .as_deref()
             .map(|s| redact_text_lossless(s).0),
         usage: diag.usage.clone(),
+        reconciliation_verdict: diag.reconciliation_verdict,
+        operation_id: diag.operation_id.clone(),
     };
     let bytes = serde_json::to_vec_pretty(&clean)?;
     fs::write(parent.join(WRITER_FAILURE_DIAG_FILE), bytes)?;

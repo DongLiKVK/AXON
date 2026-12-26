@@ -267,6 +267,14 @@ impl PoolScheduler {
         let mut cur_probes = self.cli_probes.lock().unwrap_or_else(|e| e.into_inner());
         cur_probes.probes = prev_probes.probes.clone();
         cur_probes.probed_at_ms = prev_probes.probed_at_ms;
+        drop(cur_probes);
+        drop(prev_probes);
+        let prev_profile = prev.resource_profile();
+        let _ = self
+            .host_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_resource_profile(prev_profile);
     }
 
     pub fn cli_driver(&self) -> &CliDriver {
@@ -306,6 +314,28 @@ impl PoolScheduler {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .status()
+    }
+
+    pub fn resource_profile(&self) -> crate::host_guard::ResourceProfile {
+        self.host_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resource_profile()
+    }
+
+    pub fn set_resource_profile(
+        &self,
+        profile: crate::host_guard::ResourceProfile,
+    ) -> HostGuardStatus {
+        let (status, should_wake) = self
+            .host_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_resource_profile(profile);
+        if should_wake {
+            self.notify_all_waiters();
+        }
+        status
     }
 
     pub fn update_host_snapshot(&self, snapshot: HostResourceSnapshot) -> HostGuardStatus {
@@ -389,6 +419,7 @@ impl PoolScheduler {
     pub fn has_free_http_writer(&self, req: &WriterDispatchRequest, now_ms: u64) -> bool {
         let hg = self.host_guard_status();
         if hg.state == HostPressureState::Paused
+            || !hg.allow_heavy_writer_admission
             || hg.effective_global_concurrency == 0
             || hg.effective_writer_concurrency == 0
             || self.global_limiter.in_flight() >= hg.effective_global_concurrency
@@ -435,6 +466,12 @@ impl PoolScheduler {
         None
     }
 
+    fn readonly_guard_open(hg: &HostGuardStatus) -> bool {
+        hg.state != HostPressureState::Paused
+            && hg.allow_readonly_admission
+            && hg.effective_global_concurrency > 0
+    }
+
     pub fn try_reserve_readonly_permit(
         &self,
         req: &DispatchRequest,
@@ -445,7 +482,7 @@ impl PoolScheduler {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let hg = self.host_guard_status();
-        if hg.state == HostPressureState::Paused || hg.effective_global_concurrency == 0 {
+        if !Self::readonly_guard_open(&hg) {
             return Err(AdmissionCheck::BusyWaitable);
         }
         let health = self
@@ -597,6 +634,7 @@ impl PoolScheduler {
         let eff_global = hg.effective_global_concurrency;
         let eff_writer = hg.effective_writer_concurrency;
         if hg.state == HostPressureState::Paused
+            || !hg.allow_heavy_writer_admission
             || eff_global == 0
             || eff_writer == 0
             || global_in_flight >= eff_global
@@ -705,6 +743,7 @@ impl PoolScheduler {
         let eff_cli = hg.effective_cli_concurrency;
         if effective_free == 0
             || hg.state == HostPressureState::Paused
+            || !hg.allow_heavy_writer_admission
             || eff_global == 0
             || eff_writer == 0
             || eff_cli == 0

@@ -125,6 +125,25 @@ pub fn validate_tasks(tasks: &[BenchTask]) -> Result<(), Vec<ValidationError>> {
             &test_keys_ci,
             &mut errors,
         );
+        if !task.experience_entries.is_empty()
+            && let Err(leaks) = crate::leak_guard::check_experience_leakage(
+                task,
+                &task.experience_entries,
+                &crate::leak_guard::BaselineGuardPolicy::default(),
+            )
+        {
+            for leak in leaks {
+                errors.push(ValidationError::new(
+                    &tid,
+                    "experienceEntries",
+                    Some(leak.entry_id),
+                    format!(
+                        "anti-leakage guard rejected {:?}: {}",
+                        leak.kind, leak.reason
+                    ),
+                ));
+            }
+        }
     }
 
     if errors.is_empty() {

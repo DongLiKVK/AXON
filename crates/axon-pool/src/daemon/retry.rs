@@ -42,6 +42,9 @@ pub(in crate::daemon) struct WriterRetryMeta {
     pub(in crate::daemon) failure_reason: Option<String>,
     pub(in crate::daemon) verify_output: Option<String>,
     pub(in crate::daemon) failed_worktree_expires_ms: Option<u64>,
+    pub(in crate::daemon) reconciliation_verdict:
+        Option<crate::write_receipt_reconcile::WriteReceiptVerdict>,
+    pub(in crate::daemon) operation_id: Option<String>,
 }
 
 pub(super) fn should_retain_failed_worktree(
@@ -50,7 +53,32 @@ pub(super) fn should_retain_failed_worktree(
 ) -> bool {
     match keep_failed_opt {
         Some(explicit) => explicit,
-        None => matches!(failure_reason, "verify_failed" | "max_turns_exceeded"),
+        None => matches!(
+            failure_reason,
+            "verify_failed" | "max_turns_exceeded" | "write_receipt_indeterminate"
+        ),
+    }
+}
+
+pub(super) fn apply_reconcile_diag_to_job(
+    job: &mut super::DaemonJob,
+    diag: Option<&crate::retry_support::WriterFailureDiag>,
+) {
+    let Some(d) = diag else {
+        return;
+    };
+    if let Some(ref mut meta) = job.retry_meta {
+        meta.reconciliation_verdict = d.reconciliation_verdict;
+        meta.operation_id = d.operation_id.clone();
+    }
+    if d.reconciliation_verdict
+        == Some(crate::write_receipt_reconcile::WriteReceiptVerdict::Indeterminate)
+    {
+        job.blocking_state = Some(super::lifecycle::ServerBlockingState::NeedsHuman);
+        job.blocking_reason = Some(
+            "external write receipt state is indeterminate; verify worktree and ledger before retrying"
+                .into(),
+        );
     }
 }
 
@@ -222,6 +250,30 @@ pub(super) fn tool_retry(args: &Value, state: &Arc<DaemonState>) -> Result<Value
     }
 
     let (mut meta, fallback_err) = load_failed_writer_meta(state, &parent_job_id)?;
+    let live_verdict = meta.reconciliation_verdict.or_else(|| {
+        meta.failed_worktree_path
+            .as_deref()
+            .and_then(crate::retry_support::read_writer_failure_diag)
+            .and_then(|d| d.reconciliation_verdict)
+    });
+    match live_verdict {
+        Some(crate::write_receipt_reconcile::WriteReceiptVerdict::Indeterminate) => {
+            return Err(format!(
+                "cannot retry job `{parent_job_id}`: external write receipt status is indeterminate (needs verification); blind retry is forbidden"
+            ));
+        }
+        Some(crate::write_receipt_reconcile::WriteReceiptVerdict::AlreadyCommitted) => {
+            return Ok(json!({
+                "ok": true,
+                "skipped": true,
+                "parentJobId": parent_job_id,
+                "excludedSlots": [],
+                "status": "already_committed",
+                "reason": "write already confirmed committed in ledger; skipping duplicate retry"
+            }));
+        }
+        Some(crate::write_receipt_reconcile::WriteReceiptVerdict::ConfirmedNotApplied) | None => {}
+    }
     let now_ms = wall_now_ms();
     if let Some(exp) = meta.failed_worktree_expires_ms
         && exp <= now_ms
@@ -263,4 +315,161 @@ pub(super) fn tool_retry(args: &Value, state: &Arc<DaemonState>) -> Result<Value
         obj.insert("excludedSlots".into(), json!(excluded_slots));
     }
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{PoolConfig, PoolPolicy};
+    use crate::daemon::{DaemonHardeningConfig, DaemonJob, DaemonState};
+    use crate::ledger::PoolLedger;
+    use crate::scheduler::PoolScheduler;
+    use crate::write_receipt_reconcile::WriteReceiptVerdict;
+    use std::sync::atomic::AtomicBool;
+    use tempfile::TempDir;
+
+    fn make_failed_meta(
+        repo_root: PathBuf,
+        verdict: Option<WriteReceiptVerdict>,
+    ) -> WriterRetryMeta {
+        WriterRetryMeta {
+            prompt: "edit".into(),
+            repo_root,
+            owned_files: vec!["a.rs".into()],
+            reference_files: Vec::new(),
+            max_cost_tier: CostTier::FreePool,
+            model: None,
+            family: None,
+            slot_id: None,
+            max_tokens: None,
+            min_output_tokens: None,
+            timeout_ms: None,
+            verify_command: None,
+            max_turns: None,
+            overlay_uncommitted: false,
+            keep_worktree: true,
+            keep_failed_worktree: None,
+            exclude_slots: Vec::new(),
+            exclude_models: Vec::new(),
+            exclude_families: Vec::new(),
+            context_symbols: Vec::new(),
+            context_budget_bytes: 4096,
+            failed_worktree_path: None,
+            failed_slot_id: None,
+            failure_reason: None,
+            verify_output: None,
+            failed_worktree_expires_ms: None,
+            reconciliation_verdict: verdict,
+            operation_id: Some("op-test".into()),
+        }
+    }
+
+    fn make_test_state(tmp: &TempDir) -> Arc<DaemonState> {
+        let cfg = PoolConfig {
+            policy: PoolPolicy {
+                allow_external_writer: true,
+                host_guard_enabled: false,
+                ..PoolPolicy::default()
+            },
+            ..PoolConfig::default()
+        };
+        let ledger = PoolLedger::open(&tmp.path().join("ledger.sqlite")).unwrap();
+        let sched = Arc::new(PoolScheduler::new(cfg, ledger).unwrap());
+        let opts = crate::daemon::DaemonOptions {
+            host: "127.0.0.1".into(),
+            port: 0,
+            state_dir: tmp.path().join("state"),
+            worktree_dir: tmp.path().join("wt"),
+            config_path: tmp.path().join("pool.toml"),
+            db_path: tmp.path().join("ledger.sqlite"),
+            allow_writer: true,
+            probe_on_start: false,
+            inline_utf16_limit: crate::daemon::DEFAULT_INLINE_UTF16_LIMIT,
+            mcp_token: None,
+        };
+        let (_listener, _meta, state) = super::super::prepare_daemon(
+            opts,
+            sched,
+            crate::context_pack::DaemonHooks::default(),
+            DaemonHardeningConfig::default(),
+        )
+        .unwrap();
+        state
+    }
+
+    #[test]
+    fn indeterminate_retains_worktree_and_blocks_retry_while_committed_skips() {
+        assert!(should_retain_failed_worktree(
+            None,
+            "write_receipt_indeterminate"
+        ));
+        assert!(!should_retain_failed_worktree(
+            Some(false),
+            "write_receipt_indeterminate"
+        ));
+
+        let tmp = TempDir::new().unwrap();
+        let state = make_test_state(&tmp);
+        let now = wall_now_ms();
+        {
+            let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            for (job_id, verdict) in [
+                ("job-indet", Some(WriteReceiptVerdict::Indeterminate)),
+                ("job-committed", Some(WriteReceiptVerdict::AlreadyCommitted)),
+            ] {
+                jobs.insert(DaemonJob {
+                    job_id: job_id.into(),
+                    role: "writer",
+                    title: job_id.into(),
+                    status: "failed",
+                    stage: "failed".into(),
+                    slot_id: None,
+                    slot_display_name: None,
+                    family: None,
+                    model: None,
+                    cost_tier: None,
+                    backend_kind: None,
+                    result: None,
+                    error: Some("timeout".into()),
+                    workspace_root: Some(tmp.path().to_path_buf()),
+                    owned_files: vec!["a.rs".into()],
+                    worktree_path: None,
+                    enqueued_at_ms: now,
+                    started_at_ms: Some(now),
+                    queue_wait_ms: 0,
+                    finished_at_ms: Some(now),
+                    stage_changed_at_ms: now,
+                    last_activity_at_ms: now,
+                    tool_calls: 0,
+                    last_tool_name: None,
+                    stream_bytes: 0,
+                    heartbeat_count: 0,
+                    last_event: None,
+                    cancel_flag: Arc::new(AtomicBool::new(false)),
+                    cancel_requested_at_ms: None,
+                    retry_meta: Some(Box::new(make_failed_meta(
+                        tmp.path().to_path_buf(),
+                        verdict,
+                    ))),
+                    blocking_state: None,
+                    blocking_reason: None,
+                    archived: false,
+                    swarm_id: None,
+                    parent_job_id: None,
+                    prefill_elapsed_ms: None,
+                    estimated_context_tokens: None,
+                    warnings: Vec::new(),
+                });
+            }
+        }
+
+        let indet_err = tool_retry(&json!({"jobId": "job-indet"}), &state).unwrap_err();
+        assert!(indet_err.contains("indeterminate"));
+        assert!(indet_err.contains("blind retry is forbidden"));
+
+        let skipped = tool_retry(&json!({"jobId": "job-committed"}), &state).unwrap();
+        assert_eq!(skipped["ok"], true);
+        assert_eq!(skipped["skipped"], true);
+        assert_eq!(skipped["status"], "already_committed");
+    }
 }

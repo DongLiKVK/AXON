@@ -42,6 +42,7 @@ pub mod test_guard;
 pub mod worktree;
 pub mod worktree_conflict_cache;
 pub mod worktree_pool;
+pub mod write_receipt_reconcile;
 
 pub use adaptive_admission::{
     AdaptiveAdmissionController, CoordinatorWaitGuard, PendingVerifyGuard, PoolConcurrencyMode,
@@ -97,7 +98,7 @@ pub use file_budget::{
 };
 pub use host_guard::{
     CpuTickSample, HostGuard, HostGuardPolicy, HostGuardStatus, HostPressureState,
-    HostResourceSnapshot, compute_hardware_caps, probe_host_resources,
+    HostResourceSnapshot, ResourceProfile, compute_hardware_caps, probe_host_resources,
 };
 pub use http::{
     EndpointCallResult, ModelsListResult, ParsedUrl, ToolCall, ToolCallResult, ToolChatMessage,
@@ -176,6 +177,10 @@ pub use worktree::{
     WorktreeChangeReport, WorktreeOwnerStamp, apply_candidate_worktree, dos_git_path,
     normalize_owned_path, reap_abandoned_writer_worktree, sweep_abandoned_writer_worktrees,
     validate_owned_files,
+};
+pub use write_receipt_reconcile::{
+    WriteReceiptReconciliation, WriteReceiptVerdict, is_receipt_loss_error,
+    reconcile_lost_write_receipt,
 };
 
 use thiserror::Error;

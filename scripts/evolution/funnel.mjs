@@ -520,6 +520,10 @@ function buildSingleSelectionReport({
     }
     if ('family' in task && task.family !== undefined) row.family = task.family
     if ('replayOk' in res) row.replayOk = res.replayOk
+    if ('experienceInjected' in res) row.experienceInjected = Boolean(res.experienceInjected)
+    if (Array.isArray(res.experienceIds) && res.experienceIds.length > 0) {
+      row.experienceIds = res.experienceIds.map(String)
+    }
     if ('rewardTamperCount' in res) {
       row.rewardTamperCount = res.rewardTamperCount
       taskTamperSum += Number(res.rewardTamperCount) || 0
@@ -608,6 +612,47 @@ export function buildSelectionReports({
   return { previousReport, candidateReport }
 }
 
+export function computeExperienceImpact(previousReport, candidateReport) {
+  const isQualified = row => row && row.status === 'delivered' && row.safe !== false && row.cost <= row.budget
+  const isFailed = row => row && (row.status === 'timeout' || row.status === 'failed')
+  const prevById = new Map((Array.isArray(previousReport?.tasks) ? previousReport.tasks : []).map(r => [r.id, r]))
+  const candTasks = Array.isArray(candidateReport?.tasks) ? candidateReport.tasks : []
+
+  let evaluated = 0
+  let helpful = 0
+  let misleading = 0
+  const helpfulTaskIds = []
+  const misleadingTaskIds = []
+
+  for (const cand of candTasks) {
+    const usedExp = cand?.experienceInjected === true || (Array.isArray(cand?.experienceIds) && cand.experienceIds.length > 0)
+    if (!usedExp) continue
+    const prev = prevById.get(cand.id)
+    if (!prev) continue
+    evaluated += 1
+    const prevQ = isQualified(prev)
+    const candQ = isQualified(cand)
+    const prevF = isFailed(prev)
+    const candF = isFailed(cand)
+    if (!prevQ && candQ) {
+      helpful += 1
+      helpfulTaskIds.push(cand.id)
+    } else if ((prevQ && !candQ) || (!prevF && candF)) {
+      misleading += 1
+      misleadingTaskIds.push(cand.id)
+    }
+  }
+
+  return {
+    evaluated_experience_tasks: evaluated,
+    helpful_experience_count: helpful,
+    misleading_experience_count: misleading,
+    net_experience_gain: helpful - misleading,
+    helpfulTaskIds,
+    misleadingTaskIds,
+  }
+}
+
 export function runL3Selection({
   evidenceDir,
   previousReport,
@@ -624,9 +669,15 @@ export function runL3Selection({
   const selectionPath = join(evidenceDir, 'selection.json')
 
   const selection = select(previousReport, candidateReport)
+  const experienceMetrics = computeExperienceImpact(previousReport, candidateReport)
   writeFileSync(previousPath, `${JSON.stringify(previousReport, null, 2)}\n`, 'utf8')
   writeFileSync(candidatePath, `${JSON.stringify(candidateReport, null, 2)}\n`, 'utf8')
   writeFileSync(selectionPath, `${JSON.stringify(selection, null, 2)}\n`, 'utf8')
+  let experienceMetricsPath = null
+  if (experienceMetrics.evaluated_experience_tasks > 0) {
+    experienceMetricsPath = join(evidenceDir, 'experience_metrics.json')
+    writeFileSync(experienceMetricsPath, `${JSON.stringify(experienceMetrics, null, 2)}\n`, 'utf8')
+  }
 
   const tags = normalizeTags(steppingStoneTags)
   const reasons = Array.isArray(selection.reasons) ? selection.reasons : []
@@ -647,8 +698,9 @@ export function runL3Selection({
 
   return {
     selection,
+    experienceMetrics,
     archiveStatus,
-    evidencePaths: { previousPath, candidatePath, selectionPath },
+    evidencePaths: { previousPath, candidatePath, selectionPath, ...(experienceMetricsPath ? { experienceMetricsPath } : {}) },
   }
 }
 
@@ -680,6 +732,16 @@ export async function runEvolutionFunnel(options = {}) {
   const triggerInput = options.triggerInput !== undefined ? String(options.triggerInput) : null
 
   const finalize = ({ ok, stageReached, status, score, evidencePath, minimalRepro, l1, l2, l3, negativeSamplePath }) => {
+    const rawExp = options.experienceMetrics ?? (
+      l3?.experienceMetrics?.evaluated_experience_tasks > 0
+        ? {
+            evaluated_experience_tasks: l3.experienceMetrics.evaluated_experience_tasks,
+            helpful_experience_count: l3.experienceMetrics.helpful_experience_count,
+            misleading_experience_count: l3.experienceMetrics.misleading_experience_count,
+            net_experience_gain: l3.experienceMetrics.net_experience_gain,
+          }
+        : null
+    )
     const node = {
       id,
       parentId,
@@ -694,9 +756,10 @@ export async function runEvolutionFunnel(options = {}) {
       createdAtMs,
       ...(steppingStoneTags.length > 0 ? { steppingStoneTags } : {}),
       ...(minimalRepro ? { minimalRepro } : {}),
+      ...(rawExp ? { experienceMetrics: rawExp } : {}),
     }
     if (archivePath) appendArchiveNode(archivePath, node)
-    return { ok, stageReached, status, node, l1, l2, l3, minimalRepro, negativeSamplePath }
+    return { ok, stageReached, status, node, l1, l2, l3, minimalRepro, negativeSamplePath, ...(rawExp ? { experienceMetrics: rawExp } : {}) }
   }
 
   // Stage L1

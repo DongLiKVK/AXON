@@ -22,6 +22,10 @@ fn synth_task(id: &str) -> BenchTask {
             "import test from 'node:test';import assert from 'node:assert/strict';import {x} from './calc.mjs';test('x is 1',()=>assert.equal(x,1));".into(),
         )]),
         reference_solution: BTreeMap::from([("calc.mjs".into(), "export const x = 1;\n".into())]),
+        baseline_timestamp_ms: None,
+        baseline_commit: None,
+        future_commits: Vec::new(),
+        experience_entries: Vec::new(),
     }
 }
 

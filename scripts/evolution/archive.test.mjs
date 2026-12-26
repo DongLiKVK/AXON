@@ -25,6 +25,7 @@ import {
   normalizeRelPath,
   recomputeChildrenCounts,
   sampleParent,
+  summarizeArchive,
   validateArchiveNode,
 } from './archive.mjs'
 
@@ -566,4 +567,53 @@ test('buildMutationTargetPack excludes test_helper modules from mutation target 
     maxTargets: 10,
   })
   assert.deepEqual(pack.targets.map(t => t.path), ['crates/axon-cli/src/hook_cmd.rs'])
+})
+
+test('archive validates experienceMetrics, summarizes net gain, and penalizes misleading experience', () => {
+  const helpful = makeNode({
+    id: 'exp-helpful',
+    status: 'promoted',
+    score: 0.7,
+    experienceMetrics: {
+      evaluated_experience_tasks: 4,
+      helpful_experience_count: 3,
+      misleading_experience_count: 1,
+      net_experience_gain: 2,
+    },
+  })
+  const misleading = makeNode({
+    id: 'exp-misleading',
+    status: 'promoted',
+    score: 0.7,
+    experienceMetrics: {
+      evaluated_experience_tasks: 4,
+      helpful_experience_count: 1,
+      misleading_experience_count: 3,
+      net_experience_gain: -2,
+    },
+  })
+  assert.equal(validateArchiveNode(helpful).id, 'exp-helpful')
+  assert.equal(validateArchiveNode(misleading).id, 'exp-misleading')
+
+  // Mismatched net_experience_gain MUST be rejected.
+  assert.throws(() => validateArchiveNode(makeNode({
+    id: 'exp-bad',
+    experienceMetrics: {
+      helpful_experience_count: 2,
+      misleading_experience_count: 1,
+      net_experience_gain: 99,
+    },
+  })), /net_experience_gain/)
+
+  const weights = computeParentWeights([helpful, misleading])
+  const wHelpful = weights.find(w => w.id === 'exp-helpful').weight
+  const wMisleading = weights.find(w => w.id === 'exp-misleading').weight
+  assert.ok(wMisleading < wHelpful, `expected misleading (${wMisleading}) < helpful (${wHelpful})`)
+
+  const summary = summarizeArchive([helpful, misleading])
+  assert.deepEqual(summary.experienceSummary, {
+    helpful_experience_count: 4,
+    misleading_experience_count: 4,
+    net_experience_gain: 0,
+  })
 })

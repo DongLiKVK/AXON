@@ -1,6 +1,7 @@
 //! SQLite WAL persistence layer for AXON.
 
 pub mod error;
+pub mod managed_jobs;
 pub mod mission_leases;
 pub mod negative_results;
 pub mod pool_ledger;
@@ -13,6 +14,7 @@ pub mod store;
 pub mod worktree_git;
 
 pub use error::StoreError;
+pub use managed_jobs::{ManagedJobRecord, ManagedJobStatus};
 pub use mission_leases::{MissionCheckpointRow, WaveLeaseAcquisition, WaveLeaseRecord};
 pub use negative_results::{
     MAX_NEGATIVE_SUMMARY_BYTES, NewNegativeResult, StoredNegativeResult,
