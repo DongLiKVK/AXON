@@ -2,10 +2,11 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
+  copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
   renameSync, rmSync, writeFileSync,
 } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -45,6 +46,25 @@ function readJson(path) {
 function emptyDir(path) {
   mkdirSync(path, { recursive: true });
   check(stat(path).isDirectory() && !readdirSync(path).length, `Directory must be empty: ${path}`);
+}
+
+function tarArchiveExt(archive) {
+  const lower = basename(archive).toLowerCase();
+  if (lower.endsWith('.tar.gz')) return '.tar.gz';
+  return extname(archive) || '.tar';
+}
+
+function withAsciiDir(fn) {
+  const dir = mkdtempSync(join(tmpdir(), 'axon-tar-'));
+  try {
+    return fn(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function isAscii(value) {
+  return /^[\x00-\x7f]*$/.test(value);
 }
 
 function run(command, args) {
@@ -172,7 +192,17 @@ export function packCandidate({ bin, out, archive, previousManifest }) {
   if (archive) {
     check(!archive.startsWith(join(outDir, '/')), 'Archive must be outside the bundle');
     mkdirSync(dirname(archive), { recursive: true });
-    run('tar', ['-a', '-cf', archive, '-C', outDir, '.']);
+    if (process.platform === 'win32' && (!isAscii(archive) || !isAscii(outDir))) {
+      withAsciiDir(stage => {
+        const srcStage = join(stage, 'src');
+        const arcStage = join(stage, `bundle${tarArchiveExt(archive)}`);
+        cpSync(outDir, srcStage, { recursive: true });
+        run('tar', ['-a', '-cf', arcStage, '-C', srcStage, '.']);
+        copyFileSync(arcStage, archive);
+      });
+    } else {
+      run('tar', ['-a', '-cf', archive, '-C', outDir, '.']);
+    }
     archiveSha256 = digest(readFileSync(archive));
     archiveSha256File = archive + '.sha256';
     writeFileSync(archiveSha256File, `${archiveSha256}  ${basename(archive)}\n`);
@@ -226,14 +256,29 @@ export function unpackCandidate({ archive, dest, expectedArchiveSha256 }) {
   archive = resolve(archive);
   dest = resolve(dest);
   verifyArchive(archive, expectedArchiveSha256);
-  const entries = run('tar', ['-tf', archive]).replace(/\r?\n$/, '').split(/\r?\n/);
-  for (const entry of entries) {
-    if (entry === './' || entry === '.') continue;
-    const path = entry.replace(/^(?:\.\/)+/, '');
-    safePath(path.replace(/\/$/, ''));
-  }
+  const validateEntries = arcPath => {
+    const entries = run('tar', ['-tf', arcPath]).replace(/\r?\n$/, '').split(/\r?\n/);
+    for (const entry of entries) {
+      if (entry === './' || entry === '.') continue;
+      const path = entry.replace(/^(?:\.\/)+/, '');
+      safePath(path.replace(/\/$/, ''));
+    }
+  };
   emptyDir(dest);
-  run('tar', ['-xf', archive, '-C', dest]);
+  if (process.platform === 'win32' && (!isAscii(archive) || !isAscii(dest))) {
+    withAsciiDir(stage => {
+      const arcStage = join(stage, `bundle${tarArchiveExt(archive)}`);
+      const outStage = join(stage, 'out');
+      copyFileSync(archive, arcStage);
+      validateEntries(arcStage);
+      mkdirSync(outStage, { recursive: true });
+      run('tar', ['-xf', arcStage, '-C', outStage]);
+      cpSync(outStage, dest, { recursive: true });
+    });
+  } else {
+    validateEntries(archive);
+    run('tar', ['-xf', archive, '-C', dest]);
+  }
   const verified = verifyCandidate({ dir: dest });
   return { ...verified, action: 'unpack', archive, dest, archiveVerified: true };
 }

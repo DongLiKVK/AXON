@@ -17,9 +17,111 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust_or_ci: ${{ steps.filter.outputs.rust_or_ci }}
+      install_scripts: ${{ steps.filter.outputs.install_scripts }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python3 -I -B -X utf8 - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          RUST_OR_CI_PREFIXES = (
+              "crates/",
+              "verification/",
+              "scripts/evolution/",
+              "scripts/self-repair/",
+              "scripts/cost-audit/",
+              "scripts/first-run/",
+          )
+          RUST_OR_CI_FILES = {
+              "Cargo.toml",
+              "Cargo.lock",
+              ".github/workflows/ci.yml",
+              "scripts/check_code_health.py",
+              "scripts/test_check_code_health.py",
+              "scripts/file_budget.json",
+              "scripts/module_manifest.json",
+              "scripts/axon_memory.py",
+              "scripts/test_axon_memory.py",
+              "scripts/clean_artifacts.py",
+              "scripts/test_clean_artifacts.py",
+          }
+          INSTALL_FILES = {
+              "scripts/tests/test_install_scripts.py",
+              ".github/workflows/release.yml",
+              "docs/QUICKSTART-EXTERNAL.md",
+          }
+
+          def classify(paths: list[str]) -> tuple[bool, bool]:
+              if not paths:
+                  return True, True
+              rust_or_ci = False
+              install_scripts = False
+              for raw in paths:
+                  p = raw.strip().replace("\\", "/")
+                  if not p:
+                      continue
+                  if p in RUST_OR_CI_FILES or any(p.startswith(pfx) for pfx in RUST_OR_CI_PREFIXES):
+                      rust_or_ci = True
+                  if p.startswith("scripts/install.") or p in INSTALL_FILES:
+                      install_scripts = True
+              return rust_or_ci, install_scripts
+
+          def changed_files() -> list[str] | None:
+              event = os.environ.get("EVENT_NAME", "")
+              if event == "workflow_dispatch":
+                  return None
+              if event == "pull_request":
+                  base_ref = os.environ.get("BASE_REF", "main")
+                  cmd = ["git", "diff", "--name-only", f"origin/{base_ref}...HEAD"]
+              elif event == "push":
+                  before = os.environ.get("BEFORE_SHA", "")
+                  head = os.environ.get("HEAD_SHA", "HEAD")
+                  if not before or set(before) == {"0"}:
+                      return None
+                  cmd = ["git", "diff", "--name-only", f"{before}..{head}"]
+              else:
+                  return None
+              proc = subprocess.run(cmd, capture_output=True, text=True)
+              if proc.returncode != 0:
+                  print(f"git diff failed ({proc.returncode}): {proc.stderr}", file=sys.stderr)
+                  return None
+              return [line for line in proc.stdout.splitlines() if line.strip()]
+
+          files = changed_files()
+          if files is None:
+              rust_or_ci, install_scripts = True, True
+              print("Path detection fail-open: running all checks.")
+          else:
+              rust_or_ci, install_scripts = classify(files)
+              print(f"Changed files ({len(files)}): {files[:20]}")
+          print(f"rust_or_ci={rust_or_ci} install_scripts={install_scripts}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"rust_or_ci={'true' if rust_or_ci else 'false'}\n")
+              fh.write(f"install_scripts={'true' if install_scripts else 'false'}\n")
+          PY
+
   workspace-windows:
-    # Safety guard: never run forked external PRs on a local self-hosted runner.
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.head.repo.fork && github.event.pull_request.head.repo.full_name == github.repository)
+    # Reserve the single local self-hosted runner for push/main and manual dispatches only.
+    needs: [changes]
+    if: needs.changes.outputs.rust_or_ci == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: [self-hosted, windows, x64, axon-local]
     timeout-minutes: 30
     env:
@@ -74,7 +176,17 @@ jobs:
 
       - name: Run full root workspace Rust tests
         shell: pwsh
-        run: cargo test --locked --workspace
+        run: |
+          if (Get-Command cargo-nextest -ErrorAction SilentlyContinue) {
+            cargo nextest run --locked --workspace --profile ci
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo test --doc --locked --workspace
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "::notice::cargo-nextest not installed on runner; falling back to cargo test."
+            cargo test --locked --workspace
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Build CLI binary for Node script tests
         shell: pwsh
@@ -94,11 +206,17 @@ jobs:
           python -I -B -X utf8 scripts/test_clean_artifacts.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-  workspace-windows-fork-pr:
-    # Run external forked PRs exclusively on GitHub-hosted Windows runners.
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork
+  workspace-windows-pr:
+    name: workspace-windows-pr (${{ matrix.shard }}/3)
+    # Run all pull requests in parallel across 3 GitHub-hosted Windows shards so PRs never queue on axon-local.
+    needs: [changes]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.rust_or_ci == 'true'
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     env:
       CARGO_TERM_COLOR: never
     steps:
@@ -126,6 +244,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ matrix.shard == 1 }}
+
+      - uses: taiki-e/install-action@nextest
 
       - uses: actions/setup-python@v5
         with:
@@ -138,8 +260,12 @@ jobs:
       - name: Configure git identity for test fixtures
         shell: pwsh
         run: |
-          node -v
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $nodeExe = (Get-Command node -ErrorAction Stop).Source
+          "AXON_NODE_EXE=$nodeExe" | Add-Content -Path $env:GITHUB_ENV -Encoding utf8
+          if ("${{ matrix.shard }}" -eq "1") {
+            node -v
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           if (-not (git config --global --get user.name)) {
             git config --global user.name "axon-ci"
           }
@@ -148,10 +274,12 @@ jobs:
           }
 
       - name: Check Rust formatting
+        if: matrix.shard == 1
         shell: pwsh
         run: cargo fmt --all -- --check
 
       - name: Check code maintainability gates
+        if: matrix.shard == 1
         shell: pwsh
         run: |
           python -I -B -X utf8 scripts/check_code_health.py
@@ -160,6 +288,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Check Rust clippy
+        if: matrix.shard == 1
         shell: pwsh
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -274,19 +403,29 @@ jobs:
       - name: Run full root workspace Rust tests
         shell: pwsh
         # Hosted windows-latest lacks the local SHA-256 pinned D:/mingw64 16.1.0 image tested by cargo_native (covered on main by workspace-windows).
-        run: cargo test --locked --workspace -- --skip native_tools_are_private_and_read_only --no-fail-fast
+        run: |
+          cargo nextest run --locked --workspace --profile ci --partition "hash:${{ matrix.shard }}/3" -E 'not test(native_tools_are_private_and_read_only)'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Rust doc tests
+        if: matrix.shard == 1
+        shell: pwsh
+        run: cargo test --doc --locked --workspace
 
       - name: Build CLI binary for Node script tests
+        if: matrix.shard == 1
         shell: pwsh
         run: cargo build --locked -p axon-cli --bin axon
 
       - name: Run Node script tests
+        if: matrix.shard == 1
         shell: pwsh
         env:
           AXON_TEST_BIN: ${{ github.workspace }}\target\debug\axon.exe
         run: node --test scripts/evolution/select.test.mjs scripts/evolution/archive.test.mjs scripts/evolution/funnel.test.mjs scripts/evolution/run-cycle.test.mjs scripts/self-repair/trial.test.mjs scripts/cost-audit/audit.test.mjs scripts/first-run/start.test.mjs scripts/first-run/package-candidate.test.mjs
 
       - name: Run Python script tests
+        if: matrix.shard == 1
         shell: pwsh
         run: |
           python -I -B -X utf8 scripts/test_axon_memory.py
@@ -295,6 +434,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   formal-and-core-linux:
+    needs: [changes]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -303,16 +443,30 @@ jobs:
         run: |
           python3 -I -B -X utf8 scripts/check_code_health.py
           python3 -I -B -X utf8 scripts/test_check_code_health.py
+      - name: Check CI workflow tests
+        run: python3 -I -B -X utf8 scripts/tests/test_ci_workflow.py -v
+      - name: Check install script tests
+        if: needs.changes.outputs.install_scripts == 'true' || needs.changes.outputs.rust_or_ci == 'true'
+        run: |
+          if [ -f scripts/tests/test_install_scripts.py ]; then
+            python3 -I -B -X utf8 scripts/tests/test_install_scripts.py -v
+          else
+            echo "scripts/tests/test_install_scripts.py not present on this branch; skipping."
+          fi
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.changes.outputs.rust_or_ci == 'true'
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.rust_or_ci == 'true'
       - name: Check portable crates and proof mirrors
+        if: needs.changes.outputs.rust_or_ci == 'true'
         run: |
           cargo clippy -p axon-core -p axon-security -p axon-router -p axon-provider --all-targets --locked -- -D warnings
           cargo test --locked -p axon-core -p axon-security -p axon-router -p axon-provider
           cargo test --locked -p axon-store --test protocol_model_check -- --nocapture
       - name: Check Lean models with Lean 4.37.1
+        if: needs.changes.outputs.rust_or_ci == 'true'
         run: |
           set -euo pipefail
           curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
@@ -334,6 +488,7 @@ jobs:
           lean -DwarningAsError=true verification/BudgetModel.lean
           lean -DwarningAsError=true verification/DeliveryModel.lean
       - name: Check bounded Rust proofs
+        if: needs.changes.outputs.rust_or_ci == 'true'
         uses: model-checking/kani-github-action@v1
         with:
           # cargo-kani versions differ in the Cargo options they forward.

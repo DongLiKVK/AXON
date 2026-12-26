@@ -1,0 +1,38 @@
+name: Cancel Closed PR CI
+
+on:
+  pull_request:
+    types:
+      - closed
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  cancel-stale-pr-ci:
+    name: Cancel stale PR CI runs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Cancel queued or running pull_request CI runs for closed PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$HEAD_SHA" ]; then
+            echo "No head SHA present; skipping."
+            exit 0
+          fi
+          RUN_IDS="$(gh api "repos/${REPO}/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${HEAD_SHA}&per_page=50" \
+            --jq '.workflow_runs[] | select(.status == "queued" or .status == "in_progress" or .status == "waiting" or .status == "requested" or .status == "pending") | .id')"
+          if [ -z "$RUN_IDS" ]; then
+            echo "No active pull_request CI runs found for ${HEAD_SHA}."
+            exit 0
+          fi
+          for run_id in $RUN_IDS; do
+            echo "Cancelling stale pull_request CI run ${run_id} (head ${HEAD_SHA})..."
+            gh api -X POST "repos/${REPO}/actions/runs/${run_id}/cancel" || true
+          done
