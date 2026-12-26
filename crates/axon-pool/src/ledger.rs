@@ -7,6 +7,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use axon_store::{
     SqliteStore, StoredDispatchFinish, StoredDispatchRow, StoredDispatchStart, StoredLedgerSummary,
     StoredSlotHealth, StoredSlotObservation,
@@ -519,5 +521,641 @@ impl PoolLedger {
 
     pub fn delete_mission_checkpoint(&self, mission_id: &str) -> Result<bool, PoolError> {
         Ok(self.store().delete_mission_checkpoint(mission_id)?)
+    }
+
+    /// Query paginated, filtered, newest-first per-call usage rows across `dispatch_log`.
+    pub fn query_usage_calls(&self, query: &UsageCallsQuery) -> Result<UsageCallsPage, PoolError> {
+        validate_time_bounds(query.since_ms, query.until_ms)?;
+        let limit = if query.limit == 0 {
+            50
+        } else {
+            query.limit.clamp(1, 500)
+        };
+        let cursor_pair = match query.cursor.as_deref() {
+            Some(raw) => Some(parse_usage_cursor(raw)?),
+            None => None,
+        };
+        let status_filter = query
+            .status
+            .as_deref()
+            .map(canonical_usage_status)
+            .filter(|s| !s.is_empty());
+        let slot_filter = query
+            .slot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let model_filter = query
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut filtered: Vec<DispatchLogEntry> = self
+            .store
+            .query_dispatch_logs(None)?
+            .into_iter()
+            .filter(|row| {
+                if let Some(since) = query.since_ms
+                    && row.created_at_ms < since
+                {
+                    return false;
+                }
+                if let Some(until) = query.until_ms
+                    && row.created_at_ms > until
+                {
+                    return false;
+                }
+                if let Some(slot) = slot_filter
+                    && row.slot_id != slot
+                {
+                    return false;
+                }
+                if let Some(model) = model_filter
+                    && row.model != model
+                {
+                    return false;
+                }
+                if let Some(status) = status_filter.as_deref()
+                    && canonical_usage_status(&row.status) != status
+                {
+                    return false;
+                }
+                true
+            })
+            .collect();
+
+        filtered.sort_by(|a, b| {
+            b.created_at_ms
+                .cmp(&a.created_at_ms)
+                .then_with(|| b.request_id.cmp(&a.request_id))
+        });
+
+        let total = filtered.len();
+        let start = if let Some((cursor_ts, cursor_id)) = cursor_pair {
+            if let Some(idx) = filtered
+                .iter()
+                .position(|r| r.created_at_ms == cursor_ts && r.request_id == cursor_id)
+            {
+                idx.saturating_add(1)
+            } else {
+                filtered
+                    .iter()
+                    .position(|r| {
+                        r.created_at_ms < cursor_ts
+                            || (r.created_at_ms == cursor_ts && r.request_id.as_str() < cursor_id)
+                    })
+                    .unwrap_or(total)
+            }
+        } else {
+            query.offset.min(total)
+        };
+
+        let items: Vec<DispatchLogEntry> = filtered.into_iter().skip(start).take(limit).collect();
+        let has_more = start.saturating_add(items.len()) < total;
+        let next_cursor = if has_more {
+            items
+                .last()
+                .map(|last| format!("{}:{}", last.created_at_ms, last.request_id))
+        } else {
+            None
+        };
+
+        Ok(UsageCallsPage {
+            total,
+            limit,
+            offset: start,
+            has_more,
+            next_cursor,
+            items,
+        })
+    }
+
+    /// Aggregate global, per-slot, and per-model usage, cache, cost, and latency metrics.
+    pub fn query_usage_summary(
+        &self,
+        filter: &UsageSummaryFilter,
+    ) -> Result<UsageSummaryReport, PoolError> {
+        validate_time_bounds(filter.since_ms, filter.until_ms)?;
+        let slot_filter = filter
+            .slot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut global = BucketAcc::default();
+        let mut by_slot: BTreeMap<String, BucketAcc> = BTreeMap::new();
+        let mut by_model: BTreeMap<String, BucketAcc> = BTreeMap::new();
+
+        for row in self.store.query_dispatch_logs(None)? {
+            if let Some(since) = filter.since_ms
+                && row.created_at_ms < since
+            {
+                continue;
+            }
+            if let Some(until) = filter.until_ms
+                && row.created_at_ms > until
+            {
+                continue;
+            }
+            if let Some(slot) = slot_filter
+                && row.slot_id != slot
+            {
+                continue;
+            }
+            global.push(&row);
+            by_slot.entry(row.slot_id.clone()).or_default().push(&row);
+            by_model.entry(row.model.clone()).or_default().push(&row);
+        }
+
+        Ok(UsageSummaryReport {
+            global: global.finish(),
+            by_slot: by_slot.into_iter().map(|(k, v)| (k, v.finish())).collect(),
+            by_model: by_model.into_iter().map(|(k, v)| (k, v.finish())).collect(),
+        })
+    }
+}
+
+/// Filter and pagination specification for `PoolLedger::query_usage_calls`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageCallsQuery {
+    pub limit: usize,
+    pub offset: usize,
+    pub cursor: Option<String>,
+    pub slot_id: Option<String>,
+    pub model: Option<String>,
+    pub status: Option<String>,
+    pub since_ms: Option<u64>,
+    pub until_ms: Option<u64>,
+}
+
+/// Paginated result returned by `PoolLedger::query_usage_calls`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCallsPage {
+    pub total: usize,
+    pub limit: usize,
+    pub offset: usize,
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
+    pub items: Vec<DispatchLogEntry>,
+}
+
+/// Filter specification for `PoolLedger::query_usage_summary`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageSummaryFilter {
+    pub since_ms: Option<u64>,
+    pub until_ms: Option<u64>,
+    pub slot_id: Option<String>,
+}
+
+/// Aggregated invocation, token, cache, cost, and latency metrics for one slice.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageAggregateBucket {
+    pub calls: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub running: u64,
+    pub cancelled: u64,
+    pub success_rate: f64,
+    pub prompt_tokens: u64,
+    pub uncached_prompt_tokens: u64,
+    pub cached_prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub token_known_calls: u64,
+    pub cache_known_calls: u64,
+    pub cache_hit_rate: Option<f64>,
+    pub cache_hit_rate_pct: Option<f64>,
+    pub cost_known_calls: u64,
+    pub cost_unknown_calls: u64,
+    pub known_cost_by_unit: BTreeMap<String, u64>,
+    pub avg_latency_ms: Option<u64>,
+    pub p50_latency_ms: Option<u64>,
+    pub p95_latency_ms: Option<u64>,
+}
+
+/// Global, per-slot, and per-model summary returned by `PoolLedger::query_usage_summary`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSummaryReport {
+    pub global: UsageAggregateBucket,
+    pub by_slot: BTreeMap<String, UsageAggregateBucket>,
+    pub by_model: BTreeMap<String, UsageAggregateBucket>,
+}
+
+/// Normalize dispatch status strings for consistent filtering and aggregation.
+pub fn canonical_usage_status(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ok" | "completed" => "completed".to_string(),
+        "error" | "failed" => "failed".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn validate_time_bounds(since_ms: Option<u64>, until_ms: Option<u64>) -> Result<(), PoolError> {
+    if let (Some(since), Some(until)) = (since_ms, until_ms)
+        && since > until
+    {
+        return Err(PoolError::InvalidConfig(
+            "since_ms must be <= until_ms".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_usage_cursor(raw: &str) -> Result<(u64, &str), PoolError> {
+    let trimmed = raw.trim();
+    let (ts_raw, req_id) = trimmed
+        .split_once(':')
+        .ok_or_else(|| PoolError::InvalidConfig("invalid cursor format".into()))?;
+    let ts = ts_raw
+        .parse::<u64>()
+        .map_err(|_| PoolError::InvalidConfig("invalid cursor format".into()))?;
+    if req_id.is_empty() {
+        return Err(PoolError::InvalidConfig("invalid cursor format".into()));
+    }
+    Ok((ts, req_id))
+}
+
+#[derive(Default)]
+struct BucketAcc {
+    calls: u64,
+    completed: u64,
+    failed: u64,
+    running: u64,
+    cancelled: u64,
+    prompt_tokens: u64,
+    uncached_prompt_tokens: u64,
+    cached_prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: u64,
+    token_known_calls: u64,
+    cache_known_calls: u64,
+    cost_known_calls: u64,
+    cost_unknown_calls: u64,
+    known_cost_by_unit: BTreeMap<String, u64>,
+    latencies: Vec<u64>,
+}
+
+impl BucketAcc {
+    fn push(&mut self, row: &DispatchLogEntry) {
+        self.calls = self.calls.saturating_add(1);
+        let status = canonical_usage_status(&row.status);
+        match status.as_str() {
+            "completed" => self.completed = self.completed.saturating_add(1),
+            "cancelled" => self.cancelled = self.cancelled.saturating_add(1),
+            "running" => self.running = self.running.saturating_add(1),
+            "failed" | "timeout" | "empty_output" | "truncated" | "blocked_l0" => {
+                self.failed = self.failed.saturating_add(1);
+            }
+            _ => {}
+        }
+        if status != "running" {
+            self.latencies.push(row.latency_ms);
+        }
+
+        if row.prompt_tokens.is_some()
+            || row.completion_tokens.is_some()
+            || row.total_tokens.is_some()
+        {
+            self.token_known_calls = self.token_known_calls.saturating_add(1);
+        }
+        let cached = row.cached_prompt_tokens.unwrap_or(0);
+        if let Some(prompt) = row.prompt_tokens {
+            self.prompt_tokens = self.prompt_tokens.saturating_add(prompt);
+            self.uncached_prompt_tokens = self
+                .uncached_prompt_tokens
+                .saturating_add(prompt.saturating_sub(cached));
+        }
+        if let Some(c) = row.cached_prompt_tokens {
+            self.cached_prompt_tokens = self.cached_prompt_tokens.saturating_add(c);
+            self.cache_known_calls = self.cache_known_calls.saturating_add(1);
+        }
+        if let Some(completion) = row.completion_tokens {
+            self.completion_tokens = self.completion_tokens.saturating_add(completion);
+        }
+        let row_total = row.total_tokens.unwrap_or_else(|| {
+            row.prompt_tokens
+                .unwrap_or(0)
+                .saturating_add(row.completion_tokens.unwrap_or(0))
+        });
+        self.total_tokens = self.total_tokens.saturating_add(row_total);
+
+        if row.cost_known
+            && let (Some(unit), Some(amount)) = (&row.cost_unit, row.cost_amount)
+        {
+            self.cost_known_calls = self.cost_known_calls.saturating_add(1);
+            let cur = self.known_cost_by_unit.get(unit).copied().unwrap_or(0);
+            self.known_cost_by_unit
+                .insert(unit.clone(), cur.saturating_add(amount));
+        } else {
+            self.cost_unknown_calls = self.cost_unknown_calls.saturating_add(1);
+        }
+    }
+
+    fn finish(mut self) -> UsageAggregateBucket {
+        let success_rate = if self.calls == 0 {
+            0.0
+        } else {
+            self.completed as f64 / self.calls as f64
+        };
+        let cache_hit_rate = if self.prompt_tokens > 0 && self.cache_known_calls > 0 {
+            Some((self.cached_prompt_tokens as f64 / self.prompt_tokens as f64).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        let cache_hit_rate_pct = cache_hit_rate.map(|r| (r * 10_000.0).round() / 100.0);
+
+        self.latencies.sort_unstable();
+        let (avg_latency_ms, p50_latency_ms, p95_latency_ms) = if self.latencies.is_empty() {
+            (None, None, None)
+        } else {
+            let sum: u128 = self.latencies.iter().map(|v| *v as u128).sum();
+            let avg = (sum / self.latencies.len() as u128) as u64;
+            (
+                Some(avg),
+                nearest_rank_percentile(&self.latencies, 50.0),
+                nearest_rank_percentile(&self.latencies, 95.0),
+            )
+        };
+
+        UsageAggregateBucket {
+            calls: self.calls,
+            completed: self.completed,
+            failed: self.failed,
+            running: self.running,
+            cancelled: self.cancelled,
+            success_rate,
+            prompt_tokens: self.prompt_tokens,
+            uncached_prompt_tokens: self.uncached_prompt_tokens,
+            cached_prompt_tokens: self.cached_prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            total_tokens: self.total_tokens,
+            token_known_calls: self.token_known_calls,
+            cache_known_calls: self.cache_known_calls,
+            cache_hit_rate,
+            cache_hit_rate_pct,
+            cost_known_calls: self.cost_known_calls,
+            cost_unknown_calls: self.cost_unknown_calls,
+            known_cost_by_unit: self.known_cost_by_unit,
+            avg_latency_ms,
+            p50_latency_ms,
+            p95_latency_ms,
+        }
+    }
+}
+
+fn nearest_rank_percentile(sorted: &[u64], pct: f64) -> Option<u64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let idx = (((pct / 100.0) * sorted.len() as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    Some(sorted[idx])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn seed_row(
+        ledger: &PoolLedger,
+        req_id: &str,
+        slot_id: &str,
+        model: &str,
+        status: &str,
+        created_at_ms: u64,
+        latency_ms: u64,
+        prompt_tokens: Option<u64>,
+        cached_prompt_tokens: Option<u64>,
+        completion_tokens: Option<u64>,
+        total_tokens: Option<u64>,
+        cost_known: bool,
+        cost_unit: Option<&str>,
+        cost_amount: Option<u64>,
+    ) {
+        ledger
+            .record_start(&DispatchStart::minimal(
+                req_id,
+                "openai_http",
+                slot_id,
+                "openai",
+                model,
+                "free_pool",
+                created_at_ms,
+            ))
+            .unwrap();
+        if status == "running" {
+            return;
+        }
+        ledger
+            .record_finish(&DispatchFinish {
+                request_id: req_id,
+                status,
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+                cached_prompt_tokens,
+                finish_reason: Some("stop"),
+                cost_known,
+                cost_unit,
+                cost_amount,
+                latency_ms,
+                error_code: None,
+                finished_at_ms: created_at_ms + latency_ms,
+                empty_output: false,
+                failure_class: None,
+                failure_reason: None,
+                timings: StageTimings::default(),
+                redaction_hits: None,
+                redaction_categories: None,
+                routing_reason: None,
+                routing_snapshot_sha256: None,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn usage_queries_handle_empty_db_and_invalid_inputs() {
+        let ledger = PoolLedger::open_in_memory().unwrap();
+        let page = ledger
+            .query_usage_calls(&UsageCallsQuery::default())
+            .unwrap();
+        assert_eq!(page.total, 0);
+        assert_eq!(page.limit, 50);
+        assert!(!page.has_more);
+        assert!(page.next_cursor.is_none());
+        assert!(page.items.is_empty());
+
+        let summary = ledger
+            .query_usage_summary(&UsageSummaryFilter::default())
+            .unwrap();
+        assert_eq!(summary.global.calls, 0);
+        assert_eq!(summary.global.success_rate, 0.0);
+        assert!(summary.global.avg_latency_ms.is_none());
+        assert!(summary.by_slot.is_empty());
+        assert!(summary.by_model.is_empty());
+
+        let bad_cursor = UsageCallsQuery {
+            cursor: Some("not-a-cursor".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            ledger.query_usage_calls(&bad_cursor),
+            Err(PoolError::InvalidConfig(_))
+        ));
+        let bad_bounds = UsageSummaryFilter {
+            since_ms: Some(200),
+            until_ms: Some(100),
+            ..Default::default()
+        };
+        assert!(matches!(
+            ledger.query_usage_summary(&bad_bounds),
+            Err(PoolError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn usage_calls_cursor_pagination_and_summary_edge_cases() {
+        let ledger = PoolLedger::open_in_memory().unwrap();
+        seed_row(
+            &ledger,
+            "r1",
+            "s1",
+            "m1",
+            "ok",
+            1000,
+            0,
+            Some(100),
+            Some(150),
+            Some(20),
+            None,
+            true,
+            Some("usd_micros"),
+            Some(12),
+        );
+        seed_row(
+            &ledger,
+            "r2",
+            "s1",
+            "m1",
+            "completed",
+            1000,
+            100,
+            Some(100),
+            Some(50),
+            Some(30),
+            Some(130),
+            true,
+            Some("usd_micros"),
+            None,
+        );
+        seed_row(
+            &ledger, "r3", "s2", "m2", "error", 2000, 200, None, None, None, None, false, None,
+            None,
+        );
+        seed_row(
+            &ledger,
+            "r4",
+            "s2",
+            "m2",
+            "cancelled",
+            3000,
+            300,
+            Some(200),
+            None,
+            Some(50),
+            Some(250),
+            true,
+            Some("credits"),
+            Some(5),
+        );
+        seed_row(
+            &ledger, "r5", "s1", "m2", "running", 4000, 9999, None, None, None, None, false, None,
+            None,
+        );
+
+        let p1 = ledger
+            .query_usage_calls(&UsageCallsQuery {
+                limit: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(p1.total, 5);
+        assert!(p1.has_more);
+        assert_eq!(
+            p1.items
+                .iter()
+                .map(|r| r.request_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r5", "r4"]
+        );
+
+        let p2 = ledger
+            .query_usage_calls(&UsageCallsQuery {
+                limit: 2,
+                cursor: p1.next_cursor,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            p2.items
+                .iter()
+                .map(|r| r.request_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r3", "r2"]
+        );
+
+        let p3 = ledger
+            .query_usage_calls(&UsageCallsQuery {
+                limit: 2,
+                cursor: p2.next_cursor,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!p3.has_more);
+        assert_eq!(
+            p3.items
+                .iter()
+                .map(|r| r.request_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r1"]
+        );
+
+        let clamped = ledger
+            .query_usage_calls(&UsageCallsQuery {
+                limit: 9999,
+                status: Some("completed".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(clamped.limit, 500);
+        assert_eq!(clamped.total, 2);
+
+        let sum = ledger
+            .query_usage_summary(&UsageSummaryFilter::default())
+            .unwrap();
+        assert_eq!(sum.global.calls, 5);
+        assert_eq!(sum.global.completed, 2);
+        assert_eq!(sum.global.failed, 1);
+        assert_eq!(sum.global.cancelled, 1);
+        assert_eq!(sum.global.running, 1);
+        assert_eq!(sum.global.prompt_tokens, 400);
+        assert_eq!(sum.global.uncached_prompt_tokens, 250);
+        assert_eq!(sum.global.cached_prompt_tokens, 200);
+        assert_eq!(sum.global.cache_known_calls, 2);
+        assert_eq!(sum.global.cache_hit_rate, Some(0.5));
+        assert_eq!(sum.global.cache_hit_rate_pct, Some(50.0));
+        assert_eq!(sum.global.cost_known_calls, 2);
+        assert_eq!(sum.global.cost_unknown_calls, 3);
+        assert_eq!(sum.global.known_cost_by_unit.get("usd_micros"), Some(&12));
+        assert_eq!(sum.global.known_cost_by_unit.get("credits"), Some(&5));
+        assert_eq!(sum.global.avg_latency_ms, Some(150));
+        assert_eq!(sum.global.p50_latency_ms, Some(100));
+        assert_eq!(sum.global.p95_latency_ms, Some(300));
     }
 }
