@@ -96,7 +96,7 @@ impl WorktreeConflictCache {
     }
 
     pub fn len(&self) -> usize {
-        self.entries.lock().unwrap().len()
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -104,7 +104,10 @@ impl WorktreeConflictCache {
     }
 
     pub fn clear(&self) {
-        self.entries.lock().unwrap().clear();
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub fn probe_conflict(
@@ -127,17 +130,25 @@ impl WorktreeConflictCache {
         let base = resolve(repo, base_oid)?;
         let branch = resolve(repo, branch_oid)?;
         let key = (repo.canonicalize().map_err(io_error)?, branch.clone());
-        let cached = self.entries.lock().unwrap().get(&key).cloned();
+        let cached = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
         if let Some(mut entry) = cached {
             if entry.reusable(repo, &base)? {
                 let outcome = entry.outcome(true);
                 if entry.base_oid != base {
                     entry.base_oid = base;
-                    self.entries.lock().unwrap().insert(key, entry);
+                    self.entries
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, entry);
                 }
                 return Ok(outcome);
             }
-            let mut entries = self.entries.lock().unwrap();
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if entries.get(&key) == Some(&entry) {
                 entries.remove(&key);
             }
@@ -184,7 +195,10 @@ impl WorktreeConflictCache {
                 used_legacy_fallback: legacy,
             };
             let outcome = entry.outcome(false);
-            self.entries.lock().unwrap().insert(key, entry);
+            self.entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, entry);
             return Ok(outcome);
         }
         if intersection > MAX_INTERSECTION_PROBE_FILES || !skipped_merge_attr.is_empty() {
@@ -333,5 +347,35 @@ fn merge_status(out: Output) -> Result<bool> {
         Some(0) => Ok(false),
         Some(1..=127) => Ok(true),
         _ => Err(failure(&["merge-file"], &out.stderr)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovers_cleanly_after_poisoned_mutex() {
+        let cache = WorktreeConflictCache::new();
+        let key = (PathBuf::from("repo"), "branch-oid".to_owned());
+        let entry = ConflictCacheEntry {
+            base_oid: "base-oid".to_owned(),
+            branch_oid: "branch-oid".to_owned(),
+            merge_base_oid: "mb-oid".to_owned(),
+            gitattributes_oid: None,
+            evidence_files: Vec::new(),
+            used_legacy_fallback: false,
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = cache.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(key, entry);
+            panic!("simulated mutex poison");
+        }));
+        assert!(cache.entries.is_poisoned());
+        assert_eq!(cache.len(), 1);
+        assert!(!cache.is_empty());
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
     }
 }

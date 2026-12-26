@@ -201,10 +201,12 @@ impl SwarmControl for Host<'_> {
             .run(repo, tests, &cfg)
             .map_err(invariant)?;
         self.update(|s| {
-            s["checks"].as_array_mut().unwrap().push(
-                json!({"stage":stage,"passed":out.passed,"infraError":out.infra_error,
-                "sandbox":out.sandbox,"durationMs":out.duration_ms,"testsRun":out.tests_run}),
-            );
+            if let Some(checks) = s["checks"].as_array_mut() {
+                checks.push(
+                    json!({"stage":stage,"passed":out.passed,"infraError":out.infra_error,
+                    "sandbox":out.sandbox,"durationMs":out.duration_ms,"testsRun":out.tests_run}),
+                );
+            }
         })
         .map_err(invariant)?;
         if out.infra_error.is_some()
@@ -226,7 +228,9 @@ fn init_candidate(repo: &Path, inputs: &std::collections::BTreeMap<String, Vec<u
     fs::create_dir(repo)?;
     for (name, bytes) in inputs {
         let dst = repo.join(name);
-        fs::create_dir_all(dst.parent().unwrap())?;
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
         fs::File::create_new(&dst)?.write_all(bytes)?;
     }
     for args in [

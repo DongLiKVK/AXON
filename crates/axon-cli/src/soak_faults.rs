@@ -49,7 +49,10 @@ impl SoakStallServer {
                 }
                 if read_http_request(&mut stream).is_some() {
                     hits_bg.fetch_add(1, Ordering::AcqRel);
-                    held_bg.lock().unwrap().push(stream);
+                    held_bg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(stream);
                 }
             }
         });
@@ -70,7 +73,7 @@ impl SoakStallServer {
 impl Drop for SoakStallServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.held.lock().unwrap().clear();
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -287,4 +290,22 @@ pub(super) fn run_synthetic_crash_slot(
         residual_processes_found,
         process_probe_kind: "synthetic_wait_child".to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soak_stall_server_drop_survives_poisoned_held_lock() {
+        let server = SoakStallServer::start().expect("start stall server");
+        let held = Arc::clone(&server.held);
+        let _ = thread::spawn(move || {
+            let _guard = held.lock().unwrap_or_else(|e| e.into_inner());
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(server.held.is_poisoned());
+        drop(server);
+    }
 }

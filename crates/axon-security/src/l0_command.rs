@@ -308,7 +308,9 @@ fn tokenize_segment(segment: &str) -> Vec<String> {
                 && let Some(&next) = chars.peek()
                 && (next == '"' || next == '\\')
             {
-                cur.push(chars.next().unwrap());
+                if let Some(escaped) = chars.next() {
+                    cur.push(escaped);
+                }
                 continue;
             }
             if ch == '"' {
@@ -721,5 +723,21 @@ mod tests {
         assert!(!check_git_args(&["-C", "repo", "clean", "-xfd"]).allowed);
         assert!(check_git_args(&["status"]).allowed);
         assert!(self_check().ok);
+    }
+
+    #[test]
+    fn tokenize_segment_handles_trailing_backslash_and_unclosed_quotes_without_panicking() {
+        assert_eq!(tokenize_segment("\"trailing\\"), vec!["trailing\\"]);
+        assert_eq!(
+            tokenize_segment("\"escaped\\\"quote\\\\\""),
+            vec!["escaped\"quote\\"]
+        );
+        assert_eq!(
+            tokenize_segment("git status \\"),
+            vec!["git", "status", "\\"]
+        );
+        assert_eq!(tokenize_segment("'unclosed\\"), vec!["unclosed\\"]);
+        assert!(check_shell_command("echo \"trailing\\").allowed);
+        assert!(!check_shell_command("git push \"trailing\\").allowed);
     }
 }

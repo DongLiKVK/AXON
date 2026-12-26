@@ -141,7 +141,7 @@ impl Options {
         if worker {
             catalog["tools"]
                 .as_array_mut()
-                .unwrap()
+                .ok_or_else(|| io::Error::other("tool catalog missing tools array"))?
                 .retain(|tool| tool["name"] == "axon_scan");
         }
         let board = board_dir.map(board::Live::open).transpose()?;

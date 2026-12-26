@@ -324,7 +324,11 @@ impl Live {
         let nodes: Vec<_> = self.tasks.iter().map(|t| &t.node).collect();
         let mode = if live { "会话监控" } else { "会话快照" };
         let html = view::render(&nodes, mode, live).map_err(io::Error::other)?;
-        let mut file = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("board path has no parent directory"))?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
         file.write_all(html.as_bytes())?;
         file.persist(&self.path).map_err(|e| e.error)?;
         Ok(())

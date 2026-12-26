@@ -96,7 +96,7 @@ impl WorktreeConflictCache {
     }
 
     pub fn len(&self) -> usize {
-        self.entries.lock().unwrap().len()
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -104,7 +104,10 @@ impl WorktreeConflictCache {
     }
 
     pub fn clear(&self) {
-        self.entries.lock().unwrap().clear();
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub fn probe_conflict(
@@ -127,17 +130,25 @@ impl WorktreeConflictCache {
         let base = resolve(repo, base_oid)?;
         let branch = resolve(repo, branch_oid)?;
         let key = (repo.canonicalize()?, branch.clone());
-        let cached = self.entries.lock().unwrap().get(&key).cloned();
+        let cached = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
         if let Some(mut entry) = cached {
             if entry.reusable(repo, &base)? {
                 let outcome = entry.outcome(true);
                 if entry.base_oid != base {
                     entry.base_oid = base;
-                    self.entries.lock().unwrap().insert(key, entry);
+                    self.entries
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, entry);
                 }
                 return Ok(outcome);
             }
-            let mut entries = self.entries.lock().unwrap();
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if entries.get(&key) == Some(&entry) {
                 entries.remove(&key);
             }
@@ -184,7 +195,10 @@ impl WorktreeConflictCache {
                 used_legacy_fallback: legacy,
             };
             let outcome = entry.outcome(false);
-            self.entries.lock().unwrap().insert(key, entry);
+            self.entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, entry);
             return Ok(outcome);
         }
         if intersection > MAX_INTERSECTION_PROBE_FILES || !skipped_merge_attr.is_empty() {
@@ -330,5 +344,121 @@ fn merge_status(out: Output) -> Result<bool> {
         Some(0) => Ok(false),
         Some(1..=127) => Ok(true),
         _ => Err(failure(&["merge-file"], &out.stderr)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn git(repo: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .expect("git command should execute");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn init_conflicting_repo() -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let repo = dir.path();
+        git(repo, &["init"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        git(repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("a.txt"), "base\n").unwrap();
+        git(repo, &["add", "a.txt"]);
+        git(repo, &["commit", "-m", "base"]);
+        git(repo, &["checkout", "-b", "feat"]);
+        std::fs::write(repo.join("a.txt"), "feat\n").unwrap();
+        git(repo, &["commit", "-am", "feat"]);
+        git(repo, &["checkout", "-"]);
+        std::fs::write(repo.join("a.txt"), "main\n").unwrap();
+        git(repo, &["commit", "-am", "main"]);
+        dir
+    }
+
+    #[test]
+    fn poisoned_mutex_recovers_for_len_lookup_insert_and_clear() {
+        let dir = init_conflicting_repo();
+        let cache = Arc::new(WorktreeConflictCache::new());
+        let poisoned = Arc::clone(&cache);
+        let handle = std::thread::spawn(move || {
+            let _guard = poisoned.entries.lock().unwrap();
+            panic!("poison entries mutex");
+        });
+        assert!(handle.join().is_err());
+        assert!(cache.entries.is_poisoned());
+
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+
+        let first = cache
+            .probe_conflict(dir.path(), "HEAD", "feat")
+            .expect("insert after poison should succeed");
+        assert!(matches!(
+            first,
+            ConflictProbeOutcome::Conflict {
+                cache_hit: false,
+                ..
+            }
+        ));
+        assert_eq!(cache.len(), 1);
+
+        let second = cache
+            .probe_conflict(dir.path(), "HEAD", "feat")
+            .expect("lookup after poison should succeed");
+        assert!(matches!(
+            second,
+            ConflictProbeOutcome::Conflict {
+                cache_hit: true,
+                ..
+            }
+        ));
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn repeated_clear_and_empty_cache_operations_are_idempotent() {
+        let cache = WorktreeConflictCache::new();
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+
+        cache.clear();
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+
+        cache
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                (PathBuf::from("repo"), "branch-oid".to_string()),
+                ConflictCacheEntry {
+                    base_oid: "base-oid".to_string(),
+                    branch_oid: "branch-oid".to_string(),
+                    merge_base_oid: "mb-oid".to_string(),
+                    gitattributes_oid: None,
+                    evidence_files: Vec::new(),
+                    used_legacy_fallback: false,
+                },
+            );
+        assert_eq!(cache.len(), 1);
+        assert!(!cache.is_empty());
+
+        cache.clear();
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
     }
 }

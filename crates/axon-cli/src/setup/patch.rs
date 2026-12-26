@@ -26,7 +26,9 @@ pub fn strip_jsonc_comments(src: &str) -> Result<String, String> {
             if ch == b'"' {
                 in_string = false;
             }
-            let ch_str = src[i..].chars().next().unwrap();
+            let Some(ch_str) = src[i..].chars().next() else {
+                break;
+            };
             out.push(ch_str);
             i += ch_str.len_utf8();
             continue;
@@ -65,7 +67,9 @@ pub fn strip_jsonc_comments(src: &str) -> Result<String, String> {
             }
             continue;
         }
-        let ch_str = src[i..].chars().next().unwrap();
+        let Some(ch_str) = src[i..].chars().next() else {
+            break;
+        };
         out.push(ch_str);
         i += ch_str.len_utf8();
     }

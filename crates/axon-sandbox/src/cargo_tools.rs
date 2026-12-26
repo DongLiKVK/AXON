@@ -121,7 +121,9 @@ fn stage(install: &Path, root: &Path) -> io::Result<()> {
     let stage = tempfile::tempdir_in(root)?;
     for (name, data) in files {
         let dest = stage.path().join(name);
-        fs::create_dir_all(dest.parent().unwrap())?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
         fs::write(dest, data)?;
     }
     // cc1 needs clock_gettime64, absent in rustc's own libwinpthread.

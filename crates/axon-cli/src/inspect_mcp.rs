@@ -393,7 +393,9 @@ fn strip_jsonc_for_check(src: &str) -> Result<String, String> {
             if ch == b'"' {
                 in_str = false;
             }
-            let c = body[i..].chars().next().unwrap();
+            let Some(c) = body[i..].chars().next() else {
+                break;
+            };
             out.push(c);
             i += c.len_utf8();
             continue;
@@ -422,7 +424,9 @@ fn strip_jsonc_for_check(src: &str) -> Result<String, String> {
                 return Err("unterminated block comment".into());
             }
         } else {
-            let c = body[i..].chars().next().unwrap();
+            let Some(c) = body[i..].chars().next() else {
+                break;
+            };
             out.push(c);
             i += c.len_utf8();
         }

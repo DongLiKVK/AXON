@@ -538,16 +538,15 @@ impl PoolScheduler {
         let prefer_http_fast_lane = prefers_http_writer_fast_lane(ctx.req.owned_files.len());
         let speed_first =
             self.config.policy.routing_objective == axon_router::RoutingObjective::SpeedFirst;
-        let mut slots: Vec<Option<_>> = ordered.into_iter().map(Some).collect();
         let order = if self.scheduling_mode == PoolSchedulingMode::OnlineFeedback {
             let prof_map: BTreeMap<&str, &axon_router::SlotProfile> = cands
                 .iter()
                 .map(|c| (c.profile.slot_id.as_str(), &c.profile))
                 .collect();
-            let keys: Vec<WriterHealthSortKey> = slots
+            let keys: Vec<WriterHealthSortKey> = ordered
                 .iter()
-                .map(|item| {
-                    let (sid, tier, (saturated, load_permille)) = match &item.as_ref().unwrap().0 {
+                .map(|(candidate, _)| {
+                    let (sid, tier, (saturated, load_permille)) = match candidate {
                         WriterCandidate::Http(ep) => {
                             (ep.id.clone(), ep.cost_tier, self.openai_load_key(ep))
                         }
@@ -580,8 +579,7 @@ impl PoolScheduler {
                         },
                         saturated,
                         lane_rank: u8::from(
-                            prefer_http_fast_lane
-                                && matches!(item.as_ref().unwrap().0, WriterCandidate::Cli(_)),
+                            prefer_http_fast_lane && matches!(candidate, WriterCandidate::Cli(_)),
                         ),
                         neg_efficiency_score: neg_eff,
                         load_permille,
@@ -597,9 +595,9 @@ impl PoolScheduler {
             }
             ranked
         } else {
-            let keys: Vec<WriterCandidateSortKey> = slots
+            let keys: Vec<WriterCandidateSortKey> = ordered
                 .iter()
-                .map(|item| match &item.as_ref().unwrap().0 {
+                .map(|(candidate, _)| match candidate {
                     WriterCandidate::Http(ep) => WriterCandidateSortKey {
                         demoted: demoted_by_id.get(&ep.id).copied().unwrap_or(false),
                         cost_tier: if speed_first {
@@ -628,7 +626,11 @@ impl PoolScheduler {
             }
             ranked
         };
-        order.into_iter().filter_map(|i| slots[i].take()).collect()
+        let mut slots: Vec<Option<_>> = ordered.into_iter().map(Some).collect();
+        order
+            .into_iter()
+            .filter_map(|i| slots.get_mut(i).and_then(Option::take))
+            .collect()
     }
 
     pub(super) fn reserve_optional_kernel_attempt(

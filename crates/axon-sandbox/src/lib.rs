@@ -189,7 +189,11 @@ impl Sandbox {
         } else {
             prepare_cargo(root, &cwd, &scratch, &mut vars)?
         };
-        let mut paths = vec![exe.parent().unwrap().to_owned(), system.join("System32")];
+        let exe_dir = exe
+            .parent()
+            .ok_or_else(|| io::Error::other("exe has no parent directory"))?
+            .to_owned();
+        let mut paths = vec![exe_dir, system.join("System32")];
         if node.is_none() && cfg!(target_env = "gnu") {
             // raw-dylib needs dlltool on PATH. Exposing the entire helper
             // directory also makes rustc detect an external MinGW linker,
@@ -387,7 +391,9 @@ fn copy_registry(source: &Path, home: &Path) -> io::Result<bool> {
             let dest = home.join(&rel);
             // Lockfiles may also list packages for unrelated targets that are not cached.
             if !dest.exists() && src.join(&rel).is_file() {
-                fs::create_dir_all(dest.parent().unwrap())?;
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
                 mirror(&src.join(&rel), &dest)?;
             }
         }
