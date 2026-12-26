@@ -139,22 +139,132 @@ export function sanitizeText(input, { maxLen = 2000, env = process.env } = {}) {
   return text;
 }
 
+const FREE_OR_LOCAL_SLOTS = new Set([
+  'deepseek-credits-pool',
+  'gpt-local-proxy',
+]);
+
+export function isFreeOrLocalSlot(slotId) {
+  if (typeof slotId !== 'string' || !slotId.trim()) return false;
+  const s = slotId.trim();
+  return FREE_OR_LOCAL_SLOTS.has(s) || s.startsWith('cli:') || s.startsWith('lan-');
+}
+
+export function assertCommercialOnlyConfig({
+  commercialOnly = false,
+  treatmentMode = 'credits-first',
+  localFreeFirst = false,
+  commercialSlots = null,
+} = {}) {
+  if (!commercialOnly) return;
+  const violations = [];
+  if (treatmentMode === 'credits-first') {
+    violations.push('treatmentMode=credits-first uses free_pool');
+  }
+  if (localFreeFirst) {
+    violations.push('--local-free-first uses local_free');
+  }
+  const slotChecks = [
+    ['control', commercialSlots?.control],
+    ['treatmentPrimary', commercialSlots?.treatmentPrimary],
+    ['treatmentEscalation', commercialSlots?.treatmentEscalation],
+  ];
+  for (const [label, cfg] of slotChecks) {
+    if (!cfg) continue;
+    if (cfg.maxCostTier === 'free_pool') {
+      violations.push(`${label}.maxCostTier=free_pool`);
+    }
+    if (cfg.slotId && isFreeOrLocalSlot(cfg.slotId)) {
+      violations.push(`${label}.slotId=${cfg.slotId} is free/local`);
+    }
+  }
+  if (violations.length > 0) {
+    throw new Error(`--commercial-only violation: ${violations.join('; ')}`);
+  }
+}
+
+export function isPaidBillingSource(billingSource) {
+  return billingSource === 'gfg_relay' || billingSource === 'commercial_paid';
+}
+
+export function sanitizeRouterStatusSnapshot(rawStatus) {
+  if (!rawStatus || typeof rawStatus !== 'object') return null;
+  const pool = rawStatus.pool && typeof rawStatus.pool === 'object' ? rawStatus.pool : rawStatus;
+  const endpoints = Array.isArray(pool.endpoints)
+    ? pool.endpoints.map(ep => ({
+        id: ep?.id ?? null,
+        model: ep?.model ?? null,
+        family: ep?.family ?? null,
+        costTier: ep?.costTier ?? null,
+        enabled: Boolean(ep?.enabled),
+        circuitState: ep?.circuitState ?? null,
+        consecutiveFailures: ep?.consecutiveFailures ?? 0,
+        profile: ep?.profile && typeof ep.profile === 'object'
+          ? {
+              sampleCount: ep.profile.sampleCount ?? 0,
+              effectiveCompletionRateBps: ep.profile.effectiveCompletionRateBps ?? null,
+              capabilityDemoted: Boolean(ep.profile.capabilityDemoted),
+              latencyP50Ms: ep.profile.latencyP50Ms ?? null,
+              latencyP95Ms: ep.profile.latencyP95Ms ?? null,
+              timeoutCount: ep.profile.timeoutCount ?? null,
+              tailDemoted: ep.profile.tailDemoted ?? null,
+            }
+          : null,
+      }))
+    : [];
+  return {
+    capturedAtUtc: new Date().toISOString(),
+    degradedSlots: Array.isArray(pool.degradedSlots) ? pool.degradedSlots : [],
+    slotProfiles: Array.isArray(pool.slotProfiles) ? pool.slotProfiles : [],
+    endpoints,
+    ledger: pool.ledger && typeof pool.ledger === 'object'
+      ? {
+          totalDispatches: pool.ledger.totalDispatches ?? 0,
+          completed: pool.ledger.completed ?? 0,
+          failed: pool.ledger.failed ?? 0,
+          blockedL0: pool.ledger.blockedL0 ?? 0,
+          cachedPromptTokens: pool.ledger.cachedPromptTokens ?? 0,
+          uncachedPromptTokens: pool.ledger.uncachedPromptTokens ?? 0,
+          completionTokens: pool.ledger.completionTokens ?? 0,
+          emptyOutputs: pool.ledger.emptyOutputs ?? 0,
+        }
+      : null,
+  };
+}
+
 export function selectAttemptPlan({
   arm,
   attempt,
   localFreeFirst = false,
   transport = 'gfg-relay',
   treatmentMode = 'credits-first',
+  commercialSlots = null,
+  commercialOnly = false,
 }) {
+  assertCommercialOnlyConfig({ commercialOnly, treatmentMode, localFreeFirst, commercialSlots });
+
   if (transport === 'pool-mcp') {
+    const customCtrl = commercialSlots?.control;
+    const customPrimary = commercialSlots?.treatmentPrimary;
+    const customEsc = commercialSlots?.treatmentEscalation;
+    const hasCustomCtrl = Boolean(customCtrl?.slotId || customCtrl?.model || customCtrl?.maxCostTier);
+    const hasCustomPrimary = Boolean(customPrimary?.slotId || customPrimary?.model || customPrimary?.maxCostTier);
+    const hasCustomEsc = Boolean(customEsc?.slotId || customEsc?.model || customEsc?.maxCostTier);
+
     if (arm === 'control') {
-      return {
-        strategy: CONTROL_STRATEGY,
-        model: CONTROL_MODEL,
-        slotId: 'relay-axon-audit-ctrl',
-        maxCostTier: 'paid_low',
-        billingSource: 'gfg_relay',
+      const slotId = customCtrl?.slotId || 'relay-axon-audit-ctrl';
+      const maxCostTier = customCtrl?.maxCostTier || 'paid_low';
+      const plan = {
+        strategy: customCtrl?.strategy || CONTROL_STRATEGY,
+        model: customCtrl?.model || CONTROL_MODEL,
+        slotId,
+        maxCostTier,
+        billingSource: hasCustomCtrl ? 'commercial_paid' : 'gfg_relay',
       };
+      if (commercialOnly && (plan.maxCostTier === 'free_pool' || isFreeOrLocalSlot(plan.slotId))) {
+        throw new Error(`--commercial-only violation: control slot ${plan.slotId} (${plan.maxCostTier})`);
+      }
+      return plan;
     }
     if (arm === 'treatment') {
       if (treatmentMode === 'credits-first') {
@@ -177,21 +287,33 @@ export function selectAttemptPlan({
       }
       if (treatmentMode === 'relay-tier') {
         if (attempt === 1) {
-          return {
-            strategy: TREATMENT_STRATEGY,
-            model: TREATMENT_PRIMARY_MODEL,
-            slotId: 'relay-axon-audit-treat',
-            maxCostTier: 'paid_low',
-            billingSource: 'gfg_relay',
+          const slotId = customPrimary?.slotId || 'relay-axon-audit-treat';
+          const maxCostTier = customPrimary?.maxCostTier || 'paid_low';
+          const plan = {
+            strategy: customPrimary?.strategy || TREATMENT_STRATEGY,
+            model: customPrimary?.model || TREATMENT_PRIMARY_MODEL,
+            slotId,
+            maxCostTier,
+            billingSource: hasCustomPrimary ? 'commercial_paid' : 'gfg_relay',
           };
+          if (commercialOnly && (plan.maxCostTier === 'free_pool' || isFreeOrLocalSlot(plan.slotId))) {
+            throw new Error(`--commercial-only violation: treatment primary slot ${plan.slotId} (${plan.maxCostTier})`);
+          }
+          return plan;
         }
-        return {
-          strategy: TREATMENT_STRATEGY,
-          model: TREATMENT_ESCALATION_MODEL,
-          slotId: 'relay-axon-audit-treat-gpt',
-          maxCostTier: 'paid_low',
-          billingSource: 'gfg_relay',
+        const slotId = customEsc?.slotId || 'relay-axon-audit-treat-gpt';
+        const maxCostTier = customEsc?.maxCostTier || 'paid_low';
+        const plan = {
+          strategy: customEsc?.strategy || TREATMENT_STRATEGY,
+          model: customEsc?.model || TREATMENT_ESCALATION_MODEL,
+          slotId,
+          maxCostTier,
+          billingSource: hasCustomEsc ? 'commercial_paid' : 'gfg_relay',
         };
+        if (commercialOnly && (plan.maxCostTier === 'free_pool' || isFreeOrLocalSlot(plan.slotId))) {
+          throw new Error(`--commercial-only violation: treatment escalation slot ${plan.slotId} (${plan.maxCostTier})`);
+        }
+        return plan;
       }
       throw new Error(`Unknown treatmentMode: ${treatmentMode}`);
     }
@@ -608,10 +730,11 @@ export function createPoolMcpTransport({
     return {};
   }
 
-  return async function poolMcpTransport({
+  const transportFn = async function poolMcpTransport({
     model,
     slotId,
     maxCostTier,
+    billingSource,
     task,
     workdir,
     feedback,
@@ -620,16 +743,20 @@ export function createPoolMcpTransport({
     const startMs = Date.now();
     try {
       const prompt = buildTaskPrompt(task, feedback, workdir);
+      const dispatchArgs = {
+        prompt,
+        role: 'readonly',
+        slotId,
+        maxCostTier,
+        async: true,
+        timeoutMs,
+      };
+      if (billingSource === 'commercial_paid' && typeof model === 'string' && model.trim()) {
+        dispatchArgs.model = model.trim();
+      }
       const dispatchRes = await callPoolMcp({
         tool: 'axon_dispatch',
-        args: {
-          prompt,
-          role: 'readonly',
-          slotId,
-          maxCostTier,
-          async: true,
-          timeoutMs,
-        },
+        args: dispatchArgs,
         timeoutMs: Math.max(30_000, timeoutMs),
       });
 
@@ -802,6 +929,12 @@ export function createPoolMcpTransport({
       };
     }
   };
+  transportFn.fetchStatus = async () => callPoolMcp({
+    tool: 'axon_status',
+    args: { verbose: true },
+    timeoutMs: 30_000,
+  });
+  return transportFn;
 }
 
 export function createGfgRelayTransport({
@@ -957,6 +1090,9 @@ export async function executePairedAudit({
   transport,
   transportKind = 'gfg-relay',
   treatmentMode = 'credits-first',
+  commercialSlots = null,
+  commercialOnly = false,
+  fetchStatusSnapshot = null,
   quietGapMs = 3000,
   maxPaidCalls = 60,
   maxRetries = 2,
@@ -976,9 +1112,20 @@ export async function executePairedAudit({
   if (!outDir || typeof outDir !== 'string') {
     throw new Error('executePairedAudit requires an outDir path');
   }
+  assertCommercialOnlyConfig({ commercialOnly, treatmentMode, localFreeFirst, commercialSlots });
   const manifestDigest = validateManifestDigest(manifest);
   const resolvedOutDir = path.resolve(axonRepoRoot, outDir);
   mkdirSync(resolvedOutDir, { recursive: true });
+
+  const statusFetcher = fetchStatusSnapshot ?? (typeof transport.fetchStatus === 'function' ? transport.fetchStatus : null);
+  let routerTelemetryBefore = null;
+  if (statusFetcher && transportKind === 'pool-mcp') {
+    try {
+      routerTelemetryBefore = sanitizeRouterStatusSnapshot(await statusFetcher());
+    } catch {
+      routerTelemetryBefore = null;
+    }
+  }
 
   const sortedManifestTasks = [...manifest.tasks].sort(
     (a, b) => (a.orderRank ?? 0) - (b.orderRank ?? 0),
@@ -1058,12 +1205,14 @@ export async function executePairedAudit({
             localFreeFirst,
             transport: transportKind,
             treatmentMode,
+            commercialSlots,
+            commercialOnly,
           });
           const attemptId = makeAlias(manifest.protocolId, manifestDigest, runId, arm, taskId, attempt, 'attempt');
           const requestId = makeAlias(manifest.protocolId, manifestDigest, runId, arm, taskId, attempt, 'request');
           const verdictId = makeAlias(manifest.protocolId, manifestDigest, runId, arm, taskId, attempt, 'verdict');
 
-          if (plan.billingSource === 'gfg_relay' && paidCallsMade >= maxPaidCalls) {
+          if (isPaidBillingSource(plan.billingSource) && paidCallsMade >= maxPaidCalls) {
             capReached = true;
             const nowMs = Date.now();
             const nowIso = new Date(nowMs).toISOString();
@@ -1103,7 +1252,7 @@ export async function executePairedAudit({
             break;
           }
 
-          if (plan.billingSource === 'gfg_relay') {
+          if (isPaidBillingSource(plan.billingSource)) {
             if (hasMadeRemoteCall && quietGapMs > 0) {
               await sleep(quietGapMs);
             }
@@ -1302,6 +1451,30 @@ export async function executePairedAudit({
   writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
   writeFileSync(rawRunPath, JSON.stringify(rawRun, null, 2) + '\n', 'utf8');
 
+  let routerTelemetryPath = null;
+  if (statusFetcher && transportKind === 'pool-mcp') {
+    let routerTelemetryAfter = null;
+    try {
+      routerTelemetryAfter = sanitizeRouterStatusSnapshot(await statusFetcher());
+    } catch {
+      routerTelemetryAfter = null;
+    }
+    if (routerTelemetryBefore || routerTelemetryAfter) {
+      routerTelemetryPath = path.join(resolvedOutDir, 'router-telemetry.json');
+      writeFileSync(
+        routerTelemetryPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          runId,
+          protocolId: manifest.protocolId,
+          before: routerTelemetryBefore,
+          after: routerTelemetryAfter,
+        }, null, 2) + '\n',
+        'utf8',
+      );
+    }
+  }
+
   const nextSteps = formatNextSteps({
     outDir: resolvedOutDir,
     manifestPath,
@@ -1313,6 +1486,7 @@ export async function executePairedAudit({
   return {
     manifestPath,
     rawRunPath,
+    routerTelemetryPath,
     rawRun,
     paidCallsMade,
     capReached,
@@ -1382,6 +1556,21 @@ export function parseCliArgs(argv) {
     transport: 'gfg-relay',
     mcpUrl: process.env.AXON_MCP_URL || DEFAULT_POOL_MCP_URL,
     treatmentMode: 'credits-first',
+    commercialOnly: false,
+    controlSlot: null,
+    controlModel: null,
+    controlTier: null,
+    controlStrategy: null,
+    treatmentPrimarySlot: null,
+    treatmentPrimaryModel: null,
+    treatmentPrimaryTier: null,
+    treatmentEscalationSlot: null,
+    treatmentEscalationModel: null,
+    treatmentEscalationTier: null,
+    treatmentStrategy: null,
+    window: null,
+    seed: null,
+    protocolId: null,
     suite: 'v1',
     timeoutMs: null,
     outDir: null,
@@ -1414,6 +1603,59 @@ export function parseCliArgs(argv) {
       opts.confirmPaidRun = true;
     } else if (arg === '--local-free-first') {
       opts.localFreeFirst = true;
+    } else if (arg === '--commercial-only') {
+      opts.commercialOnly = true;
+    } else if (arg === '--control-slot') {
+      opts.controlSlot = argv[++i];
+      if (!opts.controlSlot) throw new Error('--control-slot requires a slot ID');
+    } else if (arg === '--control-model') {
+      opts.controlModel = argv[++i];
+      if (!opts.controlModel) throw new Error('--control-model requires a model name');
+    } else if (arg === '--control-tier') {
+      const next = argv[++i];
+      if (next !== 'paid_low' && next !== 'paid_mid' && next !== 'free_pool') {
+        throw new Error(`Invalid --control-tier "${next}"`);
+      }
+      opts.controlTier = next;
+    } else if (arg === '--control-strategy') {
+      opts.controlStrategy = argv[++i];
+      if (!opts.controlStrategy) throw new Error('--control-strategy requires a label');
+    } else if (arg === '--treatment-primary-slot') {
+      opts.treatmentPrimarySlot = argv[++i];
+      if (!opts.treatmentPrimarySlot) throw new Error('--treatment-primary-slot requires a slot ID');
+    } else if (arg === '--treatment-primary-model') {
+      opts.treatmentPrimaryModel = argv[++i];
+      if (!opts.treatmentPrimaryModel) throw new Error('--treatment-primary-model requires a model name');
+    } else if (arg === '--treatment-primary-tier') {
+      const next = argv[++i];
+      if (next !== 'paid_low' && next !== 'paid_mid' && next !== 'free_pool') {
+        throw new Error(`Invalid --treatment-primary-tier "${next}"`);
+      }
+      opts.treatmentPrimaryTier = next;
+    } else if (arg === '--treatment-escalation-slot') {
+      opts.treatmentEscalationSlot = argv[++i];
+      if (!opts.treatmentEscalationSlot) throw new Error('--treatment-escalation-slot requires a slot ID');
+    } else if (arg === '--treatment-escalation-model') {
+      opts.treatmentEscalationModel = argv[++i];
+      if (!opts.treatmentEscalationModel) throw new Error('--treatment-escalation-model requires a model name');
+    } else if (arg === '--treatment-escalation-tier') {
+      const next = argv[++i];
+      if (next !== 'paid_low' && next !== 'paid_mid' && next !== 'free_pool') {
+        throw new Error(`Invalid --treatment-escalation-tier "${next}"`);
+      }
+      opts.treatmentEscalationTier = next;
+    } else if (arg === '--treatment-strategy') {
+      opts.treatmentStrategy = argv[++i];
+      if (!opts.treatmentStrategy) throw new Error('--treatment-strategy requires a label');
+    } else if (arg === '--window') {
+      opts.window = argv[++i];
+      if (!opts.window) throw new Error('--window requires a string');
+    } else if (arg === '--seed') {
+      opts.seed = argv[++i];
+      if (!opts.seed) throw new Error('--seed requires a string');
+    } else if (arg === '--protocol-id') {
+      opts.protocolId = argv[++i];
+      if (!opts.protocolId) throw new Error('--protocol-id requires a string');
     } else if (arg === '--transport') {
       const next = argv[++i];
       if (next !== 'gfg-relay' && next !== 'pool-mcp') {
@@ -1506,10 +1748,48 @@ export async function runCli(argv = process.argv.slice(2), { axonRepoRoot = proc
     return 0;
   }
 
+  const commercialSlots = (
+    opts.controlSlot || opts.controlModel || opts.controlTier || opts.controlStrategy
+    || opts.treatmentPrimarySlot || opts.treatmentPrimaryModel || opts.treatmentPrimaryTier
+    || opts.treatmentEscalationSlot || opts.treatmentEscalationModel || opts.treatmentEscalationTier
+    || opts.treatmentStrategy
+  ) ? {
+    control: {
+      slotId: opts.controlSlot,
+      model: opts.controlModel,
+      maxCostTier: opts.controlTier,
+      strategy: opts.controlStrategy,
+    },
+    treatmentPrimary: {
+      slotId: opts.treatmentPrimarySlot,
+      model: opts.treatmentPrimaryModel,
+      maxCostTier: opts.treatmentPrimaryTier,
+      strategy: opts.treatmentStrategy,
+    },
+    treatmentEscalation: {
+      slotId: opts.treatmentEscalationSlot,
+      model: opts.treatmentEscalationModel,
+      maxCostTier: opts.treatmentEscalationTier,
+      strategy: opts.treatmentStrategy,
+    },
+  } : null;
+
+  assertCommercialOnlyConfig({
+    commercialOnly: opts.commercialOnly,
+    treatmentMode: opts.treatmentMode,
+    localFreeFirst: opts.localFreeFirst,
+    commercialSlots,
+  });
+
   const baselineSha = resolveBaselineSha(opts.baselineSha, axonRepoRoot);
   const manifest = buildFrozenManifest({
     baselineSha,
     suite: opts.suite,
+    ...(opts.protocolId ? { protocolId: opts.protocolId } : {}),
+    ...(opts.seed ? { seed: opts.seed } : {}),
+    ...(opts.window ? { window: opts.window } : {}),
+    ...(opts.controlStrategy ? { controlStrategy: opts.controlStrategy } : {}),
+    ...(opts.treatmentStrategy ? { treatmentStrategy: opts.treatmentStrategy } : {}),
     ...(opts.timeoutMs != null ? { timeoutMs: opts.timeoutMs } : {}),
   });
   const manifestDigest = validateManifestDigest(manifest);
@@ -1577,6 +1857,8 @@ export async function runCli(argv = process.argv.slice(2), { axonRepoRoot = proc
     transport,
     transportKind: opts.transport,
     treatmentMode: opts.treatmentMode,
+    commercialSlots,
+    commercialOnly: opts.commercialOnly,
     quietGapMs: opts.quietGapMs,
     maxPaidCalls: opts.maxPaidCalls,
     maxRetries: opts.maxRetries,

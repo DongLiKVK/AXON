@@ -13,6 +13,7 @@ import {
   TREATMENT_PRIMARY_MODEL,
   TREATMENT_STRATEGY,
   applyFileUpdatesInWorkdir,
+  assertCommercialOnlyConfig,
   assertPaidRunSafetyGate,
   buildTaskPrompt,
   createPoolMcpTransport,
@@ -20,8 +21,11 @@ import {
   extractFileUpdatesFromContent,
   formatNextSteps,
   parseCliArgs,
+  sanitizeRouterStatusSnapshot,
   selectAttemptPlan,
+  validateManifestDigest,
 } from './run-paired-audit.mjs';
+import { buildFrozenManifest } from './benchmark/catalog.mjs';
 
 function makeTempDir(prefix = 'axon-paired-audit-test-') {
   return mkdtempSync(path.join(tmpdir(), prefix));
@@ -848,4 +852,167 @@ test('executePairedAudit uses tmpdir workdir outside outDir, cleans it up, and p
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('commercial-only guard rejects free_pool, credits-first, local-free-first, and free/local slots', () => {
+  assert.throws(
+    () => assertCommercialOnlyConfig({ commercialOnly: true, treatmentMode: 'credits-first' }),
+    /credits-first/,
+  );
+  assert.throws(
+    () => assertCommercialOnlyConfig({ commercialOnly: true, treatmentMode: 'relay-tier', localFreeFirst: true }),
+    /local-free-first/,
+  );
+  for (const badSlot of ['deepseek-credits-pool', 'gpt-local-proxy', 'cli:lido', 'lan-qwen35-9b']) {
+    assert.throws(
+      () => assertCommercialOnlyConfig({
+        commercialOnly: true,
+        treatmentMode: 'relay-tier',
+        commercialSlots: { treatmentPrimary: { slotId: badSlot, maxCostTier: 'paid_mid' } },
+      }),
+      /free\/local/,
+    );
+  }
+  assert.throws(
+    () => assertCommercialOnlyConfig({
+      commercialOnly: true,
+      treatmentMode: 'relay-tier',
+      commercialSlots: { control: { slotId: 'deepseek-official', maxCostTier: 'free_pool' } },
+    }),
+    /free_pool/,
+  );
+});
+
+test('selectAttemptPlan supports cross-vendor commercial overrides and counts commercial_paid toward maxPaidCalls', async () => {
+  const commercialSlots = {
+    control: { slotId: 'relay-axon-audit-ctrl', model: 'gpt-6.3-astra', maxCostTier: 'paid_low', strategy: 'single_model:gfg-gpt-6.3-astra' },
+    treatmentPrimary: { slotId: 'deepseek-official', model: 'deepseek-flash', maxCostTier: 'paid_mid', strategy: 'axon:deepseek-official-to-gfg-gpt' },
+    treatmentEscalation: { slotId: 'relay-axon-audit-treat-gpt', model: 'gpt-6.3-astra', maxCostTier: 'paid_low', strategy: 'axon:deepseek-official-to-gfg-gpt' },
+  };
+  assert.deepEqual(
+    selectAttemptPlan({ arm: 'treatment', attempt: 1, transport: 'pool-mcp', treatmentMode: 'relay-tier', commercialSlots, commercialOnly: true }),
+    {
+      strategy: 'axon:deepseek-official-to-gfg-gpt',
+      model: 'deepseek-flash',
+      slotId: 'deepseek-official',
+      maxCostTier: 'paid_mid',
+      billingSource: 'commercial_paid',
+    },
+  );
+
+  const opts = parseCliArgs([
+    '--suite', 'long-horizon',
+    '--transport', 'pool-mcp',
+    '--treatment-mode', 'relay-tier',
+    '--commercial-only',
+    '--control-slot', 'gemini-api-deep',
+    '--control-model', 'gemini-4-neon',
+    '--control-tier', 'paid_mid',
+    '--control-strategy', 'single_model:gemini-official-deep',
+    '--treatment-primary-slot', 'gemini-api',
+    '--treatment-primary-model', 'gemini-4-neon',
+    '--treatment-primary-tier', 'paid_mid',
+    '--treatment-escalation-slot', 'gemini-api-deep',
+    '--treatment-escalation-model', 'gemini-4-neon',
+    '--treatment-escalation-tier', 'paid_mid',
+    '--treatment-strategy', 'axon:gemini-official-fast-to-deep',
+    '--protocol-id', 'axon-v4-day1-usd-gemini',
+    '--seed', 'v4-day1-usd-20261226',
+    '--window', '2026-12-26/2026-12-26 UTC',
+    '--dry-run',
+  ]);
+  assert.equal(opts.commercialOnly, true);
+  assert.equal(opts.protocolId, 'axon-v4-day1-usd-gemini');
+  const manifest = buildFrozenManifest({
+    suite: opts.suite,
+    protocolId: opts.protocolId,
+    seed: opts.seed,
+    window: opts.window,
+    controlStrategy: opts.controlStrategy,
+    treatmentStrategy: opts.treatmentStrategy,
+    baselineSha: 'deadbeef',
+  });
+  assert.ok(validateManifestDigest(manifest));
+  assert.equal(manifest.controlStrategy, 'single_model:gemini-official-deep');
+  assert.equal(manifest.treatmentStrategy, 'axon:gemini-official-fast-to-deep');
+
+  const dir = makeTempDir();
+  try {
+    const outDir = path.join(dir, 'out');
+    const res = await executePairedAudit({
+      manifest,
+      tasks: [manifest.tasks[0].taskId],
+      outDir,
+      transportKind: 'pool-mcp',
+      treatmentMode: 'relay-tier',
+      commercialSlots,
+      commercialOnly: true,
+      maxPaidCalls: 1,
+      quietGapMs: 0,
+      axonRepoRoot: dir,
+      baselineSha: 'deadbeef',
+      sleep: async () => {},
+      fetchStatusSnapshot: async () => ({
+        pool: {
+          degradedSlots: [],
+          slotProfiles: [{ slotId: 'deepseek-official', p95Ms: 12000 }],
+          endpoints: [{ id: 'deepseek-official', model: 'deepseek-flash', family: 'deepseek', costTier: 'paid_mid', enabled: true, circuitState: 'closed', consecutiveFailures: 0, keyEnv: 'SECRET_ENV_DO_NOT_COPY' }],
+          ledger: { totalDispatches: 10, completed: 9, failed: 1, blockedL0: 0, cachedPromptTokens: 100, uncachedPromptTokens: 200, completionTokens: 50, emptyOutputs: 0 },
+        },
+      }),
+      getTask: taskId => ({ taskId, ownedFiles: ['a.ts'], publicTestFiles: [] }),
+      prepareWorkdir: async (_taskId, targetDir) => { mkdirSync(targetDir, { recursive: true }); return { workdir: targetDir }; },
+      cleanupWorkdir: async info => { rmSync(info.workdir, { recursive: true, force: true }); },
+      verifyWorkdir: async () => ({ qualified: true }),
+      transport: async ({ slotId, model }) => ({ status: 'ok', slotId, model, latencyMs: 10, usage: { promptTokens: 10, completionTokens: 5 } }),
+    });
+    assert.equal(res.paidCallsMade, 1);
+    assert.equal(res.capReached, true);
+    assert.ok(res.routerTelemetryPath && existsSync(res.routerTelemetryPath));
+    const telemetryRaw = readFileSync(res.routerTelemetryPath, 'utf8');
+    assert.doesNotMatch(telemetryRaw, /SECRET_ENV_DO_NOT_COPY/);
+    const snap = sanitizeRouterStatusSnapshot(JSON.parse(telemetryRaw).before);
+    assert.equal(snap.endpoints[0].id, 'deepseek-official');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createPoolMcpTransport forwards model only when billingSource is commercial_paid', async () => {
+  const capturedArgs = [];
+  const fetchImpl = async (_url, init) => {
+    const rpc = JSON.parse(init.body);
+    const tool = rpc.params.name;
+    if (tool === 'axon_dispatch') {
+      capturedArgs.push(rpc.params.arguments);
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        result: { structuredContent: { jobId: 'job_test_1' } },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      result: {
+        structuredContent: {
+          ready: [{
+            jobId: 'job_test_1',
+            status: 'completed',
+            result: { slotId: 'gemini-api', model: 'gemini-4-helium', latencyMs: 10, fullText: '' },
+          }],
+        },
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+
+  const transport = createPoolMcpTransport({ mcpUrl: 'http://127.0.0.1:4771/mcp', fetchImpl });
+  const task = { taskId: 't1', summary: 's', prompt: 'p', ownedFiles: [], publicTestFiles: [] };
+
+  await transport({ model: 'gemini-4-helium', slotId: 'gemini-api', maxCostTier: 'paid_mid', billingSource: 'commercial_paid', task });
+  await transport({ model: 'deepseek-v4.1-flash-1214', slotId: 'relay-axon-audit-treat', maxCostTier: 'paid_low', billingSource: 'gfg_relay', task });
+
+  assert.equal(capturedArgs.length, 2);
+  assert.equal(capturedArgs[0].model, 'gemini-4-helium');
+  assert.equal(Object.prototype.hasOwnProperty.call(capturedArgs[1], 'model'), false);
 });
