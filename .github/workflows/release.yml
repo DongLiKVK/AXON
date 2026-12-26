@@ -246,6 +246,16 @@ jobs:
             platform: linux-x86_64
             ext: ""
             archive_ext: "tar.gz"
+          - os: macos-14
+            target: aarch64-apple-darwin
+            platform: macos-aarch64
+            ext: ""
+            archive_ext: "tar.gz"
+          - os: macos-14
+            target: x86_64-apple-darwin
+            platform: macos-x86_64
+            ext: ""
+            archive_ext: "tar.gz"
     steps:
       - name: Checkout repository with full git history
         uses: actions/checkout@v4
@@ -264,7 +274,39 @@ jobs:
 
       - name: Build release binary
         shell: bash
-        run: cargo build --release --locked --target "${{ matrix.target }}" -p axon-cli --bin axon
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.platform }}" == macos-* ]]; then
+            export MACOSX_DEPLOYMENT_TARGET=11.0
+          fi
+          cargo build --release --locked --target "${{ matrix.target }}" -p axon-cli --bin axon
+
+      - name: Verify macOS binary architecture
+        if: startsWith(matrix.platform, 'macos-')
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_PATH="target/${{ matrix.target }}/release/axon"
+          test -f "$BIN_PATH"
+          file "$BIN_PATH"
+          ARCHS="$(lipo -archs "$BIN_PATH")"
+          echo "Detected Mach-O archs: ${ARCHS}"
+          case "${{ matrix.platform }}" in
+            macos-aarch64)
+              EXPECTED_ARCH="arm64"
+              ;;
+            macos-x86_64)
+              EXPECTED_ARCH="x86_64"
+              ;;
+            *)
+              echo "Unexpected macOS platform: ${{ matrix.platform }}" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$ARCHS" != "$EXPECTED_ARCH" ]; then
+            echo "Architecture mismatch for ${{ matrix.platform }}: expected '${EXPECTED_ARCH}', got '${ARCHS}'" >&2
+            exit 1
+          fi
 
       - name: Optional Windows code signing
         if: matrix.platform == 'windows-x86_64'
@@ -320,13 +362,43 @@ jobs:
           set -euo pipefail
           VERSION="${{ needs.preflight-gate.outputs.version }}"
           PLATFORM="${{ matrix.platform }}"
+          EXPECTED_TARGET="${{ matrix.target }}"
           BIN_PATH="target/${{ matrix.target }}/release/axon${{ matrix.ext }}"
           IDENTITY_FILE="dist/axon-v${VERSION}-${PLATFORM}-build-identity.json"
           mkdir -p dist
           test -f "$BIN_PATH"
+          if [[ "$PLATFORM" == "macos-x86_64" ]]; then
+            if ! arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+              softwareupdate --install-rosetta --agree-to-license
+            fi
+          fi
           "$BIN_PATH" version --json > "$IDENTITY_FILE"
           echo "=== axon version --json ($PLATFORM) ==="
           cat "$IDENTITY_FILE"
+          PY_BIN=""
+          if command -v python3 >/dev/null 2>&1 && python3 -c "import json, hashlib" >/dev/null 2>&1; then
+            PY_BIN="python3"
+          elif command -v python >/dev/null 2>&1 && python -c "import json, hashlib" >/dev/null 2>&1; then
+            PY_BIN="python"
+          else
+            echo "No working Python interpreter found to validate build identity" >&2
+            exit 1
+          fi
+          "$PY_BIN" -I -B -X utf8 - "$IDENTITY_FILE" "$BIN_PATH" "$EXPECTED_TARGET" <<'PY'
+          import hashlib, json, pathlib, re, sys
+          identity_path, bin_path, expected_target = sys.argv[1:4]
+          data = json.loads(pathlib.Path(identity_path).read_text(encoding="utf-8"))
+          actual_target = data.get("target")
+          if actual_target != expected_target:
+              raise SystemExit(f"target mismatch: expected {expected_target!r}, got {actual_target!r}")
+          recorded_sha = str(data.get("binarySha256", "")).lower()
+          if not re.fullmatch(r"[0-9a-f]{64}", recorded_sha):
+              raise SystemExit(f"invalid binarySha256: {recorded_sha!r}")
+          file_sha = hashlib.sha256(pathlib.Path(bin_path).read_bytes()).hexdigest().lower()
+          if recorded_sha != file_sha:
+              raise SystemExit(f"binarySha256 mismatch: identity={recorded_sha} file={file_sha}")
+          print(f"Verified build identity target={actual_target} binarySha256={file_sha}")
+          PY
           "$BIN_PATH" doctor --json > /dev/null
           echo "axon doctor --json exited 0"
 
@@ -355,7 +427,7 @@ jobs:
           Remove-Item -LiteralPath $stageDir -Recurse -Force
           Write-Host "Packaged $archivePath"
 
-      - name: Package Linux tar.gz archive
+      - name: Package Unix tar.gz archive
         if: matrix.archive_ext == 'tar.gz'
         shell: bash
         run: |
@@ -372,7 +444,7 @@ jobs:
           cp TRADEMARK.md "${STAGE_DIR}/TRADEMARK.md"
           cp CHANGELOG.md "${STAGE_DIR}/CHANGELOG.md"
           cp "dist/${STAGE_NAME}-build-identity.json" "${STAGE_DIR}/build-identity.json"
-          tar -czf "dist/${STAGE_NAME}.tar.gz" -C "${RUNNER_TEMP}" "${STAGE_NAME}"
+          COPYFILE_DISABLE=1 tar -czf "dist/${STAGE_NAME}.tar.gz" -C "${RUNNER_TEMP}" "${STAGE_NAME}"
           rm -rf "$STAGE_DIR"
           echo "Packaged dist/${STAGE_NAME}.tar.gz"
 
@@ -406,6 +478,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          VERSION="${{ needs.preflight-gate.outputs.version }}"
           SIGN_STATUS="unsigned"
           if [ -f release-assets/signing-status-windows-x86_64.txt ]; then
             SIGN_STATUS="$(tr -d '\r\n ' < release-assets/signing-status-windows-x86_64.txt)"
@@ -413,13 +486,24 @@ jobs:
           fi
           echo "windows_signing=${SIGN_STATUS}" >> "$GITHUB_OUTPUT"
           cd release-assets
-          shopt -s nullglob
-          FILES=( *.zip *.tar.gz *-build-identity.json )
-          if [ "${#FILES[@]}" -eq 0 ]; then
-            echo "No release assets found!" >&2
-            exit 1
-          fi
-          mapfile -t SORTED < <(printf '%s\n' "${FILES[@]}" | sort)
+          EXPECTED_FILES=(
+            "axon-v${VERSION}-windows-x86_64.zip"
+            "axon-v${VERSION}-linux-x86_64.tar.gz"
+            "axon-v${VERSION}-macos-aarch64.tar.gz"
+            "axon-v${VERSION}-macos-x86_64.tar.gz"
+            "axon-v${VERSION}-windows-x86_64-build-identity.json"
+            "axon-v${VERSION}-linux-x86_64-build-identity.json"
+            "axon-v${VERSION}-macos-aarch64-build-identity.json"
+            "axon-v${VERSION}-macos-x86_64-build-identity.json"
+          )
+          for f in "${EXPECTED_FILES[@]}"; do
+            if [ ! -f "$f" ]; then
+              echo "Missing expected release asset: $f" >&2
+              ls -la
+              exit 1
+            fi
+          done
+          mapfile -t SORTED < <(printf '%s\n' "${EXPECTED_FILES[@]}" | sort)
           sha256sum "${SORTED[@]}" > SHA256SUMS.txt
           echo "=== SHA256SUMS.txt ==="
           cat SHA256SUMS.txt
@@ -433,7 +517,7 @@ jobs:
           if-no-files-found: error
 
       - name: Prepare release notes and create draft GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -491,7 +575,7 @@ jobs:
           )
           notes.append("```")
           notes.append("")
-          notes.append("**Linux (`x86_64`, POSIX `sh`):**")
+          notes.append("**macOS (`arm64` / `x86_64`) & Linux (`x86_64`), POSIX `sh`:**")
           notes.append("```sh")
           notes.append(
               f"curl -fsSL https://raw.githubusercontent.com/{repo}/{tag}/scripts/install.sh | sh"
@@ -501,7 +585,10 @@ jobs:
           notes.append("## Verify Integrity & Build Identity")
           notes.append("")
           notes.append("```sh")
+          notes.append("# Linux")
           notes.append("sha256sum -c SHA256SUMS.txt")
+          notes.append("# macOS")
+          notes.append("shasum -a 256 -c SHA256SUMS.txt")
           notes.append("axon version --json")
           notes.append("axon doctor --json")
           notes.append("```")

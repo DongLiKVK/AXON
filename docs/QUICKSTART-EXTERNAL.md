@@ -31,19 +31,59 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 `
   -NoPathUpdate
 ```
 
-### Linux（`x86_64`，POSIX `sh`）
+### macOS（`arm64` / `x86_64`）与 Linux（`x86_64`）
 
 ```sh
+# 从最新 Release 安装到 ~/.axon-rs/bin，自动校验 SHA256SUMS.txt 并运行自检
 curl -fsSL https://raw.githubusercontent.com/DongLiKVK/AXON/main/scripts/install.sh | sh
 ```
 
-离线安装示例：
+常用参数（锁定版本、自定义安装目录、写入 shell profile）：
 
 ```sh
-sh ./scripts/install.sh --local-archive ./axon-v0.2.0-linux-x86_64.tar.gz --no-path-update
+# 锁定版本并写入 PATH（macOS 默认 ~/.zshrc，Linux 默认 ~/.bashrc 或 ~/.profile）
+curl -fsSL https://raw.githubusercontent.com/DongLiKVK/AXON/main/scripts/install.sh | \
+  sh -s -- --version v0.2.0 --modify-path
+
+# 指定安装目录且不修改 shell profile
+curl -fsSL https://raw.githubusercontent.com/DongLiKVK/AXON/main/scripts/install.sh | \
+  sh -s -- --install-dir "$HOME/.local/bin" --no-path-update
 ```
 
-> **macOS / ARM64 说明**：当前官方预编译 Release 仅提供 `windows-x86_64` 与 `linux-x86_64`。其他平台请使用 `cargo build --release --locked -p axon-cli --bin axon` 从源码构建。
+离线安装与校验示例（需提供同目录 `SHA256SUMS.txt` 或显式传 `--checksums`）：
+
+```sh
+# macOS Apple Silicon (v0.2.1+ 双架构发布包)
+sh ./scripts/install.sh \
+  --local-archive ./axon-v0.2.1-macos-aarch64.tar.gz \
+  --checksums ./SHA256SUMS.txt \
+  --no-path-update
+
+# macOS Intel (v0.2.1+ 双架构发布包)
+sh ./scripts/install.sh \
+  --local-archive ./axon-v0.2.1-macos-x86_64.tar.gz \
+  --checksums ./SHA256SUMS.txt \
+  --no-path-update
+
+# Linux x86_64
+sh ./scripts/install.sh \
+  --local-archive ./axon-v0.2.0-linux-x86_64.tar.gz \
+  --checksums ./SHA256SUMS.txt \
+  --no-path-update
+```
+
+手动校验发布包完整性：
+
+```sh
+# Linux
+sha256sum -c SHA256SUMS.txt
+# macOS
+shasum -a 256 -c SHA256SUMS.txt
+```
+
+> [!NOTE]
+> **macOS 双架构与 Gatekeeper 提示**：`macOS arm64` / `x86_64` 预编译包自 `v0.2.1` 发布流水线开始提供（`v0.2.0` 公开 Release 资产为 `windows-x86_64` 与 `linux-x86_64`）。若当前 Release 尚未包含对应平台包，也可直接执行 `cargo build --release --locked -p axon-cli --bin axon` 从源码构建。
+> 通过 `curl | sh` 下载不会触发浏览器 quarantine 标记；若你通过浏览器手动下载并遇到未签名二进制 Gatekeeper 拦截，**请先完成 `shasum -a 256 -c SHA256SUMS.txt` 校验**，确认哈希一致后再执行 `xattr -d com.apple.quarantine ~/.axon-rs/bin/axon`，并核对 `axon version --json`。
 
 ### 核对安装自检输出
 
