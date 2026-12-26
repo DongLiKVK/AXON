@@ -734,7 +734,7 @@ fn hedged_writer_cancels_slow_primary_and_cleans_loser_worktree() {
     init_repo(&repo);
     let repo_str = repo.to_string_lossy().to_string();
 
-    let slow_srv = spawn_mock_writer_server(1500, "slow-fam-a");
+    let slow_srv = spawn_mock_writer_server(8000, "slow-fam-a");
     let fast_srv = spawn_mock_writer_server(0, "fast-fam-b");
 
     let cfg = make_pool_config(vec![
