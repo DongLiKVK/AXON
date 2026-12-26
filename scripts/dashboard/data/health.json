@@ -1,49 +1,56 @@
 {
-  "evaluatedAt": "2026-12-26 10:00 (UTC+9)",
-  "commit": "d0aad64",
-  "fullCommit": "d0aad64fe1ad8294e368d4f59d25e0b6582cee05",
-  "describe": "v0.2.0-rc.1-165-gd0aad64",
-  "binarySha256": "BC88E9A41362371F (main@d0aad64 release daemon, PID 23052)",
-  "overallScore": 90.2,
+  "evaluatedAt": "2026-12-26 10:45 (UTC+9)",
+  "commit": "56420a5",
+  "fullCommit": "56420a543034c128fb31f9e2e1f60f7360ebfd4e",
+  "describe": "v0.2.0-rc.1-172-g56420a5",
+  "binarySha256": "BC88E9A41362371F (main@d0aad64 release daemon, PID 23052; main ahead 7)",
+  "overallScore": 90.5,
   "grade": "A",
-  "verdict": "截至 main@d0aad64（90.2 / A，17 维 134/170，≤5 短板仅剩商业化 3 分）：v3 12 题跨语言长程纯商业付费 API A/B 经 Gfg CSV 核账终审通过（双组 12/12 首过、¥0.196853→¥0.038880 降 80.25%、强脑 0 次、耗时 -15.7%），真实成本收益证明 5→7；双仓 22+13 Crate 与硬核增强 v3 全绿。",
-  "headline": "v3 纯商业付费 A/B 终审 12/12 省 80.25% 且快 15.7%，总评跨入 90.2 / A",
+  "verdict": "截至 main@56420a5（90.5 / A，17 维 136/170，≤5 短板仅剩商业化 4 分）：Stage 3 LAN 7/7 节点非思考压测 cap=24/32/50 全达 100%（513.52 tok/s），大规模 Swarm 7→8；v0.2.0 发布流水线与校验安装脚本落地，商业化 3→4；ACF 冻结收口、standby 断言加固与 P95 尾延迟降权均已合入（双仓本地 main 待推送）。",
+  "headline": "LAN 7 节点 50 并发 100%（513.52 tok/s）与 v0.2.0 发布管线合入，总评 90.5 / A",
   "violations": 0,
   "retrospective": {
-    "updatedAt": "2026-12-26 10:00 · main@d0aad64",
+    "updatedAt": "2026-12-26 10:45 · main@56420a5",
     "wins": [
+      {
+        "tag": "LAN 50 并发突破",
+        "title": "7 节点 LAN GPU 满载 cap=24/32/50 均 100% 通过",
+        "detail": "7c2d4ea 脱敏压测脚本 lan-gpu-bench.mjs（reasoning_effort:none）实测 32/32、32/32、50/50 全过，峰值吞吐 513.52 tok/s、P95 6.74s，达成 ≥90% 与稳态 50 并发门槛。"
+      },
       {
         "tag": "商业核账突破",
         "title": "v3 12 题长程纯商业 API 省 80.25% 且快 15.7%",
         "detail": "双组 12/12 首过，实付 ¥0.196853→¥0.038880（单次 ¥0.016404→¥0.003240），强脑 12→0，耗时 17.28m→14.56m，零免费积分且通过反例 1/2 护栏。"
       },
       {
-        "tag": "双仓零耦合",
-        "title": "axon-rs (22 Crate) × axon-soma (13 Crate) 独立演进",
-        "detail": "引擎仓 115,378 生产行 / 906 测试，独立客户端仓 35,936 生产行 / 294 测试（soma-tui + 类 Gemini soma-desktop 双模 + 扩展契约 v1），仅经 :4771 联动。"
+        "tag": "发布与安装闭环",
+        "title": "v0.2.0 release.yml + SHA-256 校验安装器与外部上手指南",
+        "detail": "56420a5 落地 release.yml、install.ps1（离线实测正常包 exit 0、篡改 1 字节拒绝 exit 1）、install.sh、CHANGELOG 与 QUICKSTART-EXTERNAL，脱离纯手工部署。"
       },
       {
-        "tag": "极限吞吐",
-        "title": "10 MCP 超能力与亚秒级派工预热链路",
-        "detail": "落地 axon_retry、axon_apply_batch、symbol_pack、referenceFiles 直喂、speed_first + 12s 对冲、Keep-Alive、Standby 工作树（504→288ms）与自动 rust-lld。"
+        "tag": "双仓收口与净化",
+        "title": "ACF 冻结为 v1.0.0 快照、13 条棘轮收紧、Soma 达 81.0 / A-",
+        "detail": "178c173 加固 3 处 wt_standby_* 断言并冻结 ACF；axon-soma@c015737 清零三大热点、480/480 测试全绿，仅经 :4771 与主仓解耦联动。"
       },
       {
-        "tag": "Swarm 自进化",
-        "title": "v0 → v2 三轮波次 Token -62.5%、Unseen 3 零强脑首过",
-        "detail": "Fixed A 4/4 合格，Token 43,494→16,315、轮数 16→4；Unseen 3 对比 Unseen 1 达 4/4 首过、0 强脑 Token、耗时 293.7s→122.2s (-58.4%)。"
+        "tag": "路由与只读防呆",
+        "title": "P95 尾延迟/超时率动态降权 + readonly 磁盘工具防呆",
+        "detail": "7c2d4ea 引入样本 ≥5 门槛与每 20 次恢复探测，不破坏正交池序与能力率；axon_dispatch(role=readonly) 补充 schema 提示与非阻塞路径告警。"
       },
       {
-        "tag": "自举与盲修",
-        "title": "7 代无人值守进化 (+33 测例) 与并发盲修 4/4",
-        "detail": "纯 free_pool 7 代 11 次合入零回滚；排除失败槽位后盲修 8/8 隐藏测例全过；305840d 打通遥测回写与隔离语料导出。"
-      },
-      {
-        "tag": "硬核增强 v3",
-        "title": "Wave 1–3 加固 + axon-lab 远程形式化 + 槽位账本抽屉",
-        "detail": "axon-lab 实测 Linux 404/404、Lean 4.37.1 + Kani 6/6、Node v24 115/115 全绿；线上 PID 23052 实装 /api/slots/:id/ledger 账本抽屉与 OpenAI 网关。"
+        "tag": "极限吞吐与硬核 v3",
+        "title": "10 MCP 超能力 + axon-lab 远程形式化 + 槽位账本抽屉",
+        "detail": "Standby 工作树 288ms、axon_apply_batch、axon-lab 实测 Linux 404/404 与 Lean 4.37.1 + Kani 6/6 全绿；PID 23052 实装 /api/slots/:id/ledger。"
       }
     ],
     "benchmarks": [
+      {
+        "name": "LAN 7 节点 Stage 3 非思考并发压测 (7c2d4ea)",
+        "delivery": "cap=24/32/50 全 100%",
+        "result": "32/32 · 32/32 · 50/50 · 吞吐 174.9 / 429.46 / 513.52 tok/s · P95 6.74s",
+        "tone": "ok",
+        "note": "reasoning_effort:none 消除 max_tokens=128 截断，峰值并发 24/32/50"
+      },
       {
         "name": "v3 长程商业 API A/B (12题 · Gfg 终审)",
         "delivery": "12/12 vs 12/12",
@@ -76,28 +83,23 @@
     "gaps": [
       {
         "prio": "P1",
+        "title": "双仓本地 main 待推送，:4771 仍运行 d0aad64",
+        "detail": "axon-rs 领先 origin/main 7 提交、axon-soma 领先 30 提交；线上 PID 23052 尚未热切至含尾延迟降权与只读防呆的新二进制；另有 2 条 long_fn 棘轮可收紧。"
+      },
+      {
+        "prio": "P1",
         "title": "多商业供应商与多日长周期成本复测（7→9）",
-        "detail": "v3 已在单中转站验证 -80.25%；升至 8–9 分仍需跨多家商业供应商、多仓库与连续多日复现。"
+        "detail": "v3 已在单中转站验证 -80.25%；升至 8–9 分仍需跨多家商业供应商、多仓库与连续多日复现，并补齐 Swarm v0→v2 的 Gfg CSV 核账。"
       },
       {
         "prio": "P1",
-        "title": "客户端底座存在双份真源漂移风险",
-        "detail": "axon-rs/axon-client-foundation/（4,055 行）与独立仓 axon-soma/crates/（12,507 行 / 147 测试）并存，需明确归档收口。"
-      },
-      {
-        "prio": "P1",
-        "title": "Standby 预热目录与 CLI 只读上下文细节待收口",
-        "detail": "wt_standby_* 留存影响 3 条旧测试计数断言（2!=1）；CLI readonly 未传 referenceFiles 时无法直读源码。"
-      },
-      {
-        "prio": "P1",
-        "title": "LAN 7 卡小模型思考链截断与 CLI 尾延迟分化",
-        "detail": "7 节点 LAN GPU 在 max_tokens=128 下截断 qwen3.5:9b（合格率 72–75%）；cli:md/jie 长提示尾延迟高于官方快槽。"
+        "title": "跨进程全局急停、磁盘配额与 L3 VM 隔离仍待补齐",
+        "detail": "Windows LPAC 单次隔离与并发稳态已充分实测，但跨运行全局/磁盘配额、断电级写库故障注入及 L3 VM 后端仍未落地。"
       },
       {
         "prio": "P2",
-        "title": "商业化与发行成熟度仍处 v0.2.0-rc.1（3/10）",
-        "detail": "唯一 ≤5 分短板：尚缺代码签名安装包、soma-desktop Tauri v2 安装程序及外部用户首次上手与留存数据。"
+        "title": "商业化仍处 v0.2.0-rc.1 未发正式签名版（4/10）",
+        "detail": "唯一 ≤5 分短板：release.yml 与安装脚本已就绪，仍缺 Cargo.toml 升 0.2.0、正式签名 tag、Soma Tauri v2 安装包及外部留存用户数据。"
       }
     ]
   },
@@ -112,30 +114,30 @@
     {
       "name": "测试与形式化验证",
       "weight": 20,
-      "score": 97,
+      "score": 98,
       "tone": "done",
-      "summary": "axon-rs 900+6 个 Rust #[test]、axon-soma 294 个 Rust 测试、Node 15 套件 173/173、Python 4 套件全绿；GitHub Actions 与 axon-lab 远程节点双双跑通 Linux 404/404、Lean 4.37.1 双模型 + 6/6 Kani 位级符号证明及 2,557 状态 BFS。扣分：wt_standby 影响 3 条旧计数断言。"
+      "summary": "axon-rs 905+6 个 Rust #[test]、axon-soma 480/480 Rust 测试、Node 15 套件 173/173、Python 4 套件全绿；178c173 收口 3 处 wt_standby_* 断言，7c2d4ea 新增尾延迟与只读防呆集成测；GitHub CI 与 axon-lab 双重 Lean 4.37.1 + Kani 6/6 + 2,557 状态 BFS 全绿。"
     },
     {
       "name": "17维技术能力成熟度",
       "weight": 25,
-      "score": 79,
-      "tone": "doing",
-      "summary": "总分 134 / 170（均分 7.88 / 10）：v3 纯商业付费 A/B 终审通过推动真实成本收益证明 5→7；15 项达 7–9 分，≤5 分短板仅剩商业化成熟度 3 分。"
+      "score": 80,
+      "tone": "done",
+      "summary": "总分 136 / 170（均分 8.00 / 10）：LAN 7 节点 50 并发 100% 推动大规模 Swarm 7→8，v0.2.0 发布流水线与安装脚本推动商业化 3→4；16 项达 7–9 分，≤5 分短板仅剩商业化成熟度 4 分。"
     },
     {
       "name": "代码结构与可维护性",
       "weight": 20,
-      "score": 92,
+      "score": 93,
       "tone": "done",
-      "summary": "引擎仓 22 Crate / 344 个 .rs 文件 / 115,378 生产行（180,538 总行）+ Soma 客户端仓 13 Crate / 35,936 生产行；check_code_health 0 违规（最大模块降至 1,488L，prod=9, inline_test=5, long_fn=41，另有 13 条可进一步收紧的 ratchet_warns）。"
+      "summary": "引擎仓 22 Crate / 348 个 .rs 文件 / 115,960 生产行（181,991 总行）+ Soma 客户端仓 13 Crate / 57,965 生产行（86,232 总行）；ACF 已冻结为 v1.0.0 只读快照；check_code_health 0 违规（已收紧 13 条棘轮，另有 2 条 long_fn 缩小提示待 --tighten）。"
     },
     {
       "name": "工程卫生与发布同步",
       "weight": 15,
-      "score": 92,
+      "score": 90,
       "tone": "done",
-      "summary": "main@d0aad64 已线性整理并同步推送至 origin/main，线上 4771 守护进程（PID 23052）已热切至最新 release 二进制（SHA-256 BC88E9A4...，含槽位账本抽屉），axon_memory.py verify 一致。扣分：未打正式签名版 tag，ACF 双份目录待收口。"
+      "summary": "双仓工作树干净且线性历史（无合并气泡），release.yml 与 SHA-256 校验安装器已就绪，axon_memory.py verify 一致。扣分：axon-rs 领先 origin/main 7 提交、axon-soma 领先 30 提交未推送，线上 :4771（PID 23052）仍运行 d0aad64，尚未打 v0.2.0 正式签名 tag。"
     }
   ],
   "pillars": [
@@ -146,7 +148,7 @@
         "预算管理",
         "形式化验证"
       ],
-      "note": "22+13 双仓架构成形、最大生产模块 1,488L、棘轮 0 违规 + GitHub CI / axon-lab 双重 Lean4 + Kani 6/6 全绿（均分 8.67）"
+      "note": "ACF 冻结收口 + 13 条棘轮收紧 + Soma 三大热点清零 + GitHub CI / axon-lab 双重 Lean4 + Kani 6/6 全绿（均分 8.67）"
     },
     {
       "name": "推理接入、路由与上下文",
@@ -155,7 +157,7 @@
         "模型智能路由",
         "上下文优化"
       ],
-      "note": "/v1/chat/completions 网关 + speed_first/12s 对冲 + symbol_pack/referenceFiles 直喂 + 槽位账本抽屉（均分 8.00）"
+      "note": "/v1/chat/completions 网关 + P95 尾延迟/超时率动态降权 + symbol_pack/referenceFiles 直喂 + 槽位账本抽屉（均分 8.00）"
     },
     {
       "name": "并发执行、沙箱与容错恢复",
@@ -166,7 +168,7 @@
         "故障恢复",
         "Windows 沙箱"
       ],
-      "note": "axon_apply_batch 二分批合入 + Standby 工作树 288ms + LPAC 500/500 + 硬核增强 v3 三波次收口（均分 8.40）"
+      "note": "LAN 7/7 节点 cap=24/32/50 全 100%（513.52 tok/s）+ standby 断言加固 + LPAC 500/500 + 硬核增强 v3（均分 8.60）"
     },
     {
       "name": "自举闭环与自治进化",
@@ -184,20 +186,20 @@
         "产品易用性",
         "商业化成熟度"
       ],
-      "note": "v3 纯商业付费 A/B 终审 12/12 省 80.25%（成本证明 5→7）；4771 账本抽屉与 Soma 双端就绪（均分 6.00）"
+      "note": "v3 纯商业付费 A/B 12/12 省 80.25% + release.yml/安装器/外部上手指南（商业化 3→4）+ readonly 防呆与 Soma 30s 引导（均分 6.33）"
     }
   ],
   "crates": [
     {
       "name": "axon-pool",
       "layer": "原生算力池与 /mcp 守护",
-      "files": 105,
-      "loc": 62514,
-      "tests": 306,
+      "files": 108,
+      "loc": 63347,
+      "tests": 308,
       "unsafe": 0,
       "unwraps": 10,
       "hotspot": "scheduler.rs (1,297) / scheduler/slot_exec.rs (1,244)",
-      "health": "极速管线+账本抽屉",
+      "health": "尾延迟降权+只读防呆",
       "tone": "done"
     },
     {
@@ -228,7 +230,7 @@
       "name": "axon-store",
       "layer": "SQLite WAL 账本与重放",
       "files": 19,
-      "loc": 13211,
+      "loc": 13309,
       "tests": 39,
       "unsafe": 0,
       "unwraps": 0,
@@ -263,13 +265,13 @@
     {
       "name": "axon-router",
       "layer": "双字段正交池与极速路由",
-      "files": 10,
-      "loc": 4637,
-      "tests": 33,
+      "files": 11,
+      "loc": 5159,
+      "tests": 36,
       "unsafe": 0,
       "unwraps": 0,
-      "hotspot": "online.rs (1,050) / v41_pool.rs (662)",
-      "health": "speed_first+无倒挂",
+      "hotspot": "online.rs (1,180) / v41_pool.rs (735)",
+      "health": "P95降权+无倒挂",
       "tone": "done"
     },
     {
@@ -457,23 +459,23 @@
     {
       "prio": "P1",
       "tone": "todo",
-      "title": "收口 axon-client-foundation 双仓副本、修复 wt_standby 3 条计数断言并收紧 13 条 ratchet_warns",
-      "detail": "明确 axon-rs/axon-client-foundation 与 axon-soma/crates 的单一真源边界，过滤测试中的 wt_standby_* 目录并执行 --tighten。",
-      "cmd": "python -I -B -X utf8 scripts/check_code_health.py --report"
+      "title": "推送双仓 origin/main、热切 :4771 至 56420a5 并收紧 2 条新缩小棘轮",
+      "detail": "axon-rs ahead 7、axon-soma ahead 30 待推送；在线守护进程 PID 23052 需热切以生效尾延迟降权与只读防呆，同时对 online.rs / v41_pool.rs 执行 --tighten。",
+      "cmd": "python -I -B -X utf8 scripts/check_code_health.py --tighten --sync-map"
     },
     {
       "prio": "P1",
       "tone": "todo",
-      "title": "放宽 7 节点 LAN GPU max_tokens 复测 32–50 并发，并核对 Swarm v0→v2 真实账单",
-      "detail": "消除 qwen3.5:9b 思考链 128 token 截断冲击 ≥90% 合格率；日常重测试走 remote_test.py 卸载至 axon-lab。",
+      "title": "跨多家商业供应商与多日长周期复测成本（7→9），并核对 Swarm v0→v2 账单",
+      "detail": "v3 已在单中转站实证 -80.25%；进一步覆盖跨供应商/多仓/多日长周期，并用 Gfg CSV 核销 Swarm 波次估算。",
       "cmd": "python -I -B -X utf8 scripts/remote_test.py --mode linux"
     },
     {
       "prio": "P2",
       "tone": "todo",
-      "title": "打包 Axon Soma Tauri v2 签名桌面端并发布 axon-rs 首个正式版标签（商业化 3→6）",
-      "detail": "脱离 v0.2.0-rc.1 开发态，提供一键签名安装包并积累外部开发者首次上手与长期留存数据。",
-      "cmd": "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --offline --workspace"
+      "title": "升级 Cargo.toml 至 0.2.0、发布正式签名标签并打包 Soma Tauri v2 桌面安装器（商业化 4→6）",
+      "detail": "release.yml 与校验安装器已就绪，触发首个正式版标签并积累外部开发者首次上手与长期留存数据。",
+      "cmd": "pwsh -File scripts/install.ps1 --help"
     }
   ],
   "baselines": {
@@ -586,14 +588,14 @@
       ]
     },
     "nextGate": {
-      "整体架构设计": "收口 axon-rs/axon-client-foundation 与独立仓 axon-soma/crates 的双份真源，并将余下 9 个棘轮上限文件（最大 1,488L）压至 1,200 行以下。",
+      "整体架构设计": "按影响清单决定是否物理剥离已冻结的 axon-client-foundation/ 只读快照，并将余下 9 个棘轮上限文件（最大 1,488L）压至 1,200 行以下。",
       "多模型接入": "使用 4771 槽位账本与 OpenAI 兼容网关在 3+ 家商业供应商上完成同题集实测并勾稽最终账单。",
-      "模型智能路由": "在冻结留出集上量化 speed_first + 12s 对冲 + v4.1 正交池相对固定强模型的胜率、成本与 P95 延迟帕累托前沿。",
+      "模型智能路由": "在 :4771 热切后于冻结留出集上量化 speed_first + P95 尾延迟降权 + 12s 对冲相对固定强模型的帕累托前沿。",
       "预算管理": "将外部供应商 CSV 账单自动对账链与 4771 槽位账本打通，验证重试、对冲取消与并发结算零偏差。",
       "上下文优化": "用真实商业账单量化 symbol_pack、referenceFiles 直喂、axon-live-cut 流式压缩与前缀缓存的净实付节省率。",
       "多 Worker 并行": "对 Swarm v0→v2 波次导出 Gfg CSV 真实账单，并补充跨 3+ 家商业模型的端到端墙钟加速比与返工率对照。",
-      "大规模 Swarm": "放宽 LAN GPU max_tokens / 关闭思考链后重跑 7 节点 32–50 真实 LLM 并发复测，冲击 ≥90% 合格率与稳态 50 并发。",
-      "自动化验证": "收口 wt_standby_* 对 3 条旧工作树计数测试的干扰，并用未见真实模型错误补丁集统计反弱化门禁误放率。",
+      "大规模 Swarm": "扩展至 64+ 真实 Worker / 多仓库混合负载与长稳态压力曲线，验证跨节点故障注入与整机资源上限。",
+      "自动化验证": "用未见真实模型错误补丁集统计反弱化门禁误放率，并将 axon-lab 远程 Linux + 形式化校验常态化纳入合入前门禁。",
       "故障恢复": "增加长编排路径写库失败、跨进程全局急停与物理断电级故障注入验证。",
       "Windows 沙箱": "补齐跨运行全局资源配额、磁盘写入限额及 L3 虚拟机隔离后端。",
       "形式化验证": "依托 GitHub CI 与 axon-lab 常态化保持 Lean4 + 6 项 Kani 常绿，并将符号证明扩展至 Staging 合入与波次租约不变量。",
@@ -601,8 +603,8 @@
       "自主生成自身修复": "扩展多文件/低提示真实缺陷盲修题库，持续验证失败槽位排除与隐藏测试零泄露。",
       "自动版本进化": "运行跨批次 10+ 代无人值守进化与未见波次留出验证，建立自动晋级与退化回退长周期曲线。",
       "真实成本收益证明": "扩展至跨多家商业供应商、多仓库与连续多日长周期任务集（含不同折扣/缓存策略对照），推动 7→9 分。",
-      "产品易用性": "打包 Axon Soma Tauri v2 签名桌面安装程序与 axon 一键发行包，记录外部开发者首次独立跑通耗时。",
-      "商业化成熟度": "发布正式签名版本（脱离 v0.2.0-rc.1），积累外部真实用户留存、长期交付成功率与商业授权闭环。"
+      "产品易用性": "发布首个正式签名版与 Axon Soma Tauri v2 签名桌面安装程序，记录外部开发者按 QUICKSTART-EXTERNAL 独立跑通耗时。",
+      "商业化成熟度": "将 Cargo.toml 升至 0.2.0 并推送正式签名 tag，积累外部真实用户留存、长期交付成功率与商业授权闭环。"
     },
     "prevLabel": "940a899"
   }

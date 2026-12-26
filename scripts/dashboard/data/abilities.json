@@ -203,6 +203,11 @@
       "path": ".local/runs/cost-audit-v3-long-horizon-real/audit-report.json",
       "time": 1798246500000,
       "body": "AXON evaluation \"run_audit_v3_lh_d0aad64_20261226\" v3_commercial_12pairs_12of12_rmb_minus_80_25pct"
+    },
+    {
+      "path": "scripts/swarm-scale/lan-gpu-bench.mjs",
+      "time": 1798249156000,
+      "body": "AXON evaluation \"run_review_56420a5_20261226\" main_56420a5_lan_7node_50c_100pct_release_pipeline"
     }
   ],
   "peers": [
@@ -1109,6 +1114,37 @@
         "真实成本收益证明": {
           "score": 7,
           "evidence": "5 → 7 分（+2）。v3 12 题跨语言长程纯商业付费 API A/B（audit-report.json，manifestDigest 520fea0e...，零免费积分）经官方 import-gfg-logs.mjs（修复跳过充值空费用行）与未改动 audit.mjs 核账：comparable=true、0 issues、反例 1/2 均未触发、savingsClaimAllowed=true。对照 12/12（¥0.196853，单次 ¥0.016404，含 44,544 缓存，17.28m）vs 实验 12/12（¥0.038880，单次 ¥0.003240，0 缓存，14.56m），净省 ¥0.157973（-80.25%），强脑调用 12→0（-100%），耗时 -15.7%（11/12 更快）。升 8–9 待多商业供应商与多日长周期复测。"
+        }
+      }
+    },
+    {
+      "runId": "run_review_56420a5_20261226",
+      "time": "2026-12-26T10:45:00+09:00",
+      "note": "main@56420a5 实测复盘（134→136/170，总评 90.5 / A）：LAN 7/7 节点 cap=24/32/50 全 100%（大规模 Swarm 7→8）、v0.2.0 发布流水线与 SHA-256 校验安装器落地（商业化 3→4）、ACF 冻结收口、standby 断言加固与 P95 尾延迟降权",
+      "changes": {
+        "整体架构设计": {
+          "score": 9,
+          "evidence": "维持 9 分。178c173 冻结 axon-client-foundation 为 v1.0.0 只读参考快照并将真源收口至 axon-soma，收紧 13 条棘轮（0 抬高）；axon-soma@c015737 清零 bridge/engine/app.js 三大热点（81.0 / A-）。"
+        },
+        "模型智能路由": {
+          "score": 8,
+          "evidence": "维持 8 分。7c2d4ea 新增 P95 尾延迟/超时率动态降权（样本 >=5 门槛 + 每 20 次恢复探测，不破坏 v4.1 正交池序与能力率），tail_latency_routing 3/3、v41_pool_routing 9/9、readonly_guard_and_tail_routing 2/2 全绿。"
+        },
+        "大规模 Swarm": {
+          "score": 8,
+          "evidence": "7 → 8 分（+1）。7c2d4ea 落地脱敏脚本 scripts/swarm-scale/lan-gpu-bench.mjs（reasoning_effort:\"none\"），LAN 7/7 节点实测 cap=24 32/32（100%，峰值 24，174.9 tok/s，P95 15.08s）、cap=32 32/32（100%，峰值 32，429.46 tok/s，P95 5.89s）、cap=50 50/50（100%，峰值 50，513.52 tok/s，P95 6.74s），达成 >=90% 与稳态 50 并发门槛。"
+        },
+        "自动化验证": {
+          "score": 9,
+          "evidence": "维持 9 分。178c173 加固 ai_superpowers_wave_b / daemon_suite / turbo_throughput 3 处 wt_standby_* 断言（3/20/9 与 nextest 302 passed 全绿）；7c2d4ea 新增尾延迟与只读防呆集成测试，主仓 905+6 #[test]、axon-soma 480/480 全绿。"
+        },
+        "产品易用性": {
+          "score": 8,
+          "evidence": "维持 8 分。7c2d4ea 新增 axon_dispatch(role=readonly) 无磁盘工具 schema 提示与非阻塞路径告警；56420a5 新增一键安装脚本与 docs/QUICKSTART-EXTERNAL.md 五分钟外部上手指南；axon-soma@c015737 落地 30s 引导与单机模式。"
+        },
+        "商业化成熟度": {
+          "score": 4,
+          "evidence": "3 → 4 分（+1）。56420a5 落地 .github/workflows/release.yml（preflight-gate/build/publish）、scripts/install.ps1（真实 Release zip 离线实测正常包 exit 0 + 篡改 1 字节 SHA-256 拒绝 exit 1）、scripts/install.sh（纯 LF + bash -n/sh -n）、CHANGELOG.md 与 QUICKSTART-EXTERNAL.md。仍处 v0.2.0-rc.1 未打正式签名 tag、0 外部留存用户，保持唯一 <=5 短板。"
         }
       }
     }
