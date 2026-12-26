@@ -1147,6 +1147,37 @@
           "evidence": "3 → 4 分（+1）。56420a5 落地 .github/workflows/release.yml（preflight-gate/build/publish）、scripts/install.ps1（真实 Release zip 离线实测正常包 exit 0 + 篡改 1 字节 SHA-256 拒绝 exit 1）、scripts/install.sh（纯 LF + bash -n/sh -n）、CHANGELOG.md 与 QUICKSTART-EXTERNAL.md。仍处 v0.2.0-rc.1 未打正式签名 tag、0 外部留存用户，保持唯一 <=5 短板。"
         }
       }
+    },
+    {
+      "runId": "run_review_ca8afe6_20261226",
+      "time": "2026-12-26T17:30:00+09:00",
+      "note": "main@ca8afe6 30 轮免费池自举复盘（严守 136/170 零自动涨分）：prod=0、inline_test=1、long_fn 39→21、prod unwrap 39→0、盲修 4/4 首中、3 代进化抓出并修复冻结 ACF 越界拦截",
+      "changes": {
+        "整体架构设计": {
+          "score": 9,
+          "evidence": "维持 9 分。30 轮免费池自举（f4095c7/ce77257/2815a87）清零全部 9 大 >1200L 巨石文件（prod_line_ceilings 9→0），主仓内联测试 5→1，long_fn 39→21（main() 701L→41L），violations=0。"
+        },
+        "故障恢复": {
+          "score": 9,
+          "evidence": "维持 9 分。f3c5a9d 清零全仓 39 处非测试生产 unwrap()（含毒化锁恢复），新增只读库写拒绝、EXCLUSIVE 锁竞争与损坏 JSON/幂等回放等 4 条回归测试（fault_recovery_boundaries.rs）。"
+        },
+        "Windows 沙箱": {
+          "score": 8,
+          "evidence": "维持 8 分。8ee4388 暴露 LPAC+Job 受管工作区 CLI/HTTP API；f3c5a9d 清零 axon-sandbox 3 处 unwrap()（零 unsafe 扩展）并新增 3 条 LPAC 边界测。缺全局/磁盘配额与 L3 VM。"
+        },
+        "自举验证": {
+          "score": 9,
+          "evidence": "维持 9 分。30 轮自举 34/34 切片 100% 经 :4771 free_pool（零付费）完成并按 5 个线性提交合入 main；Node 172/172、Python 36/36、Rust 全绿。"
+        },
+        "自主生成自身修复": {
+          "score": 7,
+          "evidence": "维持 7 分。免费池真实盲修 run-blind.mjs（并发 4）达成 4/4 accepted、4/4 first-hit、8/8 hidden passed（replay/sandbox/budget 全绿）。升 8+ 需扩展未见/跨仓多文件盲修题库。"
+        },
+        "自动版本进化": {
+          "score": 8,
+          "evidence": "维持 8 分。loop.mjs 3 代真实 free_pool 进化 3 promoted/3 failed（保留 error.rs 2 个提交）；现场抓出 Gen 3 误触冻结 ACF，已在 ca8afe6 给 archive.mjs 补齐 FROZEN_SNAPSHOT_PREFIXES 与 test_helper 排除（+2 单测）。"
+        }
+      }
     }
   ],
   "supersededReviews": [

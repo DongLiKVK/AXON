@@ -1,49 +1,56 @@
 {
-  "evaluatedAt": "2026-12-26 10:45 (UTC+9)",
-  "commit": "56420a5",
-  "fullCommit": "56420a543034c128fb31f9e2e1f60f7360ebfd4e",
-  "describe": "v0.2.0-rc.1-172-g56420a5",
+  "evaluatedAt": "2026-12-26 17:30 (UTC+9)",
+  "commit": "ca8afe6",
+  "fullCommit": "ca8afe630effbf40787aa51fc076b0467a72b121",
+  "describe": "v0.2.0-rc.1-186-gca8afe6",
   "binarySha256": "BC88E9A41362371F (main@d0aad64 release daemon, PID 23052; main ahead 7)",
-  "overallScore": 90.5,
+  "overallScore": 91.5,
   "grade": "A",
-  "verdict": "截至 main@56420a5（90.5 / A，17 维 136/170，≤5 短板仅剩商业化 4 分）：Stage 3 LAN 7/7 节点非思考压测 cap=24/32/50 全达 100%（513.52 tok/s），大规模 Swarm 7→8；v0.2.0 发布流水线与校验安装脚本落地，商业化 3→4；ACF 冻结收口、standby 断言加固与 P95 尾延迟降权均已合入（双仓本地 main 待推送）。",
-  "headline": "LAN 7 节点 50 并发 100%（513.52 tok/s）与 v0.2.0 发布管线合入，总评 90.5 / A",
+  "verdict": "截至 main@ca8afe6（91.5 / A，17 维严格维持 136/170 零虚涨）：30 轮免费池自举迭代（34/34 切片 100% free_pool）已整理为 5 个线性提交合入 main；prod_line_ceilings 9→0、inline_test 5→1（仅冻结 ACF）、long_fn 39→21、ratchet_warns 4→0、非测试生产 unwrap() 39→0；盲修 4/4 首中（8/8 隐藏绿），3 代进化 3 promoted 并修复冻结 ACF 越界拦截。待推送 origin/main、热切 :4771 及推进商业化/多供应商长周期核账。",
+  "headline": "30 轮免费池自举合入 main：prod=0、unwrap=0、盲修 4/4 首中，总评 91.5 / A",
   "violations": 0,
   "retrospective": {
-    "updatedAt": "2026-12-26 10:45 · main@56420a5",
+    "updatedAt": "2026-12-26 17:30 · main@ca8afe6",
     "wins": [
+      {
+        "tag": "30 轮免费池自举",
+        "title": "prod=0、unwrap=0、long_fn 39→21（main@ca8afe6）",
+        "detail": "34/34 切片 100% 走 :4771 free_pool 完成（零付费），清零全部 9 大 >1200L 巨石文件与 39 处非测试生产 unwrap()，斩首 main() 701L→41L 等 Top 18 长函数。"
+      },
+      {
+        "tag": "盲修与进化闭环",
+        "title": "免费池盲修 4/4 首中（8/8 隐藏绿）+ 3 代进化以测促修",
+        "detail": "run-blind.mjs 并发 4 全首中通过（replay/sandbox/budget 全绿）；loop.mjs 自主晋级 2 个 error.rs 提交，并抓出修复 archive.mjs 未跳过冻结 ACF 与 test_helper 的真 Bug。"
+      },
       {
         "tag": "LAN 50 并发突破",
         "title": "7 节点 LAN GPU 满载 cap=24/32/50 均 100% 通过",
-        "detail": "7c2d4ea 脱敏压测脚本 lan-gpu-bench.mjs（reasoning_effort:none）实测 32/32、32/32、50/50 全过，峰值吞吐 513.52 tok/s、P95 6.74s，达成 ≥90% 与稳态 50 并发门槛。"
+        "detail": "7c2d4ea 脱敏压测脚本（reasoning_effort:none）实测 32/32、32/32、50/50 全过，峰值 513.52 tok/s、P95 6.74s。"
       },
       {
         "tag": "商业核账突破",
         "title": "v3 12 题长程纯商业 API 省 80.25% 且快 15.7%",
-        "detail": "双组 12/12 首过，实付 ¥0.196853→¥0.038880（单次 ¥0.016404→¥0.003240），强脑 12→0，耗时 17.28m→14.56m，零免费积分且通过反例 1/2 护栏。"
+        "detail": "双组 12/12 首过，实付 ¥0.196853→¥0.038880，强脑 12→0，耗时 17.28m→14.56m，零免费积分且通过反例 1/2。"
       },
       {
         "tag": "发布与安装闭环",
-        "title": "v0.2.0 release.yml + SHA-256 校验安装器与外部上手指南",
-        "detail": "56420a5 落地 release.yml、install.ps1（离线实测正常包 exit 0、篡改 1 字节拒绝 exit 1）、install.sh、CHANGELOG 与 QUICKSTART-EXTERNAL，脱离纯手工部署。"
+        "title": "v0.2.0 release.yml + SHA-256 校验安装器与上手指南",
+        "detail": "56420a5 落地 release.yml、install.ps1（篡改 1 字节拒绝 exit 1）、install.sh、CHANGELOG 与 QUICKSTART-EXTERNAL。"
       },
       {
-        "tag": "双仓收口与净化",
-        "title": "ACF 冻结为 v1.0.0 快照、13 条棘轮收紧、Soma 达 81.0 / A-",
-        "detail": "178c173 加固 3 处 wt_standby_* 断言并冻结 ACF；axon-soma@c015737 清零三大热点、480/480 测试全绿，仅经 :4771 与主仓解耦联动。"
-      },
-      {
-        "tag": "路由与只读防呆",
-        "title": "P95 尾延迟/超时率动态降权 + readonly 磁盘工具防呆",
-        "detail": "7c2d4ea 引入样本 ≥5 门槛与每 20 次恢复探测，不破坏正交池序与能力率；axon_dispatch(role=readonly) 补充 schema 提示与非阻塞路径告警。"
-      },
-      {
-        "tag": "极限吞吐与硬核 v3",
-        "title": "10 MCP 超能力 + axon-lab 远程形式化 + 槽位账本抽屉",
-        "detail": "Standby 工作树 288ms、axon_apply_batch、axon-lab 实测 Linux 404/404 与 Lean 4.37.1 + Kani 6/6 全绿；PID 23052 实装 /api/slots/:id/ledger。"
+        "tag": "沙箱与形式化",
+        "title": "LPAC+Job 受管 exec API + Lean4/Kani 双绿",
+        "detail": "8ee4388 暴露 Windows LPAC+Job 受管工作区 CLI/HTTP；axon-lab 与 GitHub CI 双重 Lean 4.37.1 + Kani 6/6 全绿。"
       }
     ],
     "benchmarks": [
+      {
+        "name": "30 轮免费池自举 + 盲修 + 3 代进化 (ca8afe6)",
+        "delivery": "34/34 · 4/4 首中 · 2 保留",
+        "result": "prod 9→0 · unwrap 39→0 · long_fn 39→21 · 盲修 8/8 隐藏绿 · 净增 +32 测",
+        "tone": "ok",
+        "note": "0 元商业付费；ACF 与裁判黑名单零改动；修复 archive.mjs 冻结拦截"
+      },
       {
         "name": "LAN 7 节点 Stage 3 非思考并发压测 (7c2d4ea)",
         "delivery": "cap=24/32/50 全 100%",
@@ -83,8 +90,8 @@
     "gaps": [
       {
         "prio": "P1",
-        "title": "双仓本地 main 待推送，:4771 仍运行 d0aad64",
-        "detail": "axon-rs 领先 origin/main 7 提交、axon-soma 领先 30 提交；线上 PID 23052 尚未热切至含尾延迟降权与只读防呆的新二进制；另有 2 条 long_fn 棘轮可收紧。"
+        "title": "main 领先 origin/main 5 提交，:4771 待热切新二进制",
+        "detail": "ca8afe6（整理后的 5 个自举提交）仅合入本地 main，尚未推送 origin/main 或热切线上守护进程；另需关注 ai_superpowers_wave_b::race_* 并发下偶发抖动。"
       },
       {
         "prio": "P1",
@@ -107,37 +114,37 @@
     {
       "name": "内核与安全隔离",
       "weight": 20,
-      "score": 94,
+      "score": 95,
       "tone": "done",
-      "summary": "axon-rs 21/22 Crate + axon-soma 13/13 Crate 共 34/35 Crate 为 0 处 unsafe，唯一 Win32 LPAC + Job FFI 严格隔离于 axon-sandbox（28 处）；硬核增强 v3 新增原生沙箱探针与黑盒契约。扣分：缺跨运行全局/磁盘配额与 L3 VM 后端。"
+      "summary": "axon-rs 21/22 Crate 为 0 处 unsafe，唯一 Win32 LPAC+Job FFI 严格隔离于 axon-sandbox（34 处，8ee4388 暴露受管 exec CLI/HTTP）；f3c5a9d 清零全仓非测试生产 unwrap()（39→0）并新增 3 条 LPAC 边界测。扣分：缺跨运行全局/磁盘配额与 L3 VM 后端。"
     },
     {
       "name": "测试与形式化验证",
       "weight": 20,
       "score": 98,
       "tone": "done",
-      "summary": "axon-rs 905+6 个 Rust #[test]、axon-soma 480/480 Rust 测试、Node 15 套件 173/173、Python 4 套件全绿；178c173 收口 3 处 wt_standby_* 断言，7c2d4ea 新增尾延迟与只读防呆集成测；GitHub CI 与 axon-lab 双重 Lean 4.37.1 + Kani 6/6 + 2,557 状态 BFS 全绿。"
+      "summary": "main@ca8afe6 全仓 Rust 852 passed/0 failed/8 ignored（#[test] 计 946）、ACF 83/83、Node 172/172、Python 36/36（+32 测）；Lean 4.37.1 + Kani 6/6 + 2,557 状态 BFS 双绿。注：race_* 并发负载下偶发 2 次抖动，单独/7-crate 复跑全过。"
     },
     {
       "name": "17维技术能力成熟度",
       "weight": 25,
       "score": 80,
       "tone": "done",
-      "summary": "总分 136 / 170（均分 8.00 / 10）：LAN 7 节点 50 并发 100% 推动大规模 Swarm 7→8，v0.2.0 发布流水线与安装脚本推动商业化 3→4；16 项达 7–9 分，≤5 分短板仅剩商业化成熟度 4 分。"
+      "summary": "严格维持 136 / 170（均分 8.00 / 10，零自动涨分）：30 轮自举主攻技术债与下限加固，未新增多供应商核账或正式签名发布证据；16 项达 7–9 分，≤5 分短板仅剩商业化成熟度 4 分。"
     },
     {
       "name": "代码结构与可维护性",
       "weight": 20,
-      "score": 93,
+      "score": 97,
       "tone": "done",
-      "summary": "引擎仓 22 Crate / 348 个 .rs 文件 / 115,960 生产行（181,991 总行）+ Soma 客户端仓 13 Crate / 57,965 生产行（86,232 总行）；ACF 已冻结为 v1.0.0 只读快照；check_code_health 0 违规（已收紧 13 条棘轮，另有 2 条 long_fn 缩小提示待 --tighten）。"
+      "summary": "引擎仓 22 Crate / 382 个 .rs 文件 / 121,460 生产行（187,946 总行）；ACF 冻结为 v1.0.0 只读快照；prod_line_ceilings 9→0、inline_test 5→1、long_fn 39→21（main() 701L→41L）、ratchet_warns 4→0、prod unwrap 39→0、violations=0。扣分：余 21 项长函数（121–256L）与 29 条 >800L 软告警。"
     },
     {
       "name": "工程卫生与发布同步",
       "weight": 15,
       "score": 90,
       "tone": "done",
-      "summary": "双仓工作树干净且线性历史（无合并气泡），release.yml 与 SHA-256 校验安装器已就绪，axon_memory.py verify 一致。扣分：axon-rs 领先 origin/main 7 提交、axon-soma 领先 30 提交未推送，线上 :4771（PID 23052）仍运行 d0aad64，尚未打 v0.2.0 正式签名 tag。"
+      "summary": "5 个线性 Conventional Commits 快进合入本地 main，工作树与旧残余 wt_1eb2167193a2 已清理，axon_memory.py verify 一致。扣分：main 领先 origin/main 5 提交未推送，:4771 未热切至 ca8afe6，尚未打 v0.2.0 正式签名 tag。"
     }
   ],
   "pillars": [
@@ -193,97 +200,97 @@
     {
       "name": "axon-pool",
       "layer": "原生算力池与 /mcp 守护",
-      "files": 108,
-      "loc": 63347,
-      "tests": 308,
+      "files": 117,
+      "loc": 64698,
+      "tests": 312,
       "unsafe": 0,
-      "unwraps": 10,
-      "hotspot": "scheduler.rs (1,297) / scheduler/slot_exec.rs (1,244)",
-      "health": "尾延迟降权+只读防呆",
+      "unwraps": 0,
+      "hotspot": "worktree.rs (1,191) / cli_driver.rs (1,179)",
+      "health": "prod<1200+unwrap=0",
       "tone": "done"
     },
     {
       "name": "axon-cli",
       "layer": "接入与编排 CLI",
-      "files": 87,
-      "loc": 48556,
-      "tests": 203,
+      "files": 97,
+      "loc": 49383,
+      "tests": 208,
       "unsafe": 0,
-      "unwraps": 8,
-      "hotspot": "setup/hosts.rs (1,488) / harness/pool.rs (1,473)",
-      "health": "v3加固+Stop隔离",
+      "unwraps": 0,
+      "hotspot": "setup.rs (1,104) / hook_cmd.rs (1,046)",
+      "health": "main 41L+unwrap=0",
       "tone": "done"
     },
     {
       "name": "axon-swarm",
       "layer": "DAG 编排与多工作树",
       "files": 28,
-      "loc": 14656,
-      "tests": 103,
+      "loc": 14930,
+      "tests": 106,
       "unsafe": 0,
-      "unwraps": 6,
-      "hotspot": "worktree.rs (857) / orchestrator/wave_merge.rs (748)",
-      "health": "64上限+v3波次加固",
+      "unwraps": 0,
+      "hotspot": "orchestrator.rs (1,082) / worktree.rs (857)",
+      "health": "毒化锁恢复+unwrap=0",
       "tone": "done"
     },
     {
       "name": "axon-store",
       "layer": "SQLite WAL 账本与重放",
-      "files": 19,
-      "loc": 13309,
-      "tests": 39,
+      "files": 26,
+      "loc": 14177,
+      "tests": 51,
       "unsafe": 0,
       "unwraps": 0,
-      "hotspot": "pool_ledger.rs (1,363) / replay_projection.rs (1,338)",
-      "health": "槽位账本+遥测回写",
+      "hotspot": "store.rs (931) / scheduler/recovery.rs (801)",
+      "health": "3热点已拆+故障回归",
       "tone": "done"
     },
     {
       "name": "axon-core",
       "layer": "零 IO 状态机与 Kani 证明核",
       "files": 14,
-      "loc": 8436,
-      "tests": 30,
+      "loc": 8678,
+      "tests": 34,
       "unsafe": 0,
       "unwraps": 0,
       "hotspot": "kani_proofs.rs (1,005) / state.rs (652)",
-      "health": "Lean4+Kani6/6双绿",
+      "health": "Lean4+Kani+error测",
       "tone": "done"
     },
     {
       "name": "axon-context",
       "layer": "符号打包、折叠与差分读",
-      "files": 17,
-      "loc": 5077,
+      "files": 18,
+      "loc": 5193,
       "tests": 27,
       "unsafe": 0,
       "unwraps": 0,
-      "hotspot": "rust_index.rs (1,073) / symbol_pack.rs (621)",
-      "health": "新增symbol_pack",
+      "hotspot": "rust_index.rs (795) / symbol_pack.rs (621)",
+      "health": "lexer已拆+0长函数",
       "tone": "done"
     },
     {
       "name": "axon-router",
       "layer": "双字段正交池与极速路由",
-      "files": 11,
-      "loc": 5159,
-      "tests": 36,
+      "files": 12,
+      "loc": 5621,
+      "tests": 39,
       "unsafe": 0,
       "unwraps": 0,
       "hotspot": "online.rs (1,180) / v41_pool.rs (735)",
-      "health": "P95降权+无倒挂",
+      "health": "尾延迟边界+unwrap=0",
       "tone": "done"
     },
     {
       "name": "axon-security",
       "layer": "L0 预检、脱敏与只读探针",
-      "files": 6,
-      "loc": 3656,
-      "tests": 18,
+      "files": 8,
+      "loc": 3770,
+      "tests": 19,
       "unsafe": 0,
-      "unwraps": 1,
-      "hotspot": "l0_preflight.rs (1,391) / l0_command.rs (619)",
-      "health": "v3安全加固·零unsafe",
+      "unwraps": 0,
+      "hotspot": "l0_preflight/lexical.rs (718) / l0_command.rs (621)",
+      "health": "预检已拆+unwrap=0",
       "tone": "done"
     },
     {
@@ -302,24 +309,24 @@
       "name": "axon-bench",
       "layer": "冻结题库校验与执行器",
       "files": 8,
-      "loc": 2523,
+      "loc": 2588,
       "tests": 19,
       "unsafe": 0,
       "unwraps": 0,
-      "hotspot": "runner.rs (828) / schema.rs (431)",
-      "health": "健康稳固",
+      "hotspot": "runner.rs (893) / schema.rs (431)",
+      "health": "0长函数+unwrap=0",
       "tone": "done"
     },
     {
       "name": "axon-sandbox",
       "layer": "Windows LPAC + Job FFI",
-      "files": 8,
-      "loc": 2382,
-      "tests": 13,
-      "unsafe": 28,
-      "unwraps": 3,
-      "hotspot": "windows.rs (1,058) / lib.rs (390)",
-      "health": "唯一FFI舱+原生探针",
+      "files": 12,
+      "loc": 4018,
+      "tests": 22,
+      "unsafe": 34,
+      "unwraps": 0,
+      "hotspot": "windows.rs (1,136) / workspace_exec.rs (854)",
+      "health": "LPAC exec+unwrap=0",
       "tone": "done"
     },
     {
@@ -459,9 +466,9 @@
     {
       "prio": "P1",
       "tone": "todo",
-      "title": "推送双仓 origin/main、热切 :4771 至 56420a5 并收紧 2 条新缩小棘轮",
-      "detail": "axon-rs ahead 7、axon-soma ahead 30 待推送；在线守护进程 PID 23052 需热切以生效尾延迟降权与只读防呆，同时对 online.rs / v41_pool.rs 执行 --tighten。",
-      "cmd": "python -I -B -X utf8 scripts/check_code_health.py --tighten --sync-map"
+      "title": "推送 main（ahead 5）至 origin/main 并热切 :4771 至 ca8afe6",
+      "detail": "30 轮自举与 33 条棘轮收紧已合入本地 main；推送前确认远端 CI，:4771 空闲时重建重启守护进程以生效最新代码。",
+      "cmd": "git push origin main"
     },
     {
       "prio": "P1",
@@ -588,7 +595,7 @@
       ]
     },
     "nextGate": {
-      "整体架构设计": "按影响清单决定是否物理剥离已冻结的 axon-client-foundation/ 只读快照，并将余下 9 个棘轮上限文件（最大 1,488L）压至 1,200 行以下。",
+      "整体架构设计": "prod_line_ceilings 已清零（9→0）；下一步按影响清单决定是否物理剥离冻结的 axon-client-foundation/ 只读快照，并收窄剩余 21 项 long_fn_budgets（最大 256L）。",
       "多模型接入": "使用 4771 槽位账本与 OpenAI 兼容网关在 3+ 家商业供应商上完成同题集实测并勾稽最终账单。",
       "模型智能路由": "在 :4771 热切后于冻结留出集上量化 speed_first + P95 尾延迟降权 + 12s 对冲相对固定强模型的帕累托前沿。",
       "预算管理": "将外部供应商 CSV 账单自动对账链与 4771 槽位账本打通，验证重试、对冲取消与并发结算零偏差。",
