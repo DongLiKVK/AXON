@@ -620,6 +620,7 @@ impl PoolScheduler {
         guards
             .breaker
             .record_failure(is_probe, status_label != "cancelled");
+        let unbilled = is_unbilled(ep.cost_tier, failure_reason, &err_code);
         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         let _ = ledger.record_finish(&DispatchFinish {
             request_id: &meta.attempt_id,
@@ -629,9 +630,9 @@ impl PoolScheduler {
             total_tokens: None,
             cached_prompt_tokens: None,
             finish_reason: None,
-            cost_known: false,
-            cost_unit: None,
-            cost_amount: None,
+            cost_known: unbilled,
+            cost_unit: unbilled.then_some("pool_logical_units"),
+            cost_amount: unbilled.then_some(0),
             latency_ms: finish_ms.saturating_sub(now_ms),
             error_code: Some(&err_code),
             finished_at_ms: finish_ms,
@@ -645,7 +646,7 @@ impl PoolScheduler {
             routing_snapshot_sha256: meta.route_snap,
         });
         if let Some(ka) = kernel_attempt {
-            if is_unbilled(ep.cost_tier, failure_reason, &err_code) {
+            if unbilled {
                 let summary = release_summary(failure_reason, &err_code, meta.route_event_tag);
                 let _ = release_kernel_attempt(&mut ledger, ka, &summary, finish_ms);
             } else {

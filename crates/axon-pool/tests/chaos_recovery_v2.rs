@@ -527,7 +527,6 @@ data: [DONE]\n\n",
 }
 
 #[test]
-#[ignore = "repro: http_transport::SseAccumulator::into_result silently returns Ok(finish_reason=stop) on truncated EOF without data: [DONE] when parsed_events > 0"]
 fn repro_sse_truncated_eof_missing_done_silently_succeeds() {
     let msgs = vec![ChatMessage {
         role: "user".into(),
@@ -553,6 +552,158 @@ data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"half_only\"}}]}\n\n"
         res.is_err(),
         "SSE EOF without [DONE] or finish_reason must fail closed, got {res:?}"
     );
+}
+
+#[test]
+fn sse_finish_reason_without_done_marker_still_succeeds() {
+    let msgs = vec![ChatMessage {
+        role: "user".into(),
+        content: "ping".into(),
+    }];
+    let (port, srv) = spawn_scripted_http_server(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+data: {\"id\":\"c2\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+    );
+    let res = post_openai_chat_with_stream(
+        &format!("http://127.0.0.1:{port}/v1"),
+        None,
+        &BTreeMap::new(),
+        "mock-model",
+        &msgs,
+        None,
+        true,
+        5_000,
+        &AtomicBool::new(false),
+    )
+    .expect("SSE with finish_reason should succeed even without [DONE]");
+    srv.join().expect("srv");
+    assert_eq!(res.text, "ok");
+    assert_eq!(res.finish_reason, "stop");
+}
+
+#[test]
+fn replay_unbilled_invalid_request_with_route_snap_matches_ledger() {
+    use axon_core::{BudgetUnitSpec, Command, ExecutionStatus};
+    use axon_pool::ledger::{DispatchFinish, DispatchStart, PoolLedger};
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("replay_unbilled.db");
+    let mut ledger = PoolLedger::open(&db_path).expect("open ledger");
+    let run_id = "run_unbilled_snap";
+    let task_id = "task_unbilled_snap";
+    let att_id = "att_unbilled_snap";
+    let res_id = "res_unbilled_snap";
+    let snap = "3bd64bb59ab1ffda0aada9797b03ba9790b484bc7a42de98ea5b99f54cc63e88";
+    let snap_tag = "[route slot=cli:test snap=3bd64bb59ab1ffda]";
+    {
+        let store = ledger.store_mut();
+        store
+            .execute_command(
+                run_id,
+                Some("init-1"),
+                1_000,
+                Command::InitializeRun {
+                    budgets: vec![BudgetUnitSpec {
+                        unit: "pool_logical_units".into(),
+                        is_real_currency: false,
+                        initial: 100,
+                    }],
+                },
+            )
+            .expect("init");
+        store
+            .execute_command(
+                run_id,
+                Some("task-1"),
+                1_001,
+                Command::CreateTask {
+                    task_id: task_id.into(),
+                    title: "unbilled check".into(),
+                },
+            )
+            .expect("task");
+        store
+            .execute_command(
+                run_id,
+                Some("res-1"),
+                1_002,
+                Command::ReserveBudget {
+                    reservation_id: res_id.into(),
+                    task_id: task_id.into(),
+                    unit: "pool_logical_units".into(),
+                    amount: 10,
+                },
+            )
+            .expect("reserve");
+        store
+            .execute_command(
+                run_id,
+                Some("disp-1"),
+                1_003,
+                Command::DispatchAttempt {
+                    task_id: task_id.into(),
+                    attempt_id: att_id.into(),
+                    reservation_id: res_id.into(),
+                    baseline_commit: "pool-readonly".into(),
+                },
+            )
+            .expect("dispatch");
+    }
+    let mut start = DispatchStart::minimal(
+        att_id,
+        "cli_account",
+        "cli:test",
+        "gemini",
+        "auto",
+        "free_pool",
+        1_003,
+    );
+    start.run_id = Some(run_id);
+    start.task_id = Some(task_id);
+    start.attempt_id = Some(att_id);
+    start.reservation_id = Some(res_id);
+    start.routing_snapshot_sha256 = Some(snap);
+    ledger.record_start(&start).expect("record_start");
+
+    let mut fin = DispatchFinish::minimal(att_id, "failed", 1, 1_004);
+    fin.error_code = Some("invalid_request");
+    fin.failure_reason = Some("l0_rejected");
+    fin.cost_known = true;
+    fin.cost_unit = Some("pool_logical_units");
+    fin.cost_amount = Some(0);
+    fin.routing_snapshot_sha256 = Some(snap);
+    ledger.record_finish(&fin).expect("record_finish");
+
+    let summary = format!("cli_invalid_request {snap_tag}");
+    let store = ledger.store_mut();
+    store
+        .execute_command(
+            run_id,
+            Some("fin-rel-1"),
+            1_004,
+            Command::FinishExecution {
+                task_id: task_id.into(),
+                attempt_id: att_id.into(),
+                status: ExecutionStatus::Failed,
+                summary: summary.clone(),
+            },
+        )
+        .expect("finish exec");
+    store
+        .execute_command(
+            run_id,
+            Some("set0-1"),
+            1_004,
+            Command::SettleBudget {
+                reservation_id: res_id.into(),
+                actual_amount: 0,
+                note: Some(summary),
+            },
+        )
+        .expect("settle 0");
+    let report = store.replay_verify(run_id).expect("replay verify");
+    assert!(report.ok, "mismatches: {:?}", report.mismatches);
+    assert!(report.db_tables_match);
+    assert!(report.mismatches.is_empty());
 }
 
 #[test]

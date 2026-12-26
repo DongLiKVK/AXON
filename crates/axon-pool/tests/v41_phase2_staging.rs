@@ -353,7 +353,7 @@ fn wave_lease_contention_checkpoint_release_and_stale_epoch_reap() {
         updated_at_ms: 1_200,
     };
     let released = ledger
-        .save_mission_checkpoint_and_release_leases(&cp)
+        .save_mission_checkpoint_and_release_leases(&cp, "epoch-1")
         .expect("save checkpoint and release leases");
     assert_eq!(released, 2);
     assert_eq!(

@@ -725,6 +725,9 @@ impl PoolScheduler {
             fin.error_code = Some("invalid_request");
             fin.failure_class = Some(DispatchFailureClass::Capability.as_str());
             fin.failure_reason = Some("l0_rejected");
+            fin.cost_known = true;
+            fin.cost_unit = Some("pool_logical_units");
+            fin.cost_amount = Some(0);
             fin.timings = timings;
             fin.routing_reason = state.route_reason();
             fin.routing_snapshot_sha256 = state.route_snap();

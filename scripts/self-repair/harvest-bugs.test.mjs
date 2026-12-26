@@ -414,3 +414,45 @@ test('parseCliArgs validates flags and requires --out-dir unless --dry-run', () 
   assert.equal(dry.json, true);
   assert.throws(() => parseCliArgs(['--max-tasks', '0', '--dry-run']), /positive integer/);
 });
+
+test('harvestBugs caps multi-file problem.json below 16384 UTF-8 bytes', () => {
+  const work = mkdtempSync(join(tmpdir(), 'axon-harvest-cap-'));
+  const repo = join(work, 'repo');
+  const outDir = join(work, 'out');
+  try {
+    mkdirSync(join(repo, 'scripts'), { recursive: true });
+    const git = (...args) => {
+      const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+    };
+    git('init');
+    git('config', 'user.email', 't@example.com');
+    git('config', 'user.name', 'Test');
+    const bigBody = (tag) => Array.from({ length: 180 }, (_, i) => `export const ${tag}_${i} = "${'x'.repeat(60)}";`).join('\n') + '\n';
+    writeFileSync(join(repo, 'scripts', 'alpha.mjs'), bigBody('alpha'), 'utf8');
+    writeFileSync(join(repo, 'scripts', 'beta.mjs'), bigBody('beta'), 'utf8');
+    writeFileSync(join(repo, 'scripts', 'gamma.mjs'), bigBody('gamma'), 'utf8');
+    writeFileSync(join(repo, 'scripts', 'alpha.test.mjs'), 'import assert from "node:assert/strict";\n', 'utf8');
+    git('add', '.');
+    git('commit', '-m', 'chore: seed large multi-file repo');
+
+    writeFileSync(join(repo, 'scripts', 'alpha.mjs'), bigBody('alpha').replace('alpha_5 =', 'alpha_5 = true ? "y" :'), 'utf8');
+    writeFileSync(join(repo, 'scripts', 'beta.mjs'), bigBody('beta').replace('beta_5 =', 'beta_5 = true ? "y" :'), 'utf8');
+    writeFileSync(join(repo, 'scripts', 'gamma.mjs'), bigBody('gamma').replace('gamma_5 =', 'gamma_5 = true ? "y" :'), 'utf8');
+    writeFileSync(
+      join(repo, 'scripts', 'alpha.test.mjs'),
+      'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("caps_multi_file_ok", () => { assert.ok(true); });\n',
+      'utf8',
+    );
+    git('add', '.');
+    git('commit', '-m', 'fix(scripts): guard large multi-file update');
+
+    const res = harvestBugs({ repoPath: repo, maxTasks: 5, outDir });
+    assert.equal(res.tasks.length, 1);
+    const problemJson = JSON.stringify(res.tasks[0].problem, null, 2);
+    assert.ok(Buffer.byteLength(problemJson, 'utf8') < 16_384, `expected < 16384 bytes, got ${Buffer.byteLength(problemJson, 'utf8')}`);
+    assert.match(res.tasks[0].problem.source, /\[truncated to fit budget\]/);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});

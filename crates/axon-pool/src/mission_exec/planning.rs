@@ -198,7 +198,7 @@ pub(super) fn resolve_target_files(
             r.stage_summary = "awaiting target file clarification".to_string();
         })
         .unwrap_or_else(|| rec.clone());
-    save_checkpoint(&rt.scheduler, &updated, "needs_action")?;
+    save_checkpoint(&rt.scheduler, &updated, "needs_action", &rt.daemon_epoch)?;
     Ok(None)
 }
 
@@ -299,7 +299,7 @@ pub(super) fn acquire_leases_with_retry(
                     r.needs_action = Some(na);
                     r.stage_summary = format!("lease contended on `{conflicting_path}`");
                 }) {
-                    save_checkpoint(&rt.scheduler, &updated, "needs_action")?;
+                    save_checkpoint(&rt.scheduler, &updated, "needs_action", &rt.daemon_epoch)?;
                 }
                 return Ok(false);
             }
@@ -460,6 +460,7 @@ pub(super) fn save_checkpoint(
     scheduler: &PoolScheduler,
     rec: &MissionRecord,
     status: &str,
+    daemon_epoch: &str,
 ) -> Result<(), String> {
     let state_json = serde_json::to_string(rec).map_err(|e| e.to_string())?;
     let row = MissionCheckpointRow {
@@ -472,7 +473,7 @@ pub(super) fn save_checkpoint(
     };
     let mut ledger = scheduler.ledger.lock().unwrap_or_else(|e| e.into_inner());
     ledger
-        .save_mission_checkpoint_and_release_leases(&row)
+        .save_mission_checkpoint_and_release_leases(&row, daemon_epoch)
         .map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -485,10 +486,14 @@ pub(super) fn delete_checkpoint(scheduler: &PoolScheduler, mission_id: &str) -> 
     Ok(())
 }
 
-pub(super) fn release_leases(scheduler: &PoolScheduler, mission_id: &str) -> Result<(), String> {
+pub(super) fn release_leases(
+    scheduler: &PoolScheduler,
+    mission_id: &str,
+    daemon_epoch: &str,
+) -> Result<(), String> {
     let ledger = scheduler.ledger.lock().unwrap_or_else(|e| e.into_inner());
     ledger
-        .release_mission_leases(mission_id)
+        .release_mission_leases(mission_id, daemon_epoch)
         .map_err(|e| e.to_string())?;
     Ok(())
 }

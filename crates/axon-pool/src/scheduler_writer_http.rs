@@ -51,6 +51,7 @@ fn record_http_failure_finish(
     attempt_id: &str,
     decision: &crate::scheduler_writer_policy::HttpWriterFailureDecision,
     werr: &HttpWriterError,
+    reconciled: Option<&crate::write_receipt_reconcile::WriteReceiptReconciliation>,
     cost_known: bool,
     cost_unit: Option<&str>,
     cost_amount: Option<u64>,
@@ -59,6 +60,23 @@ fn record_http_failure_finish(
     route: RouteMetaRef<'_>,
     finish_ms: u64,
 ) {
+    let is_unbilled_release = matches!(
+        decision.kernel,
+        KernelSettlementAction::ReleaseUnbilled { .. }
+    ) && reconciled.is_none_or(|r| {
+        r.verdict != crate::write_receipt_reconcile::WriteReceiptVerdict::Indeterminate
+    });
+    let fin_cost_known = cost_known || is_unbilled_release;
+    let fin_cost_unit = if is_unbilled_release && !cost_known {
+        Some("pool_logical_units")
+    } else {
+        cost_unit
+    };
+    let fin_cost_amount = if is_unbilled_release && !cost_known {
+        Some(0)
+    } else {
+        cost_amount
+    };
     if let Some(sig) = werr.failure_signature.as_deref() {
         let _ = ledger.record_failure_signature(attempt_id, sig, true);
     }
@@ -70,9 +88,9 @@ fn record_http_failure_finish(
         total_tokens: werr.usage.total_tokens,
         cached_prompt_tokens: werr.usage.cached_tokens,
         finish_reason: None,
-        cost_known,
-        cost_unit,
-        cost_amount,
+        cost_known: fin_cost_known,
+        cost_unit: fin_cost_unit,
+        cost_amount: fin_cost_amount,
         latency_ms: werr.latency_ms,
         error_code: Some(&decision.err_code),
         finished_at_ms: finish_ms,
@@ -436,6 +454,7 @@ impl PoolScheduler {
                 attempt_id,
                 &decision,
                 &werr,
+                reconciled.as_ref(),
                 cost_known,
                 cost_unit,
                 cost_amount,

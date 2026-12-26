@@ -264,7 +264,7 @@ struct SseAccumulator {
     response_id: String,
     model: String,
     text: String,
-    finish_reason: String,
+    finish_reason: Option<String>,
     usage: UsageReport,
     parsed_events: usize,
     done: bool,
@@ -277,7 +277,7 @@ impl SseAccumulator {
             response_id: String::new(),
             model: fallback_model.to_string(),
             text: String::new(),
-            finish_reason: "stop".to_string(),
+            finish_reason: None,
             usage: UsageReport::unknown("sse_usage_omitted"),
             parsed_events: 0,
             done: false,
@@ -334,7 +334,7 @@ impl SseAccumulator {
             if let Some(fr) = choice["finish_reason"].as_str()
                 && !fr.is_empty()
             {
-                self.finish_reason = fr.to_string();
+                self.finish_reason = Some(fr.to_string());
             }
         }
         Ok(false)
@@ -346,6 +346,11 @@ impl SseAccumulator {
                 "SSE stream ended without any data events".into(),
             ));
         }
+        if !self.done && self.finish_reason.is_none() {
+            return Err(PoolError::InvalidResponse(
+                "SSE stream truncated before [DONE] or finish_reason".into(),
+            ));
+        }
         let model = if self.model.is_empty() {
             self.fallback_model
         } else {
@@ -355,7 +360,7 @@ impl SseAccumulator {
             response_id: self.response_id,
             model,
             text: self.text,
-            finish_reason: self.finish_reason,
+            finish_reason: self.finish_reason.unwrap_or_else(|| "stop".to_string()),
             usage: self.usage,
             latency_ms,
         })
@@ -396,7 +401,7 @@ fn read_sse_chunked<R: BufRead>(
         let header = match read_line_bounded(reader, deadline, cancel) {
             Ok(h) => h,
             Err(PoolError::Http { message, .. })
-                if (acc.done || acc.parsed_events > 0)
+                if (acc.done || acc.finish_reason.is_some())
                     && message.to_ascii_lowercase().contains("unexpected") =>
             {
                 break;
@@ -425,7 +430,7 @@ fn read_sse_chunked<R: BufRead>(
         let chunk = match read_exact_with_deadline(reader, chunk_len, deadline, cancel) {
             Ok(c) => c,
             Err(PoolError::Http { message, .. })
-                if (acc.done || acc.parsed_events > 0)
+                if (acc.done || acc.finish_reason.is_some())
                     && message.to_ascii_lowercase().contains("unexpected") =>
             {
                 break;
@@ -453,7 +458,7 @@ fn read_sse_plain<R: BufRead>(
         let line = match read_line_bounded(reader, deadline, cancel) {
             Ok(l) => l,
             Err(PoolError::Http { message, .. })
-                if (acc.done || acc.parsed_events > 0)
+                if (acc.done || acc.finish_reason.is_some())
                     && message.to_ascii_lowercase().contains("unexpected") =>
             {
                 break;

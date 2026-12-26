@@ -9,6 +9,8 @@ const DEFAULT_MAX_TASKS = 25;
 const TARGET_MIN_TASKS = 20;
 const DEFAULT_CONTEXT_LINES = 25;
 const DEFAULT_MAX_SLICE_LINES = 240;
+const DEFAULT_MAX_TOTAL_SOURCE_BYTES = 6_000;
+const TRUNCATE_MARKER = '\n// ... [truncated to fit budget]';
 const MIN_FINGERPRINT_LINE_CHARS = 20;
 const MIN_TEST_NAME_CHARS = 6;
 const DEFAULT_MAX_ATTEMPTS = 2;
@@ -558,9 +560,62 @@ export function scanFixCommits(repoPath = '.', { rev = 'HEAD' } = {}) {
   };
 }
 
+function truncateUtf8Bytes(text, maxBytes) {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  const markerBytes = Buffer.byteLength(TRUNCATE_MARKER, 'utf8');
+  const limit = Math.max(0, maxBytes - markerBytes);
+  if (limit === 0) return text.slice(0, 0);
+  const lines = text.split('\n');
+  const kept = [];
+  let used = 0;
+  for (const line of lines) {
+    const cost = Buffer.byteLength(line, 'utf8') + (kept.length > 0 ? 1 : 0);
+    if (used + cost > limit) break;
+    kept.push(line);
+    used += cost;
+  }
+  if (kept.length === 0) {
+    const buf = Buffer.from(text, 'utf8').subarray(0, limit);
+    return buf.toString('utf8').replace(/\uFFFD+$/g, '') + TRUNCATE_MARKER;
+  }
+  return kept.join('\n') + TRUNCATE_MARKER;
+}
+
+function capSourcesToByteBudget(allowFiles, sourcesMap, maxTotalBytes = DEFAULT_MAX_TOTAL_SOURCE_BYTES) {
+  const capped = { ...sourcesMap };
+  const formatVisible = map => (allowFiles.length === 1
+    ? map[allowFiles[0]]
+    : allowFiles.map(f => `// === FILE: ${f} ===\n${map[f]}`).join('\n\n'));
+
+  let visible = formatVisible(capped);
+  if (Buffer.byteLength(visible, 'utf8') <= maxTotalBytes) {
+    return { sourcesMap: capped, visibleSource: visible };
+  }
+
+  const overhead = allowFiles.length === 1
+    ? 0
+    : Buffer.byteLength(
+      allowFiles.map(f => `// === FILE: ${f} ===\n`).join('\n\n'),
+      'utf8',
+    );
+  const perFileBudget = Math.max(
+    160,
+    Math.floor((Math.max(256, maxTotalBytes - overhead)) / Math.max(1, allowFiles.length)),
+  );
+  for (const f of allowFiles) {
+    capped[f] = truncateUtf8Bytes(capped[f], perFileBudget);
+  }
+  visible = formatVisible(capped);
+  if (Buffer.byteLength(visible, 'utf8') > maxTotalBytes) {
+    visible = truncateUtf8Bytes(visible, maxTotalBytes);
+  }
+  return { sourcesMap: capped, visibleSource: visible };
+}
+
 function buildTaskFromCommit(repoPath, commit, options = {}) {
   const contextLines = options.contextLines ?? DEFAULT_CONTEXT_LINES;
   const maxSliceLines = options.maxSliceLines ?? DEFAULT_MAX_SLICE_LINES;
+  const maxTotalSourceBytes = options.maxTotalSourceBytes ?? DEFAULT_MAX_TOTAL_SOURCE_BYTES;
   const allowFiles = commit.allowFiles;
   const taskId = deriveTaskId(commit.sha, allowFiles, commit.tier);
 
@@ -589,9 +644,11 @@ function buildTaskFromCommit(repoPath, commit, options = {}) {
   }
 
   const combinedSourceDiff = sourceDiffs.join('\n');
-  const visibleSource = allowFiles.length === 1
-    ? sourcesMap[allowFiles[0]]
-    : allowFiles.map(f => `// === FILE: ${f} ===\n${sourcesMap[f]}`).join('\n\n');
+  const { sourcesMap: budgetedSourcesMap, visibleSource } = capSourcesToByteBudget(
+    allowFiles,
+    sourcesMap,
+    maxTotalSourceBytes,
+  );
 
   const hiddenTests = {};
   for (const tf of commit.testFiles) {
@@ -642,7 +699,7 @@ function buildTaskFromCommit(repoPath, commit, options = {}) {
       : 'No tools, files or delegation. Return only a JSON object. Provide exact literal substring replacements for the affected files. No Markdown or explanation.',
     format: { edits: formatEdits },
     source: visibleSource,
-    ...(allowFiles.length > 1 ? { sources: sourcesMap } : {}),
+    ...(allowFiles.length > 1 ? { sources: budgetedSourcesMap } : {}),
   };
 
   const leakMarkers = [

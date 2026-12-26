@@ -176,30 +176,35 @@ impl SqliteStore {
         Ok(WaveLeaseAcquisition::Acquired(records))
     }
 
-    /// Release all leases held by a specific mission wave.
+    /// Release all leases held by a specific mission wave matching `daemon_epoch`.
     pub fn release_wave_leases(
         &self,
         mission_id: &str,
         wave_idx: u32,
+        daemon_epoch: &str,
     ) -> Result<usize, StoreError> {
         if self.read_only {
             return Err(read_only_err());
         }
         let deleted = self.conn.execute(
-            "DELETE FROM wave_file_leases WHERE mission_id = ?1 AND wave_idx = ?2",
-            params![mission_id, i64::from(wave_idx)],
+            "DELETE FROM wave_file_leases WHERE mission_id = ?1 AND wave_idx = ?2 AND daemon_epoch = ?3",
+            params![mission_id, i64::from(wave_idx), daemon_epoch],
         )?;
         Ok(deleted)
     }
 
-    /// Release all leases held by `mission_id` across all waves.
-    pub fn release_mission_leases(&self, mission_id: &str) -> Result<usize, StoreError> {
+    /// Release all leases held by `mission_id` across all waves matching `daemon_epoch`.
+    pub fn release_mission_leases(
+        &self,
+        mission_id: &str,
+        daemon_epoch: &str,
+    ) -> Result<usize, StoreError> {
         if self.read_only {
             return Err(read_only_err());
         }
         let deleted = self.conn.execute(
-            "DELETE FROM wave_file_leases WHERE mission_id = ?1",
-            params![mission_id],
+            "DELETE FROM wave_file_leases WHERE mission_id = ?1 AND daemon_epoch = ?2",
+            params![mission_id, daemon_epoch],
         )?;
         Ok(deleted)
     }
@@ -244,10 +249,11 @@ impl SqliteStore {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    /// Atomically upsert a mission checkpoint and release all wave leases for that mission.
+    /// Atomically upsert a mission checkpoint and release all wave leases for that mission matching `daemon_epoch`.
     pub fn save_mission_checkpoint_and_release_leases(
         &mut self,
         checkpoint: &MissionCheckpointRow,
+        daemon_epoch: &str,
     ) -> Result<usize, StoreError> {
         if self.read_only {
             return Err(read_only_err());
@@ -276,8 +282,8 @@ impl SqliteStore {
             ],
         )?;
         let deleted = tx.execute(
-            "DELETE FROM wave_file_leases WHERE mission_id = ?1",
-            params![&checkpoint.mission_id],
+            "DELETE FROM wave_file_leases WHERE mission_id = ?1 AND daemon_epoch = ?2",
+            params![&checkpoint.mission_id, daemon_epoch],
         )?;
         tx.commit()?;
         Ok(deleted)

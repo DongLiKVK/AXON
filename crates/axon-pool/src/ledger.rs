@@ -477,12 +477,25 @@ impl PoolLedger {
         )?)
     }
 
-    pub fn release_wave_leases(&self, mission_id: &str, wave_idx: u32) -> Result<usize, PoolError> {
-        Ok(self.store().release_wave_leases(mission_id, wave_idx)?)
+    pub fn release_wave_leases(
+        &self,
+        mission_id: &str,
+        wave_idx: u32,
+        daemon_epoch: &str,
+    ) -> Result<usize, PoolError> {
+        Ok(self
+            .store()
+            .release_wave_leases(mission_id, wave_idx, daemon_epoch)?)
     }
 
-    pub fn release_mission_leases(&self, mission_id: &str) -> Result<usize, PoolError> {
-        Ok(self.store().release_mission_leases(mission_id)?)
+    pub fn release_mission_leases(
+        &self,
+        mission_id: &str,
+        daemon_epoch: &str,
+    ) -> Result<usize, PoolError> {
+        Ok(self
+            .store()
+            .release_mission_leases(mission_id, daemon_epoch)?)
     }
 
     pub fn reap_stale_epoch_leases(&self, current_daemon_epoch: &str) -> Result<usize, PoolError> {
@@ -499,10 +512,11 @@ impl PoolLedger {
     pub fn save_mission_checkpoint_and_release_leases(
         &mut self,
         checkpoint: &axon_store::MissionCheckpointRow,
+        daemon_epoch: &str,
     ) -> Result<usize, PoolError> {
         Ok(self
             .store_mut()
-            .save_mission_checkpoint_and_release_leases(checkpoint)?)
+            .save_mission_checkpoint_and_release_leases(checkpoint, daemon_epoch)?)
     }
 
     pub fn load_mission_checkpoint(

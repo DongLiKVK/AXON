@@ -148,7 +148,7 @@ pub fn start_mission(rt: &MissionRuntime<'_>, input: MissionRunInput) -> Result<
         rec.stage_summary = "awaiting cost gate approval".to_string();
         rec.needs_action = Some(na.clone());
         rt.missions.insert_mission(rec.clone());
-        save_checkpoint(rt.scheduler, &rec, "needs_action")?;
+        save_checkpoint(rt.scheduler, &rec, "needs_action", rt.daemon_epoch)?;
         return Ok(json!({
             "ok": true, "missionId": mission_id, "state": "needs_action",
             "phase": "checkpoint_saved", "fastPathUsed": fast_path_used,
@@ -194,7 +194,7 @@ pub fn steer_mission(
             let head = rec.base_head.as_deref().unwrap_or("HEAD");
             let (_, new_ref) = archive_and_reset_staging(repo, mission_id, wall_now_ms(), head)
                 .map_err(|e| e.to_string())?;
-            let _ = release_leases(rt.scheduler, mission_id);
+            let _ = release_leases(rt.scheduler, mission_id, rt.daemon_epoch);
             rt.missions.update(mission_id, |r| {
                 r.staging_ref = Some(new_ref);
                 r.changed_files.clear();
@@ -231,7 +231,7 @@ pub fn pause_mission(
             r.stage_summary = "paused by user".to_string();
         })
         .unwrap_or(rec);
-    save_checkpoint(rt.scheduler, &updated, "paused")?;
+    save_checkpoint(rt.scheduler, &updated, "paused", rt.daemon_epoch)?;
     Ok(json!({
         "ok": true, "missionId": mission_id, "state": "needs_action", "phase": "checkpoint_saved"
     }))
@@ -251,7 +251,7 @@ pub fn resume_mission(
     if approval == Some(ApprovalChoice::Deny) {
         rt.missions
             .grant_approval(mission_id, &sid, ApprovalChoice::Deny, COST_GATE_KIND, &day);
-        let _ = release_leases(rt.scheduler, mission_id);
+        let _ = release_leases(rt.scheduler, mission_id, rt.daemon_epoch);
         let _ = delete_checkpoint(rt.scheduler, mission_id);
         rt.missions.update(mission_id, |r| {
             r.phase = MissionPhase::Cancelled;
@@ -342,7 +342,7 @@ pub fn cancel_mission(
         return Err(format!("unknown mission `{mission_id}`"));
     }
     cancel_if_present(rt, mission_id);
-    let _ = release_leases(rt.scheduler, mission_id);
+    let _ = release_leases(rt.scheduler, mission_id, rt.daemon_epoch);
     let _ = delete_checkpoint(rt.scheduler, mission_id);
     rt.missions.update(mission_id, |r| {
         r.phase = MissionPhase::Cancelled;
@@ -362,7 +362,7 @@ fn spawn_mission_worker(
     let owned = OwnedMissionRuntime::from_ref(rt);
     thread::spawn(move || {
         if let Err(err) = execute_mission_pipeline(&owned, &mission_id, is_high_risk, fp, &cancel) {
-            let _ = release_leases(&owned.scheduler, &mission_id);
+            let _ = release_leases(&owned.scheduler, &mission_id, &owned.daemon_epoch);
             let is_cancelled = cancel.load(Ordering::SeqCst);
             owned.missions.update(&mission_id, |r| {
                 if !r.phase.is_terminal() && r.phase != MissionPhase::CheckpointSaved {
@@ -454,7 +454,7 @@ fn execute_mission_pipeline(
         match run_writer_with_replan(&ctx, &base_prompt, &mut owned_files, &mut api_guard) {
             Ok(res) => res,
             Err(err) => {
-                let _ = release_leases(&rt.scheduler, mission_id);
+                let _ = release_leases(&rt.scheduler, mission_id, &rt.daemon_epoch);
                 return Err(err);
             }
         };
@@ -467,7 +467,7 @@ fn execute_mission_pipeline(
         habits.as_deref(),
         is_high_risk,
     )?;
-    let _ = release_leases(&rt.scheduler, mission_id);
+    let _ = release_leases(&rt.scheduler, mission_id, &rt.daemon_epoch);
     if diverged {
         return Ok(());
     }
@@ -547,7 +547,7 @@ fn replan_after_api_change(
     )
     .map_err(|e| e.to_string())?;
     wt.cleanup();
-    let _ = release_leases(&ctx.rt.scheduler, &ctx.rec.mission_id);
+    let _ = release_leases(&ctx.rt.scheduler, &ctx.rec.mission_id, &ctx.rt.daemon_epoch);
     if replan_round > MAX_REPLAN_ROUNDS {
         return Err("public API changed and replan round limit exceeded".to_string());
     }

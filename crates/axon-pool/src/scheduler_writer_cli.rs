@@ -607,6 +607,9 @@ impl PoolScheduler {
             fin.error_code = Some(&decision.err_code);
             fin.failure_class = Some(decision.failure_class.as_str());
             fin.failure_reason = Some(decision.failure_reason);
+            fin.cost_known = true;
+            fin.cost_unit = Some("pool_logical_units");
+            fin.cost_amount = Some(0);
             fin.timings = timings;
             fin.routing_reason = meta.route.reason;
             fin.routing_snapshot_sha256 = meta.route.snapshot_sha256;

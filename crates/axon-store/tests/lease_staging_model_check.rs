@@ -593,7 +593,7 @@ fn sqlite_store_real_lease_and_recovery_cross_check() {
         updated_at_ms: 1_200,
     };
     let released = store
-        .save_mission_checkpoint_and_release_leases(&cp)
+        .save_mission_checkpoint_and_release_leases(&cp, "epoch-1")
         .expect("checkpoint and release");
     assert_eq!(released, 3);
     assert_eq!(
@@ -692,7 +692,9 @@ fn sqlite_store_real_lease_and_recovery_cross_check() {
     store
         .complete_leased_task(&live_lease, QueueStatus::Completed, None, 1_800)
         .expect("complete w2");
-    store.release_wave_leases("m3", 0).expect("release m3");
+    store
+        .release_wave_leases("m3", 0, "epoch-2")
+        .expect("release m3");
     drop(store);
 
     // 6. Reopen from disk and confirm zero ghost leases and intact replay.
@@ -711,7 +713,6 @@ fn sqlite_store_real_lease_and_recovery_cross_check() {
 }
 
 #[test]
-#[ignore = "repro: mission_leases::release_wave_leases lacks daemon_epoch fencing"]
 fn repro_release_wave_leases_lacks_daemon_epoch_fence() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo_root = tmp.path().join("repo");
@@ -732,8 +733,9 @@ fn repro_release_wave_leases_lacks_daemon_epoch_fence() {
         WaveLeaseAcquisition::Acquired(_)
     ));
 
-    // Simulates delayed cleanup from old daemon epoch-1 calling release_wave_leases("m1", 0).
-    let _ = store.release_wave_leases("m1", 0).unwrap();
+    // Delayed cleanup from old daemon epoch-1 must NOT delete live epoch-2 leases.
+    assert_eq!(store.release_wave_leases("m1", 0, "epoch-1").unwrap(), 0);
+    assert_eq!(store.release_mission_leases("m1", "epoch-1").unwrap(), 0);
     let active = store.list_active_leases(Some(&repo_root)).unwrap();
     assert_eq!(
         active.len(),
@@ -741,4 +743,8 @@ fn repro_release_wave_leases_lacks_daemon_epoch_fence() {
         "stale epoch-1 release deleted live epoch-2 wave lease"
     );
     assert_eq!(active[0].daemon_epoch, "epoch-2");
+
+    // Current daemon epoch-2 release removes its own lease cleanly.
+    assert_eq!(store.release_wave_leases("m1", 0, "epoch-2").unwrap(), 1);
+    assert!(store.list_active_leases(Some(&repo_root)).unwrap().is_empty());
 }

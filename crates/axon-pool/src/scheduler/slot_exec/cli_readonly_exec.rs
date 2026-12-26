@@ -551,10 +551,20 @@ impl PoolScheduler {
             fin.error_code = Some("invalid_request");
             fin.failure_class = Some(DispatchFailureClass::Capability.as_str());
             fin.failure_reason = Some("l0_rejected");
+            fin.cost_known = true;
+            fin.cost_unit = Some("pool_logical_units");
+            fin.cost_amount = Some(0);
+            fin.routing_reason = meta.route_reason;
+            fin.routing_snapshot_sha256 = meta.route_snap;
             fin.timings = timings;
             let _ = ledger.record_finish(&fin);
             if let Some(ka) = kernel_attempt {
-                let _ = release_kernel_attempt(&mut ledger, ka, "cli_invalid_request", finish_ms);
+                let summary = if meta.route_event_tag.is_empty() {
+                    "cli_invalid_request".to_string()
+                } else {
+                    format!("cli_invalid_request {}", meta.route_event_tag)
+                };
+                let _ = release_kernel_attempt(&mut ledger, ka, &summary, finish_ms);
             }
             return Err(err);
         }
