@@ -2,12 +2,12 @@
   "evaluatedAt": "2026-12-26 17:30 (UTC+9)",
   "commit": "ca8afe6",
   "fullCommit": "ca8afe630effbf40787aa51fc076b0467a72b121",
-  "describe": "v0.2.0-rc.1-186-gca8afe6",
-  "binarySha256": "BC88E9A41362371F (main@d0aad64 release daemon, PID 23052; main ahead 7)",
+  "describe": "v0.2.0-pre-public (12 crates, ACF removed)",
+  "binarySha256": "pending v0.2.0 release build",
   "overallScore": 91.5,
   "grade": "A",
-  "verdict": "截至 main@ca8afe6（91.5 / A，17 维严格维持 136/170 零虚涨）：30 轮免费池自举迭代（34/34 切片 100% free_pool）已整理为 5 个线性提交合入 main；prod_line_ceilings 9→0、inline_test 5→1（仅冻结 ACF）、long_fn 39→21、ratchet_warns 4→0、非测试生产 unwrap() 39→0；盲修 4/4 首中（8/8 隐藏绿），3 代进化 3 promoted 并修复冻结 ACF 越界拦截。待推送 origin/main、热切 :4771 及推进商业化/多供应商长周期核账。",
-  "headline": "30 轮免费池自举合入 main：prod=0、unwrap=0、盲修 4/4 首中，总评 91.5 / A",
+  "verdict": "截至 main@ca8afe6 + 公开前整理（v0.2.0，91.5 / A，17 维严格维持 136/170 零虚涨）：30 轮免费池自举已整理合入 main；公开前已完成物理剥离 axon-client-foundation（12 个纯引擎 crate）、Cargo 升 0.2.0 与公开元数据、补齐 SECURITY.md/CODE_OF_CONDUCT.md/Issue 模板/Fork PR Windows CI 及全仓路径与槽位脱敏；prod=0、inline_test=0、long_fn=19、非测试生产 unwrap()=0。待推送 origin/main、打 v0.2.0 tag 及切换仓库可见性。",
+  "headline": "公开前就绪（v0.2.0）：12 crate 纯引擎、prod=0、inline_test=0、unwrap=0，总评 91.5 / A",
   "violations": 0,
   "retrospective": {
     "updatedAt": "2026-12-26 17:30 · main@ca8afe6",
@@ -90,7 +90,7 @@
     "gaps": [
       {
         "prio": "P1",
-        "title": "main 领先 origin/main 5 提交，:4771 待热切新二进制",
+        "title": "本地 main 尚有未推送提交，:4771 待热切新二进制",
         "detail": "ca8afe6（整理后的 5 个自举提交）仅合入本地 main，尚未推送 origin/main 或热切线上守护进程；另需关注 ai_superpowers_wave_b::race_* 并发下偶发抖动。"
       },
       {
@@ -105,8 +105,8 @@
       },
       {
         "prio": "P2",
-        "title": "商业化仍处 v0.2.0-rc.1 未发正式签名版（4/10）",
-        "detail": "唯一 ≤5 分短板：release.yml 与安装脚本已就绪，仍缺 Cargo.toml 升 0.2.0、正式签名 tag、Soma Tauri v2 安装包及外部留存用户数据。"
+        "title": "v0.2.0 正式签名版与外部留存验证仍待发布（4/10）",
+        "detail": "公开必补包（SECURITY/CoC/Issue 模板/Fork PR Windows CI/脱敏/Cargo 0.2.0）已就绪；仍待推送 origin/main、打 v0.2.0 tag、配置签名证书及收集外部留存数据。"
       }
     ]
   },
@@ -144,7 +144,7 @@
       "weight": 15,
       "score": 90,
       "tone": "done",
-      "summary": "5 个线性 Conventional Commits 快进合入本地 main，工作树与旧残余 wt_1eb2167193a2 已清理，axon_memory.py verify 一致。扣分：main 领先 origin/main 5 提交未推送，:4771 未热切至 ca8afe6，尚未打 v0.2.0 正式签名 tag。"
+      "summary": "5 个线性 Conventional Commits 快进合入本地 main，工作树与旧残余 wt_1eb2167193a2 已清理，axon_memory.py verify 一致。扣分：本地 main 尚有未推送提交，:4771 未热切至 ca8afe6，尚未打 v0.2.0 正式签名 tag。"
     }
   ],
   "pillars": [
@@ -155,7 +155,7 @@
         "预算管理",
         "形式化验证"
       ],
-      "note": "ACF 冻结收口 + 13 条棘轮收紧 + Soma 三大热点清零 + GitHub CI / axon-lab 双重 Lean4 + Kani 6/6 全绿（均分 8.67）"
+      "note": "prod_line_ceilings 9→0（33 条棘轮收紧）+ pool_ledger/replay_projection/scheduler 拆解 + ACF 冻结只读快照 + GitHub CI / axon-lab 双重 Lean4 + Kani 6/6 全绿（均分 8.67）"
     },
     {
       "name": "推理接入、路由与上下文",
@@ -164,7 +164,7 @@
         "模型智能路由",
         "上下文优化"
       ],
-      "note": "/v1/chat/completions 网关 + P95 尾延迟/超时率动态降权 + symbol_pack/referenceFiles 直喂 + 槽位账本抽屉（均分 8.00）"
+      "note": "/v1/chat/completions 网关 + P95 尾延迟降权与 tail_latency_boundaries.rs（4→5/兜底/20 次探测）+ rust_index/lexer.rs 拆解与 symbol_pack/referenceFiles 直喂（均分 8.00）"
     },
     {
       "name": "并发执行、沙箱与容错恢复",
@@ -175,7 +175,7 @@
         "故障恢复",
         "Windows 沙箱"
       ],
-      "note": "LAN 7/7 节点 cap=24/32/50 全 100%（513.52 tok/s）+ standby 断言加固 + LPAC 500/500 + 硬核增强 v3（均分 8.60）"
+      "note": "LAN 7/7 节点 cap=24/32/50 全 100%（513.52 tok/s）+ 生产 unwrap() 39→0 + fault_recovery_boundaries.rs + LPAC 受管 exec 与边界测试（均分 8.60）"
     },
     {
       "name": "自举闭环与自治进化",
@@ -184,7 +184,7 @@
         "自主生成自身修复",
         "自动版本进化"
       ],
-      "note": "7 代自进化 11 次合入 (+33 测例) + 盲修 4/4 (100%) + 自举遥测回写闭环 + Swarm 波次 v0→v2 自进化（均分 8.00）"
+      "note": "30 轮免费池自举（34/34 切片 100% free_pool）+ 免费池盲修 4/4 首中（8/8 隐藏绿）+ 3 代自进化保留 2 个 error.rs 提交并修复 archive.mjs 冻结 ACF 拦截（均分 8.00）"
     },
     {
       "name": "实证收益、体验与商业化",
@@ -193,7 +193,7 @@
         "产品易用性",
         "商业化成熟度"
       ],
-      "note": "v3 纯商业付费 A/B 12/12 省 80.25% + release.yml/安装器/外部上手指南（商业化 3→4）+ readonly 防呆与 Soma 30s 引导（均分 6.33）"
+      "note": "v3 纯商业付费 A/B 12/12 省 80.25% + release.yml/安装器/外部上手指南（商业化 3→4）+ main() 701L→41L 与 Soma 30s 引导（均分 6.33）"
     }
   ],
   "crates": [
@@ -330,90 +330,6 @@
       "tone": "done"
     },
     {
-      "name": "cf/axon-ops-adapter",
-      "layer": "客户端底座 · 策略与工具适配",
-      "files": 2,
-      "loc": 1849,
-      "tests": 10,
-      "unsafe": 0,
-      "unwraps": 0,
-      "hotspot": "lib.rs (905)",
-      "health": "双平台 CI",
-      "tone": "done"
-    },
-    {
-      "name": "cf/axon-gateway",
-      "layer": "客户端底座 · 纯 Rust HTTP/TLS",
-      "files": 3,
-      "loc": 1183,
-      "tests": 8,
-      "unsafe": 0,
-      "unwraps": 0,
-      "hotspot": "transport.rs (430)",
-      "health": "Wave 2 落地",
-      "tone": "done"
-    },
-    {
-      "name": "cf/axon-client-context",
-      "layer": "客户端底座 · Prompt 与预算预检",
-      "files": 3,
-      "loc": 1120,
-      "tests": 9,
-      "unsafe": 0,
-      "unwraps": 0,
-      "hotspot": "orchestrator.rs (309)",
-      "health": "Wave 2 落地",
-      "tone": "done"
-    },
-    {
-      "name": "cf/axon-session",
-      "layer": "客户端底座 · 会话账本与水位线",
-      "files": 3,
-      "loc": 1113,
-      "tests": 5,
-      "unsafe": 0,
-      "unwraps": 0,
-      "hotspot": "ledger.rs (439)",
-      "health": "L1 双平台绿",
-      "tone": "done"
-    },
-    {
-      "name": "cf/axon-memory",
-      "layer": "客户端底座 · 结构化记忆检索",
-      "files": 3,
-      "loc": 1077,
-      "tests": 8,
-      "unsafe": 0,
-      "unwraps": 0,
-      "hotspot": "store.rs (446)",
-      "health": "Wave 1 落地",
-      "tone": "done"
-    },
-    {
-      "name": "cf/axon-protocol",
-      "layer": "客户端底座 · 零 IO 协议契约",
-      "files": 1,
-      "loc": 1064,
-      "tests": 7,
-      "unsafe": 0,
-      "unwraps": 0,
-      "hotspot": "lib.rs (608)",
-      "health": "协议 v1.0.0",
-      "tone": "done"
-    },
-    {
-      "name": "cf/axon-observability",
-      "layer": "客户端底座 · JSONL 审计接收端",
-      "files": 3,
-      "loc": 1060,
-      "tests": 9,
-      "unsafe": 0,
-      "unwraps": 0,
-      "hotspot": "sink.rs (220)",
-      "health": "Wave 1 落地",
-      "tone": "done"
-    },
-    {
       "name": "axon-monty",
       "layer": "L3 实验解释器（默认阻断）",
       "files": 6,
@@ -424,49 +340,13 @@
       "hotspot": "bin/axon_monty_runner.rs (528)",
       "health": "受控封存",
       "tone": "todo"
-    },
-    {
-      "name": "cf/axon-live-cut",
-      "layer": "客户端底座 · 三层动态流式压缩",
-      "files": 3,
-      "loc": 908,
-      "tests": 8,
-      "unsafe": 0,
-      "unwraps": 0,
-      "hotspot": "engine.rs (436)",
-      "health": "Wave 1 落地",
-      "tone": "done"
-    },
-    {
-      "name": "cf/axon-cache",
-      "layer": "客户端底座 · 前缀指纹与断点规划",
-      "files": 2,
-      "loc": 626,
-      "tests": 6,
-      "unsafe": 0,
-      "unwraps": 0,
-      "hotspot": "lib.rs (342)",
-      "health": "L1 双平台绿",
-      "tone": "done"
-    },
-    {
-      "name": "cf/axon-budget",
-      "layer": "客户端底座 · 双轨限额与溯源门禁",
-      "files": 2,
-      "loc": 540,
-      "tests": 7,
-      "unsafe": 0,
-      "unwraps": 0,
-      "hotspot": "lib.rs (303)",
-      "health": "L1 双平台绿",
-      "tone": "done"
     }
   ],
   "actions": [
     {
       "prio": "P1",
       "tone": "todo",
-      "title": "推送 main（ahead 5）至 origin/main 并热切 :4771 至 ca8afe6",
+      "title": "推送本地 main 至 origin/main 并热切 :4771 至最新基线",
       "detail": "30 轮自举与 33 条棘轮收紧已合入本地 main；推送前确认远端 CI，:4771 空闲时重建重启守护进程以生效最新代码。",
       "cmd": "git push origin main"
     },

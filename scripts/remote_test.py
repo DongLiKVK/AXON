@@ -398,8 +398,6 @@ def build_body_commands(args: argparse.Namespace) -> list[str]:
             f"{runner} -p axon-core -p axon-security -p axon-router -p axon-provider -p axon-store -p axon-monty",
             'echo "=== LINUX PHASE 2: LIB UNIT TESTS ==="',
             f"{runner} --lib -p axon-pool -p axon-cli -p axon-context -p axon-bench",
-            'echo "=== LINUX PHASE 3: CLIENT FOUNDATION ==="',
-            f"CARGO_TARGET_DIR={shlex.quote(REMOTE_TARGET_CF)} {runner} --manifest-path axon-client-foundation/Cargo.toml --workspace",
         ]
 
     if mode == "formal":
@@ -511,17 +509,14 @@ PY
         return [f"export CARGO_TARGET_DIR={shlex.quote(REMOTE_TARGET_ROOT)}", runner]
 
     if mode == "cf":
-        runner = (
-            "cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --workspace"
-            if args.no_nextest
-            else "cargo nextest run --manifest-path axon-client-foundation/Cargo.toml --locked --workspace"
-        )
-        return [f"export CARGO_TARGET_DIR={shlex.quote(REMOTE_TARGET_CF)}", runner]
+        return [
+            'echo "axon-client-foundation has been extracted to DongLiKVK/axon-soma; run tests in that repository." >&2',
+            "exit 2",
+        ]
 
     if mode == "clippy":
         return [
             f"CARGO_TARGET_DIR={shlex.quote(REMOTE_TARGET_ROOT)} cargo clippy --workspace --all-targets --locked -- -D warnings",
-            f"CARGO_TARGET_DIR={shlex.quote(REMOTE_TARGET_CF)} cargo clippy --manifest-path axon-client-foundation/Cargo.toml --workspace --all-targets --locked -- -D warnings",
         ]
 
     if mode == "scripts":
@@ -537,7 +532,7 @@ PY
     if mode == "all":
         ns = argparse.Namespace(**vars(args))
         lines: list[str] = []
-        for sub in ("workspace", "cf", "clippy", "scripts"):
+        for sub in ("workspace", "clippy", "scripts"):
             ns.mode = sub
             lines.append(f'echo "=== PHASE: {sub} ==="')
             lines.extend(build_body_commands(ns))

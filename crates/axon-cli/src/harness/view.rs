@@ -95,9 +95,12 @@ pub(super) fn render(nodes: &[&Node], mode: &str, live: bool) -> Result<String, 
             ("异常", failed),
         ]
     };
-    let _ = write!(out,r##"</head><body><main><header><b><i>⎇</i> AXON <small> / RUST</small></b><span>{mode}</span></header>
+    let _ = write!(
+        out,
+        r##"</head><body><main><header><b><i>⎇</i> AXON <small> / RUST</small></b><span>{mode}</span></header>
     <h1>协作拓扑树</h1><p>{kind} · 单击节点查看详情。点击缩放选项调整画布。</p>
-    <section class="stats"><div>任务数<strong>{n}</strong></div>"##);
+    <section class="stats"><div>任务数<strong>{n}</strong></div>"##
+    );
     for ((label, value), color) in stats.into_iter().zip([
         "#67dfbf",
         "#ffcb7c",
@@ -112,10 +115,34 @@ pub(super) fn render(nodes: &[&Node], mode: &str, live: bool) -> Result<String, 
             r#"<div>{label}<strong style="color:{color}">{value}</strong></div>"#
         );
     }
-    let _ = write!(out,r##"</section>
+    let _ = write!(
+        out,
+        r##"</section>
     <article id="map"><nav><b>任务关系</b><label><input type="radio" name="zoom" id="fit" checked>适应</label><label><input type="radio" name="zoom" id="normal">原始</label><label><input type="radio" name="zoom" id="large">放大</label></nav>
     <div class="viewport"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" style="--w:{width}px" aria-label="协作拓扑">
-    <defs><marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path fill="#6388a9" d="M0 0L8 4L0 8Z"/></marker></defs>"##);
+    <defs><marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path fill="#6388a9" d="M0 0L8 4L0 8Z"/></marker></defs>"##
+    );
+    render_svg_body(&mut out, nodes, &pos, center, height);
+    render_details(&mut out, nodes);
+    out.push_str("</div><footer>AXON &nbsp; / &nbsp; 数据仅在本地展示 · ");
+    out.push_str(if live {
+        "每 5 秒刷新，任务状态以最近一次调用为准"
+    } else if mode.starts_with("会话") {
+        "会话已关闭 · 最多展示 96 项"
+    } else {
+        "由 Rust 根据任务定义绘制 · 计划不代表实际交付"
+    });
+    out.push_str("</footer></main></body></html>");
+    Ok(out)
+}
+
+fn render_svg_body(
+    out: &mut String,
+    nodes: &[&Node],
+    pos: &[(usize, usize)],
+    center: usize,
+    height: usize,
+) {
     for (i, node) in nodes.iter().enumerate() {
         let (x, y) = pos[i];
         let mut edge = |from: &str, a: usize, b: usize| {
@@ -130,7 +157,10 @@ pub(super) fn render(nodes: &[&Node], mode: &str, live: bool) -> Result<String, 
                 let dx = (x - a) / 2;
                 format!("C{} {b} {} {y} {end} {y}", a + dx, x - dx)
             };
-            let _ = write!(out,r##"<path data-from="{from}" data-to="{i}" d="M{a} {b} {route}" fill="none" stroke="#527494" stroke-width="1.7" stroke-linejoin="round" marker-end="url(#tip)"/>"##);
+            let _ = write!(
+                out,
+                r##"<path data-from="{from}" data-to="{i}" d="M{a} {b} {route}" fill="none" stroke="#527494" stroke-width="1.7" stroke-linejoin="round" marker-end="url(#tip)"/>"##
+            );
         };
         if node.parents.is_empty() {
             edge("lead", 182, center);
@@ -139,8 +169,11 @@ pub(super) fn render(nodes: &[&Node], mode: &str, live: bool) -> Result<String, 
             edge(&p.to_string(), pos[*p].0 + 218, pos[*p].1);
         }
     }
-    let _ = write!(out,r##"<g transform="translate(22 {center})"><rect y="-44" width="160" height="88" rx="12" fill="#103530" stroke="#48cfae"/><text x="17" y="-10" fill="#76e9c9" class="mono">AXON / LEAD</text><text x="17" y="19" class="title">主工程师</text></g>"##);
-    if n == 0 {
+    let _ = write!(
+        out,
+        r##"<g transform="translate(22 {center})"><rect y="-44" width="160" height="88" rx="12" fill="#103530" stroke="#48cfae"/><text x="17" y="-10" fill="#76e9c9" class="mono">AXON / LEAD</text><text x="17" y="19" class="title">主工程师</text></g>"##
+    );
+    if nodes.is_empty() {
         let _ = write!(
             out,
             r#"<text x="240" y="{center}">等待首次检索或派工</text>"#
@@ -149,16 +182,32 @@ pub(super) fn render(nodes: &[&Node], mode: &str, live: bool) -> Result<String, 
     for (i, node) in nodes.iter().enumerate() {
         let (x, y) = pos[i];
         let (state, color) = badge(node.state);
-        let _ = write!(out,r##"<a href="#node-{i}"><title>{}</title><g transform="translate({x} {y})">
+        let _ = write!(
+            out,
+            r##"<a href="#node-{i}"><title>{}</title><g transform="translate({x} {y})">
         <rect y="-47" width="218" height="94" rx="12" fill="#142439" stroke="#37516d"/>
         <circle cx="17" cy="-24" r="4" fill="{color}"/><text x="29" y="-20" fill="{color}" font-size="12">{state}</text>
         <text x="199" y="-20" text-anchor="end" class="mono">#{:02}</text><text x="14" y="7" class="title">{}</text>
-        <text x="14" y="30" class="mono">{}</text></g></a>"##,escape(&node.title),i+1,short(&node.title,20),short(&node.meta,24));
+        <text x="14" y="30" class="mono">{}</text></g></a>"##,
+            escape(&node.title),
+            i + 1,
+            short(&node.title, 20),
+            short(&node.meta, 24)
+        );
     }
     out.push_str("</svg></div></article><div class=\"details\">");
+}
+
+fn render_details(out: &mut String, nodes: &[&Node]) {
     for (i, node) in nodes.iter().enumerate() {
         let (state, color) = badge(node.state);
-        let _ = write!(out,r##"<section id="node-{i}"><a href="#map">返回画布 ↑</a><b>{}</b><p style="color:{color}">{state} · {}</p>{}"##,escape(&node.title),escape(&node.meta),escape(&node.detail));
+        let _ = write!(
+            out,
+            r##"<section id="node-{i}"><a href="#map">返回画布 ↑</a><b>{}</b><p style="color:{color}">{state} · {}</p>{}"##,
+            escape(&node.title),
+            escape(&node.meta),
+            escape(&node.detail)
+        );
         if !node.parents.is_empty() {
             out.push_str("<p>前置任务");
             for &parent in &node.parents {
@@ -173,16 +222,6 @@ pub(super) fn render(nodes: &[&Node], mode: &str, live: bool) -> Result<String, 
         }
         out.push_str("</section>");
     }
-    out.push_str("</div><footer>AXON &nbsp; / &nbsp; 数据仅在本地展示 · ");
-    out.push_str(if live {
-        "每 5 秒刷新，任务状态以最近一次调用为准"
-    } else if mode.starts_with("会话") {
-        "会话已关闭 · 最多展示 96 项"
-    } else {
-        "由 Rust 根据任务定义绘制 · 计划不代表实际交付"
-    });
-    out.push_str("</footer></main></body></html>");
-    Ok(out)
 }
 
 const HEAD: &str = r##"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">

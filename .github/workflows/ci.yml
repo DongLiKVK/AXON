@@ -57,8 +57,6 @@ jobs:
         run: |
           cargo fmt --all -- --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo fmt --manifest-path axon-client-foundation/Cargo.toml --all -- --check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Check code maintainability gates
         shell: pwsh
@@ -73,19 +71,10 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:CARGO_TARGET_DIR = 'D:\actions-runner\axon-cache\target-cf'
-          cargo clippy --manifest-path axon-client-foundation/Cargo.toml --workspace --all-targets --locked -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run full root workspace Rust tests
         shell: pwsh
         run: cargo test --locked --workspace
-
-      - name: Run axon-client-foundation Rust tests
-        shell: pwsh
-        env:
-          CARGO_TARGET_DIR: D:\actions-runner\axon-cache\target-cf
-        run: cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --workspace
 
       - name: Run Node script tests
         shell: pwsh
@@ -101,9 +90,13 @@ jobs:
           python -I -B -X utf8 scripts/test_clean_artifacts.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-  client-foundation-linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  workspace-windows-fork-pr:
+    # Run external forked PRs exclusively on GitHub-hosted Windows runners.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@v4
 
@@ -112,14 +105,58 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: axon-client-foundation -> target
 
-      - name: Check formatting, clippy, and tests
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Configure git identity for test fixtures
+        shell: pwsh
         run: |
-          cargo fmt --manifest-path axon-client-foundation/Cargo.toml --all -- --check
-          cargo clippy --manifest-path axon-client-foundation/Cargo.toml --workspace --all-targets --locked -- -D warnings
-          cargo test --manifest-path axon-client-foundation/Cargo.toml --locked --workspace
+          if (-not (git config --global --get user.name)) {
+            git config --global user.name "axon-ci"
+          }
+          if (-not (git config --global --get user.email)) {
+            git config --global user.email "axon-ci@example.invalid"
+          }
+
+      - name: Check Rust formatting
+        shell: pwsh
+        run: cargo fmt --all -- --check
+
+      - name: Check code maintainability gates
+        shell: pwsh
+        run: |
+          python -I -B -X utf8 scripts/check_code_health.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B -X utf8 scripts/test_check_code_health.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check Rust clippy
+        shell: pwsh
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run full root workspace Rust tests
+        shell: pwsh
+        run: cargo test --locked --workspace
+
+      - name: Run Node script tests
+        shell: pwsh
+        env:
+          AXON_TEST_BIN: ${{ github.workspace }}\target\debug\axon.exe
+        run: node --test scripts/evolution/select.test.mjs scripts/evolution/archive.test.mjs scripts/evolution/funnel.test.mjs scripts/evolution/run-cycle.test.mjs scripts/self-repair/trial.test.mjs scripts/cost-audit/audit.test.mjs scripts/first-run/start.test.mjs scripts/first-run/package-candidate.test.mjs
+
+      - name: Run Python script tests
+        shell: pwsh
+        run: |
+          python -I -B -X utf8 scripts/test_axon_memory.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B -X utf8 scripts/test_clean_artifacts.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   formal-and-core-linux:
     runs-on: ubuntu-latest

@@ -166,7 +166,7 @@ class DashboardBuildTests(unittest.TestCase):
 
         manifest = json.loads((REPO_ROOT / "scripts" / "module_manifest.json").read_text(encoding="utf-8"))
         expected_crates = len(manifest.get("crates", []))
-        self.assertGreaterEqual(expected_crates, 22, f"Expected >= 22 manifest crates, got {expected_crates}")
+        self.assertGreaterEqual(expected_crates, 12, f"Expected >= 12 manifest crates, got {expected_crates}")
         self.assertEqual(len(crates), expected_crates, f"Expected {expected_crates} crates, got {len(crates)}")
 
         client_repo = app_data.get("architecture", {}).get("clientRepo")
