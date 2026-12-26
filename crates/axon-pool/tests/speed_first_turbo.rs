@@ -457,6 +457,7 @@ fn speed_first_daemon_defaults_tier_allows_paid_race_and_short_hedge() {
             default_hedge_after_ms: Some(12_000),
             max_global_concurrency: 6,
             allow_external_writer: true,
+            host_guard_enabled: false,
             ..PoolPolicy::default()
         },
         endpoints: vec![

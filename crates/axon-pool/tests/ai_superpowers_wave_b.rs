@@ -242,6 +242,7 @@ fn race_rejects_paid_tier_and_cancels_loser_in_free_pool() {
     let mut cfg = PoolConfig::default();
     cfg.policy.max_cost_tier = CostTier::PaidMid;
     cfg.policy.allow_external_writer = true;
+    cfg.policy.host_guard_enabled = false;
     cfg.endpoints.push(EndpointConfig {
         id: "fast-fam-a".into(),
         enabled: true,
