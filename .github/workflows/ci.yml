@@ -18,81 +18,6 @@ concurrency:
 
 jobs:
   workspace-windows:
-    # Safety guard: never run forked external PRs on a local self-hosted runner.
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.head.repo.fork && github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, windows, x64, axon-local]
-    timeout-minutes: 30
-    env:
-      CARGO_TARGET_DIR: D:\actions-runner\axon-cache\target
-      CARGO_TERM_COLOR: never
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Verify local Windows 11 toolchain
-        shell: pwsh
-        run: |
-          if (Test-Path 'D:\mingw64\bin\gcc.exe') {
-            Add-Content -Path $env:GITHUB_PATH -Value 'D:\mingw64\bin'
-            $env:PATH = "D:\mingw64\bin;$env:PATH"
-          }
-          if (-not (git config --global --get user.name)) {
-            git config --global user.name "axon-ci"
-          }
-          if (-not (git config --global --get user.email)) {
-            git config --global user.email "axon-ci@example.invalid"
-          }
-          rustc -Vv
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          gcc --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node -v
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Check Rust formatting
-        shell: pwsh
-        run: |
-          cargo fmt --all -- --check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Check code maintainability gates
-        shell: pwsh
-        run: |
-          python -I -B -X utf8 scripts/check_code_health.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -I -B -X utf8 scripts/test_check_code_health.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Check Rust clippy
-        shell: pwsh
-        run: |
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run full root workspace Rust tests
-        shell: pwsh
-        run: cargo test --locked --workspace
-
-      - name: Run Node script tests
-        shell: pwsh
-        env:
-          AXON_TEST_BIN: D:\actions-runner\axon-cache\target\debug\axon.exe
-        run: node --test scripts/evolution/select.test.mjs scripts/evolution/archive.test.mjs scripts/evolution/funnel.test.mjs scripts/evolution/run-cycle.test.mjs scripts/self-repair/trial.test.mjs scripts/cost-audit/audit.test.mjs scripts/first-run/start.test.mjs scripts/first-run/package-candidate.test.mjs
-
-      - name: Run Python script tests
-        shell: pwsh
-        run: |
-          python -I -B -X utf8 scripts/test_axon_memory.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -I -B -X utf8 scripts/test_clean_artifacts.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-  workspace-windows-fork-pr:
-    # Run external forked PRs exclusively on GitHub-hosted Windows runners.
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork
     runs-on: windows-latest
     timeout-minutes: 45
     env:
@@ -143,6 +68,10 @@ jobs:
       - name: Run full root workspace Rust tests
         shell: pwsh
         run: cargo test --locked --workspace
+
+      - name: Build CLI binary for Node script tests
+        shell: pwsh
+        run: cargo build --locked -p axon-cli --bin axon
 
       - name: Run Node script tests
         shell: pwsh
