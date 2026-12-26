@@ -117,7 +117,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
       "file_count": 79,
-      "prod_lines": 41454,
+      "prod_lines": 41487,
       "protected_tests": [
         "crates/axon-pool/tests/adaptive_admission_v3.rs",
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
@@ -2780,7 +2780,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 419,
+      "budget_headroom": 418,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2794,7 +2794,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/daemon.rs",
-      "prod_lines": 781,
+      "prod_lines": 782,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
         "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
@@ -2846,7 +2846,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 25,
+      "budget_headroom": 23,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2860,7 +2860,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/daemon/dispatch.rs",
-      "prod_lines": 1175,
+      "prod_lines": 1177,
       "protected_tests": [
         "crates/axon-pool/tests/adaptive_admission_v3.rs",
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
@@ -2881,7 +2881,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 534,
+      "budget_headroom": 505,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2893,14 +2893,14 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib dispatch_queue",
       "invariants": [],
       "path": "crates/axon-pool/src/daemon/dispatch_queue.rs",
-      "prod_lines": 666,
+      "prod_lines": 695,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Rust module dispatch_queue"
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 37,
+      "budget_headroom": 36,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2912,7 +2912,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib dispatch_race",
       "invariants": [],
       "path": "crates/axon-pool/src/daemon/dispatch_race.rs",
-      "prod_lines": 1163,
+      "prod_lines": 1164,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Free-pool-only multi-family concurrent racing (`race: 1..=3`) for writer dispatches."

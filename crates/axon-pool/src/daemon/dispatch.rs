@@ -478,6 +478,7 @@ fn execute_readonly_job(
     let ctx = QueueAdmissionCtx {
         job_id,
         role: "readonly",
+        pinned_slot: req.slot_id.as_deref(),
         enqueued_at_ms,
         cancel_flag: cancel,
         admission_tx,
@@ -949,6 +950,7 @@ fn execute_writer_job(
     let admit_ctx = QueueAdmissionCtx {
         job_id,
         role: "writer",
+        pinned_slot: ctx.writer_req.slot_id.as_deref(),
         enqueued_at_ms: ctx.enqueued_at_ms,
         cancel_flag: &ctx.cancel,
         admission_tx,

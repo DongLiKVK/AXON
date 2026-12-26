@@ -219,6 +219,7 @@ impl Drop for DaemonHandle {
 struct QueuedEntry {
     job_id: String,
     role: &'static str,
+    pinned_slot: Option<String>,
     #[allow(dead_code)]
     enqueued_at_ms: u64,
     blocked_epoch: Option<u64>,

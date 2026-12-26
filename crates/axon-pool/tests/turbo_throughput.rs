@@ -148,6 +148,8 @@ fn handle_mock_writer_conn(
             "src/b.rs"
         } else if body_str.contains("src/c.rs") {
             "src/c.rs"
+        } else if body_str.contains("src/d.rs") {
+            "src/d.rs"
         } else {
             "src/lib.rs"
         };
@@ -388,6 +390,9 @@ fn queue_hol_eliminated_cross_slot_starts_immediately() {
     let tmp = TempDir::new().expect("tempdir");
     let repo = tmp.path().join("repo");
     init_repo(&repo);
+    fs::write(repo.join("src/d.rs"), "pub fn d() -> i32 { 4 }\n").expect("write src/d.rs");
+    run_git(&repo, &["add", "src/d.rs"]);
+    run_git(&repo, &["commit", "-m", "add d.rs"]);
     let repo_str = repo.to_string_lossy().to_string();
 
     let srv_a = spawn_mock_writer_server(700, "slot-a");
@@ -512,6 +517,9 @@ fn queue_fifo_fairness_same_slot() {
     let tmp = TempDir::new().expect("tempdir");
     let repo = tmp.path().join("repo");
     init_repo(&repo);
+    fs::write(repo.join("src/d.rs"), "pub fn d() -> i32 { 4 }\n").expect("write src/d.rs");
+    run_git(&repo, &["add", "src/d.rs"]);
+    run_git(&repo, &["commit", "-m", "add d.rs"]);
     let repo_str = repo.to_string_lossy().to_string();
 
     let srv_a = spawn_mock_writer_server(300, "slot-a");
@@ -572,6 +580,83 @@ fn queue_fifo_fairness_same_slot() {
     assert!(
         j1_start <= j3_start,
         "expected FIFO ordering: job1.startedAtMs ({j1_start}) <= job3.startedAtMs ({j3_start})"
+    );
+
+    daemon.stop();
+}
+
+#[test]
+fn queue_fifo_fairness_same_slot_across_reprobe_boundary() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    fs::write(repo.join("src/d.rs"), "pub fn d() -> i32 { 4 }\n").expect("write src/d.rs");
+    run_git(&repo, &["add", "src/d.rs"]);
+    run_git(&repo, &["commit", "-m", "add d.rs"]);
+    let repo_str = repo.to_string_lossy().to_string();
+
+    // Hold slot-a past BLOCKED_EPOCH_REPROBE_MS (200ms) so queued waiters cross
+    // a reprobe boundary before job0 releases the slot.
+    let srv_a = spawn_mock_writer_server(260, "slot-a");
+    let cfg = make_pool_config(vec![make_writer_endpoint(
+        "slot-a",
+        "fam-a",
+        srv_a.base_url.clone(),
+        10,
+        1,
+    )]);
+    let opts = make_opts(tmp.path());
+    let ledger = PoolLedger::open(&opts.db_path).expect("open ledger");
+    let sched = Arc::new(PoolScheduler::new(cfg, ledger).expect("new scheduler"));
+    let daemon = spawn_daemon(opts, sched).expect("spawn daemon");
+    let addr = daemon.addr();
+
+    let dispatch_slot_a = |prompt: &str, file: &str| {
+        mcp_call(
+            addr,
+            "axon_dispatch",
+            json!({
+                "role": "writer",
+                "workspaceKey": repo_str,
+                "prompt": prompt,
+                "ownedFiles": [file],
+                "isolation": "worktree",
+                "maxCostTier": "free_pool",
+                "slotId": "slot-a",
+                "async": true
+            }),
+        )
+    };
+
+    let j0 = dispatch_slot_a("job0 edit src/lib.rs", "src/lib.rs");
+    assert_eq!(j0["status"], "running", "job0 should be running: {j0}");
+    let j0_id = j0["jobId"].as_str().expect("job0 id").to_string();
+
+    let j1 = dispatch_slot_a("job1 edit src/b.rs", "src/b.rs");
+    let j2 = dispatch_slot_a("job2 edit src/c.rs", "src/c.rs");
+    let j3 = dispatch_slot_a("job3 edit src/d.rs", "src/d.rs");
+    for (name, val) in [("job1", &j1), ("job2", &j2), ("job3", &j3)] {
+        assert_eq!(val["status"], "queued", "{name} should be queued: {val}");
+    }
+    let j1_id = j1["jobId"].as_str().expect("job1 id").to_string();
+    let j2_id = j2["jobId"].as_str().expect("job2 id").to_string();
+    let j3_id = j3["jobId"].as_str().expect("job3 id").to_string();
+
+    for id in [&j0_id, &j1_id, &j2_id, &j3_id] {
+        wait_for_completed(addr, id, Duration::from_secs(15));
+    }
+
+    let start_of = |id: &str| {
+        find_job_in_api(addr, id).expect("job in /api/jobs")["startedAtMs"]
+            .as_u64()
+            .expect("startedAtMs present")
+    };
+    let s1 = start_of(&j1_id);
+    let s2 = start_of(&j2_id);
+    let s3 = start_of(&j3_id);
+    assert!(
+        s1 <= s2 && s2 <= s3,
+        "expected strict same-slot FIFO across reprobe boundary: j1={s1} <= j2={s2} <= j3={s3}"
     );
 
     daemon.stop();
@@ -732,6 +817,9 @@ fn hedged_writer_cancels_slow_primary_and_cleans_loser_worktree() {
     let tmp = TempDir::new().expect("tempdir");
     let repo = tmp.path().join("repo");
     init_repo(&repo);
+    fs::write(repo.join("src/d.rs"), "pub fn d() -> i32 { 4 }\n").expect("write src/d.rs");
+    run_git(&repo, &["add", "src/d.rs"]);
+    run_git(&repo, &["commit", "-m", "add d.rs"]);
     let repo_str = repo.to_string_lossy().to_string();
 
     let slow_srv = spawn_mock_writer_server(8000, "slow-fam-a");
@@ -858,6 +946,9 @@ fn hedged_writer_skips_hedge_when_fast_primary_finishes() {
     let tmp = TempDir::new().expect("tempdir");
     let repo = tmp.path().join("repo");
     init_repo(&repo);
+    fs::write(repo.join("src/d.rs"), "pub fn d() -> i32 { 4 }\n").expect("write src/d.rs");
+    run_git(&repo, &["add", "src/d.rs"]);
+    run_git(&repo, &["commit", "-m", "add d.rs"]);
     let repo_str = repo.to_string_lossy().to_string();
 
     let fast_srv = spawn_mock_writer_server(0, "fast-primary");

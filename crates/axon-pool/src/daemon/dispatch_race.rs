@@ -749,6 +749,7 @@ fn run_primary_hedge_leg(
         &super::dispatch_queue::QueueAdmissionCtx {
             job_id: &parent_id,
             role: "writer",
+            pinned_slot: req.slot_id.as_deref(),
             enqueued_at_ms,
             cancel_flag: primary_cancel,
             admission_tx: &admission_tx,

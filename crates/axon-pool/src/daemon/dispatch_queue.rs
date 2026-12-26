@@ -19,6 +19,7 @@ use super::super::{
 pub(super) struct QueueAdmissionCtx<'a> {
     pub(super) job_id: &'a str,
     pub(super) role: &'static str,
+    pub(super) pinned_slot: Option<&'a str>,
     pub(super) enqueued_at_ms: u64,
     pub(super) cancel_flag: &'a AtomicBool,
     pub(super) admission_tx: &'a Option<AdmissionSender>,
@@ -39,10 +40,19 @@ fn is_entry_blocked_for_epoch(entry: &QueuedEntry, epoch: u64, now_ms: u64) -> b
             .is_some_and(|t| now_ms.saturating_sub(t) < BLOCKED_EPOCH_REPROBE_MS)
 }
 
+fn has_same_pinned_slot_ahead(
+    entry: &QueuedEntry,
+    role: &'static str,
+    pinned_slot: Option<&str>,
+) -> bool {
+    pinned_slot.is_some() && entry.role == role && entry.pinned_slot.as_deref() == pinned_slot
+}
+
 fn is_queue_turn(
     queue: &VecDeque<QueuedEntry>,
     job_id: &str,
     role: &'static str,
+    pinned_slot: Option<&str>,
     epoch: u64,
     now_ms: u64,
     role_fast_lane_free: bool,
@@ -54,6 +64,11 @@ fn is_queue_turn(
         }
         if entry.job_id == job_id {
             return !is_entry_blocked_for_epoch(entry, epoch, now_ms);
+        }
+        // Strict FIFO for jobs explicitly pinned to the same slot: never bypass an earlier
+        // waiter even if its prior probe hit blocked_epoch before a slot release raced in.
+        if has_same_pinned_slot_ahead(entry, role, pinned_slot) {
+            return false;
         }
         if !is_entry_blocked_for_epoch(entry, epoch, now_ms) {
             return false;
@@ -236,18 +251,22 @@ where
         return Ok(InitialAdmission::Terminated);
     }
 
-    let epoch = sched.slot_release_epoch();
     let mut queue = state.queue.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = sched.slot_release_epoch();
     let fast_lane_free = has_fast_lane_free(ctx.enqueued_at_ms);
-    let can_try_immediately = queue
+    let same_pinned_ahead = queue
         .iter()
-        .all(|e| is_entry_blocked_for_epoch(e, epoch, ctx.enqueued_at_ms))
-        || (fast_lane_free
-            && matches!(ctx.role, "readonly" | "writer")
-            && queue
-                .iter()
-                .filter(|e| e.role == ctx.role)
-                .all(|e| is_entry_blocked_for_epoch(e, epoch, ctx.enqueued_at_ms)));
+        .any(|e| has_same_pinned_slot_ahead(e, ctx.role, ctx.pinned_slot));
+    let can_try_immediately = !same_pinned_ahead
+        && (queue
+            .iter()
+            .all(|e| is_entry_blocked_for_epoch(e, epoch, ctx.enqueued_at_ms))
+            || (fast_lane_free
+                && matches!(ctx.role, "readonly" | "writer")
+                && queue
+                    .iter()
+                    .filter(|e| e.role == ctx.role)
+                    .all(|e| is_entry_blocked_for_epoch(e, epoch, ctx.enqueued_at_ms))));
     let mut initial_blocked = (None, None);
     if can_try_immediately {
         match try_reserve(ctx.enqueued_at_ms) {
@@ -288,6 +307,7 @@ where
     queue.push_back(QueuedEntry {
         job_id: ctx.job_id.to_string(),
         role: ctx.role,
+        pinned_slot: ctx.pinned_slot.map(str::to_string),
         enqueued_at_ms: ctx.enqueued_at_ms,
         blocked_epoch: initial_blocked.0,
         blocked_at_ms: initial_blocked.1,
@@ -338,14 +358,23 @@ where
         }
 
         let turn_seq = state.queue_turn_seq.load(Ordering::Acquire);
-        let epoch = sched.slot_release_epoch();
+        let epoch;
         let now_ms = wall_now_ms();
         let mut self_blocked = false;
         let mut woke_successor = false;
         {
             let mut queue = state.queue.lock().unwrap_or_else(|e| e.into_inner());
+            epoch = sched.slot_release_epoch();
             let fast_lane_free = has_fast_lane_free(now_ms);
-            if is_queue_turn(&queue, ctx.job_id, ctx.role, epoch, now_ms, fast_lane_free) {
+            if is_queue_turn(
+                &queue,
+                ctx.job_id,
+                ctx.role,
+                ctx.pinned_slot,
+                epoch,
+                now_ms,
+                fast_lane_free,
+            ) {
                 match try_reserve(now_ms) {
                     Ok(permit) => {
                         queue.retain(|e| e.job_id != ctx.job_id);

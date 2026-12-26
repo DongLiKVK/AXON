@@ -314,7 +314,21 @@ jobs:
           cargo test --locked -p axon-store --test protocol_model_check -- --nocapture
       - name: Check Lean models with Lean 4.37.1
         run: |
-          curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.37.1
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
+            -o /tmp/elan-init.sh \
+            https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh
+          for attempt in 1 2 3; do
+            if sh /tmp/elan-init.sh -y --default-toolchain leanprover/lean4:v4.37.1; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "elan install failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "elan install attempt $attempt failed; retrying in $((attempt * 5))s..." >&2
+            sleep $((attempt * 5))
+          done
           export PATH="$HOME/.elan/bin:$PATH"
           lean --version
           lean -DwarningAsError=true verification/BudgetModel.lean
