@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axon_pool::{
     CostTier, DEFAULT_INLINE_UTF16_LIMIT, DaemonOptions, DispatchFinish, DispatchStart,
@@ -118,8 +118,10 @@ fn spawn_race_mock(delay_ms: u64, stop: Arc<AtomicBool>) -> (u16, thread::JoinHa
                     Err(_) => break,
                 }
             }
-            if delay_ms > 0 {
-                thread::sleep(Duration::from_millis(delay_ms));
+            let sleep_deadline = Instant::now() + Duration::from_millis(delay_ms);
+            while delay_ms > 0 && !stop.load(Ordering::Acquire) && Instant::now() < sleep_deadline {
+                let rem = sleep_deadline.saturating_duration_since(Instant::now());
+                thread::sleep(rem.min(Duration::from_millis(25)));
             }
             let req_text = String::from_utf8_lossy(&buf);
             let has_tool =
@@ -235,7 +237,7 @@ fn race_rejects_paid_tier_and_cancels_loser_in_free_pool() {
     init_repo(&repo);
     let stop = Arc::new(AtomicBool::new(false));
     let (p_fast, h1) = spawn_race_mock(0, Arc::clone(&stop));
-    let (p_slow, h2) = spawn_race_mock(2000, Arc::clone(&stop));
+    let (p_slow, h2) = spawn_race_mock(8000, Arc::clone(&stop));
 
     let mut cfg = PoolConfig::default();
     cfg.policy.max_cost_tier = CostTier::PaidMid;
