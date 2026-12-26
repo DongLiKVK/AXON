@@ -51,7 +51,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib",
       "file_count": 59,
-      "prod_lines": 31023,
+      "prod_lines": 31096,
       "protected_tests": [
         "crates/axon-cli/tests/build_identity.rs",
         "crates/axon-cli/tests/c_line_double_recovery.rs",
@@ -951,7 +951,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 838,
+      "budget_headroom": 765,
       "crate": "axon-cli",
       "deps": [
         "axon-bench",
@@ -967,7 +967,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib daemon_cmd",
       "invariants": [],
       "path": "crates/axon-cli/src/daemon_cmd.rs",
-      "prod_lines": 362,
+      "prod_lines": 435,
       "protected_tests": [],
       "role": "cli_entry",
       "summary": "Pure-Rust loopback daemon CLI subcommands (`axon daemon serve|start|status|stop`, `axon wait`)."

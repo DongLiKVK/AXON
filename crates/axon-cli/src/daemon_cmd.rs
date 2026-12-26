@@ -1,8 +1,9 @@
 //! Pure-Rust loopback daemon CLI subcommands (`axon daemon serve|start|status|stop`, `axon wait`).
 
 use std::env;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,6 +20,98 @@ use clap::Subcommand;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 const DETACHED_PROCESS: u32 = 0x0000_0008;
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+#[cfg(windows)]
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+#[cfg(windows)]
+fn windows_daemon_creation_flags(breakaway: bool) -> u32 {
+    let base = CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    if breakaway {
+        base | CREATE_BREAKAWAY_FROM_JOB
+    } else {
+        base
+    }
+}
+
+#[cfg(windows)]
+fn should_retry_without_breakaway(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(5)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_daemon_serve_args(
+    port: u16,
+    config: Option<&Path>,
+    db: Option<&Path>,
+    state_dir: Option<&Path>,
+    worktree_dir: Option<&Path>,
+    allow_writer: bool,
+    no_probe: bool,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "daemon".into(),
+        "serve".into(),
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        port.to_string().into(),
+    ];
+    if let Some(p) = config {
+        args.push("--config".into());
+        args.push(p.as_os_str().to_owned());
+    }
+    if let Some(p) = db {
+        args.push("--db".into());
+        args.push(p.as_os_str().to_owned());
+    }
+    if let Some(p) = state_dir {
+        args.push("--state-dir".into());
+        args.push(p.as_os_str().to_owned());
+    }
+    if let Some(p) = worktree_dir {
+        args.push("--worktree-dir".into());
+        args.push(p.as_os_str().to_owned());
+    }
+    if allow_writer {
+        args.push("--allow-writer".into());
+    }
+    if no_probe {
+        args.push("--no-probe".into());
+    }
+    args
+}
+
+fn spawn_detached_command(exe: &Path, args: &[OsString]) -> std::io::Result<Child> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let build = |breakaway: bool| {
+            let mut cmd = Command::new(exe);
+            cmd.args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(windows_daemon_creation_flags(breakaway));
+            cmd
+        };
+        match build(true).spawn() {
+            Ok(child) => Ok(child),
+            Err(err) if should_retry_without_breakaway(&err) => build(false).spawn(),
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new(exe)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    }
+}
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum DaemonAction {
@@ -175,37 +268,16 @@ pub(crate) fn run(action: DaemonAction) -> Result<bool, String> {
             }
 
             let exe = env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-            let mut cmd = Command::new(exe);
-            cmd.args(["daemon", "serve", "--host", "127.0.0.1", "--port"])
-                .arg(port.to_string())
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            if let Some(p) = config {
-                cmd.arg("--config").arg(p);
-            }
-            if let Some(p) = db {
-                cmd.arg("--db").arg(p);
-            }
-            if let Some(p) = state_dir {
-                cmd.arg("--state-dir").arg(p);
-            }
-            if let Some(p) = worktree_dir {
-                cmd.arg("--worktree-dir").arg(p);
-            }
-            if allow_writer {
-                cmd.arg("--allow-writer");
-            }
-            if no_probe {
-                cmd.arg("--no-probe");
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-            }
-            let child = cmd
-                .spawn()
+            let args = build_daemon_serve_args(
+                port,
+                config.as_deref(),
+                db.as_deref(),
+                state_dir.as_deref(),
+                worktree_dir.as_deref(),
+                allow_writer,
+                no_probe,
+            );
+            let child = spawn_detached_command(&exe, &args)
                 .map_err(|e| format!("failed to spawn axon daemon: {e}"))?;
             let child_pid = child.id();
             drop(child);
@@ -359,4 +431,88 @@ pub(crate) fn run_wait(
         serde_json::to_string(&resp).map_err(|e| e.to_string())?
     );
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_daemon_serve_args_preserves_flags() {
+        let cfg = PathBuf::from("pool.toml");
+        let db = PathBuf::from("pool.db");
+        let state = PathBuf::from("state");
+        let wt = PathBuf::from("wt");
+        let args = build_daemon_serve_args(
+            4771,
+            Some(&cfg),
+            Some(&db),
+            Some(&state),
+            Some(&wt),
+            true,
+            true,
+        );
+        let strings: Vec<String> = args
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            strings,
+            vec![
+                "daemon",
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "4771",
+                "--config",
+                "pool.toml",
+                "--db",
+                "pool.db",
+                "--state-dir",
+                "state",
+                "--worktree-dir",
+                "wt",
+                "--allow-writer",
+                "--no-probe",
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_creation_flags_include_breakaway_and_fallback_drops_it() {
+        let with_breakaway = windows_daemon_creation_flags(true);
+        let without_breakaway = windows_daemon_creation_flags(false);
+        assert_ne!(with_breakaway & CREATE_NO_WINDOW, 0);
+        assert_ne!(with_breakaway & DETACHED_PROCESS, 0);
+        assert_ne!(with_breakaway & CREATE_NEW_PROCESS_GROUP, 0);
+        assert_ne!(with_breakaway & CREATE_BREAKAWAY_FROM_JOB, 0);
+        assert_eq!(without_breakaway & CREATE_BREAKAWAY_FROM_JOB, 0);
+        assert_ne!(without_breakaway & CREATE_NEW_PROCESS_GROUP, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn breakaway_retry_predicate_only_matches_access_denied() {
+        assert!(should_retry_without_breakaway(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        assert!(should_retry_without_breakaway(
+            &std::io::Error::from_raw_os_error(5)
+        ));
+        assert!(!should_retry_without_breakaway(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawn_detached_command_succeeds_with_breakaway_or_fallback() {
+        let args: Vec<OsString> = vec!["/C".into(), "exit".into(), "0".into()];
+        let mut child = spawn_detached_command(Path::new("cmd.exe"), &args)
+            .expect("detached spawn should succeed with breakaway or fallback");
+        let status = child.wait().expect("child should exit cleanly");
+        assert!(status.success());
+    }
 }
