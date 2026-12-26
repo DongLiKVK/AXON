@@ -25,9 +25,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Set up Rust GNU toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable-x86_64-pc-windows-gnu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            foreach ($cand in @('C:\msys64\mingw64\bin', 'C:\ProgramData\mingw64\mingw64\bin', 'C:\mingw64\bin')) {
+              if (Test-Path (Join-Path $cand 'gcc.exe')) {
+                Add-Content -Path $env:GITHUB_PATH -Value $cand
+                $env:PATH = "$cand;$env:PATH"
+                break
+              }
+            }
+          }
+          rustc -Vv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gcc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: Swatinem/rust-cache@v2
 
@@ -42,6 +59,8 @@ jobs:
       - name: Configure git identity for test fixtures
         shell: pwsh
         run: |
+          node -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (git config --global --get user.name)) {
             git config --global user.name "axon-ci"
           }
@@ -64,6 +83,114 @@ jobs:
       - name: Check Rust clippy
         shell: pwsh
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Prepare Windows Server NUL device ACL for LPAC
+        shell: pwsh
+        run: |
+          $code = @'
+          using System;
+          using System.ComponentModel;
+          using System.Runtime.InteropServices;
+
+          public static class NulAclHelper {
+              private const uint READ_CONTROL = 0x00020000;
+              private const uint WRITE_DAC = 0x00040000;
+              private const uint OPEN_EXISTING = 3;
+              private const int SE_KERNEL_OBJECT = 6;
+              private const uint DACL_SECURITY_INFORMATION = 4;
+              private const uint FILE_GENERIC_READ_WRITE = 0x0012019F;
+              private const int GRANT_ACCESS = 1;
+              private const uint NO_INHERITANCE = 0;
+              private const int TRUSTEE_IS_SID = 0;
+              private const int TRUSTEE_IS_WELL_KNOWN_GROUP = 5;
+
+              [StructLayout(LayoutKind.Sequential)]
+              private struct TRUSTEE {
+                  public IntPtr pMultipleTrustee;
+                  public int MultipleTrusteeOperation;
+                  public int TrusteeForm;
+                  public int TrusteeType;
+                  public IntPtr ptstrName;
+              }
+
+              [StructLayout(LayoutKind.Sequential)]
+              private struct EXPLICIT_ACCESS {
+                  public uint grfAccessPermissions;
+                  public int grfAccessMode;
+                  public uint grfInheritance;
+                  public TRUSTEE Trustee;
+              }
+
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              private static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern bool CloseHandle(IntPtr hObject);
+
+              [DllImport("kernel32.dll")]
+              private static extern IntPtr LocalFree(IntPtr hMem);
+
+              [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              private static extern bool ConvertStringSidToSidW(string StringSid, out IntPtr Sid);
+
+              [DllImport("advapi32.dll")]
+              private static extern uint GetSecurityInfo(IntPtr handle, int ObjectType, uint SecurityInfo, out IntPtr ppsidOwner, out IntPtr ppsidGroup, out IntPtr ppDacl, out IntPtr ppSacl, out IntPtr ppSecurityDescriptor);
+
+              [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+              private static extern uint SetEntriesInAclW(int cCountOfExplicitEntries, ref EXPLICIT_ACCESS pListOfExplicitEntries, IntPtr OldAcl, out IntPtr NewAcl);
+
+              [DllImport("advapi32.dll")]
+              private static extern uint SetSecurityInfo(IntPtr handle, int ObjectType, uint SecurityInfo, IntPtr psidOwner, IntPtr psidGroup, IntPtr pDacl, IntPtr pSacl);
+
+              public static void GrantLpacAccess() {
+                  IntPtr handle = CreateFileW(@"\\.\NUL", READ_CONTROL | WRITE_DAC, 3, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+                  if (handle == new IntPtr(-1)) {
+                      throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateFileW(\\\\.\\NUL)");
+                  }
+                  IntPtr sid = IntPtr.Zero;
+                  IntPtr sd = IntPtr.Zero;
+                  IntPtr newDacl = IntPtr.Zero;
+                  try {
+                      if (!ConvertStringSidToSidW("S-1-15-2-2", out sid)) {
+                          throw new Win32Exception(Marshal.GetLastWin32Error(), "ConvertStringSidToSidW(S-1-15-2-2)");
+                      }
+                      IntPtr owner, group, oldDacl, sacl;
+                      uint rc = GetSecurityInfo(handle, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, out owner, out group, out oldDacl, out sacl, out sd);
+                      if (rc != 0) {
+                          throw new Win32Exception((int)rc, "GetSecurityInfo(\\\\.\\NUL)");
+                      }
+                      EXPLICIT_ACCESS ea = new EXPLICIT_ACCESS {
+                          grfAccessPermissions = FILE_GENERIC_READ_WRITE,
+                          grfAccessMode = GRANT_ACCESS,
+                          grfInheritance = NO_INHERITANCE,
+                          Trustee = new TRUSTEE {
+                              pMultipleTrustee = IntPtr.Zero,
+                              MultipleTrusteeOperation = 0,
+                              TrusteeForm = TRUSTEE_IS_SID,
+                              TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP,
+                              ptstrName = sid
+                          }
+                      };
+                      rc = SetEntriesInAclW(1, ref ea, oldDacl, out newDacl);
+                      if (rc != 0) {
+                          throw new Win32Exception((int)rc, "SetEntriesInAclW");
+                      }
+                      rc = SetSecurityInfo(handle, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, IntPtr.Zero, IntPtr.Zero, newDacl, IntPtr.Zero);
+                      if (rc != 0) {
+                          throw new Win32Exception((int)rc, "SetSecurityInfo(\\\\.\\NUL)");
+                      }
+                      Console.WriteLine("Granted S-1-15-2-2 FILE_GENERIC_READ|FILE_GENERIC_WRITE on \\\\.\\NUL");
+                  } finally {
+                      if (newDacl != IntPtr.Zero) LocalFree(newDacl);
+                      if (sd != IntPtr.Zero) LocalFree(sd);
+                      if (sid != IntPtr.Zero) LocalFree(sid);
+                      CloseHandle(handle);
+                  }
+              }
+          }
+          '@
+          Add-Type -TypeDefinition $code -Language CSharp
+          [NulAclHelper]::GrantLpacAccess()
 
       - name: Run full root workspace Rust tests
         shell: pwsh
