@@ -584,7 +584,7 @@ fn probe_windows(prev_cpu: Option<&mut CpuTickSample>, now_ms: u64) -> HostResou
         .args(["-e", NODE_PROBE_JS])
         .creation_flags(CREATE_NO_WINDOW);
 
-    if let Some(output) = run_cmd_with_timeout(node_cmd, Duration::from_millis(1500))
+    if let Some(output) = run_cmd_with_timeout(node_cmd, Duration::from_millis(4000))
         && let Ok(parsed) = serde_json::from_str::<WindowsNodeProbe>(output.trim())
     {
         let sample = CpuTickSample {
@@ -614,7 +614,7 @@ fn probe_windows(prev_cpu: Option<&mut CpuTickSample>, now_ms: u64) -> HostResou
         ])
         .creation_flags(CREATE_NO_WINDOW);
 
-    if let Some(output) = run_cmd_with_timeout(ps_cmd, Duration::from_millis(2000))
+    if let Some(output) = run_cmd_with_timeout(ps_cmd, Duration::from_millis(5000))
         && let Some(line) = output.lines().rev().find(|l| !l.trim().is_empty())
     {
         let parts: Vec<&str> = line.trim().split(',').collect();
@@ -925,6 +925,18 @@ mod tests {
         assert!(snap.cpu_cores >= 1);
         assert_eq!(snap.sampled_at_ms, 42_000);
         #[cfg(any(target_os = "linux", windows))]
+        assert!(snap.total_memory_mb.is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_probe_uses_real_backend_not_static_fallback() {
+        let snap = probe_host_resources(None, 99_000);
+        assert!(
+            snap.source == "windows_node_os" || snap.source == "windows_cim",
+            "expected real Windows backend, got {}",
+            snap.source
+        );
         assert!(snap.total_memory_mb.is_some());
     }
 }

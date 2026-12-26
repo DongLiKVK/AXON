@@ -69,6 +69,7 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn('--partition "hash:${{ matrix.shard }}/3"', pr_block)
         self.assertIn("not test(native_tools_are_private_and_read_only)", pr_block)
         self.assertIn("cargo test --doc", pr_block)
+        self.assertIn("AXON_NODE_EXE=", pr_block)
 
         # formal-and-core-linux must gate heavy steps on rust_or_ci == 'true'.
         m_linux = re.search(r"\n  formal-and-core-linux:\n(.*)$", text, re.S)

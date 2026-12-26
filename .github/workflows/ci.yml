@@ -260,6 +260,8 @@ jobs:
       - name: Configure git identity for test fixtures
         shell: pwsh
         run: |
+          $nodeExe = (Get-Command node -ErrorAction Stop).Source
+          "AXON_NODE_EXE=$nodeExe" | Add-Content -Path $env:GITHUB_ENV -Encoding utf8
           if ("${{ matrix.shard }}" -eq "1") {
             node -v
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
