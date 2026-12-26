@@ -50,8 +50,8 @@
         "axon-swarm"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib",
-      "file_count": 59,
-      "prod_lines": 31096,
+      "file_count": 60,
+      "prod_lines": 31302,
       "protected_tests": [
         "crates/axon-cli/tests/build_identity.rs",
         "crates/axon-cli/tests/c_line_double_recovery.rs",
@@ -218,8 +218,8 @@
         "axon-store"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
-      "file_count": 71,
-      "prod_lines": 39591,
+      "file_count": 72,
+      "prod_lines": 39944,
       "protected_tests": [
         "crates/axon-pool/tests/adaptive_admission_v3.rs",
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
@@ -246,6 +246,7 @@
         "crates/axon-pool/tests/pool_suite.rs",
         "crates/axon-pool/tests/prefix_stability.rs",
         "crates/axon-pool/tests/readonly_guard_and_tail_routing.rs",
+        "crates/axon-pool/tests/sandbox_http_api.rs",
         "crates/axon-pool/tests/sandbox_scope_dispatch_v3.rs",
         "crates/axon-pool/tests/scheduler_writer_policy.rs",
         "crates/axon-pool/tests/speed_first_turbo.rs",
@@ -303,12 +304,13 @@
       "crate": "axon-sandbox",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib",
-      "file_count": 5,
-      "prod_lines": 1877,
+      "file_count": 7,
+      "prod_lines": 3014,
       "protected_tests": [
         "crates/axon-sandbox/tests/cargo_native.rs",
         "crates/axon-sandbox/tests/native_probe_v3.rs",
-        "crates/axon-sandbox/tests/swarm_job.rs"
+        "crates/axon-sandbox/tests/swarm_job.rs",
+        "crates/axon-sandbox/tests/workspace_exec_kernel_redteam.rs"
       ],
       "scan_root": "crates"
     },
@@ -1777,7 +1779,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 6,
+      "budget_headroom": 3,
       "crate": "axon-cli",
       "deps": [
         "axon-bench",
@@ -1793,7 +1795,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib",
       "invariants": [],
       "path": "crates/axon-cli/src/main.rs",
-      "prod_lines": 1194,
+      "prod_lines": 1197,
       "protected_tests": [],
       "role": "cli_entry",
       "summary": "AXON CLI binary (`axon`)."
@@ -2153,6 +2155,29 @@
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Post-verification merge, rollback, settlement, and delivery helpers for `axon route run`."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 997,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib sandbox_cmd",
+      "invariants": [],
+      "path": "crates/axon-cli/src/sandbox_cmd.rs",
+      "prod_lines": 203,
+      "protected_tests": [],
+      "role": "cli_entry",
+      "summary": "Sidecar CLI handlers for `axon sandbox-probe` and `axon sandbox-exec`."
     },
     {
       "budget_ceiling": 1200,
@@ -2981,6 +3006,7 @@
         "crates/axon-pool/tests/ingraham_hardening.rs",
         "crates/axon-pool/tests/online_routing_eval.rs",
         "crates/axon-pool/tests/readonly_guard_and_tail_routing.rs",
+        "crates/axon-pool/tests/sandbox_http_api.rs",
         "crates/axon-pool/tests/scheduler_writer_policy.rs",
         "crates/axon-pool/tests/speed_first_turbo.rs",
         "crates/axon-pool/tests/staging_budget_guard.rs",
@@ -3017,7 +3043,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 426,
+      "budget_headroom": 419,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3031,7 +3057,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/daemon.rs",
-      "prod_lines": 774,
+      "prod_lines": 781,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
         "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
@@ -3046,6 +3072,7 @@
         "crates/axon-pool/tests/hub_patterns.rs",
         "crates/axon-pool/tests/lifecycle_prefill_v3.rs",
         "crates/axon-pool/tests/readonly_guard_and_tail_routing.rs",
+        "crates/axon-pool/tests/sandbox_http_api.rs",
         "crates/axon-pool/tests/sandbox_scope_dispatch_v3.rs",
         "crates/axon-pool/tests/speed_first_turbo.rs",
         "crates/axon-pool/tests/turbo_throughput.rs",
@@ -3155,7 +3182,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 352,
+      "budget_headroom": 336,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3167,7 +3194,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib http_api",
       "invariants": [],
       "path": "crates/axon-pool/src/daemon/http_api.rs",
-      "prod_lines": 848,
+      "prod_lines": 864,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Rust module http_api"
@@ -3368,6 +3395,25 @@
       ],
       "role": "io_shell",
       "summary": "Incremental failed-writer retry support (`axon_retry`) for the daemon MCP server."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 870,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib sandbox_api",
+      "invariants": [],
+      "path": "crates/axon-pool/src/daemon/sandbox_api.rs",
+      "prod_lines": 330,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Loopback HTTP routes for managed Windows LPAC + Job Object workspace execution."
     },
     {
       "budget_ceiling": 1200,
@@ -3783,6 +3829,7 @@
         "crates/axon-pool/tests/online_routing_eval.rs",
         "crates/axon-pool/tests/pool_suite.rs",
         "crates/axon-pool/tests/readonly_guard_and_tail_routing.rs",
+        "crates/axon-pool/tests/sandbox_http_api.rs",
         "crates/axon-pool/tests/sandbox_scope_dispatch_v3.rs",
         "crates/axon-pool/tests/speed_first_turbo.rs",
         "crates/axon-pool/tests/turbo_throughput.rs",
@@ -4058,6 +4105,7 @@
         "crates/axon-pool/tests/pool_suite.rs",
         "crates/axon-pool/tests/prefix_stability.rs",
         "crates/axon-pool/tests/readonly_guard_and_tail_routing.rs",
+        "crates/axon-pool/tests/sandbox_http_api.rs",
         "crates/axon-pool/tests/speed_first_turbo.rs",
         "crates/axon-pool/tests/turbo_throughput.rs",
         "crates/axon-pool/tests/v41_phase1_pool.rs",
@@ -4695,13 +4743,13 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 810,
+      "budget_headroom": 803,
       "crate": "axon-sandbox",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib",
       "invariants": [],
       "path": "crates/axon-sandbox/src/lib.rs",
-      "prod_lines": 390,
+      "prod_lines": 397,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Process isolation for Windows test snapshots. No host path is granted new permissions."
@@ -4739,7 +4787,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 142,
+      "budget_headroom": 84,
       "crate": "axon-sandbox",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib windows",
@@ -4747,14 +4795,45 @@
         "test_guard"
       ],
       "path": "crates/axon-sandbox/src/windows.rs",
-      "prod_lines": 1058,
+      "prod_lines": 1116,
       "protected_tests": [
         "crates/axon-sandbox/tests/cargo_native.rs",
         "crates/axon-sandbox/tests/native_probe_v3.rs",
-        "crates/axon-sandbox/tests/swarm_job.rs"
+        "crates/axon-sandbox/tests/swarm_job.rs",
+        "crates/axon-sandbox/tests/workspace_exec_kernel_redteam.rs"
       ],
       "role": "io_shell",
       "summary": "Windows FFI is confined to this module. All inputs are owned by the launcher."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 982,
+      "crate": "axon-sandbox",
+      "deps": [],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib windows_acl",
+      "invariants": [],
+      "path": "crates/axon-sandbox/src/windows_acl.rs",
+      "prod_lines": 218,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Scoped Windows ACL capture, revocation, and explicit SID-absence verification for LPAC."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 346,
+      "crate": "axon-sandbox",
+      "deps": [],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib workspace_exec",
+      "invariants": [
+        "test_guard"
+      ],
+      "path": "crates/axon-sandbox/src/workspace_exec.rs",
+      "prod_lines": 854,
+      "protected_tests": [
+        "crates/axon-sandbox/tests/workspace_exec_kernel_redteam.rs"
+      ],
+      "role": "io_shell",
+      "summary": "Managed general-purpose Windows workspace execution inside LPAC + AppContainer + Job Object."
     },
     {
       "budget_ceiling": 1200,

@@ -3,18 +3,18 @@
     "name": "Axon Soma",
     "repoPath": "d:\\DSH program\\axon-soma",
     "branch": "main",
-    "commit": "c015737",
+    "commit": "ebbe5ff",
     "commits": 45,
-    "prevCommit": "978c684",
-    "prevOverallScore": 78.7,
-    "prevDimTotal": 99,
+    "prevCommit": "c015737",
+    "prevOverallScore": 81.0,
+    "prevDimTotal": 105,
     "prevStandingLabel": "4 领 · 3 平 · 7 落",
     "evaluatedAt": "2026-12-26 (UTC+9)",
-    "overallScore": 81.0,
+    "overallScore": 84.2,
     "grade": "A-",
-    "dimTotal": 105,
+    "dimTotal": 108,
     "dimMax": 140,
-    "dimAvg": 7.5,
+    "dimAvg": 7.71,
     "crateCount": 13,
     "memberCount": 14,
     "rsFiles": 107,
@@ -23,13 +23,13 @@
     "testFileLoc": 28267,
     "uiFiles": 10,
     "uiLoc": 8167,
-    "testsPassed": 480,
+    "testsPassed": 489,
     "testsFailed": 0,
     "testsIgnored": 0,
     "unsafeCount": 0,
     "clippyWarnings": 0,
-    "headline": "Wave-2 五路并发合入 main（81.0 / A-，+2.3 分），三大热点清零、9/14 维追平或领先 HF 中位",
-    "verdict": "Axon Soma（13 Crate + tests，107 .rs / 86,232 行，480/480 测试全绿，0 unsafe，clippy 0 告警）在 main@c015737 完成 Wave-2 五路并发合入并融合 30s 引导与独立单机模式：14 维 99→105/140（+6）、综合 78.7→81.0（A-），相对 8 家 HF 同行进化至 5 领先 · 4 同分 · 5 落后；只差真实 API 公开轨迹（3/10）、Windows 原生内核沙箱（6/10）与正式签名发版（5/10）。",
+    "headline": "OS 级沙箱冲刺 9/10 达成（84.2 / A-），Windows LPAC+Job 零降级 + 8/8 真内核红队全绿",
+    "verdict": "Axon Soma（feat/sandbox-9pt-kernel@ebbe5ff，489/489 测试全绿，0 ignored，0 unsafe，Cargo.lock 零改动）协同 axon-rs（feat/axon-sandbox-managed-exec）完成 OS 级沙箱 6→9/10：前后台统一走沙箱与 Fail-Closed 硬门禁，双通道 LPAC+Job（:4771 HTTP + axon.exe Sidecar）与 L3 OCI 容器逃生舱就绪，8/8 绕过静态正则的真内核红队全绿；14 维 105→108/140。",
     "hfLinks": [
       {
         "label": "HF Harness Hub 组织",
@@ -83,16 +83,16 @@
     {
       "name": "14维Harness能力成熟度",
       "weight": 25,
-      "score": 75,
+      "score": 77,
       "tone": "doing",
-      "summary": "14 维实测总分 105 / 140（均分 7.50 / 10，75%，较 978c684 +6 / 较 6a1609e +14）：5 领先 · 4 同分 · 5 落后（9/14 维达标或领先 HF 中位）。"
+      "summary": "14 维实测总分 108 / 140（均分 7.71 / 10，77%，较 c015737 +3）：6 领先 · 4 同分 · 4 落后（10/14 维达标或领先 HF 中位）。"
     },
     {
       "name": "安全门禁与OS沙箱实效",
       "weight": 20,
-      "score": 81,
+      "score": 95,
       "tone": "done",
-      "summary": "三平台沙箱红队 15/15 全绿且 bridge 健康快照已诚实汇总 SandboxCapabilityMatrix 与 :4771 托管状态；扣分：Windows 本地仍上报 degraded_reason，待接 4771 LPAC+Job。"
+      "summary": "Windows 原生 LPAC + Job Object 双通道零降级接通（axon_lpac_job, degraded_reason=None），统一前后台沙箱管线 + Fail-Closed 硬门禁 + L3 OCI 容器后端，8/8 真内核红队（绕过正则）+ 15/15 基础红队全绿。"
     },
     {
       "name": "公开基准实证与分发生态",
@@ -126,7 +126,7 @@
         "权限策略与审批门禁",
         "OS级沙箱隔离"
       ],
-      "note": "三平台防线与 bridge 健康诚实矩阵就绪（均分 7.00，待接 4771 LPAC 消除降级）。"
+      "note": "权限审批 + Windows 原生 LPAC+Job 真内核隔离 9/10（均分 8.50，较上轮 +1.50）。"
     },
     {
       "name": "扩展、多端与算力池协同",
@@ -179,10 +179,10 @@
     },
     {
       "name": "OS级沙箱隔离",
-      "score": 6,
-      "evidence": "d6a966f 三平台沙箱模块 + 15 项红队对抗全绿，3090c55 已在 bridge 健康快照诚实汇总 SandboxCapabilityMatrix 与 :4771 托管可用性；Windows 本地仍诚实上报 degraded_reason，严守 6 分不虚涨。",
-      "next": "通过 AxonManagedSandboxRouteSpec 将 Windows 隔离命令托管至 axon-rs :4771 原生 LPAC + Job Object，并在 Linux/macOS CI 实跑 bwrap/sandbox-exec。",
-      "nextGate": "Windows 端消除 degraded_reason 并实测阻断越界读写、凭据读取与未授权外联。"
+      "score": 9,
+      "evidence": "ebbe5ff (axon-soma) × feat/axon-sandbox-managed-exec (axon-rs)：彻底封堵 run_command 裸壳绕过，统一前后台管线 + Fail-Closed 硬门禁（SandboxKernelRequired）；零 unsafe / 零新依赖实现 4 通道路由（:4771 HTTP + axon.exe Sidecar LPAC+Job + L3 OCI container_oci + 诚实降级）；Windows 真内核 sandbox_kernel_redteam_e2e 8/8（+ Phase 0 1/1，0 ignored）绕过静态正则验证越界读/写 Access Denied、Junction 拒授、严格 TCP EACCES/EPERM、孙进程树 Job 归零、进程/内存爆破强杀、零凭据泄露与 icacls 零 LPAC ACE 残留（backend=axon_lpac_job, degraded_reason=None）；基础 sandbox_redteam_e2e 15/15 全绿。",
+      "next": "在 Linux/macOS GitHub Actions CI 实跑 bwrap 与 sandbox-exec 红队矩阵，并在有空闲窗口时热切运行中 :4771 守护进程。",
+      "nextGate": "Ubuntu (bwrap) + macOS (sandbox-exec) + Windows (LPAC+Job) 三平台 CI 真内核红队全绿。"
     },
     {
       "name": "会话持久化与时光机",

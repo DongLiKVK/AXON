@@ -272,6 +272,7 @@ dependencies = [
  "axon-core",
  "axon-provider",
  "axon-router",
+ "axon-sandbox",
  "axon-security",
  "axon-store",
  "rusqlite",
@@ -310,6 +311,8 @@ dependencies = [
 name = "axon-sandbox"
 version = "0.2.0-rc.1"
 dependencies = [
+ "serde",
+ "serde_json",
  "tempfile",
  "toml",
  "uuid",

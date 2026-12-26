@@ -28,6 +28,32 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
+fn try_handle_subrouters(
+    req: &HttpRequest,
+    route_path: &str,
+    stream: &mut TcpStream,
+    state: &Arc<DaemonState>,
+) -> bool {
+    super::mission_http::try_handle_mission_route(&req.method, route_path, stream, state)
+        || try_handle_slot_ledger_route(&req.method, route_path, &req.path, stream, state)
+        || super::sandbox_api::try_handle_sandbox_route(
+            &req.method,
+            route_path,
+            &req.headers,
+            &req.body,
+            stream,
+            state,
+        )
+        || super::openai_gateway::try_handle_openai_route(
+            &req.method,
+            route_path,
+            &req.headers,
+            &req.body,
+            stream,
+            state,
+        )
+}
+
 struct InFlightHttpGuard(Arc<DaemonState>);
 
 impl Drop for InFlightHttpGuard {
@@ -59,17 +85,7 @@ pub(super) fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) 
         state.in_flight_http.fetch_add(1, Ordering::AcqRel);
         InFlightHttpGuard(Arc::clone(&state))
     });
-    if super::mission_http::try_handle_mission_route(&req.method, route_path, &mut stream, &state)
-        || try_handle_slot_ledger_route(&req.method, route_path, &req.path, &mut stream, &state)
-        || super::openai_gateway::try_handle_openai_route(
-            &req.method,
-            route_path,
-            &req.headers,
-            &req.body,
-            &mut stream,
-            &state,
-        )
-    {
+    if try_handle_subrouters(&req, route_path, &mut stream, &state) {
         return;
     }
     match (req.method.as_str(), route_path) {

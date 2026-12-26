@@ -72,17 +72,17 @@ use windows_sys::Win32::{
     },
 };
 
-fn check(ok: i32) -> io::Result<()> {
+pub(crate) fn check(ok: i32) -> io::Result<()> {
     (ok != 0).then_some(()).ok_or_else(io::Error::last_os_error)
 }
 
-fn winerr(status: u32) -> io::Result<()> {
+pub(crate) fn winerr(status: u32) -> io::Result<()> {
     (status == 0)
         .then_some(())
         .ok_or_else(|| io::Error::from_raw_os_error(status as i32))
 }
 
-fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
+pub(crate) fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
     let mut v: Vec<_> = value.encode_wide().collect();
     if v.contains(&0) {
         return Err(io::Error::other("NUL in sandbox parameter"));
@@ -175,7 +175,7 @@ impl Drop for Profile {
     }
 }
 
-pub(crate) struct Identity(PSID, Profile);
+pub(crate) struct Identity(pub(crate) PSID, Profile);
 impl Identity {
     pub(crate) fn close_checked(mut self) -> SandboxCleanupState {
         let profile = std::mem::take(&mut self.1);
@@ -212,7 +212,7 @@ impl Drop for Identity {
     }
 }
 
-struct Local(*mut c_void);
+pub(crate) struct Local(pub(crate) *mut c_void);
 impl Drop for Local {
     fn drop(&mut self) {
         // SAFETY: Local owns one system-allocated descriptor or ACL.
@@ -340,10 +340,6 @@ impl Identity {
             writable,
         })
     }
-}
-
-fn job(cargo: bool) -> io::Result<OwnedHandle> {
-    create_job(crate::limits(cargo), None)
 }
 
 fn create_job(policy: crate::Limits, name: Option<&[u16]>) -> io::Result<OwnedHandle> {
@@ -741,6 +737,31 @@ impl Child {
         }
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn job_violation_flags(&self) -> io::Result<(u32, usize)> {
+        let raw = self.job.as_raw_handle();
+        let mut ext = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: job handle is live; structs match their QueryInformationJobObject classes.
+        unsafe {
+            check(QueryInformationJobObject(
+                raw,
+                JobObjectExtendedLimitInformation,
+                (&raw mut ext).cast(),
+                size_of_val(&ext) as u32,
+                null_mut(),
+            ))?;
+            check(QueryInformationJobObject(
+                raw,
+                JobObjectBasicAccountingInformation,
+                (&raw mut accounting).cast(),
+                size_of_val(&accounting) as u32,
+                null_mut(),
+            ))?;
+        }
+        Ok((accounting.TotalProcesses, ext.PeakJobMemoryUsed))
+    }
+
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         let process = self.process.as_raw_handle();
         // SAFETY: the process handle and exit code storage are valid for this call.
@@ -904,6 +925,17 @@ fn verify_process(
     Ok(())
 }
 
+pub(crate) use crate::windows_acl::SavedIntegrityLabel;
+
+pub(crate) struct LaunchOptions<'a> {
+    pub(crate) limits: crate::Limits,
+    pub(crate) allow_network: bool,
+    pub(crate) exe: &'a Path,
+    pub(crate) command: &'a OsStr,
+    pub(crate) cwd: &'a Path,
+    pub(crate) env: &'a [u16],
+}
+
 pub(crate) fn launch(
     id: &Identity,
     cargo: bool,
@@ -912,10 +944,24 @@ pub(crate) fn launch(
     cwd: &Path,
     env: &[u16],
 ) -> io::Result<Child> {
-    let exe = wide(exe.as_os_str())?;
-    let mut cmd = wide(command)?;
-    let cwd = wide(cwd.as_os_str())?;
-    let job = job(cargo)?;
+    launch_with_options(
+        id,
+        LaunchOptions {
+            limits: crate::limits(cargo),
+            allow_network: false,
+            exe,
+            command,
+            cwd,
+            env,
+        },
+    )
+}
+
+pub(crate) fn launch_with_options(id: &Identity, opts: LaunchOptions<'_>) -> io::Result<Child> {
+    let exe = wide(opts.exe.as_os_str())?;
+    let mut cmd = wide(opts.command)?;
+    let cwd = wide(opts.cwd.as_os_str())?;
+    let job = create_job(opts.limits, None)?;
     let (input, eof) = io::pipe()?;
     drop(eof);
     let (stdout, out) = io::pipe()?;
@@ -923,39 +969,17 @@ pub(crate) fn launch(
     let handles = [inheritable(&input)?, inheritable(&out)?, inheritable(&err)?];
     let stdio = handles.each_ref().map(AsRawHandle::as_raw_handle);
     let jobs = [job.as_raw_handle()];
-    // Node initializes Winsock on startup. LPAC needs catalog read access,
-    // granted by registryRead. No InternetClient or private network capability.
-    let name = wide(OsStr::new("registryRead"))?;
-    let (mut groups, mut count, mut ids, mut n) = (null_mut(), 0, null_mut(), 0);
-    // SAFETY: the API returns two system-allocated arrays of allocated SIDs.
-    // All allocations remain owned here until after CreateProcessW.
-    let (_owners, mut permissions) = unsafe {
-        check(DeriveCapabilitySidsFromName(
-            name.as_ptr(),
-            &mut groups,
-            &mut count,
-            &mut ids,
-            &mut n,
-        ))?;
-        let mut owners = vec![Local(groups.cast()), Local(ids.cast())];
-        let mut values = Vec::new();
-        for i in 0..count {
-            owners.push(Local(*groups.add(i as usize)));
-        }
-        for i in 0..n {
-            let sid = *ids.add(i as usize);
-            owners.push(Local(sid));
-            values.push(SID_AND_ATTRIBUTES {
-                Sid: sid,
-                Attributes: 4,
-            });
-        }
-        (owners, values)
+    let cap_names: &[&str] = if opts.allow_network {
+        &["registryRead", "internetClient"]
+    } else {
+        // Strict mode: zero network capability SIDs. Only registryRead for Winsock init.
+        &["registryRead"]
     };
+    let (_owners, mut permissions) = derive_capabilities(cap_names)?;
     let caps = SECURITY_CAPABILITIES {
         AppContainerSid: id.0,
         Capabilities: permissions.as_mut_ptr(),
-        CapabilityCount: n,
+        CapabilityCount: permissions.len() as u32,
         Reserved: 0,
     };
     let opt_out = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
@@ -1026,7 +1050,7 @@ pub(crate) fn launch(
                 | CREATE_NO_WINDOW
                 | CREATE_UNICODE_ENVIRONMENT
                 | EXTENDED_STARTUPINFO_PRESENT,
-            env.as_ptr().cast(),
+            opts.env.as_ptr().cast(),
             cwd.as_ptr(),
             &si.StartupInfo,
             &mut info,
@@ -1054,6 +1078,40 @@ pub(crate) fn launch(
             stderr: Some(stderr),
         })
     }
+}
+
+fn derive_capabilities(names: &[&str]) -> io::Result<(Vec<Local>, Vec<SID_AND_ATTRIBUTES>)> {
+    let mut owners = Vec::new();
+    let mut values = Vec::new();
+    for raw in names {
+        let name = wide(OsStr::new(raw))?;
+        let (mut groups, mut count, mut ids, mut n) = (null_mut(), 0, null_mut(), 0);
+        // SAFETY: the API returns two system-allocated arrays of allocated SIDs.
+        // All allocations remain owned in `owners` until after CreateProcessW.
+        unsafe {
+            check(DeriveCapabilitySidsFromName(
+                name.as_ptr(),
+                &mut groups,
+                &mut count,
+                &mut ids,
+                &mut n,
+            ))?;
+            owners.push(Local(groups.cast()));
+            owners.push(Local(ids.cast()));
+            for i in 0..count {
+                owners.push(Local(*groups.add(i as usize)));
+            }
+            for i in 0..n {
+                let sid = *ids.add(i as usize);
+                owners.push(Local(sid));
+                values.push(SID_AND_ATTRIBUTES {
+                    Sid: sid,
+                    Attributes: 4,
+                });
+            }
+        }
+    }
+    Ok((owners, values))
 }
 
 #[cfg(test)]

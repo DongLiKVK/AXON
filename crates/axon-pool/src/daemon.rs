@@ -40,6 +40,7 @@ mod mission_mcp;
 mod openai_gateway;
 mod readonly_guard;
 mod retry;
+mod sandbox_api;
 mod slot_ledger_api;
 
 pub use client::{
@@ -265,6 +266,9 @@ struct DaemonState {
     hooks: crate::context_pack::DaemonHooks,
     hardening: DaemonHardeningConfig,
     swarms: lifecycle::SwarmRetirementRegistry,
+    sandbox_exec_inflight: Arc<std::sync::atomic::AtomicUsize>,
+    sandbox_exec_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    sandbox_rate_window: Mutex<VecDeque<u64>>,
 }
 
 #[derive(Debug)]
@@ -661,6 +665,9 @@ fn prepare_daemon(
         hooks,
         hardening,
         swarms: lifecycle::SwarmRetirementRegistry::default(),
+        sandbox_exec_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        sandbox_exec_cancels: Mutex::new(HashMap::new()),
+        sandbox_rate_window: Mutex::new(VecDeque::new()),
     });
 
     Ok((listener, meta, state))

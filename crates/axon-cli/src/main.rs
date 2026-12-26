@@ -9,6 +9,7 @@ mod governed;
 mod harness;
 mod pool_cmd;
 mod recovery;
+mod sandbox_cmd;
 mod setup;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -54,6 +55,13 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Probe native OS kernel sandbox readiness (LPAC + Job Object on Windows).
+    SandboxProbe {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute a single workspace command inside the native LPAC + Job Object sandbox.
+    SandboxExec(sandbox_cmd::SandboxExecArgs),
     /// Print machine-readable build identity, lockfile digest, and live binary SHA-256.
     Version {
         #[arg(long)]
@@ -363,11 +371,12 @@ impl Commands {
     fn operation(&self) -> Operation {
         use Commands::*;
         match self {
-            Setup(_) | Hook(_) => Operation::TrustedTool,
+            Setup(_) | Hook(_) | SandboxExec(_) => Operation::TrustedTool,
             Mcp(options) if options.connects_to_pool() => Operation::TrustedTool,
             Mcp(_) | Topology(_) => Operation::ReadOnly,
             Version { .. }
             | Doctor { .. }
+            | SandboxProbe { .. }
             | Inspect { .. }
             | Replay { .. }
             | Route {
@@ -449,31 +458,15 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     match cli.command {
-        Commands::Setup(options) => match options.run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("axon setup: {error}");
-                ExitCode::FAILURE
-            }
-        },
-        Commands::Hook(options) => {
-            hook_cmd::run_cli(options);
+        Commands::Setup(o) => run_or_fail("setup", o.run()),
+        Commands::Hook(o) => {
+            hook_cmd::run_cli(o);
             ExitCode::SUCCESS
         }
-        Commands::Topology(options) => match options.run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("axon topology: {error}");
-                ExitCode::FAILURE
-            }
-        },
-        Commands::Mcp(options) => match options.run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("axon mcp: {error}");
-                ExitCode::FAILURE
-            }
-        },
+        Commands::Topology(o) => run_or_fail("topology", o.run()),
+        Commands::Mcp(o) => run_or_fail("mcp", o.run()),
+        Commands::SandboxProbe { json } => sandbox_cmd::run_sandbox_probe(json),
+        Commands::SandboxExec(opts) => sandbox_cmd::run_sandbox_exec(opts),
         Commands::Doctor { json } => {
             let report = axon_security::doctor();
             if json {
@@ -1124,6 +1117,16 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+    }
+}
+
+fn run_or_fail<E: std::fmt::Display>(label: &str, res: Result<(), E>) -> ExitCode {
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("axon {label}: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 

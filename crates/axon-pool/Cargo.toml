@@ -23,5 +23,8 @@ toml = { version = "1", default-features = false, features = ["parse", "display"
 uuid.workspace = true
 webpki-root-certs = "1.0"
 
+[target.'cfg(windows)'.dependencies]
+axon-sandbox = { path = "../axon-sandbox" }
+
 [lints]
 workspace = true
