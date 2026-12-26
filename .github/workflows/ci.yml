@@ -250,12 +250,10 @@ jobs:
       - uses: taiki-e/install-action@nextest
 
       - uses: actions/setup-python@v5
-        if: matrix.shard == 1
         with:
           python-version: "3.12"
 
       - uses: actions/setup-node@v4
-        if: matrix.shard == 1
         with:
           node-version: "24"
 

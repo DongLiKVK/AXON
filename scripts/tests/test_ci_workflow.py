@@ -107,6 +107,14 @@ class CiWorkflowTests(unittest.TestCase):
                 ),
                 f"{prof_name} must isolate axon-sandbox in sandbox-kernel group",
             )
+            self.assertTrue(
+                any(
+                    ov.get("filter") == "test(probe_host_resources_smoke_test)"
+                    and ov.get("threads-required") == "num-test-threads"
+                    for ov in overrides
+                ),
+                f"{prof_name} must run probe_host_resources_smoke_test solo",
+            )
 
     def test_cancel_closed_pr_workflow_safe_and_scoped(self) -> None:
         self.assertTrue(CANCEL_YML.is_file(), "Missing cancel-closed-pr-ci.yml")

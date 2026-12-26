@@ -13,6 +13,11 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 filter = "package(axon-sandbox)"
 test-group = "sandbox-kernel"
 
+# Run the host resource smoke probe solo so its 1.5s Node timeout is not starved by parallel tests.
+[[profile.default.overrides]]
+filter = "test(probe_host_resources_smoke_test)"
+threads-required = "num-test-threads"
+
 [profile.ci]
 retries = 0
 fail-fast = false
@@ -21,3 +26,7 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 [[profile.ci.overrides]]
 filter = "package(axon-sandbox)"
 test-group = "sandbox-kernel"
+
+[[profile.ci.overrides]]
+filter = "test(probe_host_resources_smoke_test)"
+threads-required = "num-test-threads"
