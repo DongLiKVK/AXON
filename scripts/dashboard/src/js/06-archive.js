@@ -458,12 +458,15 @@
     `;
   }
 
-  function renderArchive() {
+  function renderArchive(requestedSub) {
     const root = $("#tab-archive");
     if (!root) return;
 
     const rounds = getRounds();
     const versions = getVersions();
+    if (typeof requestedSub === "string" && ["rounds", "versions", "records"].includes(requestedSub)) {
+      state.archiveSub = requestedSub;
+    }
     const activeSub = state.archiveSub || "rounds";
     state.archiveSub = activeSub;
 

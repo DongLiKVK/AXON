@@ -470,6 +470,21 @@ def merge_architecture(
     return arch
 
 
+def _compact_css(css: str) -> str:
+    stripped = re.sub(r"/\*[\s\S]*?\*/", "", css)
+    return "\n".join(ln.strip() for ln in stripped.splitlines() if ln.strip())
+
+
+def _compact_js_unit(js_text: str) -> str:
+    if "`" in js_text:
+        return js_text.rstrip()
+    return "\n".join(
+        ln.lstrip(" ")
+        for ln in js_text.splitlines()
+        if ln.strip() and not ln.lstrip().startswith("//")
+    )
+
+
 def check_js_syntax(js_code: str) -> None:
     tmp_path: Path | None = None
     try:
@@ -617,12 +632,12 @@ def build_dashboard(
 
     app_data_json = canonical_json(app_data)
 
-    styles_css = (src_dir / "styles.css").read_text(encoding="utf-8")
+    styles_css = _compact_css((src_dir / "styles.css").read_text(encoding="utf-8"))
     template_html = (src_dir / "template.html").read_text(encoding="utf-8")
     js_files = sorted(js_dir.glob("*.js"), key=lambda p: p.name)
     if not js_files:
         raise FileNotFoundError(f"No JS source files found in {js_dir}")
-    app_js = "\n".join(p.read_text(encoding="utf-8").rstrip() for p in js_files) + "\n"
+    app_js = "\n".join(_compact_js_unit(p.read_text(encoding="utf-8")) for p in js_files) + "\n"
 
     if check_js:
         check_js_syntax(app_js)

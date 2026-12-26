@@ -182,7 +182,11 @@ class DashboardBuildTests(unittest.TestCase):
         self.assertEqual(len(peers), 8, f"Expected 8 peers, got {len(peers)}")
         self.assertEqual(len(idea_nodes), 76, f"Expected 76 idea journal nodes, got {len(idea_nodes)}")
         self.assertEqual(len(rounds), 4, f"Expected 4 QA rounds, got {len(rounds)}")
-        self.assertEqual(len(releases), 28, f"Expected 28 releases, got {len(releases)}")
+        self.assertEqual(len(releases), 32, f"Expected 32 releases, got {len(releases)}")
+
+        health_crates = _pick_list(app_data.get("health", {}), "crates")
+        self.assertEqual(len(health_crates), expected_crates, f"Expected {expected_crates} health crates, got {len(health_crates)}")
+        self.assertIsInstance(app_data.get("health", {}).get("retrospective"), dict, "Expected health.retrospective dict")
 
         # Assert total HTML size excluding events.jsonl payload is < 550_000 bytes
         html_size = len(html.encode("utf-8"))

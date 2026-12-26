@@ -271,7 +271,7 @@ function handoffText() {
     ``,
     `- **基线**: \`${branch}\` @ \`${head}\`${describe ? ` (${describe})` : ""}`,
     `- **健康评估**: ${health.overallScore ?? "—"} / ${health.grade ?? "—"} — ${health.verdict || ""}`,
-    `- **同步状态**: ${state.syncMode} (${fmtStamp(state.lastSyncAt || meta.generatedAt || meta.updatedAt)})`
+    `- **同步状态**: ${state.syncMode} (${fmtStamp(state.lastSyncAt || meta.builtAt || meta.evaluatedAt || meta.generatedAt || meta.updatedAt)})`
   ];
 
   if (latest) {
@@ -286,11 +286,12 @@ function handoffText() {
     );
   }
 
-  const actions = Array.isArray(health.actions) ? health.actions.slice(0, 3) : [];
+  const actions = Array.isArray(health.actions) ? health.actions.slice(0, 4) : [];
   if (actions.length) {
     lines.push(``, `## 优先收敛项`);
     for (const act of actions) {
-      const prio = act.priority ? `[${act.priority}] ` : "";
+      const pTag = act.prio || act.priority || "";
+      const prio = pTag ? `[${pTag}] ` : "";
       const title = act.title || act.name || act.detail || "";
       const cmd = act.cmd || act.command ? ` → \`${act.cmd || act.command}\`` : "";
       lines.push(`- ${prio}${title}${cmd}`);
@@ -629,8 +630,8 @@ function showProjectModal() {
       `<dt class="muted">分支 / HEAD</dt><dd style="margin:0"><code>${esc(branch)}</code> @ <code>${esc(head)}</code></dd>` +
       `<dt class="muted">版本描述</dt><dd style="margin:0"><code>${esc(meta.describe || "—")}</code></dd>` +
       `<dt class="muted">Rust 版本</dt><dd style="margin:0">${esc((APP.architecture && APP.architecture.edition) || "Edition 2024")}</dd>` +
-      `<dt class="muted">代码规模</dt><dd style="margin:0">${esc(totals.crates ?? "—")} Crates · ${esc(fmtNum(totals.prodLoc ?? totals.productionLines ?? "—"))} 生产行</dd>` +
-      `<dt class="muted">快照生成</dt><dd style="margin:0">${esc(fmtStamp(meta.generatedAt || meta.updatedAt))}</dd>` +
+      `<dt class="muted">代码规模</dt><dd style="margin:0">${esc(totals.crates ?? "—")}${totals.somaCrates ? ` + ${esc(totals.somaCrates)} Soma` : ""} Crates · ${esc(fmtNum(totals.prodLines ?? totals.prodLoc ?? totals.productionLines ?? "—"))} 生产行</dd>` +
+      `<dt class="muted">快照生成</dt><dd style="margin:0">${esc(fmtStamp(meta.builtAt || meta.evaluatedAt || meta.generatedAt || meta.updatedAt))}</dd>` +
       `<dt class="muted">当前模式</dt><dd style="margin:0">${esc(state.syncMode)}</dd>` +
     `</dl>`
   );
@@ -717,7 +718,13 @@ function boot() {
   const meta = APP.meta || {};
   put("metaCommit", meta.commit || "");
   put("metaDescribe", meta.describe || "");
-  put("metaUpdated", fmtStamp(meta.generatedAt || meta.updatedAt));
+  put("metaUpdated", fmtStamp(meta.builtAt || meta.evaluatedAt || meta.generatedAt || meta.updatedAt));
+  put(
+    "footStamp",
+    [meta.commit ? `HEAD ${meta.commit}` : "", meta.describe || meta.version || "", meta.evaluatedAt || fmtStamp(meta.builtAt)]
+      .filter(Boolean)
+      .join(" · ")
+  );
 
   const dlg = $("modal");
   if (dlg) {

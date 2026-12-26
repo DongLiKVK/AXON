@@ -208,7 +208,7 @@
         if (!/^想法[｜|]/.test(seg)) continue;
         var parts = seg.split(/[｜|]/);
         var topic = (parts[1] || '').trim() || '产品与架构';
-        var sentence = parts.slice(2).join('｜').trim();
+        var sentence = parts.slice(2).join('｜').replace(/\s*·\s*(?:file|git|run):[\s\S]*$/, '').trim();
         if (!sentence) continue;
         var day = typeof ev.time === 'string' && ev.time.length >= 10 ? ev.time.slice(0, 10) : '';
         found.push({
@@ -237,8 +237,25 @@
     var merged = [];
 
     for (var i = 0; i < staticList.length; i++) {
-      var item = staticList[i];
-      if (!item) continue;
+      var rawItem = staticList[i];
+      if (!rawItem) continue;
+      var derivedTopic = rawItem.topic ||
+        (typeof rawItem.g === 'number' && DEFAULT_TOPICS[rawItem.g] ? DEFAULT_TOPICS[rawItem.g].name : '产品与架构');
+      var derivedDay = rawItem.day ||
+        (typeof rawItem.at === 'string' && rawItem.at.length >= 10 ? rawItem.at.slice(0, 10) : '');
+      var derivedKind = rawItem.kind || rawItem.type || '';
+      var item = {
+        id: rawItem.id,
+        at: rawItem.at || '',
+        day: derivedDay,
+        topic: derivedTopic,
+        kind: derivedKind,
+        title: rawItem.title || '',
+        quote: rawItem.quote || '',
+        detail: rawItem.detail || '',
+        source: rawItem.source ? (rawItem.source + (rawItem.local ? ' · 本地记录' : '')) : '',
+        isLiveIdea: false
+      };
       var key = (item.day || '') + '::' + (item.topic || '') + '::' + (item.quote || item.title || '');
       seen.add(key);
       merged.push(item);
@@ -1108,19 +1125,34 @@
         safePut(body, '<div class="empty-state">暂无原话演进数据。</div>');
         return;
       }
+      var refById = new Map();
+      var rawJournal = Array.isArray(ideas.journal) ? ideas.journal : [];
+      var rawProto = Array.isArray(ideas.proto) ? ideas.proto : [];
+      for (var rj = 0; rj < rawJournal.length; rj++) {
+        if (rawJournal[rj] && rawJournal[rj].id) refById.set(rawJournal[rj].id, rawJournal[rj]);
+      }
+      for (var rp = 0; rp < rawProto.length; rp++) {
+        if (rawProto[rp] && rawProto[rp].id && !refById.has(rawProto[rp].id)) refById.set(rawProto[rp].id, rawProto[rp]);
+      }
       var tHtml = '<div class="purpose-turns">';
       for (var i = 0; i < turns.length; i++) {
         var tr = turns[i] || {};
-        var text = tr.quote || tr.text || tr.summary || tr.detail || '';
+        var ref = tr.id ? refById.get(tr.id) : null;
+        var stamp = tr.at || tr.day || tr.time || (ref && (ref.at || ref.day)) || '';
+        var quote = tr.quote || (ref && ref.quote) || '';
+        var text = tr.text || tr.summary || tr.detail || (ref && ref.detail) || '';
         tHtml += '<div class="purpose-turn">';
         tHtml += '<div class="purpose-turn-idx">' + String(i + 1).padStart(2, '0') + '</div>';
         tHtml += '<div class="purpose-turn-main">';
-        tHtml += '<div class="purpose-turn-title">' + safeEsc(tr.title || ('演进 #' + (i + 1))) + '</div>';
-        if (tr.at || tr.day || tr.time) {
-          tHtml += '<div class="purpose-turn-meta">' + safeEsc(tr.at || tr.day || tr.time) + '</div>';
+        tHtml += '<div class="purpose-turn-title">' + safeEsc(tr.title || (ref && ref.title) || ('演进 #' + (i + 1))) + '</div>';
+        if (stamp) {
+          tHtml += '<div class="purpose-turn-meta">' + safeEsc(stamp) + (ref && ref.source ? ' · ' + safeEsc(ref.source) : '') + '</div>';
+        }
+        if (quote) {
+          tHtml += '<div class="purpose-turn-text">“' + safeEsc(quote) + '”</div>';
         }
         if (text) {
-          tHtml += '<div class="purpose-turn-text">' + safeEsc(text) + '</div>';
+          tHtml += '<div class="purpose-turn-text muted" style="margin-top:2px">' + safeEsc(text) + '</div>';
         }
         tHtml += '</div>';
         tHtml += '</div>';
@@ -1515,13 +1547,23 @@
     ui.rendered = true;
   }
 
-  function render(container) {
-    var root = (container && container.nodeType === 1) ? container : getTabRoot();
+  function render(requestedSub) {
+    var root = (requestedSub && requestedSub.nodeType === 1) ? requestedSub : getTabRoot();
     if (!root) return;
+    if (typeof requestedSub === 'string' && requestedSub) {
+      if (requestedSub === 'calc') {
+        ui.subtab = 'ideas';
+        ui.purposeTab = 'calc';
+      } else if (requestedSub === 'ideas' || requestedSub === 'iterations') {
+        ui.subtab = requestedSub;
+      }
+    }
     if (!ui.rendered || !root.querySelector('#jPaneIterations')) {
       ui.lastStatusKey = '';
       ui.lastActorKey = '';
       scaffold(root);
+    } else if (requestedSub === 'calc') {
+      renderPurposeCard(root);
     }
     updateHeadSubtitle();
     applySubtabVisibility(root);

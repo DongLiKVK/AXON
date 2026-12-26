@@ -1,7 +1,7 @@
 {
   "edition": "Rust 2024 · MSRV 1.89",
   "unsafePolicy": "unsafe_code = \"forbid\"（唯一 FFI 舱：axon-sandbox 28 处）",
-  "nodeTests": 127,
+  "nodeTests": 174,
   "crateMeta": {
     "axon-cli": {
       "layer": "L0 / L1 接入与编排入口",
@@ -77,11 +77,11 @@
     },
     "axon-pool": {
       "layer": "L1–L3 算力池与 Mission 守护进程",
-      "role": "纯 Rust 回环守护进程（`127.0.0.1:4771`）：HTTP/SSE + JSON-RPC 2.0 `/mcp`、v4.1 Mission 运行时（DirectFastPathGate、Staging、MergeQueue、test_guard）、受限 HTTP/CLI Writer 调度与离线监控看板。",
+      "role": "纯 Rust 回环守护进程（`127.0.0.1:4771`）：21 路由 HTTP/SSE/OpenAI 兼容网关 + 10 工具 JSON-RPC 2.0 `/mcp`、v4.1 Mission 运行时、极速对冲/竞速 Writer 调度、Standby 工作树池与槽位 Token 账本抽屉看板。",
       "badges": [
-        "8 MCP",
-        "16 HTTP/SSE",
-        "v4.1 运行时"
+        "10 MCP",
+        "21 HTTP/SSE",
+        "极速运行时"
       ],
       "tier": 1,
       "topModules": [
@@ -829,10 +829,10 @@
           "x": 739,
           "w": 170,
           "title": "实时看板 :4771",
-          "sub": "HTTP + SSE 投影",
+          "sub": "账本抽屉 + SSE 投影",
           "tone": "blue",
           "crate": "axon-pool",
-          "desc": "离线内嵌 HTML 监控看板与 SSE 事件流，观察槽位健康、5h/周配额、任务 diff 与 Mission 状态。",
+          "desc": "离线内嵌 HTML 监控看板与 SSE 事件流，支持 15 槽位 Token/缓存汇总、点击槽位分页账本抽屉、5h/周配额、任务 diff 与 Mission 状态。",
           "paths": [
             "crates/axon-pool/src/dashboard.rs",
             "crates/axon-pool/src/daemon/mission_http.rs"
@@ -867,10 +867,10 @@
           "x": 185,
           "w": 212,
           "title": "daemon/http_api",
-          "sub": "17 路由 REST/SSE",
+          "sub": "21 路由 REST/SSE/v1",
           "tone": "blue",
           "crate": "axon-pool",
-          "desc": "纯 Rust 回环 HTTP/1.1 服务（无外网暴露），承载看板、端点管理、任务切片/取消、Mission SSE 与 /shutdown。",
+          "desc": "纯 Rust 回环 HTTP/1.1 服务（无外网暴露），承载看板、槽位账本抽屉、/v1/chat/completions 兼容网关、端点管理、任务切片/归档/取消与 Mission SSE。",
           "paths": [
             "crates/axon-pool/src/daemon/http_api.rs",
             "crates/axon-pool/src/daemon/jobs_api.rs"
@@ -1166,7 +1166,7 @@
           "sub": "Lean4 · Kani · BFS",
           "tone": "teal",
           "crate": "axon-core",
-          "desc": "BudgetModel/DeliveryModel.lean + 1,005L Kani 位级证明 + protocol_model_check BFS + 685 Rust / 111 Node 测试。",
+          "desc": "BudgetModel/DeliveryModel.lean + 1,005L Kani 位级证明 + protocol_model_check BFS + 906 Rust / 174 Node 测试（GitHub CI 与 axon-lab 双绿）。",
           "paths": [
             "verification/BudgetModel.lean",
             "verification/DeliveryModel.lean",
@@ -1178,10 +1178,10 @@
           "x": 863,
           "w": 236,
           "title": "健康棘轮 + DGM 闭环",
-          "sub": "0 违规 · Gen-2 晋升",
+          "sub": "0 违规 · 7代+Swarm v2",
           "tone": "teal",
           "crate": "axon-cli",
-          "desc": "单一事实源 REPO_MAP / module_manifest、check_code_health.py 棘轮门禁及 trial.mjs / run-cycle.mjs 进化漏斗。",
+          "desc": "单一事实源 REPO_MAP / module_manifest、check_code_health.py 棘轮门禁、7 代无人值守进化（+33 测例）及 Swarm 波次自进化评测台。",
           "paths": [
             "scripts/check_code_health.py",
             "scripts/self-repair/trial.mjs",
@@ -1590,6 +1590,30 @@
         "desc": "取消进行中的任务并回收槽位"
       },
       {
+        "method": "POST",
+        "path": "/api/jobs/:id/archive",
+        "src": "daemon/jobs_api.rs",
+        "desc": "归档已结束的异步任务记录"
+      },
+      {
+        "method": "GET",
+        "path": "/api/slots/:id/ledger",
+        "src": "daemon/slot_ledger_api.rs",
+        "desc": "查询单槽位今日/7天/累计 Token 汇总与分页调用账本明细"
+      },
+      {
+        "method": "GET",
+        "path": "/v1/models",
+        "src": "daemon/openai_gateway.rs",
+        "desc": "OpenAI 兼容模型目录（聚合算力池可用槽位模型）"
+      },
+      {
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "src": "daemon/openai_gateway.rs",
+        "desc": "OpenAI 兼容同步/SSE 对话网关（强制遵守 maxCostTier 成本天花板）"
+      },
+      {
         "method": "GET",
         "path": "/api/missions",
         "src": "daemon/mission_http.rs",
@@ -1759,27 +1783,28 @@
     },
     {
       "layer": "L4 · 回归测试与健康棘轮",
-      "scope": "685 Rust #[test] + 111 Node 测试 + check_code_health.py",
-      "detail": "配合 `docs/REPO_MAP.md`、`module_manifest.json`、10 项裁判黑名单与 DGM（`trial.mjs` / `run-cycle.mjs`，Gen-2 真实晋升）。"
+      "scope": "906 Rust #[test] + 174 Node 测试 + check_code_health.py + axon-lab",
+      "detail": "配合 `docs/REPO_MAP.md`、10 项裁判黑名单、7 代自进化（+33 测例）、Swarm v0→v2 波次评测台与 `axon-lab` 远程全套验证。"
     }
   ],
   "boundaries": {
     "live": [
-      "12 个 `axon-rs` 引擎 Crate（确定性调度、Worktree 隔离、沙箱与单二进制 `axon`）",
-      "独立客户端仓 `axon-soma`（13 Crate：10 基础层 + `soma-core` + `soma-tui` + `soma-desktop`，`#![forbid(unsafe_code)]`）",
-      "`127.0.0.1:4771` 守护进程、10 MCP 工具（含 `axon_retry` / `axon_apply_batch` / `race` / `diffBrief` / `symbol_pack`）与实时看板",
-      "4 层验证护栏（Lean4/Kani/BFS/单测+集成）、0 违规健康棘轮、Swarm 并发波次 Runner"
+      "12 个 `axon-rs` 引擎 Crate（极速对冲调度、Standby Worktree 池、硬核增强 v3、沙箱与单二进制 `axon`）",
+      "独立客户端仓 `axon-soma`（13 Crate / 35,936 行 / 294 测试：`soma-core` + `soma-tui` + `soma-desktop` + 扩展契约 v1 / `mcp.stdio.v1`）",
+      "`127.0.0.1:4771` 守护进程（PID 23052）、10 MCP 工具、21 HTTP/SSE/OpenAI 路由与槽位 Token 账本抽屉看板",
+      "v3 12 题长程纯商业付费 API（`relay-tier`）Gfg CSV 终审通过（`12/12`、`-80.25%` 实付、`0` 强脑、`-15.7%` 耗时）",
+      "4 层验证护栏（GitHub CI + `axon-lab` 双重 Lean4 / Kani 6/6 / BFS / 906+174 测试全绿）、0 违规健康棘轮与 Swarm 波次自进化"
     ],
     "paused": [
       "`axon-rs/axon-client-foundation/`（10 Crate 副本）与 `axon-soma/crates/` 双份真源待核对收口",
-      "12 道跨语言长程题纯商业付费 API（`relay-tier`）v3 对照复跑与失败账单全量补齐",
-      "Linux CI 首次 `cargo-kani` 位级符号机检实证（严禁提前勾选）",
-      "超大热点文件继续按预算棘轮拆分至 1,200 行以下"
+      "Swarm v0→v2 波次 Gfg CSV 真实账单终审与跨多家商业供应商多日复测",
+      "`wt_standby_*` 预热工作树留存对 3 条旧集成测试工作树目录计数断言（2!=1）的过滤收口",
+      "余下 9 个棘轮上限文件（最大 1,488 行）继续压降至 1,200 行以下并收紧 13 条 `ratchet_warns`"
     ],
     "deferred": [
       "`axon-monty` L3 实验解释器（默认阻断，受控封存）",
       "网页端非官方 DOM/Cookie 桥接（禁止进入自动化 Swarm 算力池，仅限人工只读参谋）",
-      "跨机 SSH/Tailscale 远端算力节点池与 `soma-tui --attach` 实时 SSE 控制面（规划中）",
+      "跨机公网远端算力节点池（当前本机已接通局域网 `axon-lab` Linux 编译/形式化验证卸载节点）",
       "L3 虚拟机级隔离后端、跨进程全局硬急停与主动 CLI 探针（明确禁止）"
     ]
   },
@@ -1845,13 +1870,13 @@
     "edition": "Rust 2024 · MSRV 1.89",
     "unsafePolicy": "unsafe_code = \"forbid\"（全仓零 unsafe）",
     "protocolBoundary": "MCP (10 工具) + HTTP/SSE :4771 · 零代码耦合",
-    "commit": "933ab96",
-    "branch": "feat/harness-core-and-live-compact",
+    "commit": "6a1609e",
+    "branch": "feat/soma-harness-v3",
     "totals": {
       "crates": 13,
-      "files": 54,
-      "prodLines": 19933,
-      "tests": 172,
+      "files": 68,
+      "prodLines": 35936,
+      "tests": 294,
       "unsafeCount": 0
     },
     "crates": [

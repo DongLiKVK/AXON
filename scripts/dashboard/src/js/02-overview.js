@@ -205,7 +205,7 @@
     const actions = Array.isArray(APP.health && APP.health.actions) ? APP.health.actions : [];
     const items = actions.length
       ? actions.map(act => {
-          const prio = act.priority || act.level || "P1";
+          const prio = act.prio || act.priority || act.level || "P1";
           const title = act.title || act.name || "";
           const detail = act.detail || act.description || act.reason || "";
           const cmd = act.cmd || act.command || "";
@@ -259,8 +259,94 @@
         </div>
         <div class="purpose-actions">
           <button type="button" class="btn sm" data-go-sub="journal:ideas">读原话演进</button>
-          <button type="button" class="btn sm ghost" data-go-sub="journal:ideas">省钱试算器</button>
+          <button type="button" class="btn sm ghost" data-go-sub="journal:calc">省钱试算器</button>
         </div>
+      </section>
+    `;
+  }
+
+  function renderRetrospective() {
+    const retro = APP.health && APP.health.retrospective;
+    if (!retro || typeof retro !== "object") return "";
+    const wins = Array.isArray(retro.wins) ? retro.wins : [];
+    const gaps = Array.isArray(retro.gaps) ? retro.gaps : [];
+    const benches = Array.isArray(retro.benchmarks) ? retro.benchmarks : [];
+    if (!wins.length && !gaps.length && !benches.length) return "";
+
+    const winsHtml = wins.map(w => `
+      <div class="list-item" style="flex-direction:column;gap:4px">
+        <div class="row wrap" style="gap:6px">
+          ${w.tag ? `<span class="badge done">${esc(w.tag)}</span>` : ""}
+          <strong style="font-size:13.2px">${esc(w.title || "")}</strong>
+        </div>
+        ${w.detail ? `<p class="small" style="color:var(--ink-2)">${fmtCode(w.detail)}</p>` : ""}
+      </div>
+    `).join("");
+
+    const gapsHtml = gaps.map(g => {
+      const prio = g.prio || "P1";
+      return `
+        <div class="list-item" style="flex-direction:column;gap:4px;background:var(--surface)">
+          <div class="row wrap" style="gap:6px">
+            <span class="pill tone-${priorityTone(prio)}">${esc(prio)}</span>
+            <strong style="font-size:13.2px">${esc(g.title || "")}</strong>
+          </div>
+          ${g.detail ? `<p class="small" style="color:var(--ink-2)">${fmtCode(g.detail)}</p>` : ""}
+        </div>
+      `;
+    }).join("");
+
+    const benchHtml = benches.length ? `
+      <div class="mt-16">
+        <div class="row between wrap" style="margin-bottom:8px">
+          <h3 style="font-size:14px">核心基准与真实账单复盘对照</h3>
+          <span class="small muted">严格区分个人免费积分池、商业付费 API 与未核账估算</span>
+        </div>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="核心基准与真实账单复盘对照">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th scope="col">基准批次</th>
+                <th scope="col">合格交付</th>
+                <th scope="col">核心实测指标</th>
+                <th scope="col">诚实口径与边界</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${benches.map(b => `
+                <tr>
+                  <th scope="row" style="font-weight:650">${esc(b.name || "")}</th>
+                  <td><span class="badge tone-${esc(b.tone || "info")}">${esc(b.delivery || "—")}</span></td>
+                  <td class="num" style="font-size:12.6px">${fmtCode(b.result || "")}</td>
+                  <td class="small muted">${fmtCode(b.note || "")}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    ` : "";
+
+    return `
+      <section class="card mb-16" aria-label="阶段复盘诊断">
+        <div class="card-head">
+          <div>
+            <h2>阶段复盘诊断：核心突破 vs 待解短板</h2>
+            <p class="muted">复盘快照：${esc(retro.updatedAt || "")} · 严守实测回执与反例护栏，零虚高评分</p>
+          </div>
+          <button type="button" class="btn sm ghost" data-go-sub="quality:abilities">17 维逐项依据 →</button>
+        </div>
+        <div class="grid-2">
+          <div class="stack">
+            <div class="row between"><h3 style="font-size:14px;color:var(--teal)">已验证突破 (${wins.length})</h3><span class="badge done">实测落盘</span></div>
+            ${winsHtml}
+          </div>
+          <div class="stack">
+            <div class="row between"><h3 style="font-size:14px;color:var(--amber)">真实短板与待收敛项 (${gaps.length})</h3><span class="badge warn">诚实边界</span></div>
+            ${gapsHtml}
+          </div>
+        </div>
+        ${benchHtml}
       </section>
     `;
   }
@@ -384,6 +470,7 @@
     container.innerHTML = `
       ${renderHero(ability)}
       ${renderKpiStrip(ability, uniqueIters)}
+      ${renderRetrospective()}
       <div class="grid-main">
         <div class="stack-col">
           ${renderRecentIterations(uniqueIters)}

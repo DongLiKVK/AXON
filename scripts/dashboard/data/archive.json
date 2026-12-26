@@ -947,6 +947,145 @@
           "subject": "refactor(core): decompose state.rs plan_command, apply_payload, and verify_invariants into submodules"
         }
       ]
+    },
+    {
+      "name": "Swarm 64 压测与五栏看板",
+      "hash": "eb6f5a7",
+      "title": "LPAC 500/500 并发压测、7 节点 LAN GPU 实测、live Mission 自治合入与看板源产解耦",
+      "change": "MAX_WORKER_CAP 升至 64，落地 rolling worktree pool 与 50 分支单次校验批合并；拆解 Top-3 CLI 巨石至 ≤1,512 行；重构 scripts/dashboard 五栏解耦架构并接通并发盲修 run-blind.mjs 与多代进化 loop.mjs。",
+      "test": "LPAC 500/500 · 703 Rust + 127 Node",
+      "proof": "live axon_mission 零人工补丁合入 2d4a211",
+      "detail": "cap=50 峰值 46 并发、166 句柄、76.6MiB 零泄漏；7 节点 LAN GPU 热态 24 并发跑通（115.39 tok/s）；看板体积由 2.32MB 精简至 1.21MB。",
+      "commits": [
+        {
+          "id": "7786d6d",
+          "time": 1798170000000,
+          "subject": "feat(swarm,pool): raise worker cap to 64 and add rolling worktree batch merge"
+        },
+        {
+          "id": "2d4a211",
+          "time": 1798173600000,
+          "subject": "feat(context): autonomous axon_mission enhancement on output_fold"
+        },
+        {
+          "id": "255c506",
+          "time": 1798179000000,
+          "subject": "feat(evolution,self-repair): wire concurrent run-blind and multi-gen loop to 4771"
+        },
+        {
+          "id": "eb6f5a7",
+          "time": 1798181100000,
+          "subject": "fix(self-repair): switch run-blind to async spawn and decouple 5-tab dashboard"
+        }
+      ]
+    },
+    {
+      "name": "7 代自进化与双批账单核账",
+      "hash": "bdc897f",
+      "title": "过夜 7 代无人值守进化、盲修 4/4、v1/v2 Gfg 人民币核账与客户端底座 10 Crate 齐备",
+      "change": "完成 7 代连续进化（11 次合入、+33 测例、0 回滚）与失败槽位排除盲修（4/4）；构建 v1/v2 双套 12 题跨语言基准并导入 Gfg CSV 核账（严守口径回调 5 分与反例 2 阻断）；完成客户端底座 Wave 1–2 全部 10 Crate 与 Excel 归档导出器。",
+      "test": "701+83 Rust · Node 97/97 · 0 违规",
+      "proof": "Gfg 核账 0 误差 · 反例 2 诚实阻断 v2",
+      "detail": "v1 积分池优先实付 -76.88%（强脑调用 -81.2%）；v2 纯商业长程 11/12 vs 9/12 因提速前超时触发反例 2 拦截（2 题零缓存首击子集 -85.30%）。",
+      "commits": [
+        {
+          "id": "5d942b5",
+          "time": 1798197600000,
+          "subject": "feat(evolution): land 7-gen autonomous free_pool evolution across 9 crates (+33 tests)"
+        },
+        {
+          "id": "8cab704",
+          "time": 1798201200000,
+          "subject": "chore(dashboard): roll back cost-benefit score to 5 pending commercial paid-API long-horizon A/B"
+        },
+        {
+          "id": "d14cb23",
+          "time": 1798205200000,
+          "subject": "feat(client-foundation): complete Wave 2 crates (axon-client-context, axon-gateway, e2e tests)"
+        },
+        {
+          "id": "bdc897f",
+          "time": 1798212000000,
+          "subject": "feat(dashboard): sync v2 long-horizon audited RMB results and token columns to Excel archive"
+        }
+      ]
+    },
+    {
+      "name": "Soma 双仓、极速管线与 Swarm v2",
+      "hash": "3ed2b9e",
+      "title": "独立客户端仓 Axon Soma、10 MCP 编排超能力、极限吞吐四连与 Swarm v0→v2 自进化",
+      "change": "拆出独立纯 Rust 客户端仓 axon-soma（13 Crate：soma-core/tui/desktop + 扩展契约 v1 / mcp.stdio.v1）；引擎侧新增 axon_retry、axon_apply_batch、symbol_pack、Hub 5 机制、自举遥测闭环、referenceFiles 直喂、speed_first/12s 对冲、Keep-Alive、Standby 工作树与自动 rust-lld，跑通 Swarm 波次 v0→v1→v2。",
+      "test": "Fixed A 4/4 · Unseen 3 4/4 零强脑",
+      "proof": "Fixed A Token -62.5% · Unseen 3 耗时 -58.4%",
+      "detail": "固定 HTTP 槽跳过冷启动 CLI 探针后排队由 24,991ms 降至 1–2ms；Standby 工作树将准备耗时由 504ms 压至 288ms。",
+      "commits": [
+        {
+          "id": "8799dd6",
+          "time": 1798218000000,
+          "subject": "feat(pool,cli): add Wave A/B AI orchestration superpowers"
+        },
+        {
+          "id": "09297df",
+          "time": 1798229400000,
+          "subject": "feat(axon-pool): absorb 5 hub engineering patterns"
+        },
+        {
+          "id": "305840d",
+          "time": 1798232700000,
+          "subject": "feat(pool,store,evolution): close self-bootstrap telemetry loop"
+        },
+        {
+          "id": "9a783c3",
+          "time": 1798234900000,
+          "subject": "feat(pool,router): speed-first routing, paid race/hedge, multi_replace, referenceFiles, effort"
+        },
+        {
+          "id": "9687f77",
+          "time": 1798235800000,
+          "subject": "feat(pool): worktree rust-lld inject, HTTP keep-alive pool, standby worktrees"
+        },
+        {
+          "id": "3ed2b9e",
+          "time": 1798237800000,
+          "subject": "feat(cost-audit): add Unseen Wave 3 dependency graph build scheduler benchmark"
+        }
+      ]
+    },
+    {
+      "name": "硬核增强 v3、账本抽屉与远程验证",
+      "hash": "d0aad64",
+      "title": "引擎硬核增强 v3 三波次、4771 槽位 Token 账本抽屉与 axon-lab 虚拟机加速节点",
+      "change": "完成硬核增强 v3 Wave 1–3（DAG 波次合入、原生沙箱探针、HTTP 分帧与预填心跳、黑盒契约）；上线双仓 Soma 架构视图、按槽位 Token/缓存汇总与点击分页账本抽屉（/api/slots/:id/ledger）；配置 axon-lab 远程编译/形式化验证卸载并同步推送 origin/main。",
+      "test": "906 Rust + 173 Node · axon-lab 全绿",
+      "proof": "4771 PID 23052 热切生效 · Lean4+Kani 6/6 绿",
+      "detail": "axon-lab 实测 Linux 404/404 仅 25.59s、Lean 4.37.1 + Kani 6/6 符号证明 152.88s、Node v24 115/115 全绿。",
+      "commits": [
+        {
+          "id": "986ae5f",
+          "time": 1798239800000,
+          "subject": "feat(swarm,pool,sandbox,security,provider,cli): Wave 1 hardening and foundations"
+        },
+        {
+          "id": "6444faf",
+          "time": 1798241700000,
+          "subject": "feat(engine): complete hardening v3 waves 2 and 3"
+        },
+        {
+          "id": "004cb4e",
+          "time": 1798242500000,
+          "subject": "feat(dashboard): add Axon Soma dual-repo architecture and refresh 22-crate view"
+        },
+        {
+          "id": "09be398",
+          "time": 1798242600000,
+          "subject": "feat(pool,store): add per-slot token usage summaries and clickable slot ledger drawer"
+        },
+        {
+          "id": "d0aad64",
+          "time": 1798242700000,
+          "subject": "feat(scripts): add axon-lab remote test and formal verification runner"
+        }
+      ]
     }
   ],
   "fixes": [
@@ -957,15 +1096,15 @@
     "c4b9fc8　按请求预算运行同批任务对照，补充进程中断测试。"
   ],
   "seed": {
-    "stamp": 1798134401785,
+    "stamp": 1798243500000,
     "version": "v0.2.0-rc.1",
-    "head": "c7f58fb",
+    "head": "d0aad64",
     "branch": "main",
     "pm": 1797904597493,
     "mm": 1797904597928,
     "qm": 1797931093800,
-    "rs": 204,
-    "runCount": 821,
+    "rs": 344,
+    "runCount": 850,
     "dirty": 0,
     "gitOK": true,
     "crates": [

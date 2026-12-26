@@ -1092,11 +1092,14 @@
   }
 
   // ---------- Main Tab Render & Event Wiring ----------
-  function renderQuality() {
+  function renderQuality(requestedSub) {
     const root = $("#tab-quality");
     if (!root) return;
 
     const qs = getQState();
+    if (typeof requestedSub === "string" && ["overview", "abilities", "peers"].includes(requestedSub)) {
+      qs.subtab = requestedSub;
+    }
     const h = APP.health || {};
     const activeRunId = qs.subtab === "abilities" ? qs.runId : "latest";
     const model = computeAbilityModel(activeRunId);

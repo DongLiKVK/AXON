@@ -193,6 +193,16 @@
       "path": ".local/runs/cost-audit-real-12pairs/audit-report.json",
       "time": 1798198920000,
       "body": "AXON evaluation \"run_audit_gfg_cd2eb17_20261225\" gfg_csv_12pairs_rmb_minus_76_88pct"
+    },
+    {
+      "path": ".local/runs/swarm-iter-v2/wave-unseen-3/summary.json",
+      "time": 1798243500000,
+      "body": "AXON evaluation \"run_review_d0aad64_20261226\" dual_repo_soma_turbo_swarm_v2_hardening_v3"
+    },
+    {
+      "path": ".local/runs/cost-audit-v3-long-horizon-real/audit-report.json",
+      "time": 1798246500000,
+      "body": "AXON evaluation \"run_audit_v3_lh_d0aad64_20261226\" v3_commercial_12pairs_12of12_rmb_minus_80_25pct"
     }
   ],
   "peers": [
@@ -1041,6 +1051,64 @@
         "真实成本收益证明": {
           "score": 5,
           "evidence": "7 → 5 分（回调）。前序 12 对核账虽证实 audit.mjs 链路可用（comparable=true、0 issues）且强脑调用降 81.2%，但实验组 10 题按 ¥0 计费依赖个人免费积分池（deepseek-credits-pool），不能外推至外部付费用户。待完成 12 道全新泛化性长程题双组纯商业付费 API（relay-tier）Gfg 核账后再评 7+ 分。"
+        }
+      }
+    },
+    {
+      "runId": "run_review_d0aad64_20261226",
+      "time": "2026-12-26T09:05:00+09:00",
+      "note": "main@d0aad64 全量复盘（严守 132/170 零自动涨分）：双仓 Soma 成形、10 MCP 与极限提速管线、Swarm v0→v2 自进化、v2 长程商业 A/B 反例 2 诚实阻断、硬核增强 v3、4771 槽位账本抽屉与 axon-lab 远程验证",
+      "changes": {
+        "整体架构设计": {
+          "score": 9,
+          "evidence": "维持 9 分。引擎仓扩至 22 Crate（115,378 生产行，最大模块降至 1,488L，棘轮 0 违规 + 13 条可收紧预警），并拆出零耦合独立客户端仓 axon-soma（6a1609e，13 Crate / 35,936 生产行 / 294 测试，含扩展契约 v1 与 mcp.stdio.v1 进程外运行时）。待收口 ACF 双份副本。"
+        },
+        "多模型接入": {
+          "score": 8,
+          "evidence": "维持 8 分。新增 /v1/models 与 /v1/chat/completions OpenAI 兼容网关（09297df）、HTTP/1.1 Keep-Alive 连接池（9687f77）、Gemini thought_signature 多轮透传（8895b0e）、MockLLM v3 协议测试（986ae5f）及 4771 按槽位 Token/缓存汇总与账本抽屉（09be398）。"
+        },
+        "模型智能路由": {
+          "score": 8,
+          "evidence": "维持 8 分。落地 speed_first 快槽路由、12s 异构短对冲、多家族 race 竞速、slotProfiles P50/P95 遥测、Retry-After 解析与突发轮转（09297df/9a783c3），固定 HTTP 槽跳过冷启动 CLI 探针后排队由 24,991ms 降至 1–2ms（9f4b7f2）。"
+        },
+        "上下文优化": {
+          "score": 8,
+          "evidence": "维持 8 分。新增纯 Rust symbol_pack（fef93a5 contextSymbols）、HTTP Writer 开局 referenceFiles 直喂与精炼报错切片（6a8bb3e）及三层动态压缩 crate axon-live-cut（08e3ca8）；Swarm v2 Unseen 3 实测总 Token 降 40.3%（缓存命中 12,928）。"
+        },
+        "多 Worker 并行": {
+          "score": 9,
+          "evidence": "维持 9 分。上线 axon_apply_batch 批量单次验证与自动二分隔离、axon_retry 增量重试、Standby 预热工作树池（504ms→288ms）、自动 rust-lld 注入与序列化 worktree add 重试（8799dd6..9f4b7f2）；Swarm Fixed A 轮数 16→4、v1 耗时 200.5s→83.8s。"
+        },
+        "自动化验证": {
+          "score": 9,
+          "evidence": "维持 9 分。测试规模扩至 axon-rs 900+6 Rust / 173 Node / 4 Python 套件 + axon-soma 294 Rust 测试；完成硬核增强 v3 三波次（6444faf）与 axon-lab 远程节点卸载（d0aad64：Linux 404/404 25.6s、Node v24 115/115）。注：wt_standby 影响 3 条旧目录计数断言待收口。"
+        },
+        "形式化验证": {
+          "score": 8,
+          "evidence": "维持 8 分。GitHub Actions（Run 51810620884）与本地服务器虚拟机 axon-lab（--mode formal，152.88s）双双跑通 Lean 4.37.1 双模型（-DwarningAsError）+ 6/6 项 Kani 位级符号证明 + 2,557 状态恢复协议 BFS 全绿。"
+        },
+        "自举验证": {
+          "score": 9,
+          "evidence": "维持 9 分。305840d 补齐 apply 验收结果回写、failure_signature/prefix_hash 埋点与开发/评测隔离语料导出闭环；并在满血算力池上完成 Swarm 自身基线 v0→v1→v2 三轮连续自进化与验证。"
+        },
+        "真实成本收益证明": {
+          "score": 5,
+          "evidence": "维持 5 分（严守反例护栏不虚高）。v2 12 题跨语言长程纯商业付费 A/B（cost-audit-v2-long-horizon-real，40 次付费调用）已完成 Gfg 核账：对照 11/12（¥0.268523）vs 实验 9/12（¥0.178925），因提速前 120s/180s 超时与 TLS EOF 少交付 2 题触发 lowerDeliveryTotalPriceTrap 阻断（2 题 HTTP200 零缓存首击子集 lh-h07+h03 降 85.30%）；提速后 Swarm v0→v2 Fixed A Token -62.5%、Unseen 3 零强脑 4/4 首过（估算 -56.6%~-63.9%），待导出 Gfg CSV 核账并重跑干净 v3 长程 A/B。"
+        },
+        "产品易用性": {
+          "score": 8,
+          "evidence": "维持 8 分。线上 4771（PID 23052）实装按槽位 Token/缓存命中汇总与点击槽位分页账本抽屉（09be398）；独立客户端 Axon Soma 完成原生 soma-tui（并排 Diff/@file/doctor）与类 Gemini 亲和力 soma-desktop（双模热切、人话审批卡、关窗自动退出、扩展中心）。"
+        }
+      }
+    },
+    {
+      "runId": "run_audit_v3_lh_d0aad64_20261226",
+      "time": "2026-12-26T10:00:00+09:00",
+      "note": "v3 12 题跨语言长程纯商业付费 API（relay-tier）Gfg CSV 核账终审通过：双组 12/12 首过、净实付 -80.25%、耗时 -15.7%、强脑 0 次，真实成本收益证明 5→7（总分 134/170）",
+      "changes": {
+        "真实成本收益证明": {
+          "score": 7,
+          "evidence": "5 → 7 分（+2）。v3 12 题跨语言长程纯商业付费 API A/B（audit-report.json，manifestDigest 520fea0e...，零免费积分）经官方 import-gfg-logs.mjs（修复跳过充值空费用行）与未改动 audit.mjs 核账：comparable=true、0 issues、反例 1/2 均未触发、savingsClaimAllowed=true。对照 12/12（¥0.196853，单次 ¥0.016404，含 44,544 缓存，17.28m）vs 实验 12/12（¥0.038880，单次 ¥0.003240，0 缓存，14.56m），净省 ¥0.157973（-80.25%），强脑调用 12→0（-100%），耗时 -15.7%（11/12 更快）。升 8–9 待多商业供应商与多日长周期复测。"
         }
       }
     }
