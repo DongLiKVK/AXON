@@ -25,7 +25,8 @@ pub use v41_pool::{
     BillingKind, CLI_AIMD_RECOVERY_MIN_PCT, CLI_LOW_WATERMARK_PCT, CooldownReason, EffortLevel,
     HARD_FAILURE_STREAK_THRESHOLD, PoolTier, PrivacyMode, QUOTA_EXHAUSTED_COOLDOWN_MS,
     RISK_CONTROL_24H_COOLDOWN_MS, RunMode, SHORT_HARD_FAILURE_COOLDOWN_MS, TaskRisk,
-    V41RoutingDecision, V41RoutingRequest, V41SelectedSlot, V41SkippedSlot, V41SlotCandidate,
-    compute_aimd_concurrency_cap, is_latency_spike, select_v41_slots, update_ewma_ms,
-    v41_priority_group,
+    V41_TAIL_MIN_SAMPLES, V41_TAIL_P95_THRESHOLD_MS, V41_TAIL_RECOVERY_PROBE_EVERY_N,
+    V41_TAIL_TIMEOUT_RATE_BPS, V41RoutingDecision, V41RoutingRequest, V41SelectedSlot,
+    V41SkippedSlot, V41SlotCandidate, compute_aimd_concurrency_cap, compute_v41_tail_penalty,
+    is_latency_spike, select_v41_slots, update_ewma_ms, v41_priority_group,
 };

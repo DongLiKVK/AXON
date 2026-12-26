@@ -38,6 +38,7 @@ mod mcp;
 mod mission_http;
 mod mission_mcp;
 mod openai_gateway;
+mod readonly_guard;
 mod retry;
 mod slot_ledger_api;
 
@@ -71,7 +72,9 @@ const DAEMON_MCP_INSTRUCTIONS: &str = "\
 Read-only readiness checks via `axon_status` are safe without extra setup prompts. \
 Whenever `free_pool` slots are ready on a trusted workspace, prefer `axon_dispatch` \
 (`role: \"readonly\"`, `maxCostTier: \"free_pool\"`, `async: true`) to offload multi-file \
-investigation, independent review, or parallel analysis and save lead quota. \
+investigation, independent review, or parallel analysis and save lead quota. Note: `readonly` \
+slots (especially CLI readonly slots) have NO disk/file-reading tools; always pass \
+`referenceFiles` or `contextSymbols` (or inline code snippets) when inspecting repository files. \
 Use `role: \"writer\"` (`isolation: \"worktree\"`, disjoint `ownedFiles`, `keepWorktree: true`) \
 only when `writerEnabled` is true; always attach precise `contextSymbols` and a minimal \
 single-crate `verifyCommand` so writers finish cleanly without over-running verification. \
@@ -303,6 +306,7 @@ struct DaemonJob {
     parent_job_id: Option<String>,
     prefill_elapsed_ms: Option<u64>,
     estimated_context_tokens: Option<u64>,
+    warnings: Vec<String>,
 }
 
 impl DaemonState {

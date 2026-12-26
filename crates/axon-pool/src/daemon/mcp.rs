@@ -121,7 +121,7 @@ fn daemon_job_snapshot_output_schema() -> Value {
 fn dispatch_tool_spec() -> Value {
     json!({
         "name": "axon_dispatch",
-        "description": "Offload multi-file investigation, independent review, or parallel analysis to free_pool (role='readonly', default async=true) to save lead quota; use role='writer' with isolation='worktree', keepWorktree=true, disjoint ownedFiles, precise contextSymbols, and a minimal single-crate verifyCommand only when writerEnabled is true (never auto-merges). Free-pool writers enable adaptive tail-latency hedging by default (override via hedgeAfterMs, 0 disables). Never send secrets, forbid worker recursion, and never exceed free_pool without explicit user approval.",
+        "description": "Offload multi-file investigation, independent review, or parallel analysis to free_pool (role='readonly', default async=true) to save lead quota. Note: role='readonly' slots (especially CLI readonly slots) have NO disk/file-reading tools; pass referenceFiles or contextSymbols (or inline code snippets) when referencing repository files. Use role='writer' with isolation='worktree', keepWorktree=true, disjoint ownedFiles, precise contextSymbols, and a minimal single-crate verifyCommand only when writerEnabled is true (never auto-merges). Free-pool writers enable adaptive tail-latency hedging by default (override via hedgeAfterMs, 0 disables). Never send secrets, forbid worker recursion, and never exceed free_pool without explicit user approval.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -131,7 +131,7 @@ fn dispatch_tool_spec() -> Value {
                 "maxCostTier": { "type": "string", "enum": ["free_pool", "paid_low", "paid_mid", "paid_high"], "default": "free_pool" },
                 "async": { "type": "boolean", "default": true },
                 "ownedFiles": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 },
-                "referenceFiles": { "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "Optional read-only repo-relative files (e.g. tests or trait definitions) preloaded into Turn 1 context without allowing edits." },
+                "referenceFiles": { "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "Optional read-only repo-relative files (e.g. tests or trait definitions) preloaded into context for readonly/writer dispatches without allowing edits; required when readonly CLI slots must inspect repository files (no disk tools)." },
                 "isolation": { "type": "string", "enum": ["worktree"], "default": "worktree" },
                 "keepWorktree": { "type": "boolean", "default": true },
                 "model": { "type": "string" },
@@ -177,6 +177,8 @@ fn dispatch_tool_spec() -> Value {
                 "jobId": { "type": "string" },
                 "status": { "type": "string" },
                 "queuePosition": { "type": ["integer", "null"] },
+                "warnings": { "type": "array", "items": { "type": "string" } },
+                "readonlyDiskTools": { "type": "boolean" },
                 "job": daemon_job_snapshot_output_schema()
             }
         },

@@ -161,6 +161,42 @@ pub(super) fn new_queued_daemon_job(
         parent_job_id: None,
         prefill_elapsed_ms: None,
         estimated_context_tokens: None,
+        warnings: Vec::new(),
+    }
+}
+
+pub(super) fn parse_string_array(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn parse_timeout_ms(args: &Value) -> Result<Option<u64>, String> {
+    match args.get("timeoutMs") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(ms) if ms >= 50 => Ok(Some(ms.min(600_000))),
+            _ => Err("invalid timeoutMs: expected integer >= 50".into()),
+        },
+    }
+}
+
+pub(super) fn parse_hedge_after_ms(args: &Value) -> Result<Option<u64>, String> {
+    match args.get("hedgeAfterMs") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(0) => Ok(Some(0)),
+            Some(ms) if (50..=300_000).contains(&ms) => Ok(Some(ms)),
+            _ => Err("invalid hedgeAfterMs: expected 0 or integer in 50..=300000".into()),
+        },
     }
 }
 

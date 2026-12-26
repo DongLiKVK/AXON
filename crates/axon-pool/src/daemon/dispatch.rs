@@ -25,7 +25,8 @@ mod dispatch_race;
 
 use dispatch_queue::{
     QueueAdmissionCtx, acquire_queued_permit, build_async_dispatch_response, finish_failed,
-    make_job_title, make_live_observer, new_queued_daemon_job, set_job_stage,
+    make_job_title, make_live_observer, new_queued_daemon_job, parse_hedge_after_ms,
+    parse_string_array, parse_timeout_ms, set_job_stage,
 };
 pub(in crate::daemon) use dispatch_queue::{
     compute_activity_state, finish_cancelled, queue_position, remove_from_queue, stage_label_zh,
@@ -47,6 +48,7 @@ struct CommonDispatchArgs {
     exclude_models: Vec<String>,
     exclude_families: Vec<String>,
     workspace_root: Option<PathBuf>,
+    reference_files: Vec<String>,
     context_symbols: Vec<String>,
     context_budget_bytes: usize,
     race: usize,
@@ -90,41 +92,6 @@ pub(super) fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Resul
         "readonly" => dispatch_readonly(common, state),
         "writer" => dispatch_writer(args, common, state),
         other => Err(format!("unsupported role `{other}`")),
-    }
-}
-
-fn parse_string_array(args: &Value, key: &str) -> Vec<String> {
-    args.get(key)
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn parse_timeout_ms(args: &Value) -> Result<Option<u64>, String> {
-    match args.get("timeoutMs") {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => match v.as_u64() {
-            Some(ms) if ms >= 50 => Ok(Some(ms.min(600_000))),
-            _ => Err("invalid timeoutMs: expected integer >= 50".into()),
-        },
-    }
-}
-
-fn parse_hedge_after_ms(args: &Value) -> Result<Option<u64>, String> {
-    match args.get("hedgeAfterMs") {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => match v.as_u64() {
-            Some(0) => Ok(Some(0)),
-            Some(ms) if (50..=300_000).contains(&ms) => Ok(Some(ms)),
-            _ => Err("invalid hedgeAfterMs: expected 0 or integer in 50..=300000".into()),
-        },
     }
 }
 
@@ -218,6 +185,8 @@ fn parse_common_dispatch_args(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .and_then(|s| Path::new(s).canonicalize().ok());
+    let mut reference_files = parse_string_array(args, "referenceFiles");
+    reference_files.truncate(8);
     let mut context_symbols = parse_string_array(args, "contextSymbols");
     context_symbols.truncate(32);
     let context_budget_bytes = args
@@ -260,6 +229,7 @@ fn parse_common_dispatch_args(
         exclude_models: parse_string_array(args, "excludeModels"),
         exclude_families: parse_string_array(args, "excludeFamilies"),
         workspace_root,
+        reference_files,
         context_symbols,
         context_budget_bytes,
         race,
@@ -420,6 +390,11 @@ fn dispatch_readonly(
 ) -> Result<Value, String> {
     let enqueued_at_ms = wall_now_ms();
     let title = make_job_title(&common.prompt);
+    let warnings = super::readonly_guard::build_readonly_no_disk_tools_warnings(
+        &common.prompt,
+        &common.reference_files,
+        &common.context_symbols,
+    );
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let job_id = common.job_id;
     if let Some(ref sid) = common.swarm_id {
@@ -440,6 +415,7 @@ fn dispatch_readonly(
         );
         job.swarm_id = common.swarm_id;
         job.parent_job_id = common.parent_job_id;
+        job.warnings = warnings.clone();
         jobs.insert(job);
     }
 
@@ -485,7 +461,9 @@ fn dispatch_readonly(
         execute_readonly_job(&state_bg, &req, enqueued_at_ms, &cancel_flag, &admission_tx)
     };
 
-    run_sync_or_async(state, &job_id, common.is_async, admission_rx, run)
+    let mut resp = run_sync_or_async(state, &job_id, common.is_async, admission_rx, run)?;
+    super::readonly_guard::attach_warnings(&mut resp, &warnings);
+    Ok(resp)
 }
 
 fn execute_readonly_job(
@@ -547,9 +525,10 @@ fn record_readonly_outcome(
             apply_receipt_completion(job, &receipt, now);
             let (full_text, total_utf16, truncated, handle) =
                 store_and_truncate(&state.outputs, receipt.text, state.inline_utf16_limit);
-            job.result = Some(json!({
+            let mut res = json!({
                 "ok": true,
                 "role": "readonly",
+                "readonlyDiskTools": crate::cli_driver::CLI_READONLY_HAS_DISK_TOOLS,
                 "runId": receipt.run_id,
                 "logicalTaskId": receipt.logical_task_id,
                 "attemptId": receipt.attempt_id,
@@ -573,7 +552,9 @@ fn record_readonly_outcome(
                     "handle": handle,
                     "totalChars": total_utf16,
                 }
-            }));
+            });
+            super::readonly_guard::attach_warnings(&mut res, &job.warnings);
+            job.result = Some(res);
         }
         Err(e) => {
             let msg = e.to_string();

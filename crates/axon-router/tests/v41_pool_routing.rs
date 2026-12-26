@@ -26,6 +26,9 @@ fn make_slot(
         in_cooldown: false,
         cooldown_reason: CooldownReason::None,
         capabilities: vec!["code".to_string(), "tools".to_string()],
+        tail_samples: 0,
+        latency_p95_ms: None,
+        timeout_rate_bps: 0,
     }
 }
 

@@ -126,7 +126,9 @@ pub struct ReadonlyFastLaneSortKey {
     pub soft_degraded: bool,
     pub cost_tier: CostTier,
     pub lane_tier: u8,
+    pub tail_demoted: bool,
     pub load_permille: usize,
+    pub neg_online_score: i64,
 }
 
 /// Return `true` when a scoped writer task (`1..=3` owned files) should prefer HTTP writers.

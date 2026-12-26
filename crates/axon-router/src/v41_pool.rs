@@ -23,6 +23,10 @@ pub const QUOTA_EXHAUSTED_COOLDOWN_MS: u64 = 21_600_000;
 pub const RISK_CONTROL_24H_COOLDOWN_MS: u64 = 86_400_000;
 pub const CLI_LOW_WATERMARK_PCT: u8 = 15;
 pub const CLI_AIMD_RECOVERY_MIN_PCT: u8 = 25;
+pub const V41_TAIL_MIN_SAMPLES: usize = 5;
+pub const V41_TAIL_P95_THRESHOLD_MS: u64 = 30_000;
+pub const V41_TAIL_TIMEOUT_RATE_BPS: u32 = 2_000;
+pub const V41_TAIL_RECOVERY_PROBE_EVERY_N: u64 = 20;
 
 /// Capability pool tier ordered from lowest to highest capability.
 #[derive(
@@ -305,6 +309,12 @@ pub struct V41SlotCandidate {
     #[serde(default)]
     pub cooldown_reason: CooldownReason,
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub tail_samples: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_p95_ms: Option<u64>,
+    #[serde(default)]
+    pub timeout_rate_bps: u32,
 }
 
 /// Routing request inputs for the v4.1 deterministic selector.
@@ -320,6 +330,8 @@ pub struct V41RoutingRequest {
     pub exclude_families: Vec<String>,
     pub payg_authorized: bool,
     pub apex_authorized: bool,
+    #[serde(default)]
+    pub total_dispatches: u64,
 }
 
 /// Ranked candidate slot in a v4.1 routing decision.
@@ -392,68 +404,132 @@ pub fn v41_priority_group(risk: TaskRisk, tier: PoolTier, billing: BillingKind) 
     }
 }
 
+/// Compute `(tail_demoted_effective, tail_penalty, is_recovery_probe)` for a v4.1 candidate.
+///
+/// Cold-start candidates with fewer than [`V41_TAIL_MIN_SAMPLES`] observations are never penalized.
+/// Slow slots receive a bounded periodic recovery probe every [`V41_TAIL_RECOVERY_PROBE_EVERY_N`]
+/// dispatches so they cannot be permanently starved.
+pub fn compute_v41_tail_penalty(c: &V41SlotCandidate, total_dispatches: u64) -> (bool, u32, bool) {
+    if c.tail_samples < V41_TAIL_MIN_SAMPLES {
+        return (false, 0, false);
+    }
+    let p95_pen = match c.latency_p95_ms {
+        Some(ms) if ms > V41_TAIL_P95_THRESHOLD_MS => {
+            let steps = (ms - V41_TAIL_P95_THRESHOLD_MS) / 5_000 + 1;
+            steps.saturating_mul(150).min(3_000) as u32
+        }
+        _ => 0,
+    };
+    let timeout_pen = ((c.timeout_rate_bps as u64 * 2_500) / 10_000).min(2_500) as u32;
+    let is_demoted = c
+        .latency_p95_ms
+        .is_some_and(|ms| ms >= V41_TAIL_P95_THRESHOLD_MS)
+        || c.timeout_rate_bps >= V41_TAIL_TIMEOUT_RATE_BPS;
+    let is_recovery_probe = is_demoted
+        && total_dispatches > 0
+        && total_dispatches.is_multiple_of(V41_TAIL_RECOVERY_PROBE_EVERY_N);
+    if is_recovery_probe {
+        (false, 0, true)
+    } else {
+        (is_demoted, p95_pen.saturating_add(timeout_pen), false)
+    }
+}
+
+fn format_v41_slot_reason(
+    priority_group: u8,
+    c: &V41SlotCandidate,
+    requires_approval_gate: bool,
+    tail_demoted_eff: bool,
+    tail_penalty: u32,
+    is_recovery_probe: bool,
+) -> String {
+    let mut reason = if requires_approval_gate {
+        format!(
+            "group={priority_group},tier={},billing={},gated=true",
+            c.pool_tier.as_str(),
+            c.billing.as_str()
+        )
+    } else {
+        format!(
+            "group={priority_group},tier={},billing={}",
+            c.pool_tier.as_str(),
+            c.billing.as_str()
+        )
+    };
+    if is_recovery_probe {
+        reason.push_str(",tail_recovery_probe=true");
+    } else if tail_demoted_eff {
+        let _ = write!(
+            &mut reason,
+            ",tail_demoted=true,tail_penalty={tail_penalty}"
+        );
+    }
+    reason
+}
+
+fn check_v41_skip_reason(c: &V41SlotCandidate, req: &V41RoutingRequest) -> Option<String> {
+    if !c.eligible_now {
+        return Some("not_eligible_now".to_string());
+    }
+    if c.in_cooldown {
+        return Some(if c.cooldown_reason == CooldownReason::None {
+            "in_cooldown".to_string()
+        } else {
+            format!("in_cooldown:{}", c.cooldown_reason.as_str())
+        });
+    }
+    if req.privacy_mode == PrivacyMode::OfficialOnlyNoRelay && c.is_relay {
+        return Some("privacy_official_only_no_relay".to_string());
+    }
+    if contains_ci(&req.exclude_slots, &c.slot_id) {
+        return Some("excluded_slot".to_string());
+    }
+    if contains_ci(&req.exclude_families, &c.family) {
+        return Some("excluded_family".to_string());
+    }
+    if let Some(missing) = find_missing_capability(&req.required_capabilities, &c.capabilities) {
+        return Some(format!("missing_capability:{missing}"));
+    }
+    let min_tier = req.task_risk.min_pool_tier();
+    if c.pool_tier < min_tier {
+        return Some(format!(
+            "below_min_pool_tier:required={}",
+            min_tier.as_str()
+        ));
+    }
+    if req.run_mode == RunMode::Economy
+        && (c.billing.is_metered_payg() || c.pool_tier == PoolTier::Apex)
+    {
+        return Some("economy_mode_blocks_payg_or_apex".to_string());
+    }
+    None
+}
+
 /// Deterministically filter and rank v4.1 slot candidates for a routing request.
 pub fn select_v41_slots(
     candidates: &[V41SlotCandidate],
     req: &V41RoutingRequest,
 ) -> V41RoutingDecision {
     let mut skipped = Vec::new();
-    type V41SortKey = (u8, usize, EffortLevel, usize, Reverse<i32>, String);
+    type V41SortKey = (
+        u8,
+        usize,
+        EffortLevel,
+        bool,
+        bool,
+        usize,
+        u32,
+        Reverse<i32>,
+        String,
+    );
     let mut eligible: Vec<(V41SortKey, V41SelectedSlot)> = Vec::new();
-
     let min_tier = req.task_risk.min_pool_tier();
 
     for c in candidates {
-        if !c.eligible_now {
-            skipped.push(skipped_slot(c, "not_eligible_now".to_string()));
-            continue;
-        }
-        if c.in_cooldown {
-            let reason = if c.cooldown_reason == CooldownReason::None {
-                "in_cooldown".to_string()
-            } else {
-                format!("in_cooldown:{}", c.cooldown_reason.as_str())
-            };
+        if let Some(reason) = check_v41_skip_reason(c, req) {
             skipped.push(skipped_slot(c, reason));
             continue;
         }
-        if req.privacy_mode == PrivacyMode::OfficialOnlyNoRelay && c.is_relay {
-            skipped.push(skipped_slot(
-                c,
-                "privacy_official_only_no_relay".to_string(),
-            ));
-            continue;
-        }
-        if contains_ci(&req.exclude_slots, &c.slot_id) {
-            skipped.push(skipped_slot(c, "excluded_slot".to_string()));
-            continue;
-        }
-        if contains_ci(&req.exclude_families, &c.family) {
-            skipped.push(skipped_slot(c, "excluded_family".to_string()));
-            continue;
-        }
-        if let Some(missing) = find_missing_capability(&req.required_capabilities, &c.capabilities)
-        {
-            skipped.push(skipped_slot(c, format!("missing_capability:{missing}")));
-            continue;
-        }
-        if c.pool_tier < min_tier {
-            skipped.push(skipped_slot(
-                c,
-                format!("below_min_pool_tier:required={}", min_tier.as_str()),
-            ));
-            continue;
-        }
-        if req.run_mode == RunMode::Economy
-            && (c.billing.is_metered_payg() || c.pool_tier == PoolTier::Apex)
-        {
-            skipped.push(skipped_slot(
-                c,
-                "economy_mode_blocks_payg_or_apex".to_string(),
-            ));
-            continue;
-        }
-
         let Some(priority_group) = v41_priority_group(req.task_risk, c.pool_tier, c.billing) else {
             skipped.push(skipped_slot(
                 c,
@@ -467,30 +543,27 @@ pub fn select_v41_slots(
         let needs_apex_gate = c.pool_tier == PoolTier::Apex && !req.apex_authorized;
         let requires_approval_gate =
             req.run_mode == RunMode::Auto && (needs_payg_gate || needs_apex_gate);
-
-        let reason = if requires_approval_gate {
-            format!(
-                "group={priority_group},tier={},billing={},gated=true",
-                c.pool_tier.as_str(),
-                c.billing.as_str()
-            )
-        } else {
-            format!(
-                "group={priority_group},tier={},billing={}",
-                c.pool_tier.as_str(),
-                c.billing.as_str()
-            )
-        };
-
+        let (tail_demoted_eff, tail_penalty, is_recovery_probe) =
+            compute_v41_tail_penalty(c, req.total_dispatches);
+        let reason = format_v41_slot_reason(
+            priority_group,
+            c,
+            requires_approval_gate,
+            tail_demoted_eff,
+            tail_penalty,
+            is_recovery_probe,
+        );
         let sort_key = (
             priority_group,
             pref_idx,
             c.effort,
+            tail_demoted_eff,
+            !is_recovery_probe,
             c.active_in_flight,
+            tail_penalty,
             Reverse(c.base_rank),
             c.slot_id.clone(),
         );
-
         eligible.push((
             sort_key,
             V41SelectedSlot {

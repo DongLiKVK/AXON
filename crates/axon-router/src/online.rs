@@ -199,6 +199,42 @@ pub struct OnlineRoutingPolicy {
     pub min_budget_for_escalation: u64,
     #[serde(default)]
     pub speed_first: bool,
+    #[serde(default = "default_min_samples_for_tail_penalty")]
+    pub min_samples_for_tail_penalty: usize,
+    #[serde(default = "default_tail_latency_p95_threshold_ms")]
+    pub tail_latency_p95_threshold_ms: u64,
+    #[serde(default = "default_tail_latency_penalty_step_ms")]
+    pub tail_latency_penalty_step_ms: u64,
+    #[serde(default = "default_max_tail_latency_penalty")]
+    pub max_tail_latency_penalty: i64,
+    #[serde(default = "default_tail_timeout_rate_bps")]
+    pub tail_timeout_rate_bps: u32,
+    #[serde(default = "default_max_tail_timeout_penalty")]
+    pub max_tail_timeout_penalty: i64,
+    #[serde(default = "default_tail_recovery_probe_every_n_dispatches")]
+    pub tail_recovery_probe_every_n_dispatches: u64,
+}
+
+fn default_min_samples_for_tail_penalty() -> usize {
+    5
+}
+fn default_tail_latency_p95_threshold_ms() -> u64 {
+    30_000
+}
+fn default_tail_latency_penalty_step_ms() -> u64 {
+    5_000
+}
+fn default_max_tail_latency_penalty() -> i64 {
+    3_000
+}
+fn default_tail_timeout_rate_bps() -> u32 {
+    2_000
+}
+fn default_max_tail_timeout_penalty() -> i64 {
+    2_500
+}
+fn default_tail_recovery_probe_every_n_dispatches() -> u64 {
+    20
 }
 
 impl Default for OnlineRoutingPolicy {
@@ -214,6 +250,14 @@ impl Default for OnlineRoutingPolicy {
             allow_paid_escalation: false,
             min_budget_for_escalation: 1,
             speed_first: false,
+            min_samples_for_tail_penalty: default_min_samples_for_tail_penalty(),
+            tail_latency_p95_threshold_ms: default_tail_latency_p95_threshold_ms(),
+            tail_latency_penalty_step_ms: default_tail_latency_penalty_step_ms(),
+            max_tail_latency_penalty: default_max_tail_latency_penalty(),
+            tail_timeout_rate_bps: default_tail_timeout_rate_bps(),
+            max_tail_timeout_penalty: default_max_tail_timeout_penalty(),
+            tail_recovery_probe_every_n_dispatches: default_tail_recovery_probe_every_n_dispatches(
+            ),
         }
     }
 }
@@ -267,6 +311,12 @@ pub struct SlotProfile {
     pub task_profile_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
+    #[serde(default)]
+    pub timeout_count: usize,
+    #[serde(default)]
+    pub timeout_rate_bps: u32,
+    #[serde(default)]
+    pub tail_demoted: bool,
 }
 
 impl SlotProfile {
@@ -346,6 +396,76 @@ impl OnlineRoutingDecision {
     }
 }
 
+struct WindowCounts {
+    effective_completed: usize,
+    empty_receipt: usize,
+    capability_failure: usize,
+    transient_failure: usize,
+    timeout: usize,
+    verified_sample: usize,
+    verified_ok: usize,
+    verify_failed: usize,
+    reward_tamper: usize,
+    known_cost: usize,
+    latencies: Vec<u64>,
+}
+
+fn tally_window_samples(window: &[SlotObservationSample]) -> WindowCounts {
+    let mut c = WindowCounts {
+        effective_completed: 0,
+        empty_receipt: 0,
+        capability_failure: 0,
+        transient_failure: 0,
+        timeout: 0,
+        verified_sample: 0,
+        verified_ok: 0,
+        verify_failed: 0,
+        reward_tamper: 0,
+        known_cost: 0,
+        latencies: Vec::with_capacity(window.len()),
+    };
+    for s in window {
+        if s.cost_known {
+            c.known_cost += 1;
+        }
+        c.latencies.push(s.latency_ms);
+        if !s.completed_ok
+            && s.failure_reason
+                .as_deref()
+                .is_some_and(|r| r.to_ascii_lowercase().contains("timeout"))
+        {
+            c.timeout += 1;
+        }
+        let is_transient = !s.empty_output
+            && !s.completed_ok
+            && matches!(s.failure_class, Some(FailureClass::Transient) | None);
+        if s.empty_output {
+            c.empty_receipt += 1;
+            c.capability_failure += 1;
+        } else if s.completed_ok {
+            c.effective_completed += 1;
+        } else {
+            match s.failure_class {
+                Some(FailureClass::Capability) => c.capability_failure += 1,
+                Some(FailureClass::Transient) | None => c.transient_failure += 1,
+            }
+        }
+        if !is_transient && s.verification_outcome.is_verified_sample() {
+            c.verified_sample += 1;
+            match s.verification_outcome {
+                VerificationOutcome::VerifiedOk => c.verified_ok += 1,
+                VerificationOutcome::VerifyFailed | VerificationOutcome::RollbackFailed => {
+                    c.verify_failed += 1;
+                }
+                VerificationOutcome::RewardTamper => c.reward_tamper += 1,
+                VerificationOutcome::Unverified => {}
+            }
+        }
+    }
+    c.latencies.sort_unstable();
+    c
+}
+
 /// Build a deterministic capability-only profile from one slot's recent observations.
 ///
 /// Transient failures (`rate_limited_429`, `timeout`, `killed`, etc.) are counted separately in
@@ -361,50 +481,8 @@ pub fn build_slot_profile(
 ) -> SlotProfile {
     let window = &samples[..samples.len().min(policy.window_size.max(1))];
     let sample_count = window.len();
-    let mut effective_completed_count = 0usize;
-    let mut empty_receipt_count = 0usize;
-    let mut capability_failure_count = 0usize;
-    let mut transient_failure_count = 0usize;
-    let mut verified_sample_count = 0usize;
-    let mut verified_ok_count = 0usize;
-    let mut verify_failed_count = 0usize;
-    let mut reward_tamper_count = 0usize;
-    let mut known_cost_count = 0usize;
-    let mut latencies = Vec::with_capacity(sample_count);
-
-    for s in window {
-        if s.cost_known {
-            known_cost_count += 1;
-        }
-        latencies.push(s.latency_ms);
-        let is_transient = !s.empty_output
-            && !s.completed_ok
-            && matches!(s.failure_class, Some(FailureClass::Transient) | None);
-        if s.empty_output {
-            empty_receipt_count += 1;
-            capability_failure_count += 1;
-        } else if s.completed_ok {
-            effective_completed_count += 1;
-        } else {
-            match s.failure_class {
-                Some(FailureClass::Capability) => capability_failure_count += 1,
-                Some(FailureClass::Transient) | None => transient_failure_count += 1,
-            }
-        }
-        if !is_transient && s.verification_outcome.is_verified_sample() {
-            verified_sample_count += 1;
-            match s.verification_outcome {
-                VerificationOutcome::VerifiedOk => verified_ok_count += 1,
-                VerificationOutcome::VerifyFailed | VerificationOutcome::RollbackFailed => {
-                    verify_failed_count += 1;
-                }
-                VerificationOutcome::RewardTamper => reward_tamper_count += 1,
-                VerificationOutcome::Unverified => {}
-            }
-        }
-    }
-
-    let capability_sample_count = effective_completed_count + capability_failure_count;
+    let c = tally_window_samples(window);
+    let capability_sample_count = c.effective_completed + c.capability_failure;
     let to_bps = |num: usize, den: usize| -> u32 {
         if den == 0 {
             0
@@ -415,35 +493,34 @@ pub fn build_slot_profile(
     let effective_completion_rate_bps = if capability_sample_count == 0 {
         10_000
     } else {
-        to_bps(effective_completed_count, capability_sample_count)
+        to_bps(c.effective_completed, capability_sample_count)
     };
-    let generation_ok_rate_bps = effective_completion_rate_bps;
     let verified_pass_rate_bps =
-        (verified_sample_count > 0).then(|| to_bps(verified_ok_count, verified_sample_count));
-    let empty_receipt_rate_bps = to_bps(empty_receipt_count, capability_sample_count);
-    let capability_failure_rate_bps = to_bps(capability_failure_count, capability_sample_count);
-    let known_cost_coverage_bps = to_bps(known_cost_count, sample_count);
-    let cost_visibility = if sample_count == 0 || known_cost_count == 0 {
+        (c.verified_sample > 0).then(|| to_bps(c.verified_ok, c.verified_sample));
+    let empty_receipt_rate_bps = to_bps(c.empty_receipt, capability_sample_count);
+    let capability_failure_rate_bps = to_bps(c.capability_failure, capability_sample_count);
+    let timeout_rate_bps = to_bps(c.timeout, sample_count);
+    let known_cost_coverage_bps = to_bps(c.known_cost, sample_count);
+    let cost_visibility = if sample_count == 0 || c.known_cost == 0 {
         "unknown"
-    } else if known_cost_count == sample_count {
+    } else if c.known_cost == sample_count {
         "known"
     } else {
         "partial"
     }
     .to_string();
 
-    latencies.sort_unstable();
-    let latency_p50_ms = percentile(&latencies, 50);
-    let latency_p95_ms = percentile(&latencies, 95);
+    let latency_p50_ms = percentile(&c.latencies, 50);
+    let latency_p95_ms = percentile(&c.latencies, 95);
     let in_cooldown = health.cooldown_until_ms > now_ms;
-    let tamper_demoted = reward_tamper_count >= 1;
+    let tamper_demoted = c.reward_tamper >= 1;
     let verification_grounded =
-        tamper_demoted || verified_sample_count >= policy.min_samples_for_demotion;
+        tamper_demoted || c.verified_sample >= policy.min_samples_for_demotion;
     let verified_fail_rate_bps = to_bps(
-        verified_sample_count.saturating_sub(verified_ok_count),
-        verified_sample_count,
+        c.verified_sample.saturating_sub(c.verified_ok),
+        c.verified_sample,
     );
-    let verified_demoted = verified_sample_count >= policy.min_samples_for_demotion
+    let verified_demoted = c.verified_sample >= policy.min_samples_for_demotion
         && verified_fail_rate_bps >= policy.demote_failure_rate_bps;
     let gen_demoted = capability_sample_count >= policy.min_samples_for_demotion
         && (empty_receipt_rate_bps >= policy.demote_empty_rate_bps
@@ -451,7 +528,10 @@ pub fn build_slot_profile(
     let capability_demoted = tamper_demoted || verified_demoted || gen_demoted;
     let exploration_protected = !tamper_demoted
         && capability_sample_count < policy.min_samples_for_demotion
-        && verified_sample_count < policy.min_samples_for_demotion;
+        && c.verified_sample < policy.min_samples_for_demotion;
+    let tail_demoted = sample_count >= policy.min_samples_for_tail_penalty
+        && (latency_p95_ms.is_some_and(|ms| ms >= policy.tail_latency_p95_threshold_ms)
+            || timeout_rate_bps >= policy.tail_timeout_rate_bps);
 
     SlotProfile {
         slot_id: slot_id.to_string(),
@@ -459,10 +539,10 @@ pub fn build_slot_profile(
         base_rank,
         sample_count,
         capability_sample_count,
-        effective_completed_count,
-        empty_receipt_count,
-        capability_failure_count,
-        transient_failure_count,
+        effective_completed_count: c.effective_completed,
+        empty_receipt_count: c.empty_receipt,
+        capability_failure_count: c.capability_failure,
+        transient_failure_count: c.transient_failure,
         effective_completion_rate_bps,
         empty_receipt_rate_bps,
         capability_failure_rate_bps,
@@ -474,16 +554,19 @@ pub fn build_slot_profile(
         consecutive_failures: health.consecutive_failures,
         exploration_protected,
         capability_demoted,
-        generation_ok_rate_bps,
-        verified_sample_count,
-        verified_ok_count,
-        verify_failed_count,
-        reward_tamper_count,
+        generation_ok_rate_bps: effective_completion_rate_bps,
+        verified_sample_count: c.verified_sample,
+        verified_ok_count: c.verified_ok,
+        verify_failed_count: c.verify_failed,
+        reward_tamper_count: c.reward_tamper,
         verified_pass_rate_bps,
         verification_grounded,
         profile_scope: default_profile_scope(),
         task_profile_key: None,
         max_output_tokens: None,
+        timeout_count: c.timeout,
+        timeout_rate_bps,
+        tail_demoted,
     }
 }
 
@@ -759,6 +842,12 @@ fn score_slot_entry(
         && total_pool_dispatches.is_multiple_of(policy.explore_every_n_dispatches)
         && p.exploration_protected
         && !p.capability_demoted;
+    let is_tail_recovery_probe = policy.tail_recovery_probe_every_n_dispatches > 0
+        && total_pool_dispatches > 0
+        && total_pool_dispatches.is_multiple_of(policy.tail_recovery_probe_every_n_dispatches)
+        && p.tail_demoted
+        && !p.capability_demoted;
+    let tail_pen = compute_tail_penalty(p, policy);
     let diag = format_profile_diag(p);
     let (adjusted_score, action, reason) = if p.capability_demoted {
         let tag = if p.reward_tamper_count >= 1 {
@@ -788,9 +877,32 @@ fn score_slot_entry(
                 p.transient_failure_count
             ),
         )
+    } else if is_tail_recovery_probe {
+        (
+            score + 1_200,
+            SlotRoutingAction::Explore,
+            format!(
+                "tail_recovery_probe n={} p95={}ms timeout={}bps {diag}",
+                p.sample_count,
+                p.latency_p95_ms.unwrap_or(0),
+                p.timeout_rate_bps
+            ),
+        )
+    } else if p.tail_demoted {
+        (
+            score - tail_pen - 1_500,
+            SlotRoutingAction::Prefer,
+            format!(
+                "tail_penalized n={} p95={}ms timeout={}bps pen={} {diag}",
+                p.sample_count,
+                p.latency_p95_ms.unwrap_or(0),
+                p.timeout_rate_bps,
+                tail_pen
+            ),
+        )
     } else {
         (
-            score,
+            score - tail_pen,
             SlotRoutingAction::Prefer,
             format!(
                 "online_prefer cap_n={} eff={}bps p95={}ms cost={} transient_ignored={} {diag}",
@@ -950,6 +1062,23 @@ fn format_profile_diag(p: &SlotProfile) -> String {
     )
 }
 
+fn compute_tail_penalty(p: &SlotProfile, policy: &OnlineRoutingPolicy) -> i64 {
+    if p.sample_count < policy.min_samples_for_tail_penalty {
+        return 0;
+    }
+    let p95_pen = match p.latency_p95_ms {
+        Some(ms) if ms > policy.tail_latency_p95_threshold_ms => {
+            let step = policy.tail_latency_penalty_step_ms.max(1);
+            (((ms - policy.tail_latency_p95_threshold_ms) / step + 1) as i64 * 250)
+                .min(policy.max_tail_latency_penalty)
+        }
+        _ => 0,
+    };
+    let timeout_pen = ((p.timeout_rate_bps as i64 * policy.max_tail_timeout_penalty) / 10_000)
+        .min(policy.max_tail_timeout_penalty);
+    p95_pen + timeout_pen
+}
+
 fn compute_capability_score(p: &SlotProfile, policy: &OnlineRoutingPolicy) -> i64 {
     // Empirical-Bayes smoothed rate in basis points (prior 2/3 = 6667 bps).
     let (smoothed, tamper_penalty) = if p.verification_grounded {
@@ -1012,12 +1141,13 @@ fn build_canonical_snapshot_payload(
             None => String::new(),
         };
         parts.push(format!(
-            "c:{}:cap={}/{}:empty={}:tr={}:cd={}:p95={}:ver={}/{}:tamper={}:scope={}{profile_part}",
+            "c:{}:cap={}/{}:empty={}:tr={}:to={}:cd={}:p95={}:ver={}/{}:tamper={}:scope={}{profile_part}",
             p.slot_id,
             p.effective_completed_count,
             p.capability_sample_count,
             p.empty_receipt_count,
             p.transient_failure_count,
+            p.timeout_count,
             p.in_cooldown,
             p.latency_p95_ms.unwrap_or(0),
             p.verified_ok_count,

@@ -327,11 +327,16 @@ impl PoolScheduler {
         &self,
         candidate: &ReadonlyCandidate<'_>,
         prof_map: &BTreeMap<&str, &SlotProfile>,
+        online_meta: &BTreeMap<&str, (i64, bool)>,
         snapshot: &RoutingLedgerSnapshot,
     ) -> crate::scheduler_writer_policy::ReadonlyFastLaneSortKey {
         match candidate {
             ReadonlyCandidate::OpenAi(ep) => {
                 let prof = prof_map.get(ep.id.as_str()).copied();
+                let (online_score, is_recovery_probe) = online_meta
+                    .get(ep.id.as_str())
+                    .copied()
+                    .unwrap_or((0, false));
                 let sc = snapshot
                     .scoped_obs
                     .get(&ep.id)
@@ -363,6 +368,7 @@ impl PoolScheduler {
                     prof.and_then(|p| p.latency_p95_ms),
                     is_local_or_lan,
                 );
+                let tail_demoted = prof.is_some_and(|p| p.tail_demoted) && !is_recovery_probe;
                 crate::scheduler_writer_policy::ReadonlyFastLaneSortKey {
                     demoted,
                     soft_degraded,
@@ -372,12 +378,18 @@ impl PoolScheduler {
                         is_fast_http,
                         saturated,
                     ),
+                    tail_demoted,
                     load_permille,
+                    neg_online_score: -online_score,
                 }
             }
             ReadonlyCandidate::Cli(acc) => {
                 let slot_id = format!("cli:{}", acc.account);
                 let prof = prof_map.get(slot_id.as_str()).copied();
+                let (online_score, is_recovery_probe) = online_meta
+                    .get(slot_id.as_str())
+                    .copied()
+                    .unwrap_or((0, false));
                 let sc = snapshot
                     .scoped_obs
                     .get(&slot_id)
@@ -400,6 +412,7 @@ impl PoolScheduler {
                     )
                 });
                 let (saturated, load_permille) = self.cli_load_key(acc);
+                let tail_demoted = prof.is_some_and(|p| p.tail_demoted) && !is_recovery_probe;
                 crate::scheduler_writer_policy::ReadonlyFastLaneSortKey {
                     demoted,
                     soft_degraded,
@@ -407,7 +420,9 @@ impl PoolScheduler {
                     lane_tier: crate::scheduler_writer_policy::readonly_lane_tier(
                         false, false, saturated,
                     ),
+                    tail_demoted,
                     load_permille,
+                    neg_online_score: -online_score,
                 }
             }
         }
@@ -466,14 +481,30 @@ impl PoolScheduler {
             .map(|c| (c.profile.slot_id.as_str(), &c.profile))
             .collect();
 
+        let online_meta: BTreeMap<&str, (i64, bool)> = decision_opt
+            .as_ref()
+            .map(|dec| {
+                dec.ranked
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.slot_id.as_str(),
+                            (r.score, r.reason.starts_with("tail_recovery_probe ")),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let mut ordered = self.order_readonly_candidates(pool, decision_opt.as_ref());
-        ordered
-            .sort_by_key(|(candidate, _)| self.readonly_sort_key(candidate, &prof_map, snapshot));
+        ordered.sort_by_key(|(candidate, _)| {
+            self.readonly_sort_key(candidate, &prof_map, &online_meta, snapshot)
+        });
         if !has_slot_pin && ordered.len() >= 2 {
             let seed =
                 crate::burst_rotation::resolve_burst_rotation_seed(req.effective_logical_task_id());
             crate::burst_rotation::rotate_equivalent_prefix(&mut ordered, seed, |(c, _)| {
-                self.readonly_sort_key(c, &prof_map, snapshot)
+                self.readonly_sort_key(c, &prof_map, &online_meta, snapshot)
             });
         }
         ordered

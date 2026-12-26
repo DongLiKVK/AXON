@@ -27,6 +27,10 @@ pub const CLI_CONSERVE_THRESHOLD: f64 = 0.25;
 pub const DEFAULT_CLI_MODEL: &str = "gemini-4-neon-low";
 pub const AXON_PROGRESS_PREFIX: &str = "@@AXON_PROGRESS ";
 pub const AXON_PROGRESS_ENV: &str = "AXON_PROGRESS_STDERR";
+/// `dispatch.mjs task` disables filesystem/disk tools for readonly CLI workers.
+/// Callers asking about repository files must pass `referenceFiles` or `contextSymbols`
+/// (or inline relevant code snippets) to avoid wasting a turn on "cannot read file".
+pub const CLI_READONLY_HAS_DISK_TOOLS: bool = false;
 
 const MAX_READONLY_PROMPT_BYTES: usize = 16_384;
 const MAX_WRITER_PROMPT_BYTES: usize = 65_536;

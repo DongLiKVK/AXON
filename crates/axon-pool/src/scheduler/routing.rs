@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "v41_routing.rs"]
+mod v41_routing;
+
 impl PoolScheduler {
     /// Compute the deterministic online routing decision snapshot for OpenAI endpoints (read-only).
     pub fn evaluate_online_openai_routing(
@@ -886,109 +889,7 @@ impl PoolScheduler {
         req: &axon_router::V41RoutingRequest,
         now_ms: u64,
     ) -> axon_router::V41RoutingDecision {
-        let health = self
-            .ledger
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .load_slot_health()
-            .unwrap_or_default();
-        let probes = self
-            .cli_probes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .probes
-            .clone();
-
-        let mut candidates: Vec<axon_router::V41SlotCandidate> = Vec::new();
-
-        for ep in &self.config.endpoints {
-            let key_ok = ep
-                .api_key_env
-                .as_deref()
-                .is_none_or(|name| self.has_api_key(name));
-            let eligible_now = ep.enabled
-                && key_ok
-                && self
-                    .guards
-                    .get(&ep.id)
-                    .is_none_or(|g| g.breaker.state() != CircuitState::Open);
-            let h = health.get(&ep.id);
-            let in_cooldown = h.is_some_and(|s| s.cooldown_until_ms > now_ms);
-            let cooldown_reason = h
-                .and_then(|s| s.cooldown_reason.as_deref())
-                .and_then(axon_router::CooldownReason::parse)
-                .unwrap_or(axon_router::CooldownReason::None);
-            let active_in_flight = self
-                .guards
-                .get(&ep.id)
-                .map(|g| g.limiter.in_flight())
-                .unwrap_or(0);
-            for (effort, model) in ep.effort_tier_entries() {
-                candidates.push(axon_router::V41SlotCandidate {
-                    slot_id: ep.id.clone(),
-                    family: ep.effective_family().to_string(),
-                    model,
-                    effort,
-                    pool_tier: ep.effective_pool_tier(),
-                    billing: ep.effective_billing(),
-                    base_rank: ep.rank,
-                    active_in_flight,
-                    is_relay: ep.is_relay,
-                    eligible_now,
-                    in_cooldown,
-                    cooldown_reason,
-                    capabilities: ep.capabilities.clone(),
-                });
-            }
-        }
-
-        for acc in &self.config.cli_accounts {
-            let slot_id = format!("cli:{}", acc.account);
-            let probe_blocked = probes.get(&acc.account).is_some_and(|p| {
-                matches!(
-                    p.budget_state,
-                    CliBudgetState::Hold
-                        | CliBudgetState::BlockedHuman
-                        | CliBudgetState::Unavailable
-                )
-            });
-            let eligible_now = acc.enabled
-                && !probe_blocked
-                && self
-                    .cli_guards
-                    .get(&acc.account)
-                    .is_none_or(|g| g.breaker.state() != CircuitState::Open);
-            let h = health.get(&slot_id);
-            let in_cooldown = h.is_some_and(|s| s.cooldown_until_ms > now_ms);
-            let cooldown_reason = h
-                .and_then(|s| s.cooldown_reason.as_deref())
-                .and_then(axon_router::CooldownReason::parse)
-                .unwrap_or(axon_router::CooldownReason::None);
-            let active_in_flight = self
-                .cli_guards
-                .get(&acc.account)
-                .map(|g| g.limiter.in_flight())
-                .unwrap_or(0);
-            for (effort, model) in acc.effort_tier_entries() {
-                candidates.push(axon_router::V41SlotCandidate {
-                    slot_id: slot_id.clone(),
-                    family: acc.effective_family().to_string(),
-                    model,
-                    effort,
-                    pool_tier: acc.effective_pool_tier(),
-                    billing: acc.effective_billing(),
-                    base_rank: acc.rank,
-                    active_in_flight,
-                    is_relay: false,
-                    eligible_now,
-                    in_cooldown,
-                    cooldown_reason,
-                    capabilities: acc.capabilities.clone(),
-                });
-            }
-        }
-
-        axon_router::select_v41_slots(&candidates, req)
+        self.evaluate_v41_routing_impl(req, now_ms)
     }
 
     /// Record post-execution verification outcome without mutating dispatch status, cost, or latency.
