@@ -287,6 +287,11 @@ const HEADER_ALIASES = new Map([
   ['time', 'time'],
   ['timestamp', 'time'],
 
+  ['类型', 'logType'],
+  ['type', 'logType'],
+  ['log_type', 'logType'],
+  ['logtype', 'logType'],
+
   ['令牌', 'tokenName'],
   ['token_name', 'tokenName'],
   ['tokenname', 'tokenName'],
@@ -372,7 +377,18 @@ function normalizeRawRecord(rawObj, rowIndex, defaultCurrency) {
   const completionTokens = parseNonNegInt(mapped.completionTokens) ?? parsedTokens.completionTokens;
   const cachedTokens = parseNonNegInt(mapped.cachedTokens) ?? parsedTokens.cachedTokens;
 
-  if (mapped.cost === undefined || mapped.cost === null || String(mapped.cost).trim() === '') {
+  const logType = mapped.logType != null ? String(mapped.logType).trim() : '';
+  const model = mapped.model != null ? String(mapped.model).trim() : '';
+  const tokenName = mapped.tokenName != null ? String(mapped.tokenName).trim() : '';
+  const costEmpty = mapped.cost === undefined || mapped.cost === null || String(mapped.cost).trim() === '';
+  if (costEmpty) {
+    if (
+      !model
+      && !tokenName
+      && /^(?:充值|top[\s_-]?up|recharge|管理|admin|系统|system)$/i.test(logType)
+    ) {
+      return null;
+    }
     throw new Error(`Missing cost value in Gfg log row ${rowIndex}`);
   }
   const { currency, minor } = parseMoneyToMicroUnits(mapped.cost, defaultCurrency);
@@ -384,8 +400,8 @@ function normalizeRawRecord(rawObj, rowIndex, defaultCurrency) {
     rawId,
     rawRowId: rawId ?? `row-${rowIndex}`,
     timestampMs: parseTimestampMs(mapped.time),
-    tokenName: mapped.tokenName != null ? String(mapped.tokenName).trim() : '',
-    model: mapped.model != null ? String(mapped.model).trim() : '',
+    tokenName,
+    model,
     isStream: parseStreamFlag(mapped.isStream),
     promptTokens,
     completionTokens,
@@ -442,12 +458,16 @@ export function parseGfgLogs(text, { format = 'auto', defaultCurrency = 'CNY' } 
     throw new TypeError(`Unsupported Gfg log format: ${format}`);
   }
 
-  return records.map((rec, idx) => {
+  const normalized = [];
+  for (let idx = 0; idx < records.length; idx++) {
+    const rec = records[idx];
     if (!rec || typeof rec !== 'object' || Array.isArray(rec)) {
       throw new TypeError(`Invalid Gfg log record at row ${idx}`);
     }
-    return normalizeRawRecord(rec, idx, defaultCurrency);
-  });
+    const row = normalizeRawRecord(rec, idx, defaultCurrency);
+    if (row !== null) normalized.push(row);
+  }
+  return normalized;
 }
 
 function aliasId(salt, scope, rawId) {

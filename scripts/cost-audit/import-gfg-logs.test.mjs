@@ -607,3 +607,21 @@ test('10. importGfgAudit emits confirmed zero bill for unbilled failed null-toke
     salt: 'salt-test-10',
   }), /Anti-silent-drop failure/);
 });
+
+test('11. parseGfgLogs skips non-consumption top-up rows without cost while rejecting consumption rows missing cost', () => {
+  const csvWithTopup = [
+    '\uFEFF时间,类型,令牌,模型,流,输入 Token,输出 Token,费用,耗时',
+    '2026-12-26 09:53:21,消耗,axon-audit-ctrl,gpt-6.3-astra,是,6985,3498,¥0.013972,73s',
+    '2026-12-26 06:03:52,充值,,,,,,,',
+  ].join('\n');
+  const parsed = parseGfgLogs(csvWithTopup);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].tokenName, 'axon-audit-ctrl');
+  assert.equal(parsed[0].minor, 13972);
+
+  const csvMissingConsumeCost = [
+    '\uFEFF时间,类型,令牌,模型,流,输入 Token,输出 Token,费用,耗时',
+    '2026-12-26 09:53:21,消耗,axon-audit-ctrl,gpt-6.3-astra,是,6985,3498,,73s',
+  ].join('\n');
+  assert.throws(() => parseGfgLogs(csvMissingConsumeCost), /Missing cost value/);
+});
