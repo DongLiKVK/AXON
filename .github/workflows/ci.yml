@@ -53,7 +53,9 @@ jobs:
           RUST_OR_CI_FILES = {
               "Cargo.toml",
               "Cargo.lock",
+              ".config/nextest.toml",
               ".github/workflows/ci.yml",
+              "scripts/tests/test_ci_workflow.py",
               "scripts/check_code_health.py",
               "scripts/test_check_code_health.py",
               "scripts/file_budget.json",

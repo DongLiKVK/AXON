@@ -4,6 +4,9 @@ dir = "target/nextest"
 [test-groups]
 # Keep Windows LPAC / Job Object kernel tests gently bounded to avoid host contention.
 sandbox-kernel = { max-threads = 2 }
+# Bound heavy LPAC / subprocess / multi-worktree integration suites so 20-core self-hosted
+# Windows runners do not starve child node/cargo processes under parallel contention.
+heavy-integration = { max-threads = 2 }
 
 [profile.default]
 retries = 0
@@ -13,7 +16,11 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 filter = "package(axon-sandbox)"
 test-group = "sandbox-kernel"
 
-# Run the host resource smoke probe solo so its 1.5s Node timeout is not starved by parallel tests.
+[[profile.default.overrides]]
+filter = "package(axon-bench) | package(axon-swarm) | binary(cargo_verifier) | binary(compare_and_soak_v019) | binary(v41_merge_queue_scale) | binary(e2e_cli) | binary(round3_remediation) | binary(round4_remediation) | binary(daemon_mcp_bridge) | binary(c_line_double_recovery) | binary(pipeline_v014) | binary(l0_preflight)"
+test-group = "heavy-integration"
+
+# Run the host resource smoke probe solo so its Node/CIM probe timeout is not starved by parallel tests.
 [[profile.default.overrides]]
 filter = "test(probe_host_resources_smoke_test)"
 threads-required = "num-test-threads"
@@ -21,11 +28,17 @@ threads-required = "num-test-threads"
 [profile.ci]
 retries = 0
 fail-fast = false
+# Cap CI global concurrency to 4 so 20-core self-hosted runners match the verified 4-core ceiling.
+test-threads = 4
 slow-timeout = { period = "60s", terminate-after = 4 }
 
 [[profile.ci.overrides]]
 filter = "package(axon-sandbox)"
 test-group = "sandbox-kernel"
+
+[[profile.ci.overrides]]
+filter = "package(axon-bench) | package(axon-swarm) | binary(cargo_verifier) | binary(compare_and_soak_v019) | binary(v41_merge_queue_scale) | binary(e2e_cli) | binary(round3_remediation) | binary(round4_remediation) | binary(daemon_mcp_bridge) | binary(c_line_double_recovery) | binary(pipeline_v014) | binary(l0_preflight)"
+test-group = "heavy-integration"
 
 [[profile.ci.overrides]]
 filter = "test(probe_host_resources_smoke_test)"

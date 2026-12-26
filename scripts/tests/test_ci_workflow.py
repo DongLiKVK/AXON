@@ -95,7 +95,13 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertTrue(NEXTEST_TOML.is_file(), "Missing .config/nextest.toml")
         data = tomllib.loads(NEXTEST_TOML.read_text(encoding="utf-8"))
         self.assertIn("sandbox-kernel", data.get("test-groups", {}))
+        heavy_group = data.get("test-groups", {}).get("heavy-integration", {})
+        self.assertIsInstance(heavy_group.get("max-threads"), int)
+        self.assertLessEqual(heavy_group["max-threads"], 2)
         profiles = data.get("profile", {})
+        ci_threads = profiles.get("ci", {}).get("test-threads")
+        self.assertIsInstance(ci_threads, int, "profile.ci must explicitly cap test-threads")
+        self.assertLessEqual(ci_threads, 4, "profile.ci test-threads must be <= 4 to prevent 20-core LPAC starvation")
         for prof_name in ("default", "ci"):
             prof = profiles.get(prof_name, {})
             self.assertEqual(prof.get("retries"), 0, f"{prof_name} must not mask flakes with retries")
@@ -108,6 +114,23 @@ class CiWorkflowTests(unittest.TestCase):
                 ),
                 f"{prof_name} must isolate axon-sandbox in sandbox-kernel group",
             )
+            heavy_filters = [
+                ov.get("filter", "")
+                for ov in overrides
+                if ov.get("test-group") == "heavy-integration"
+            ]
+            combined_heavy = " ".join(heavy_filters)
+            for required_token in (
+                "package(axon-bench)",
+                "package(axon-swarm)",
+                "binary(cargo_verifier)",
+                "binary(v41_merge_queue_scale)",
+            ):
+                self.assertIn(
+                    required_token,
+                    combined_heavy,
+                    f"{prof_name} must bound {required_token} in heavy-integration group",
+                )
             self.assertTrue(
                 any(
                     ov.get("filter") == "test(probe_host_resources_smoke_test)"
@@ -138,6 +161,8 @@ class CiWorkflowTests(unittest.TestCase):
             (["verification/BudgetModel.lean"], (True, False)),
             (["Cargo.toml"], (True, False)),
             ([".github/workflows/ci.yml"], (True, False)),
+            ([".config/nextest.toml"], (True, False)),
+            (["scripts/tests/test_ci_workflow.py"], (True, False)),
             (["scripts/tests/test_install_scripts.py"], (False, True)),
             (["crates/axon-cli/src/main.rs", "scripts/install.sh"], (True, True)),
             ([], (True, True)),
