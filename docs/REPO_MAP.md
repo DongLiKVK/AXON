@@ -61,7 +61,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `crates/axon-store/src/replay_projection.rs` | 600 | `io_shell` | protocol_model_check, test_guard |
 | `crates/axon-core/src/budget.rs` | 471 | `pure_core` | kani, lean4, protocol_model_check, test_guard |
 | `crates/axon-pool/src/test_guard.rs` | 385 | `io_shell` | referee_protected, test_guard |
-| `crates/axon-store/src/mission_leases.rs` | 345 | `io_shell` | protocol_model_check |
+| `crates/axon-store/src/mission_leases.rs` | 345 | `io_shell` | protocol_model_check, test_guard |
 | `crates/axon-core/src/path.rs` | 182 | `pure_core` | kani, test_guard |
 | `crates/axon-core/src/lib.rs` | 29 | `pure_core` | kani, lean4, protocol_model_check |
 

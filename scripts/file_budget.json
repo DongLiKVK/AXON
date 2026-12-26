@@ -152,10 +152,6 @@
       "count": 1,
       "max_lines": 245
     },
-    "crates/axon-pool/src/host_guard.rs": {
-      "count": 1,
-      "max_lines": 129
-    },
     "crates/axon-pool/src/worktree.rs": {
       "count": 2,
       "max_lines": 228

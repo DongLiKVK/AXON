@@ -130,6 +130,7 @@
         "crates/axon-pool/tests/blackbox_http_mcp_contract_v3.rs",
         "crates/axon-pool/tests/bootstrap_telemetry_loop.rs",
         "crates/axon-pool/tests/c_line_pool_concurrency.rs",
+        "crates/axon-pool/tests/chaos_recovery_v2.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
         "crates/axon-pool/tests/daemon_suite.rs",
         "crates/axon-pool/tests/dashboard_quota.rs",
@@ -236,6 +237,7 @@
         "crates/axon-store/tests/e_line_replay_projection.rs",
         "crates/axon-store/tests/fault_recovery_boundaries.rs",
         "crates/axon-store/tests/idempotency_correlation_v012.rs",
+        "crates/axon-store/tests/lease_staging_model_check.rs",
         "crates/axon-store/tests/persistence_and_crash.rs",
         "crates/axon-store/tests/protocol_model_check.rs",
         "crates/axon-store/tests/scheduler_and_recovery_v015.rs",
@@ -2760,6 +2762,7 @@
         "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
         "crates/axon-pool/tests/ai_superpowers_wave_b.rs",
         "crates/axon-pool/tests/bootstrap_telemetry_loop.rs",
+        "crates/axon-pool/tests/chaos_recovery_v2.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
         "crates/axon-pool/tests/daemon_suite.rs",
         "crates/axon-pool/tests/frontier_speed.rs",
@@ -2849,6 +2852,7 @@
         "crates/axon-pool/tests/ai_superpowers_wave_b.rs",
         "crates/axon-pool/tests/blackbox_http_mcp_contract_v3.rs",
         "crates/axon-pool/tests/bootstrap_telemetry_loop.rs",
+        "crates/axon-pool/tests/chaos_recovery_v2.rs",
         "crates/axon-pool/tests/daemon_suite.rs",
         "crates/axon-pool/tests/dashboard_slot_ledger.rs",
         "crates/axon-pool/tests/endpoint_admin_daemon.rs",
@@ -2887,6 +2891,7 @@
       "path": "crates/axon-pool/src/daemon/client.rs",
       "prod_lines": 187,
       "protected_tests": [
+        "crates/axon-pool/tests/chaos_recovery_v2.rs",
         "crates/axon-pool/tests/hub_patterns.rs",
         "crates/axon-pool/tests/staging_budget_guard.rs",
         "crates/axon-pool/tests/worktree_budget_guard.rs"
@@ -2917,6 +2922,7 @@
         "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
         "crates/axon-pool/tests/ai_superpowers_wave_b.rs",
         "crates/axon-pool/tests/bootstrap_telemetry_loop.rs",
+        "crates/axon-pool/tests/chaos_recovery_v2.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
         "crates/axon-pool/tests/daemon_suite.rs",
         "crates/axon-pool/tests/endpoint_admin_daemon.rs",
@@ -3215,6 +3221,7 @@
       "prod_lines": 319,
       "protected_tests": [
         "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
+        "crates/axon-pool/tests/chaos_recovery_v2.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
         "crates/axon-pool/tests/frontier_speed.rs",
         "crates/axon-pool/tests/scheduler_writer_policy.rs",
@@ -3434,6 +3441,7 @@
         "crates/axon-pool/tests/ai_superpowers_wave_b.rs",
         "crates/axon-pool/tests/bootstrap_telemetry_loop.rs",
         "crates/axon-pool/tests/c_line_pool_concurrency.rs",
+        "crates/axon-pool/tests/chaos_recovery_v2.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
         "crates/axon-pool/tests/daemon_suite.rs",
         "crates/axon-pool/tests/dashboard_quota.rs",
@@ -3568,10 +3576,14 @@
         "axon-store"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib http_transport",
-      "invariants": [],
+      "invariants": [
+        "test_guard"
+      ],
       "path": "crates/axon-pool/src/http_transport.rs",
       "prod_lines": 722,
-      "protected_tests": [],
+      "protected_tests": [
+        "crates/axon-pool/tests/chaos_recovery_v2.rs"
+      ],
       "role": "io_shell",
       "summary": "HTTP/TLS connection setup (with pre-write handshake retry) and SSE streaming support."
     },
@@ -3682,6 +3694,7 @@
         "crates/axon-pool/tests/blackbox_http_mcp_contract_v3.rs",
         "crates/axon-pool/tests/bootstrap_telemetry_loop.rs",
         "crates/axon-pool/tests/c_line_pool_concurrency.rs",
+        "crates/axon-pool/tests/chaos_recovery_v2.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
         "crates/axon-pool/tests/daemon_suite.rs",
         "crates/axon-pool/tests/dashboard_quota.rs",
@@ -4336,6 +4349,7 @@
       "path": "crates/axon-pool/src/staging.rs",
       "prod_lines": 504,
       "protected_tests": [
+        "crates/axon-pool/tests/chaos_recovery_v2.rs",
         "crates/axon-pool/tests/staging_budget_guard.rs",
         "crates/axon-pool/tests/v41_merge_queue_scale.rs",
         "crates/axon-pool/tests/v41_phase2_staging.rs"
@@ -4386,6 +4400,7 @@
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
         "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
         "crates/axon-pool/tests/ai_superpowers_wave_b.rs",
+        "crates/axon-pool/tests/chaos_recovery_v2.rs",
         "crates/axon-pool/tests/closed_loop_spine.rs",
         "crates/axon-pool/tests/daemon_suite.rs",
         "crates/axon-pool/tests/dashboard_quota.rs",
@@ -4988,11 +5003,14 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-store --lib mission_leases",
       "invariants": [
-        "protocol_model_check"
+        "protocol_model_check",
+        "test_guard"
       ],
       "path": "crates/axon-store/src/mission_leases.rs",
       "prod_lines": 345,
-      "protected_tests": [],
+      "protected_tests": [
+        "crates/axon-store/tests/lease_staging_model_check.rs"
+      ],
       "role": "io_shell",
       "summary": "Wave-level lexicographic file leases and atomic mission checkpoint persistence."
     },
@@ -5186,6 +5204,7 @@
       "prod_lines": 829,
       "protected_tests": [
         "crates/axon-store/tests/fault_recovery_boundaries.rs",
+        "crates/axon-store/tests/lease_staging_model_check.rs",
         "crates/axon-store/tests/persistence_and_crash.rs",
         "crates/axon-store/tests/protocol_model_check.rs",
         "crates/axon-store/tests/scheduler_and_recovery_v015.rs",
@@ -5248,6 +5267,7 @@
         "crates/axon-store/tests/e_line_replay_projection.rs",
         "crates/axon-store/tests/fault_recovery_boundaries.rs",
         "crates/axon-store/tests/idempotency_correlation_v012.rs",
+        "crates/axon-store/tests/lease_staging_model_check.rs",
         "crates/axon-store/tests/persistence_and_crash.rs",
         "crates/axon-store/tests/scheduler_and_recovery_v015.rs",
         "crates/axon-store/tests/store_props.rs",
