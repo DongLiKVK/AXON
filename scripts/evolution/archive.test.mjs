@@ -7,6 +7,7 @@ import test from 'node:test'
 
 import {
   ARCHIVE_STATUSES,
+  FROZEN_SNAPSHOT_PREFIXES,
   PROTECTED_REFEREE_PATHS,
   PROTECTED_REFEREE_PREFIXES,
   appendArchiveNode,
@@ -16,6 +17,7 @@ import {
   computeParentWeights,
   createSeededRng,
   findRefereeViolations,
+  isFrozenSnapshotPath,
   isRefereeProtectedPath,
   loadArchive,
   loadFailuresFromJsonl,
@@ -497,4 +499,71 @@ test('buildMutationTargetPack fallback ranks positive-headroom modules ahead of 
   })
   assert.equal(failurePack.targets[0].path, 'crates/axon-pool/src/monolith.rs')
   assert.equal(failurePack.targets[1].path, 'crates/axon-pool/src/actionable_tight.rs')
+})
+
+test('buildMutationTargetPack excludes frozen snapshot modules without altering referee parity', () => {
+  assert.deepEqual(FROZEN_SNAPSHOT_PREFIXES, ['axon-client-foundation/'])
+  assert.equal(isFrozenSnapshotPath('axon-client-foundation/axon-protocol/src/lib.rs'), true)
+  assert.equal(isFrozenSnapshotPath('./AXON-CLIENT-FOUNDATION\\axon-client-context\\src\\tests.rs'), true)
+  assert.equal(isFrozenSnapshotPath('crates/axon-pool/src/router.rs'), false)
+  assert.equal(isRefereeProtectedPath('axon-client-foundation/axon-protocol/src/lib.rs'), false)
+
+  const manifest = {
+    modules: [
+      {
+        path: 'axon-client-foundation/axon-client-context/src/tests.rs',
+        crate: 'axon-client-context',
+        role: 'library',
+        prod_lines: 120,
+        budget_ceiling: 800,
+        budget_headroom: 680,
+      },
+      {
+        path: 'crates/axon-pool/src/router.rs',
+        crate: 'axon-pool',
+        role: 'slot-router',
+        prod_lines: 420,
+        budget_ceiling: 1200,
+        budget_headroom: 780,
+      },
+    ],
+  }
+
+  const pack = buildMutationTargetPack({ failures: [], manifest, maxTargets: 10 })
+  assert.deepEqual(pack.targets.map(t => t.path), ['crates/axon-pool/src/router.rs'])
+  assert.deepEqual(pack.excludedRefereePaths, [
+    'axon-client-foundation/axon-client-context/src/tests.rs',
+  ])
+})
+
+test('buildMutationTargetPack excludes test_helper modules from mutation target selection', () => {
+  const manifest = {
+    modules: [
+      {
+        path: 'crates/axon-cli/src/hook_cmd/tests.rs',
+        crate: 'axon-cli',
+        role: 'test_helper',
+        prod_lines: 200,
+        budget_ceiling: 1000,
+        budget_headroom: 800,
+      },
+      {
+        path: 'crates/axon-cli/src/hook_cmd.rs',
+        crate: 'axon-cli',
+        role: 'cli-command',
+        prod_lines: 350,
+        budget_ceiling: 1000,
+        budget_headroom: 650,
+      },
+    ],
+  }
+
+  const pack = buildMutationTargetPack({
+    failures: [
+      { targetModule: 'crates/axon-cli/src/hook_cmd/tests.rs', failure_signature: 'helper_noise' },
+    ],
+    manifest,
+    maxTargets: 10,
+  })
+  assert.deepEqual(pack.targets.map(t => t.path), ['crates/axon-cli/src/hook_cmd.rs'])
 })

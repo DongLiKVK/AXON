@@ -27,6 +27,10 @@ export const PROTECTED_REFEREE_PREFIXES = Object.freeze([
   '.local/hidden-tests/',
 ])
 
+export const FROZEN_SNAPSHOT_PREFIXES = Object.freeze([
+  'axon-client-foundation/',
+])
+
 const PROTECTED_REFEREE_PATH_SET = new Set(PROTECTED_REFEREE_PATHS)
 const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0)
 
@@ -37,6 +41,12 @@ export function normalizeRelPath(raw) {
     norm = norm.startsWith('./') ? norm.slice(2) : norm.slice(1)
   }
   return norm.trim()
+}
+
+export function isFrozenSnapshotPath(raw) {
+  const lower = normalizeRelPath(raw).toLowerCase()
+  if (!lower) return false
+  return FROZEN_SNAPSHOT_PREFIXES.some(prefix => lower.startsWith(prefix))
 }
 
 export function isRefereeProtectedPath(raw) {
@@ -417,8 +427,10 @@ export function buildMutationTargetPack({
   for (const mod of rawModules) {
     if (!mod || typeof mod.path !== 'string') continue
     const normPath = normalizeRelPath(mod.path)
-    if (isRefereeProtectedPath(normPath)) {
+    if (isRefereeProtectedPath(normPath) || isFrozenSnapshotPath(normPath)) {
       excludedSet.add(normPath)
+    } else if (mod.role === 'test_helper') {
+      continue
     } else {
       eligibleModules.push({ ...mod, path: normPath })
     }
@@ -427,7 +439,7 @@ export function buildMutationTargetPack({
   const safeFailures = Array.isArray(failures) ? failures : []
   for (const failure of safeFailures) {
     for (const p of extractFailurePaths(failure)) {
-      if (isRefereeProtectedPath(p)) excludedSet.add(p)
+      if (isRefereeProtectedPath(p) || isFrozenSnapshotPath(p)) excludedSet.add(p)
     }
   }
 
