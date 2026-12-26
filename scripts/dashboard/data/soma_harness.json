@@ -3,7 +3,7 @@
     "name": "Axon Soma",
     "repoPath": "d:\\DSH program\\axon-soma",
     "branch": "main",
-    "commit": "ebbe5ff",
+    "commit": "cc788cb",
     "commits": 45,
     "prevCommit": "c015737",
     "prevOverallScore": 81.0,
@@ -29,7 +29,7 @@
     "unsafeCount": 0,
     "clippyWarnings": 0,
     "headline": "OS 级沙箱冲刺 9/10 达成（84.2 / A-），Windows LPAC+Job 零降级 + 8/8 真内核红队全绿",
-    "verdict": "Axon Soma（feat/sandbox-9pt-kernel@ebbe5ff，489/489 测试全绿，0 ignored，0 unsafe，Cargo.lock 零改动）协同 axon-rs（feat/axon-sandbox-managed-exec）完成 OS 级沙箱 6→9/10：前后台统一走沙箱与 Fail-Closed 硬门禁，双通道 LPAC+Job（:4771 HTTP + axon.exe Sidecar）与 L3 OCI 容器逃生舱就绪，8/8 绕过静态正则的真内核红队全绿；14 维 105→108/140。",
+    "verdict": "Axon Soma（main@cc788cb，489/489 测试全绿，0 ignored，0 unsafe，Cargo.lock 零改动）协同热切后的 axon-rs :4771（main@8ee4388，PID 1576）完成 OS 级沙箱 6→9/10：soma-tui --embedded --check 实测 sandbox_backend=\"axon_lpac_job\" 且 sandbox_degraded=false，8/8 绕过静态正则的真内核红队全绿；14 维 105→108/140。",
     "hfLinks": [
       {
         "label": "HF Harness Hub 组织",
@@ -180,7 +180,7 @@
     {
       "name": "OS级沙箱隔离",
       "score": 9,
-      "evidence": "ebbe5ff (axon-soma) × feat/axon-sandbox-managed-exec (axon-rs)：彻底封堵 run_command 裸壳绕过，统一前后台管线 + Fail-Closed 硬门禁（SandboxKernelRequired）；零 unsafe / 零新依赖实现 4 通道路由（:4771 HTTP + axon.exe Sidecar LPAC+Job + L3 OCI container_oci + 诚实降级）；Windows 真内核 sandbox_kernel_redteam_e2e 8/8（+ Phase 0 1/1，0 ignored）绕过静态正则验证越界读/写 Access Denied、Junction 拒授、严格 TCP EACCES/EPERM、孙进程树 Job 归零、进程/内存爆破强杀、零凭据泄露与 icacls 零 LPAC ACE 残留（backend=axon_lpac_job, degraded_reason=None）；基础 sandbox_redteam_e2e 15/15 全绿。",
+      "evidence": "cc788cb (axon-soma main) × 8ee4388 (axon-rs main, live :4771 PID 1576)：彻底封堵 run_command 裸壳绕过，统一前后台管线 + Fail-Closed 硬门禁；零 unsafe / 零新依赖接通 4 通道路由（:4771 HTTP + axon.exe Sidecar + L3 OCI + 诚实降级）；soma-tui 实测 axon_lpac_job / sandbox_degraded=false；Windows 真内核 sandbox_kernel_redteam_e2e 9/9 + axon-sandbox 6/6 + axon-pool sandbox_http_api 1/1 + 基础红队 15/15 全绿。",
       "next": "在 Linux/macOS GitHub Actions CI 实跑 bwrap 与 sandbox-exec 红队矩阵，并在有空闲窗口时热切运行中 :4771 守护进程。",
       "nextGate": "Ubuntu (bwrap) + macOS (sandbox-exec) + Windows (LPAC+Job) 三平台 CI 真内核红队全绿。"
     },
