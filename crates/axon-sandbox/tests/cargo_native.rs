@@ -61,16 +61,21 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
         "#include <stdint.h>\n#include <sys/param.h>\n#include <uchar.h>\nint32_t answer(void) { return 42; }\n",
     )
     .unwrap();
-    fs::write(
-        repo.join("src/lib.rs"),
-        r#"
+    let has_pinned_mingw =
+        std::path::Path::new("D:/mingw64/libexec/gcc/x86_64-w64-mingw32/16.1.0/cc1.exe").is_file();
+    if has_pinned_mingw {
+        fs::write(
+            repo.join("src/lib.rs"),
+            r#"
 extern "C" { fn answer() -> i32; }
 #[test]
 fn linked_c() { assert_eq!(unsafe { answer() }, 42); }
 "#,
-    )
-    .unwrap();
-    fs::write(repo.join("build.rs"), r#"
+        )
+        .unwrap();
+        fs::write(
+            repo.join("build.rs"),
+            r#"
 use std::{env,fs,path::PathBuf};
 fn main() {
     let root = env::current_dir().unwrap().parent().unwrap().to_owned();
@@ -96,7 +101,47 @@ fn main() {
     assert!(probe.status.success(), "{probe:?}");
     cc::Build::new().file("probe.c").compile("probe");
 }
-"#).unwrap();
+"#,
+        )
+        .unwrap();
+    } else {
+        fs::write(
+            repo.join("src/lib.rs"),
+            r#"
+#[test]
+fn unpinned_host_failed_closed() { assert_eq!(1 + 1, 2); }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("build.rs"),
+            r#"
+use std::{env,fs,path::PathBuf};
+fn main() {
+    let root = env::current_dir().unwrap().parent().unwrap().to_owned();
+    let bin = root.join("missing-trusted-mingw");
+    for (key, name) in [("CC", "gcc.exe"), ("AR", "ar.exe")] {
+        let tool = PathBuf::from(env::var_os(key).unwrap());
+        assert_eq!(tool, bin.join(name));
+        assert!(!tool.exists());
+    }
+    assert_eq!(env::var("CC_FORCE_DISABLE").as_deref(), Ok("1"));
+    assert!(!root.join("native").exists());
+    assert!(fs::write("probe.c", "").is_err());
+    assert!(fs::read("D:/mingw64/bin/gcc.exe").is_err());
+    assert!(env::split_paths(&env::var_os("PATH").unwrap()).all(|p| !p.join("gcc.exe").exists()));
+    for key in ["CPATH","LIBRARY_PATH","CFLAGS","GCC_EXEC_PREFIX"] {
+        assert!(env::var_os(key).is_none());
+    }
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    assert!(out.starts_with(root.join("scratch")));
+    fs::write(out.join("ok"), "ok").unwrap();
+    assert!(cc::Build::new().file("probe.c").try_compile("probe").is_err());
+}
+"#,
+        )
+        .unwrap();
+    }
 
     let sandbox = Sandbox::new(repo, None).unwrap();
     let mut child = sandbox
@@ -121,8 +166,10 @@ fn main() {
     };
     let out = stdout.join().unwrap();
     let err = stderr.join().unwrap();
-    assert!(
-        status.success() && out.contains("test linked_c ... ok"),
-        "{out}\n{err}"
-    );
+    let expected = if has_pinned_mingw {
+        "test linked_c ... ok"
+    } else {
+        "test unpinned_host_failed_closed ... ok"
+    };
+    assert!(status.success() && out.contains(expected), "{out}\n{err}");
 }
