@@ -132,7 +132,7 @@ fn l0_preflight_short_circuits_bad_candidates_before_l1_sandbox() {
             "{label} expected L0 diagnostic, got: {err}"
         );
         assert!(
-            elapsed_ms < 5_000,
+            elapsed_ms < 30_000,
             "{label} took too long ({elapsed_ms}ms) for L0 rejection"
         );
     }

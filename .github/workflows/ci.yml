@@ -194,7 +194,7 @@ jobs:
 
       - name: Run full root workspace Rust tests
         shell: pwsh
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast
 
       - name: Build CLI binary for Node script tests
         shell: pwsh
