@@ -507,7 +507,7 @@ mod tests {
         seed_row(
             &store,
             "c1",
-            "cli:lido",
+            "cli:slot-a",
             "completed",
             today + 2000,
             4000,
@@ -519,7 +519,7 @@ mod tests {
         seed_row(
             &store,
             "c2",
-            "cli:lido",
+            "cli:slot-a",
             "error",
             today + 3000,
             6000,
@@ -550,7 +550,7 @@ mod tests {
         assert_eq!(ds.all_time.total_tokens, 9150);
         assert_eq!(ds.all_time.avg_latency_ms, Some(2000));
 
-        let cli = &windows["cli:lido"];
+        let cli = &windows["cli:slot-a"];
         assert_eq!(cli.today.calls, 2);
         assert_eq!(cli.today.completed, 1);
         assert_eq!(cli.today.failed, 1);

@@ -327,10 +327,7 @@ mod tests {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
                 "error code must be snake_case ASCII: {code}"
             );
-            assert!(
-                seen.insert(code),
-                "duplicate error code {code} for {err:?}"
-            );
+            assert!(seen.insert(code), "duplicate error code {code} for {err:?}");
         }
         assert_eq!(seen.len(), variants.len());
     }

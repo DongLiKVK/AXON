@@ -3,9 +3,9 @@
 All notable changes to **AXON Rust (`axon-rs`)** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0] - Unreleased (待发布)
+## [0.2.0] - 2026-12-26
 
-This section tracks all verified changes landed after `v0.2.0-rc.1` in preparation for the `v0.2.0` general availability release. `Cargo.toml` remains on `0.2.0-rc.1` until release sign-off.
+First stable `v0.2.0` release of the pure-Rust AXON engine (`axon-rs`), following the `v0.2.0-rc.1` offline release candidate and 30-iteration self-bootstrap hardening pass.
 
 ### Added
 - **Release Pipeline & Zero-Prereq Installers**:
@@ -21,8 +21,10 @@ This section tracks all verified changes landed after `v0.2.0-rc.1` in preparati
 - **Hardening v3 & Formal Verification**:
   - Hardening v3 Waves 1–3 across `axon-swarm`, `axon-pool`, `axon-sandbox`, `axon-security`, `axon-provider`, and `axon-cli` (DAG wave merging, native sandbox probes, HTTP framing/prefill heartbeats, black-box contracts).
   - Expanded verification suite: Lean 4 models (`verification/BudgetModel.lean`, `verification/DeliveryModel.lean`), 6 bounded Kani proof harnesses in `axon-core`, BFS `protocol_model_check` in `axon-store`, and `scripts/remote_test.py` for `axon-lab` Linux VM builds/formal checks.
-- **Separate Client Foundation Workspace (`axon-client-foundation/`)**:
-  - Co-located, zero-coupling Rust workspace containing client-side foundation crates (`axon-protocol`, `axon-ops-adapter`, `axon-cache`, `axon-session`, `axon-budget`, `axon-memory`, `axon-observability`, `axon-live-cut`, `axon-client-context`, `axon-gateway`) verified independently from `crates/`.
+- **Public Repository & Community Readiness**:
+  - Added `SECURITY.md`, `CODE_OF_CONDUCT.md`, `.github/ISSUE_TEMPLATE/` forms (`config.yml`, `bug_report.yml`, `feature_request.yml`), complete workspace Cargo metadata (`repository`, `homepage`, `readme`, `keywords`, `categories`), and a dedicated GitHub-hosted `windows-latest` CI job for external forked pull requests.
+  - Completed 30-iteration self-bootstrap hardening: cleared `prod_line_ceilings` (`9 → 0`) and `inline_test_ceilings`, reduced non-referee production `.unwrap()` calls (`39 → 0`), and expanded fault-recovery, tail-latency routing, and Windows LPAC boundary regression tests.
+  - Sanitized personal workstation paths and slot labels across tests, documentation, and dashboard snapshots.
 - **Cost Audit Benchmarks & Evidence**:
   - Audited `v3` pure commercial paid-API A/B (`scripts/cost-audit/`, 12 paired long-horizon multi-file tasks, 8 heldout + 4 tuning, 100% independent invoice-matched): `axon:v41-tier-escalate` matched `single_model:gpt-relay` at **12/12** qualified deliveries while reducing total invoice spend by **80.25%** (`¥0.038880` vs `¥0.196853`) and end-to-end latency by **15.74%** (p50 `69.0 s` vs `86.0 s`, −19.75%).
 
@@ -32,6 +34,9 @@ This section tracks all verified changes landed after `v0.2.0-rc.1` in preparati
 - **Cost ceiling enforcement**: `max_cost_tier` defaults to `free_pool` and is never escalated implicitly; `default_cost_tier` is clamped to `max_cost_tier`.
 - **Unsigned Windows binaries until certificate provisioning**: When `WINDOWS_CERTIFICATE` is not configured in GitHub Secrets, release workflows explicitly mark the Windows package as `unsigned`. Users must verify `SHA256SUMS.txt` and `axon version --json` (`binarySha256`, `gitCommit`, `gitStatus`).
 - **Windows LPAC + Job isolation**: L2 execution requires Windows 10 build 14393+ native LPAC + Job checks; L3 dynamic VM execution (`axon-monty`) remains blocked until a VM launcher is implemented.
+
+### Removed
+- **Frozen `axon-client-foundation/` snapshot**: Physically removed the read-only `axon-client-foundation/` snapshot ahead of public launch. The decoupled standalone client foundation and apps live in the separate `DongLiKVK/axon-soma` repository.
 
 ### Breaking Changes & Upgrade Notes
 - **Explicit CLI adapter opt-in**: External CLI adapters are no longer auto-discovered from private directories; configure `cli_dispatch_script` or `AXON_CLI_DISPATCH_SCRIPT` explicitly.

@@ -811,7 +811,7 @@ mod slot_pin_tests {
             Some("slot_mismatch".into())
         );
         assert_eq!(
-            sched.slot_filter_skip_reason(&req, "cli:jie", Some("jie")),
+            sched.slot_filter_skip_reason(&req, "cli:slot-b", Some("slot-b")),
             Some("slot_mismatch".into())
         );
     }
@@ -821,16 +821,16 @@ mod slot_pin_tests {
         let (sched, _) = make_scheduler_with_paid_ep();
 
         let mut req_prefixed = DispatchRequest::simple("hi", CostTier::FreePool);
-        req_prefixed.slot_id = Some("cli:jie".into());
+        req_prefixed.slot_id = Some("cli:slot-b".into());
         assert_eq!(
-            sched.slot_filter_skip_reason(&req_prefixed, "cli:jie", Some("jie")),
+            sched.slot_filter_skip_reason(&req_prefixed, "cli:slot-b", Some("slot-b")),
             None
         );
 
         let mut req_account = DispatchRequest::simple("hi", CostTier::FreePool);
-        req_account.slot_id = Some("jie".into());
+        req_account.slot_id = Some("slot-b".into());
         assert_eq!(
-            sched.slot_filter_skip_reason(&req_account, "cli:jie", Some("jie")),
+            sched.slot_filter_skip_reason(&req_account, "cli:slot-b", Some("slot-b")),
             None
         );
     }

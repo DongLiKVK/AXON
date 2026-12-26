@@ -238,7 +238,12 @@ fn handle_delete_endpoint(
     let decoded_id = match percent_decode_path_segment(raw_id) {
         Ok(id) => id,
         Err(msg) => {
-            send_no_store_json(stream, 400, "Bad Request", &json!({"ok": false, "error": msg}));
+            send_no_store_json(
+                stream,
+                400,
+                "Bad Request",
+                &json!({"ok": false, "error": msg}),
+            );
             return;
         }
     };

@@ -43,8 +43,8 @@ pub(crate) fn parse_rust_file(path: &str, source: &str, hash: String) -> FileInd
             if attr_start.is_none() {
                 attr_start = Some(tok.start);
             }
-            idx = find_matching_delim(&tokens, idx + 1, "[", "]")
-                .map_or(idx + 1, |close| close + 1);
+            idx =
+                find_matching_delim(&tokens, idx + 1, "[", "]").map_or(idx + 1, |close| close + 1);
             continue;
         }
         // Inner crate/module attributes `#![...]` do not attach to the following item.

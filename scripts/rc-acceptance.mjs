@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Comprehensive offline release-candidate acceptance harness for AXON Rust (`v0.2.0-rc.1`).
+ * Comprehensive offline release-candidate acceptance harness for AXON Rust (`v0.2.0`).
  *
  * Usage:
  *   node scripts/rc-acceptance.mjs
- *   node scripts/rc-acceptance.mjs --with-legacy-input .local/input --summary-out .local/runs/v0.2.0-rc.1-qa/rc-summary.json
+ *   node scripts/rc-acceptance.mjs --with-legacy-input .local/input --summary-out .local/runs/v0.2.0-qa/rc-summary.json
  *
  * Keeps `scripts/acceptance.mjs` untouched. Exits non-zero on any failure.
  */
@@ -184,7 +184,7 @@ async function main() {
   try {
     // 1. Version check
     const ver = await runAxon(runner, ['--version'], 'version')
-    assert.ok(ver.includes('0.2.0-rc.1'), `expected 0.2.0-rc.1, got ${ver}`)
+    assert.ok(ver.includes('0.2.0'), `expected 0.2.0, got ${ver}`)
     record('version', ver)
 
     // 2. Demo + replay

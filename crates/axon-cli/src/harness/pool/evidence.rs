@@ -21,11 +21,7 @@ pub(super) fn classify_phase_error(error: String) -> phase::AttemptError {
     }
 }
 
-fn parse_optional_u64(
-    obj: &Value,
-    key: &str,
-    label: &str,
-) -> Result<Option<u64>, String> {
+fn parse_optional_u64(obj: &Value, key: &str, label: &str) -> Result<Option<u64>, String> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v
@@ -54,11 +50,7 @@ pub(super) fn is_citable_scan_line(line: &str) -> bool {
         && line_no.parse::<usize>().is_ok_and(|n| n > 0)
 }
 
-fn check_writer_files(
-    root: &Path,
-    wt: &Value,
-    owned_files: &[String],
-) -> Result<(), String> {
+fn check_writer_files(root: &Path, wt: &Value, owned_files: &[String]) -> Result<(), String> {
     let changed = wt.get("changedFiles");
     let untracked = wt.get("untrackedFiles");
     if changed.is_none() && untracked.is_none() {
@@ -173,9 +165,7 @@ pub(super) fn validate_writer_worktree(
     owned_files: &[String],
 ) -> Result<String, String> {
     let wt = &r["worktree"];
-    let path = wt["worktreePath"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty());
+    let path = wt["worktreePath"].as_str().filter(|s| !s.trim().is_empty());
     if wt["ok"] != true || wt["hasChanges"] != true || path.is_none() {
         return Err("Writer lacks isolated changes. Inspect the worktree before retrying.".into());
     }

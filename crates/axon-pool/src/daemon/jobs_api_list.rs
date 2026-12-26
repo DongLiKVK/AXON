@@ -358,7 +358,10 @@ fn append_ledger_recent_entries(
     }
 }
 
-pub(in crate::daemon) fn handle_list_jobs(req_path: &str, state: &DaemonState) -> Result<Value, String> {
+pub(in crate::daemon) fn handle_list_jobs(
+    req_path: &str,
+    state: &DaemonState,
+) -> Result<Value, String> {
     let limit = parse_query_u64(req_path, "limit")
         .unwrap_or(50)
         .clamp(1, 200) as usize;
@@ -374,11 +377,8 @@ pub(in crate::daemon) fn handle_list_jobs(req_path: &str, state: &DaemonState) -
         seen_ids.insert(item.job_id.clone());
     }
 
-    let active_json = build_active_jobs_json(
-        snapshot.active_items,
-        &snapshot.queue_positions,
-        now_ms,
-    );
+    let active_json =
+        build_active_jobs_json(snapshot.active_items, &snapshot.queue_positions, now_ms);
 
     let mut recent_entries: Vec<(u64, Value)> =
         Vec::with_capacity(snapshot.recent_items.len() + limit);

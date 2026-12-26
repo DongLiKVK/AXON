@@ -111,8 +111,8 @@ fn record_sample(
 fn scheduler_v41_routing_demotes_high_p95_cli_slot_from_ledger_observations() {
     let mut cfg = PoolConfig::default();
     cfg.cli_accounts.push(CliAccountConfig {
-        account: "md".into(),
-        display_name: "md".into(),
+        account: "slot-c".into(),
+        display_name: "slot-c".into(),
         enabled: true,
         model: "gemini-4-neon-low".into(),
         isolation: "readonly".into(),
@@ -123,8 +123,8 @@ fn scheduler_v41_routing_demotes_high_p95_cli_slot_from_ledger_observations() {
         ..CliAccountConfig::default()
     });
     cfg.cli_accounts.push(CliAccountConfig {
-        account: "lido".into(),
-        display_name: "lido".into(),
+        account: "slot-a".into(),
+        display_name: "slot-a".into(),
         enabled: true,
         model: "gemini-4-neon-low".into(),
         isolation: "readonly".into(),
@@ -152,8 +152,8 @@ fn scheduler_v41_routing_demotes_high_p95_cli_slot_from_ledger_observations() {
         let is_timeout = i < 2;
         record_sample(
             &ledger,
-            &format!("md-{i}"),
-            "cli:md",
+            &format!("slot-c-{i}"),
+            "cli:slot-c",
             if is_timeout { "timeout" } else { "completed" },
             is_timeout.then_some("timeout"),
             85_000 + i * 1_000,
@@ -163,8 +163,8 @@ fn scheduler_v41_routing_demotes_high_p95_cli_slot_from_ledger_observations() {
     for i in 0..6u64 {
         record_sample(
             &ledger,
-            &format!("lido-{i}"),
-            "cli:lido",
+            &format!("slot-a-{i}"),
+            "cli:slot-a",
             "completed",
             None,
             5_000 + i * 500,
@@ -181,7 +181,7 @@ fn scheduler_v41_routing_demotes_high_p95_cli_slot_from_ledger_observations() {
     };
     let decision = sched.evaluate_v41_routing(&req, 10_000);
     let ids: Vec<&str> = decision.ranked.iter().map(|s| s.slot_id.as_str()).collect();
-    assert_eq!(ids, vec!["cli:lido", "cli:md", "paid-fast"]);
+    assert_eq!(ids, vec!["cli:slot-a", "cli:slot-c", "paid-fast"]);
     assert!(decision.ranked[1].reason.contains("tail_demoted=true"));
 }
 

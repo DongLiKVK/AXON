@@ -1075,7 +1075,7 @@ fn pinned_cli_readonly_not_starved_by_pending_non_cli() {
     cfg.policy.max_cli_concurrency = 2;
     cfg.cli_dispatch_script = Some(script.to_string_lossy().into_owned());
     cfg.cli_accounts = vec![axon_pool::CliAccountConfig {
-        account: "jie".into(),
+        account: "slot-b".into(),
         enabled: true,
         model: "auto".into(),
         max_concurrency: 1,
@@ -1089,6 +1089,6 @@ fn pinned_cli_readonly_not_starved_by_pending_non_cli() {
         .expect("reserve openai permit");
 
     let mut cli_req = axon_pool::DispatchRequest::simple("ping", CostTier::FreePool);
-    cli_req.slot_id = Some("cli:jie".into());
+    cli_req.slot_id = Some("cli:slot-b".into());
     assert!(sched.try_reserve_readonly_permit(&cli_req, now_ms).is_ok());
 }

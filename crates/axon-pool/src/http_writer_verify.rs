@@ -543,7 +543,7 @@ error[E0308]: mismatched types
     #[test]
     fn windows_gnu_lld_guard_skips_spaces_and_respects_user_env() {
         let clean_wt = Path::new(r"C:\Users\Admin\.axon-rs\worktrees\wt_1\repo");
-        let space_wt = Path::new(r"D:\DSH program\axon-rs");
+        let space_wt = Path::new(r"C:\my workspace\axon-rs");
         let clean_target = Path::new(r"C:\Users\Admin\.axon-rs\build-cache\slot-0");
         let space_target = Path::new(r"D:\My Cache\target");
         let gcc_ld = Some("C:/Users/Admin/.rustup/toolchains/stable/bin/gcc-ld");

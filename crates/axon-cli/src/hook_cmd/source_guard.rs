@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-pub use path_match::{is_dev_code_path, is_dev_code_path_in_workspace};
 pub(super) use path_match::workspace_root_dedup_key;
+pub use path_match::{is_dev_code_path, is_dev_code_path_in_workspace};
 use shell_inspect::inspect_shell_tool;
 
 use super::{DIRECT_EDIT_PATH_KEYS, DIRECT_EDIT_TOOLS, SHELL_TOOL_NAMES, normalize_tool_leaf};

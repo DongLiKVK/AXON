@@ -449,7 +449,13 @@ pub(super) fn handle_job_diff(job_id: &str, state: &DaemonState) -> (u16, &'stat
         Ok(p) => p,
         Err(err) => return err,
     };
-    let git_err = |e: String| (500, "Internal Server Error", json!({"ok": false, "error": e}));
+    let git_err = |e: String| {
+        (
+            500,
+            "Internal Server Error",
+            json!({"ok": false, "error": e}),
+        )
+    };
 
     let stat = match run_git_readonly(&wt_git, &["diff", "--no-ext-diff", "--stat"]) {
         Ok(s) => s,

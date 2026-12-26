@@ -1,0 +1,58 @@
+name: Bug Report
+description: Report a reproducible bug in AXON Rust
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **Please remove all API keys, tokens, private code, and personal local paths before submitting.**
+        For security vulnerabilities, use a [Private Security Advisory](https://github.com/DongLiKVK/AXON/security/advisories/new) instead.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: Concise summary of the bug and expected vs. actual behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal commands or configuration (with secrets and personal paths redacted).
+      placeholder: |
+        1. Run `axon ...`
+        2. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: version
+    attributes:
+      label: Output of `axon version --json`
+      description: Paste the JSON output (redact local paths if needed).
+      render: json
+    validations:
+      required: false
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Environment / `axon doctor --json`
+      description: OS, architecture, Rust version, and optional redacted `axon doctor --json` output.
+      placeholder: |
+        OS: Windows 11 / Ubuntu 24.04
+        Rust: 1.89+
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: redaction
+    attributes:
+      label: Privacy & Security Check
+      options:
+        - label: I have removed all API keys, tokens, credentials, private code, and personal paths.
+          required: true
+        - label: This is not a security vulnerability report (security reports go to Private Security Advisories).
+          required: true

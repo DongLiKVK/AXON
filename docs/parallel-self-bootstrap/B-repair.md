@@ -8,13 +8,13 @@
 
 ## 首次启动
 
-用本会话自己的 PowerShell 窗口直接执行下列命令。先在 `D:/DSH program/axon-rs` 只读核对 AGENTS.md 和 `git worktree list`。已有人负责同一分支或范围时不接管。只在首次启动时建树。
+用本会话自己的 PowerShell 窗口直接执行下列命令。先在 `<axon-rs-checkout>` 只读核对 AGENTS.md 和 `git worktree list`。已有人负责同一分支或范围时不接管。只在首次启动时建树。
 
 ```powershell
 $ErrorActionPreference = "Stop"
-$root = 'D:/DSH program/axon-rs'
+$root = '<axon-rs-checkout>'
 $base = '28996ebf4a9228779afcf6eab1dacbb3669f508b'
-$tree = 'D:/DSH program/axon-rs/.local/ag17-r1/B'
+$tree = '<axon-rs-checkout>/.local/ag17-r1/B'
 $branch = 'ag17-r1/b'
 Set-Location -LiteralPath $root
 function Invoke-AxonRecord {
@@ -46,7 +46,7 @@ $env:RUST_TEST_THREADS = "1"
 Invoke-AxonRecord list
 ```
 
-此后所有编辑、命令和工具都限定在 `D:/DSH program/axon-rs/.local/ag17-r1/B`。每次新开终端先 Set-Location 到该目录，恢复上面三个环境变量并核对 git rev-parse --show-toplevel。若编辑器仍指向主仓，使用本树绝对路径。所有登记都走上面的 Invoke-AxonRecord，它只把共享记录器的调用排队。换窗口或续跑时重新加载函数定义。锁超时或写入中断先核对 list 与 verify，确认是否已写入，禁止盲目重复 start 或 log。
+此后所有编辑、命令和工具都限定在 `<axon-rs-checkout>/.local/ag17-r1/B`。每次新开终端先 Set-Location 到该目录，恢复上面三个环境变量并核对 git rev-parse --show-toplevel。若编辑器仍指向主仓，使用本树绝对路径。所有登记都走上面的 Invoke-AxonRecord，它只把共享记录器的调用排队。换窗口或续跑时重新加载函数定义。锁超时或写入中断先核对 list 与 verify，确认是否已写入，禁止盲目重复 start 或 log。
 
 进入本树后核对两份 list 的交接与本树 AGENTS.md。只在首次登记时运行 `Invoke-AxonRecord start "ag17-r1 B 自主生成自身修复" --area "repair" --actor "未知"`。可靠知道身份才把“未知”换成实际执行者。保存返回的 ID。续跑只在确认是本会话原任务、路径、分支、基线祖先、未提交改动和 ID 全部匹配后接续，跳过建树和 start。冲突时保留现场，报告占用方。
 

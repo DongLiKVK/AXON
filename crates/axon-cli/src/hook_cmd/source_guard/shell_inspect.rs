@@ -465,9 +465,7 @@ fn inspect_inline_script_segment(
             && let Some(script_tok) = tokens.get(i + 1)
             && inspect_inline_write_string(&script_tok.value, workspace_roots, cwd)
         {
-            return Some(
-                "strict 模式禁止通过内联脚本直接写入源码、测试或构建脚本。".to_string(),
-            );
+            return Some("strict 模式禁止通过内联脚本直接写入源码、测试或构建脚本。".to_string());
         }
     }
     None
@@ -528,9 +526,9 @@ fn inspect_shell_segment(
     }
 
     if cmd_name == "tee" {
-        return find_first_dev_target_arg(tokens, cmd_idx + 1, workspace_roots, cwd).map(|target| {
-            format!("strict 模式禁止通过 tee 直接写入源码、测试或构建脚本（{target}）。")
-        });
+        return find_first_dev_target_arg(tokens, cmd_idx + 1, workspace_roots, cwd).map(
+            |target| format!("strict 模式禁止通过 tee 直接写入源码、测试或构建脚本（{target}）。"),
+        );
     }
 
     if cmd_name == "sed" || cmd_name == "perl" {

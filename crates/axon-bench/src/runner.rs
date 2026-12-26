@@ -529,7 +529,14 @@ fn classify_node_execution(
     } = capture;
 
     if timed_out {
-        return sandboxed_infra_outcome(None, InfraErrorKind::Timeout, None, t0, truncated, excerpt);
+        return sandboxed_infra_outcome(
+            None,
+            InfraErrorKind::Timeout,
+            None,
+            t0,
+            truncated,
+            excerpt,
+        );
     }
 
     let exit_status = match status {

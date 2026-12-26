@@ -130,7 +130,8 @@ fn read_only_database_boundary_rejects_writes_and_preserves_ledger() {
 
     // Reopen read-write and verify ledger, events, tasks, and budgets are completely intact.
     let rw = SqliteStore::open(&db_path).expect("reopen rw store");
-    rw.integrity_check().expect("integrity check after ro writes");
+    rw.integrity_check()
+        .expect("integrity check after ro writes");
     let after = rw
         .replay_verify(run_id)
         .expect("replay_verify after reopening rw");

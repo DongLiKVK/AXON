@@ -206,8 +206,7 @@ fn cli_account_max_concurrency_toml_and_validation() {
         model = "gemini-4-neon-low"
         max_concurrency = 3
     "#;
-    let cfg: PoolConfig =
-        toml::from_str(explicit_toml).expect("parse explicit max_concurrency");
+    let cfg: PoolConfig = toml::from_str(explicit_toml).expect("parse explicit max_concurrency");
     assert_eq!(cfg.cli_accounts[0].max_concurrency, 3);
     cfg.validate().expect("max_concurrency = 3 should validate");
 

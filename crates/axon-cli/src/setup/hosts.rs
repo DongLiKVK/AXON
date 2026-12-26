@@ -17,16 +17,16 @@ use fs_safety::{
     remove_dir_if_empty, resolve_home_dir, resolve_optional_env_dir, safe_remove_regular_file,
     validate_existing_dir_chain,
 };
+#[cfg(test)]
+use hook_json::{
+    ANTIGRAVITY_FILL_POOL_PRE_MATCHER, ANTIGRAVITY_POST_MATCHER, ANTIGRAVITY_STRICT_PRE_MATCHER,
+    CLAUDE_STRICT_PRE_MATCHER,
+};
 use hook_json::{
     DSH_BRIDGE_DIR_NAME, disable_claude_hooks, disable_codex_hooks, enable_claude_hooks,
     enable_codex_hooks, plan_disable_antigravity_hooks, plan_enable_antigravity_hooks,
     render_dsh_bridge_js, render_dsh_bridge_readme, serialize_antigravity_manifest,
     serialize_dsh_bridge_manifest, validate_antigravity_manifest, validate_dsh_bridge_manifest,
-};
-#[cfg(test)]
-use hook_json::{
-    ANTIGRAVITY_FILL_POOL_PRE_MATCHER, ANTIGRAVITY_POST_MATCHER, ANTIGRAVITY_STRICT_PRE_MATCHER,
-    CLAUDE_STRICT_PRE_MATCHER,
 };
 
 #[derive(Debug, Clone)]

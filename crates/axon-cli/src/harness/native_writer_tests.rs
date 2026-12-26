@@ -266,9 +266,8 @@ fn loopback_denies_mixed_reply_then_retains_real_candidate() {
             let content = json!({"files":[{"path":"a.rs","content":"updated"},
                 {"path":second,"content":"created"}]})
             .to_string();
-            let reply =
-                json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}]})
-                    .to_string();
+            let reply = json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}]})
+                .to_string();
             write!(
                 socket,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",

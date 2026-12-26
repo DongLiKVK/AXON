@@ -1,7 +1,7 @@
 {
   "meta": {
     "name": "Axon Soma",
-    "repoPath": "d:\\DSH program\\axon-soma",
+    "repoPath": "<WORKSPACE>\\axon-soma",
     "branch": "main",
     "commit": "8bdcc10",
     "commits": 49,
@@ -1230,21 +1230,21 @@
         "tone": "bad",
         "title": "用真实 API 跑通首轮 HarnessTax 对照（3→6+）",
         "detail": "在终端设置 OPENAI_API_KEY / SOMA_RELAY_API_KEY 后执行 --mode real-api，拿回首份 is_real_api_run: true 的真实报告。",
-        "cmd": "python -I -B -X utf8 \"d:\\DSH program\\axon-soma\\benchmarks\\harnesstax_compare.py\" --mode real-api --tasks-dir \"d:\\DSH program\\axon-soma\\benchmarks\\smoke_tasks\" --output-dir \"d:\\DSH program\\axon-soma\\benchmarks\\out-real-api\""
+        "cmd": "python -I -B -X utf8 \"<WORKSPACE>\\axon-soma\\benchmarks\\harnesstax_compare.py\" --mode real-api --tasks-dir \"<WORKSPACE>\\axon-soma\\benchmarks\\smoke_tasks\" --output-dir \"<WORKSPACE>\\axon-soma\\benchmarks\\out-real-api\""
       },
       {
         "prio": "P0",
         "tone": "warn",
         "title": "补齐 Desktop 思考档位/预算控件 + 根治「保存密码？」弹窗",
         "detail": "在 gateway_drawer.js/index.html 暴露 reasoning_effort 与 thinking_budget_tokens，将 Key 框改为 -webkit-text-security 并关闭 launcher 密码管理器。",
-        "cmd": "cargo test --manifest-path \"d:\\DSH program\\axon-soma\\Cargo.toml\" -p soma-desktop --locked --offline"
+        "cmd": "cargo test --manifest-path \"<WORKSPACE>\\axon-soma\\Cargo.toml\" -p soma-desktop --locked --offline"
       },
       {
         "prio": "P1",
         "tone": "info",
         "title": "推送 main 触发 release-desktop.yml 发布首个 v0.1.0 正式版（5→7+）",
         "detail": "在 MSVC/macOS/Linux Runner 实跑签名安装包与 SHA256SUMS 校验。",
-        "cmd": "git -C \"d:\\DSH program\\axon-soma\" log --oneline -n 8"
+        "cmd": "git -C \"<WORKSPACE>\\axon-soma\" log --oneline -n 8"
       }
     ],
     "keepVsCut": {

@@ -45,7 +45,8 @@ impl PoolScheduler {
             .unwrap_or_else(|e| e.into_inner())
             .load_slot_health()
             .unwrap_or_default();
-        if guards.limiter.in_flight() > self.effective_cli_concurrency(&acc.account, &health_snapshot)
+        if guards.limiter.in_flight()
+            > self.effective_cli_concurrency(&acc.account, &health_snapshot)
         {
             drop(slot_permit);
             drop(cli_permit);

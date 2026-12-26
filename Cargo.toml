@@ -16,10 +16,15 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0-rc.1"
+version = "0.2.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 rust-version = "1.89"
+repository = "https://github.com/DongLiKVK/AXON"
+homepage = "https://github.com/DongLiKVK/AXON"
+readme = "README.md"
+keywords = ["ai", "agent", "orchestration", "sandbox", "mcp"]
+categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
 axon-security = { path = "crates/axon-security" }

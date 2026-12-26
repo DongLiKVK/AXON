@@ -31,18 +31,18 @@
 Back up the target directory first, then apply [`scripts/gemini-dispatch-progress.patch`](../scripts/gemini-dispatch-progress.patch):
 
 ```powershell
-git apply --directory="C:\Users\Administrator\.dsh\skills\gemini-dispatch" scripts/gemini-dispatch-progress.patch
+git apply --directory="<USER_HOME>\.dsh\skills\gemini-dispatch" scripts/gemini-dispatch-progress.patch
 ```
 
-(Or copy `scripts/gemini-dispatch-progress.patch` into `C:\Users\Administrator\.dsh\skills\gemini-dispatch` and run `git apply gemini-dispatch-progress.patch`.)
+(Or copy `scripts/gemini-dispatch-progress.patch` into `<USER_HOME>\.dsh\skills\gemini-dispatch` and run `git apply gemini-dispatch-progress.patch`.)
 
 Verify without changing runtime behavior:
 
 ```powershell
-node --check "C:\Users\Administrator\.dsh\skills\gemini-dispatch\dispatch.mjs"
-node --check "C:\Users\Administrator\.dsh\skills\gemini-dispatch\protocol.mjs"
-node --check "C:\Users\Administrator\.dsh\skills\gemini-dispatch\batch.mjs"
-node "C:\Users\Administrator\.dsh\skills\gemini-dispatch\dispatch.mjs" --help
+node --check "<USER_HOME>\.dsh\skills\gemini-dispatch\dispatch.mjs"
+node --check "<USER_HOME>\.dsh\skills\gemini-dispatch\protocol.mjs"
+node --check "<USER_HOME>\.dsh\skills\gemini-dispatch\batch.mjs"
+node "<USER_HOME>\.dsh\skills\gemini-dispatch\dispatch.mjs" --help
 ```
 
 To test live emission manually on a run, set `AXON_PROGRESS_STDERR=1` in the environment.

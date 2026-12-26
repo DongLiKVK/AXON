@@ -754,7 +754,13 @@ impl Pool {
             Err(err) => {
                 let status = classify_error_status(&err);
                 self.terminal.insert(
-                    TerminalRecord::failed(id, status, active.role, active.owned_files, err.clone()),
+                    TerminalRecord::failed(
+                        id,
+                        status,
+                        active.role,
+                        active.owned_files,
+                        err.clone(),
+                    ),
                     Instant::now(),
                 );
                 Err(err)

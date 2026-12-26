@@ -40,10 +40,10 @@ fn is_dev_code_path_matrix() {
         "..",
         ".",
         ".local/runs/r1/check.py",
-        "D:\\DSH program\\axon-rs\\.local\\runs\\id\\bench.py",
+        "C:\\workspace\\axon-rs\\.local\\runs\\id\\bench.py",
         ".local/scratch/helper.mjs",
         ".local/tmp/probe.ps1",
-        "C:\\Users\\Administrator\\.gemini\\antigravity\\brain\\abc\\scratch\\render.py",
+        "C:\\Users\\dev\\.gemini\\antigravity\\brain\\abc\\scratch\\render.py",
     ] {
         assert!(
             !is_dev_code_path(safe, false),
@@ -53,7 +53,7 @@ fn is_dev_code_path_matrix() {
 
     for blocked_local in [
         ".local/worktrees/e-line/crates/axon-cli/src/main.rs",
-        "D:\\DSH program\\axon-rs\\.local\\worktrees\\e-line\\src\\lib.rs",
+        "C:\\workspace\\axon-rs\\.local\\worktrees\\e-line\\src\\lib.rs",
         ".local/runs/../worktrees/e-line/src/main.rs",
         ".local/runs/x/../../src/main.rs",
         ".local/sneaky.rs",
@@ -589,13 +589,13 @@ fn record_waited_jobs_clears_pending_and_unpolled() {
 
 #[test]
 fn strict_workspace_boundary_allows_outside_files_across_all_tools() {
-    let roots = vec![PathBuf::from(r"D:\DSH program\axon-rs")];
-    let cwd = Path::new(r"D:\DSH program\axon-rs");
+    let roots = vec![PathBuf::from(r"C:\workspace\axon-rs")];
+    let cwd = Path::new(r"C:\workspace\axon-rs");
 
     for outside in [
-        r"C:\Users\Administrator\Desktop\launch.cmd",
-        r"C:\Users\Administrator\Desktop\report.html",
-        r"D:\DSH program\axon-rs-other\src\lib.rs",
+        r"C:\Users\dev\Desktop\launch.cmd",
+        r"C:\Users\dev\Desktop\report.html",
+        r"C:\workspace\axon-rs-other\src\lib.rs",
     ] {
         assert!(
             !is_dev_code_path_in_workspace(outside, false, &roots, Some(cwd)),
@@ -654,12 +654,12 @@ fn strict_workspace_boundary_allows_outside_files_across_all_tools() {
 
 #[test]
 fn strict_workspace_boundary_blocks_in_repo_and_allows_escaping_relative() {
-    let roots = vec![PathBuf::from(r"D:\DSH program\axon-rs")];
-    let cwd = Path::new(r"D:\DSH program\axon-rs");
+    let roots = vec![PathBuf::from(r"C:\workspace\axon-rs")];
+    let cwd = Path::new(r"C:\workspace\axon-rs");
 
     for blocked in [
-        "d:/dsh program/axon-rs/src/lib.rs",
-        r"D:\DSH program\axon-rs\crates\axon-cli\src\main.rs",
+        "c:/workspace/axon-rs/src/lib.rs",
+        r"C:\workspace\axon-rs\crates\axon-cli\src\main.rs",
         "src/main.rs",
         ".local/runs/x/../../src/main.rs",
     ] {
@@ -696,7 +696,7 @@ fn strict_workspace_boundary_blocks_in_repo_and_allows_escaping_relative() {
 
     // Empty workspace_roots remains conservative (blocks).
     assert!(is_dev_code_path_in_workspace(
-        r"C:\Users\Administrator\Desktop\launch.cmd",
+        r"C:\Users\dev\Desktop\launch.cmd",
         false,
         &[],
         Some(cwd),
@@ -704,7 +704,7 @@ fn strict_workspace_boundary_blocks_in_repo_and_allows_escaping_relative() {
     assert!(
         inspect_strict_source_edit_in_workspace(
             "write_file",
-            Some(&json!({ "Path": r"C:\Users\Administrator\Desktop\launch.cmd" })),
+            Some(&json!({ "Path": r"C:\Users\dev\Desktop\launch.cmd" })),
             &[],
             Some(cwd),
         )

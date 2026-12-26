@@ -24,7 +24,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 #[command(
     name = "axon",
     version,
-    about = "AXON deterministic Rust runtime (v0.2.0-rc.1 offline)"
+    about = "AXON deterministic Rust runtime (v0.2.0)"
 )]
 struct Cli {
     /// Raise the execution minimum (L0..L3). Read-only commands remain available.

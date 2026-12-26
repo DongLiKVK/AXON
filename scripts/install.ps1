@@ -12,10 +12,10 @@
     irm https://raw.githubusercontent.com/DongLiKVK/AXON/main/scripts/install.ps1 | iex
 
 .EXAMPLE
-    pwsh -File scripts/install.ps1 -Version v0.2.0-rc.1
+    pwsh -File scripts/install.ps1 -Version v0.2.0
 
 .EXAMPLE
-    pwsh -File scripts/install.ps1 -LocalArchive .\axon-v0.2.0-rc.1-windows-x86_64.zip -InstallDir C:\tmp\axon-test
+    pwsh -File scripts/install.ps1 -LocalArchive .\axon-v0.2.0-windows-x86_64.zip -InstallDir C:\tmp\axon-test
 #>
 [CmdletBinding()]
 param(

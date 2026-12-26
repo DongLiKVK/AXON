@@ -113,7 +113,10 @@ fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-pub(super) fn validate_existing_dir_chain(anchor: &Path, target_dir: &Path) -> Result<bool, String> {
+pub(super) fn validate_existing_dir_chain(
+    anchor: &Path,
+    target_dir: &Path,
+) -> Result<bool, String> {
     let rel = target_dir.strip_prefix(anchor).map_err(|_| {
         format!(
             "internal path error: '{}' is not inside '{}'",

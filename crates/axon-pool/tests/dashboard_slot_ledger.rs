@@ -164,7 +164,7 @@ fn api_jobs_and_slot_ledger_endpoint_report_accurate_usage_and_rows() {
         &ledger,
         "cli-1",
         "cli_readonly",
-        "cli:lido",
+        "cli:slot-a",
         "auto",
         "completed",
         today_start + 2_000,
@@ -178,7 +178,7 @@ fn api_jobs_and_slot_ledger_endpoint_report_accurate_usage_and_rows() {
         &ledger,
         "cli-2",
         "cli_writer",
-        "cli:lido",
+        "cli:slot-a",
         "auto",
         "completed",
         today_start + 3_000,
@@ -200,8 +200,8 @@ fn api_jobs_and_slot_ledger_endpoint_report_accurate_usage_and_rows() {
             ..EndpointConfig::default()
         }],
         cli_accounts: vec![CliAccountConfig {
-            account: "lido".into(),
-            display_name: "LiDo Test".into(),
+            account: "slot-a".into(),
+            display_name: "Slot A Test".into(),
             enabled: true,
             model: "auto".into(),
             rank: 0,
@@ -245,7 +245,7 @@ fn api_jobs_and_slot_ledger_endpoint_report_accurate_usage_and_rows() {
     assert_eq!(ds_usage["allTime"]["calls"], 3);
     assert_eq!(ds_usage["allTime"]["totalTokens"], 9_150);
 
-    let cli_usage = &jobs["slots"]["slotUsage"]["cli:lido"];
+    let cli_usage = &jobs["slots"]["slotUsage"]["cli:slot-a"];
     assert_eq!(cli_usage["today"]["calls"], 2);
     assert_eq!(cli_usage["today"]["tokenKnownCalls"], 0);
     assert_eq!(cli_usage["today"]["totalTokens"], 0);
@@ -272,11 +272,11 @@ fn api_jobs_and_slot_ledger_endpoint_report_accurate_usage_and_rows() {
     assert_eq!(ep_today["summary"]["totalTokens"], 1_250);
     assert_eq!(ep_today["entries"].as_array().unwrap().len(), 1);
 
-    // 4. Percent-encoded CLI slot ID `cli%3Alido` decodes cleanly.
-    let (code, cli_all) = http_get_json(port, "/api/slots/cli%3Alido/ledger?window=all&limit=10");
+    // 4. Percent-encoded CLI slot ID `cli%3Aslot-a` decodes cleanly.
+    let (code, cli_all) = http_get_json(port, "/api/slots/cli%3Aslot-a/ledger?window=all&limit=10");
     assert_eq!(code, 200);
-    assert_eq!(cli_all["slotId"], "cli:lido");
-    assert_eq!(cli_all["displayName"], "LiDo Test");
+    assert_eq!(cli_all["slotId"], "cli:slot-a");
+    assert_eq!(cli_all["displayName"], "Slot A Test");
     assert_eq!(cli_all["slotKind"], "cli");
     assert_eq!(cli_all["summary"]["calls"], 2);
     assert_eq!(cli_all["summary"]["tokenKnownCalls"], 0);

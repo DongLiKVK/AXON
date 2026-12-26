@@ -4,7 +4,7 @@
 
 ## 先核实现场
 
-- 目标是 `axon-rs` Git 仓库。本机位置为 `D:/DSH program/axon-rs`，其他机器以当前检出的仓库为准。核对 `Cargo.toml` 和 `crates/axon-cli`、`crates/axon-swarm`。
+- 目标是 `axon-rs` Git 仓库。示例位置为 `<your-axon-rs-checkout>`，以实际检出的仓库为准。核对 `Cargo.toml` 和 `crates/axon-cli`、`crates/axon-swarm`。
 - 阅读当前 `AGENTS.md`，从仓库根目录运行下列命令。检查活动任务和文件占用。若已有同一轮实现任务，沿用其 ID。新实现轮次用项目记录器 `start` 登记，执行者按实际填写。不要复用已完成的检查 ID。
 
 ```bash

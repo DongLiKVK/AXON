@@ -1188,10 +1188,10 @@ fn strict_mode_exempts_ephemeral_scratch_and_saturates_on_active_jobs() {
         &json!({
             "hookEventName": "PreToolUse",
             "conversationId": "scratch-ok",
-            "workspacePaths": ["D:/DSH program/axon-rs"],
+            "workspacePaths": ["C:/workspace/axon-rs"],
             "toolCall": {
                 "name": "write_file",
-                "args": { "Path": "D:/DSH program/axon-rs/.local/runs/20261224/check.py" }
+                "args": { "Path": "C:/workspace/axon-rs/.local/runs/20261224/check.py" }
             }
         }),
     );
@@ -1199,8 +1199,8 @@ fn strict_mode_exempts_ephemeral_scratch_and_saturates_on_active_jobs() {
 
     // Source files inside .local/worktrees and traversal escapes MUST stay denied.
     for blocked in [
-        "D:/DSH program/axon-rs/.local/worktrees/e-line/crates/axon-cli/src/main.rs",
-        "D:/DSH program/axon-rs/.local/runs/../worktrees/e-line/crates/axon-cli/src/main.rs",
+        "C:/workspace/axon-rs/.local/worktrees/e-line/crates/axon-cli/src/main.rs",
+        "C:/workspace/axon-rs/.local/runs/../worktrees/e-line/crates/axon-cli/src/main.rs",
     ] {
         let res = run_hook_json(
             &[
@@ -1218,7 +1218,7 @@ fn strict_mode_exempts_ephemeral_scratch_and_saturates_on_active_jobs() {
             &json!({
                 "hookEventName": "PreToolUse",
                 "conversationId": "scratch-deny",
-                "workspacePaths": ["D:/DSH program/axon-rs"],
+                "workspacePaths": ["C:/workspace/axon-rs"],
                 "toolCall": {
                     "name": "write_file",
                     "args": { "Path": blocked }

@@ -117,10 +117,12 @@ mod tests {
         assert!(db_busy.is_busy_or_locked());
         assert!(db_locked.is_busy_or_locked());
         assert!(!read_only.is_busy_or_locked());
-        assert!(!StoreError::RunNotFound {
-            run_id: "r1".into()
-        }
-        .is_busy_or_locked());
+        assert!(
+            !StoreError::RunNotFound {
+                run_id: "r1".into()
+            }
+            .is_busy_or_locked()
+        );
     }
 
     #[test]
@@ -131,11 +133,13 @@ mod tests {
         assert!(read_only.is_read_only());
         assert!(!db_busy.is_read_only());
         assert!(!StoreError::BusyTimeout.is_read_only());
-        assert!(!StoreError::Io(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "denied"
-        ))
-        .is_read_only());
+        assert!(
+            !StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied"
+            ))
+            .is_read_only()
+        );
     }
 
     #[test]
@@ -143,11 +147,13 @@ mod tests {
         assert!(StoreError::BusyTimeout.is_retryable());
         assert!(sqlite_failure(ErrorCode::DatabaseBusy, ffi::SQLITE_BUSY).is_retryable());
         assert!(sqlite_failure(ErrorCode::DatabaseLocked, ffi::SQLITE_LOCKED).is_retryable());
-        assert!(StoreError::ConcurrencyLimitReached {
-            active: 4,
-            limit: 4
-        }
-        .is_retryable());
+        assert!(
+            StoreError::ConcurrencyLimitReached {
+                active: 4,
+                limit: 4
+            }
+            .is_retryable()
+        );
         for kind in [
             std::io::ErrorKind::WouldBlock,
             std::io::ErrorKind::Interrupted,

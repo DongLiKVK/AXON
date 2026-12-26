@@ -278,13 +278,8 @@ impl PoolScheduler {
         for ep in &self.config.endpoints {
             let guards = &self.guards[&ep.id];
             let slot_health = health.get(&ep.id);
-            let skip_reason = self.skip_reason_for(
-                ep,
-                self.config.policy.max_cost_tier,
-                &dummy,
-                health,
-                now_ms,
-            );
+            let skip_reason =
+                self.skip_reason_for(ep, self.config.policy.max_cost_tier, &dummy, health, now_ms);
             let eligible = skip_reason.is_none();
             if eligible {
                 eligible_openai_slots += 1;

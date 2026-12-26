@@ -138,7 +138,9 @@ fn parse_legacy_endpoint(
     stats: &mut EndpointImportStats,
 ) -> Option<EndpointConfig> {
     let Some(obj) = item.as_object() else {
-        stats.skipped_endpoints.push(format!("ep[{idx}]: not an object"));
+        stats
+            .skipped_endpoints
+            .push(format!("ep[{idx}]: not an object"));
         return None;
     };
     let id = trimmed_non_empty_str(obj.get("id"))
@@ -165,7 +167,9 @@ fn parse_legacy_endpoint(
     }
 
     let Some(base_url) = trimmed_non_empty_str(obj.get("baseUrl")) else {
-        stats.skipped_endpoints.push(format!("{id}: missing baseUrl"));
+        stats
+            .skipped_endpoints
+            .push(format!("{id}: missing baseUrl"));
         return None;
     };
     let allow_private_network = obj

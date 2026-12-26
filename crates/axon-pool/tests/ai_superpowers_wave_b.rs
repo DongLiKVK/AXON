@@ -235,7 +235,7 @@ fn race_rejects_paid_tier_and_cancels_loser_in_free_pool() {
     init_repo(&repo);
     let stop = Arc::new(AtomicBool::new(false));
     let (p_fast, h1) = spawn_race_mock(0, Arc::clone(&stop));
-    let (p_slow, h2) = spawn_race_mock(900, Arc::clone(&stop));
+    let (p_slow, h2) = spawn_race_mock(2000, Arc::clone(&stop));
 
     let mut cfg = PoolConfig::default();
     cfg.policy.max_cost_tier = CostTier::PaidMid;

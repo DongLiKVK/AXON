@@ -19,7 +19,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-DEFAULT_OUTPUT = Path(r"C:\Users\Administrator\Desktop\AXON\Axon-rs\Axon-rs-实测数据记录-2026-12-25.xlsx")
+DEFAULT_OUTPUT = Path(r"<USER_HOME>\<DASHBOARD_DIR>\Axon-rs\Axon-rs-实测数据记录-2026-12-25.xlsx")
 
 # Palette matching old Axon's AXON-实测数据记录-2026-12-20.xlsx
 NAVY = "1F4E78"
@@ -370,8 +370,8 @@ def build_backlog_rows() -> list[tuple[str, str, str, str, str, str]]:
          "scripts/check_code_health.py; setup/hosts.rs; harness/pool.rs",
          "将最大生产模块进一步压至 1,200 行以下，降低长程自举冲突率",
          "待排期"),
-        ("P1", "提升 cli:md / cli:jie 稳定性与长提示写手超时弹性",
-         "本轮并发派工中 cli:md 与 cli:jie 多次在 270s 处超时，cli:lido 稳定快速（50–131s）。",
+        ("P1", "提升 cli:slot-c / cli:slot-b 稳定性与长提示写手超时弹性",
+         "本轮并发派工中 cli:slot-c 与 cli:slot-b 多次在 270s 处超时，cli:slot-a 稳定快速（50–131s）。",
          "crates/axon-pool/src/scheduler/",
          "减少多文件并行派工对单 CLI 槽位的依赖，提升 3× 并发吞吐",
          "待排期"),
@@ -593,7 +593,7 @@ def build_workbook(repo_root: Path, output_path: Path) -> None:
             data.get("totalHiddenPassed"), data.get("totalHiddenPossible"),
             round((data.get("elapsedMs") or 0) / 1000.0, 1),
             "全通过" if data.get("ok") else "待优化",
-            "context 失败后切换至 cli:lido 一次修复通过" if dirname == "overnight-blind-postpolish" else note,
+            "context 失败后切换至 cli:slot-a 一次修复通过" if dirname == "overnight-blind-postpolish" else note,
         ], zebra=(i % 2 == 1), num_formats={7: "0.00%", 9: "0.00%", 12: "0.0"}, fills={13: ok_fill}, height=22)
         merge_tail_cols(ws, r, 14, max_cols)
         r += 1

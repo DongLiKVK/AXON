@@ -208,6 +208,11 @@
       "path": "scripts/swarm-scale/lan-gpu-bench.mjs",
       "time": 1798249156000,
       "body": "AXON evaluation \"run_review_56420a5_20261226\" main_56420a5_lan_7node_50c_100pct_release_pipeline"
+    },
+    {
+      "path": ".local/runs/overnight-30iter/MORNING-REPORT.md",
+      "time": 1798273800000,
+      "body": "AXON evaluation \"run_review_ca8afe6_20261226\" main_ca8afe6_30iter_free_pool_prod0_unwrap0_blind_4of4_evo_3gen"
     }
   ],
   "peers": [
@@ -1025,7 +1030,7 @@
         },
         "自主生成自身修复": {
           "score": 7,
-          "evidence": "6 → 7 分（+1）。4771 实跑并发盲修 run-blind.mjs：修复前 batch1 与 batch2 均 3/4（75%、7/8 隐藏测试，context 连续两次重试同一失败槽位）；Wave 4 Slice 2（f51b03c）增加失败槽位排除后，postpolish 实跑达 4/4（100% passRate、75% firstHitRate、8/8 隐藏测试全过，context 由 deepseek-credits-pool 切换至 cli:lido 一次修复通过）。"
+          "evidence": "6 → 7 分（+1）。4771 实跑并发盲修 run-blind.mjs：修复前 batch1 与 batch2 均 3/4（75%、7/8 隐藏测试，context 连续两次重试同一失败槽位）；Wave 4 Slice 2（f51b03c）增加失败槽位排除后，postpolish 实跑达 4/4（100% passRate、75% firstHitRate、8/8 隐藏测试全过，context 由 deepseek-credits-pool 切换至 cli:slot-a 一次修复通过）。"
         },
         "自动版本进化": {
           "score": 8,
@@ -1176,6 +1181,14 @@
         "自动版本进化": {
           "score": 8,
           "evidence": "维持 8 分。loop.mjs 3 代真实 free_pool 进化 3 promoted/3 failed（保留 error.rs 2 个提交）；现场抓出 Gen 3 误触冻结 ACF，已在 ca8afe6 给 archive.mjs 补齐 FROZEN_SNAPSHOT_PREFIXES 与 test_helper 排除（+2 单测）。"
+        },
+        "模型智能路由": {
+          "score": 8,
+          "evidence": "维持 8 分。f3c5a9d 新增 tail_latency_boundaries.rs（3 条确定性回归测试：4→5 样本门槛、全槽退化兜底与第 20 次探测恢复；axon-router 39/39 通过）。"
+        },
+        "自动化验证": {
+          "score": 9,
+          "evidence": "维持 9 分。main@ca8afe6 全仓回归全绿（Rust 852 passed/0 failed/8 ignored、ACF 83/83、Node 172/172、Python 36/36，净增 +32 测），check_code_health violations=0。"
         }
       }
     }

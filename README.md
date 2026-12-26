@@ -1,8 +1,8 @@
 # AXON Rust (`axon-rs`)
 
-Deterministic, multi-process-isolated Rust runtime for AXON (`v0.2.0-rc.1` offline release candidate).
+Deterministic, multi-process-isolated Rust runtime for AXON (`v0.2.0`).
 
-[Core · AGPL-3.0-only](LICENSE) · [SDK and examples · MIT](#license) · [Brand](TRADEMARK.md) · [Commercial licensing](COMMERCIAL.md) · [Contributing](CONTRIBUTING.md)
+[Core · AGPL-3.0-only](LICENSE) · [SDK and examples · MIT](#license) · [Security](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Brand](TRADEMARK.md) · [Commercial licensing](COMMERCIAL.md) · [Contributing](CONTRIBUTING.md)
 
 ## Axon Setup (主控规则配置)
 
@@ -34,9 +34,9 @@ curl -fsSL https://raw.githubusercontent.com/DongLiKVK/AXON/main/scripts/install
 
 ## Build Identity & First-Run Quickstart (构建身份与首次使用)
 
-为保持兼容，`axon --version` 仅显示语义版本（如 `axon 0.2.0-rc.1`），**不能区分同版本不同提交的构建**。请用 `axon version --json` 核对 `gitCommit`、`gitStatus`、`cargoLockSha256`、`target`、`toolchain` 和实时计算的 `binarySha256`。缺少 Git 元数据时，Git 状态明确显示为 `unknown`，不会误报为 `clean`。首次离线体验、校验、诊断与本地回退见[中文快速入门](docs/FIRST-RUN.zh-CN.md)及 `scripts/first-run/start.mjs`、`scripts/first-run/package-candidate.mjs`。本地候选包不含代码签名，不会替换已安装程序或修改系统 `PATH`。
+为保持兼容，`axon --version` 仅显示语义版本（如 `axon 0.2.0`），**不能区分同版本不同提交的构建**。请用 `axon version --json` 核对 `gitCommit`、`gitStatus`、`cargoLockSha256`、`target`、`toolchain` 和实时计算的 `binarySha256`。缺少 Git 元数据时，Git 状态明确显示为 `unknown`，不会误报为 `clean`。首次离线体验、校验、诊断与本地回退见[中文快速入门](docs/FIRST-RUN.zh-CN.md)及 `scripts/first-run/start.mjs`、`scripts/first-run/package-candidate.mjs`。本地候选包不含代码签名，不会替换已安装程序或修改系统 `PATH`。
 
-For compatibility, `axon --version` shows only the semantic version (e.g., `axon 0.2.0-rc.1`) and **cannot distinguish builds from different commits with the same version**. Use `axon version --json` to check `gitCommit`, `gitStatus`, `cargoLockSha256`, `target`, `toolchain`, and the `binarySha256` computed at runtime. Without Git metadata, Git status is explicitly `unknown`, not `clean`. For an offline demo, verification, diagnostics, and local rollback, see the [Chinese quickstart](docs/FIRST-RUN.zh-CN.md), `scripts/first-run/start.mjs`, and `scripts/first-run/package-candidate.mjs`. Local candidate packages are unsigned and neither replace installed programs nor change the system `PATH`.
+For compatibility, `axon --version` shows only the semantic version (e.g., `axon 0.2.0`) and **cannot distinguish builds from different commits with the same version**. Use `axon version --json` to check `gitCommit`, `gitStatus`, `cargoLockSha256`, `target`, `toolchain`, and the `binarySha256` computed at runtime. Without Git metadata, Git status is explicitly `unknown`, not `clean`. For an offline demo, verification, diagnostics, and local rollback, see the [Chinese quickstart](docs/FIRST-RUN.zh-CN.md), `scripts/first-run/start.mjs`, and `scripts/first-run/package-candidate.mjs`. Local candidate packages are unsigned and neither replace installed programs nor change the system `PATH`.
 
 ```sh
 axon version --json
@@ -72,23 +72,11 @@ Add `--board-dir <existing-private-directory>` when generating the MCP entry. Ea
 
 To draw dependencies from a `SwarmDag`, run `axon topology --plan plan.json > topology.html`. An optional `--report report.json` adds matching `SwarmDagReport` outcomes. Exported plans show task IDs and titles. Use UTF-8 output redirection and check the exit code. See [the examples and migration limits](docs/HARNESS.zh-CN.md).
 
-## Architecture Boundary (`crates/` vs `axon-client-foundation/`)
+## Architecture Boundary (`axon-rs` Engine vs Standalone Client)
 
-This repository currently co-locates two **logically separated, zero-coupling** Rust workspaces:
+This repository contains **only** the headless AXON Rust engine workspace (**12 crates** under `crates/`). It exposes standard **MCP** and **HTTP/SSE** endpoints, serving external harnesses (Antigravity, Codex, Claude Code, DSH, etc.) and standalone clients equally.
 
-| Workspace | Crates | Role & Contract |
-| --- | --- | --- |
-| `crates/` (root workspace) | **12 crates** | Headless background compute scheduler and managed development engine daemon (`axon`). Exposes standard **MCP** and **HTTP/SSE** endpoints only, serving future first-party standalone clients and all external harnesses (Antigravity, Codex, Claude Code, DSH, etc.) equally. |
-| `axon-client-foundation/` (separate workspace) | **5 crates** implemented (11-module target) | Foundation layers for a future standalone first-party client (`axon-protocol`, `axon-ops-adapter`, `axon-cache`, `axon-session`, `axon-budget`). Maintains its own `Cargo.toml`, `Cargo.lock`, and `target/`. |
-
-- **Zero code coupling**: No crate in `crates/` may depend on `axon-client-foundation/`, and no crate in `axon-client-foundation/` may depend on `../crates/*`. This invariant is enforced automatically in CI by `scripts/check_code_health.py` and `scripts/file_budget.json`.
-- **Concept disambiguation** (avoid accidental cross-workspace coupling):
-  - `crates/axon-context` (headless repo indexing, git-aware sync, CLI output folding, and hash-delta file reading) vs. `axon-client-foundation/`'s planned L3 `axon-context` (client-side prompt orchestration, fragment attribution, `TrustTier`, attachment refs, and live-cut compaction).
-  - `crates/axon-core` / `crates/axon-store` (engine delivery state machine, budget ledger, and SQLite runtime persistence) vs. `axon-client-foundation/`'s `axon-budget` / `axon-session` / `axon-cache` (client-side provenance budget gating, rollout watermark ledger, and prompt-prefix cache stability).
-- **Physical repository split triggers**: `axon-client-foundation/` stays co-located in this repository for now and will be extracted into its own standalone repository (e.g., `axon-client`) once **any** of the following triggers is met:
-  1. Standalone client shell / UI development begins with an independent release cadence.
-  2. The standalone client adopts an open-source or proprietary license distinct from core `AGPL-3.0-only`.
-  3. `axon-rs` is prepared for public repository launch or external contributor PRs.
+The decoupled standalone client foundation and desktop/TUI applications live in a separate repository (`DongLiKVK/axon-soma`). The previously co-located frozen `axon-client-foundation/` reference snapshot was physically removed ahead of public launch.
 
 ## Workspace Crates (Rust 2024)
 
@@ -106,18 +94,6 @@ This repository currently co-locates two **logically separated, zero-coupling** 
 | `crates/axon-sandbox` | Windows LPAC, Job objects and native OS queries. Windows FFI is confined to this crate. |
 | `crates/axon-monty` | Optional experimental interpreter. All execution modes require L3 and are currently blocked. |
 | `crates/axon-cli` | Unified `axon` CLI binary emitting strictly one JSON document to `stdout` when `--json` is passed and diagnostics to `stderr`. |
-
-### Separate Client Foundation Workspace (`axon-client-foundation/`)
-
-Built independently with `--manifest-path axon-client-foundation/Cargo.toml` and zero dependency on `crates/`:
-
-| Crate | Layer | Purpose |
-|---|---|---|
-| `axon-client-foundation/axon-protocol` | L0 | Leaf wire types, semver negotiation, `TrustTier`, `PromptPlan`, `UsageProvenance`, and gateway DTOs. |
-| `axon-client-foundation/axon-ops-adapter` | L1 | Pluggable tool/ops adapter traits and execution policy boundary pinned to `dsh-ops v0.5.11`. |
-| `axon-client-foundation/axon-cache` | L1 | Deterministic prefix canonicalization, SHA-256 prefix fingerprinting, and cache-breakpoint planning. |
-| `axon-client-foundation/axon-session` | L1 | Append-only session/rollout ledger, `SessionMode` transitions, and `ConfirmedWatermark` replay. |
-| `axon-client-foundation/axon-budget` | L1 | Client-side token/cost budget enforcement and provenance-gated receipt accounting. |
 
 ## Prerequisites
 
@@ -289,7 +265,6 @@ The default license for original AXON Rust code is the [GNU Affero General Publi
 | Component | License and scope |
 | --- | --- |
 | Runtime, CLI and all twelve crates under `crates/` | [AGPL-3.0-only](LICENSE), including their internal APIs and tests |
-| `axon-client-foundation/` (five separate-workspace crates) | Future standalone client foundation; co-located with zero coupling to `crates/`. License is to be independently determined upon physical repository extraction (default repository notice applies until then). |
 | `sdk/` | [MIT](sdk/LICENSE) for independent client SDKs, plugin development interfaces and accompanying documentation |
 | `examples/` | [MIT](examples/LICENSE) for standalone examples and their documentation |
 | Name and artwork | [Brand guidance](TRADEMARK.md) and [separately designated artwork](ASSETS.md) |
