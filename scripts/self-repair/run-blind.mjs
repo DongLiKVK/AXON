@@ -112,14 +112,300 @@ export async function callPoolMcp({
   return {};
 }
 
+function isPlainObject(val) {
+  return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function patchFieldScore(obj) {
+  if (!isPlainObject(obj)) return 0;
+  if (typeof obj.before === 'string' && typeof obj.after === 'string') return 2;
+  if (Object.hasOwn(obj, 'edits') && obj.edits !== null && typeof obj.edits === 'object') return 2;
+  return 1;
+}
+
+function scanBalancedJsonObjects(text, maxAttempts = 256) {
+  const candidates = [];
+  let cursor = 0;
+  let attempts = 0;
+
+  while (cursor < text.length && attempts < maxAttempts) {
+    const start = text.indexOf('{', cursor);
+    if (start === -1) break;
+    attempts++;
+
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+
+    for (let i = start; i < text.length; i++) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth++;
+      } else if (ch === '}') {
+        depth--;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+
+    if (end === -1) {
+      cursor = start + 1;
+      continue;
+    }
+
+    const slice = text.slice(start, end + 1).trim();
+    try {
+      const parsed = JSON.parse(slice);
+      if (isPlainObject(parsed)) {
+        candidates.push({ rawJson: slice, parsed, score: patchFieldScore(parsed) });
+        cursor = end + 1;
+        continue;
+      }
+    } catch {
+      // Advance past opening brace so broken prose braces cannot hide a valid JSON object.
+    }
+    cursor = start + 1;
+  }
+
+  return candidates;
+}
+
+function pickLastCandidate(list, minScore = 1) {
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].score >= minScore) return list[i];
+  }
+  return null;
+}
+
+export function extractCandidateJson(rawText) {
+  if (typeof rawText !== 'string') {
+    return { ok: false, errorCode: 'empty_reply', detail: 'candidate reply is empty', rawText: '' };
+  }
+  const trimmed = rawText.trim();
+  if (trimmed.length === 0) {
+    return { ok: false, errorCode: 'empty_reply', detail: 'candidate reply is empty', rawText };
+  }
+
+  // 1. Direct pure JSON object.
+  try {
+    const direct = JSON.parse(trimmed);
+    if (isPlainObject(direct)) {
+      return {
+        ok: true,
+        rawJson: trimmed,
+        parsed: direct,
+        source: 'direct',
+        hasPatchFields: patchFieldScore(direct) >= 2,
+      };
+    }
+  } catch {
+    // Fall through to fence and balanced-brace scanning.
+  }
+
+  // 2. Markdown code fences (single or multiple).
+  const fencedCandidates = [];
+  const fenceRegex = /```[^\r\n]*\r?\n([\s\S]*?)```/g;
+  let match;
+  while ((match = fenceRegex.exec(trimmed)) !== null) {
+    const body = match[1].trim();
+    if (!body) continue;
+    let parsedDirect = null;
+    try {
+      const parsed = JSON.parse(body);
+      if (isPlainObject(parsed)) {
+        parsedDirect = { rawJson: body, parsed, score: patchFieldScore(parsed), source: 'fence' };
+      }
+    } catch {
+      // Fall back to balanced scan inside the fence body.
+    }
+    if (parsedDirect) {
+      fencedCandidates.push(parsedDirect);
+    } else {
+      for (const item of scanBalancedJsonObjects(body)) {
+        fencedCandidates.push({ ...item, source: 'fence' });
+      }
+    }
+  }
+
+  // 3. Balanced brace fallback across full text.
+  const balancedCandidates = scanBalancedJsonObjects(trimmed).map(item => ({
+    ...item,
+    source: 'balanced',
+  }));
+
+  // 4. Selection priority: prefer the last valid object containing patch fields.
+  const chosen = pickLastCandidate(fencedCandidates, 2)
+    ?? pickLastCandidate(balancedCandidates, 2)
+    ?? pickLastCandidate(fencedCandidates, 1)
+    ?? pickLastCandidate(balancedCandidates, 1);
+
+  if (chosen) {
+    return {
+      ok: true,
+      rawJson: chosen.rawJson,
+      parsed: chosen.parsed,
+      source: chosen.source,
+      hasPatchFields: chosen.score >= 2,
+    };
+  }
+
+  return {
+    ok: false,
+    errorCode: 'invalid_json',
+    detail: 'no valid JSON object found in candidate reply',
+    rawText,
+  };
+}
+
 export function normalizeCandidateReply(rawText) {
   if (typeof rawText !== 'string') return '';
-  const trimmed = rawText.trim();
-  const match = trimmed.match(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i);
-  if (match) {
-    return match[1].trim();
+  const extracted = extractCandidateJson(rawText);
+  if (extracted.ok) return extracted.rawJson;
+  if (extracted.errorCode === 'empty_reply') return '';
+  return rawText.trim();
+}
+
+export function classifyTransientSlotError(errorOrMessage) {
+  let detail = '';
+  if (typeof errorOrMessage === 'string') {
+    detail = errorOrMessage;
+  } else if (errorOrMessage && typeof errorOrMessage === 'object') {
+    const parts = [
+      errorOrMessage.transientCode,
+      errorOrMessage.code,
+      errorOrMessage.error,
+      errorOrMessage.message,
+    ].filter(v => typeof v === 'string' && v.trim().length > 0);
+    detail = parts.join(' | ');
+  } else if (errorOrMessage != null) {
+    detail = String(errorOrMessage);
   }
-  return trimmed;
+
+  const lower = detail.toLowerCase();
+  if (lower.includes('lan_gpu_offline') || lower.includes('no online lan gpu')) {
+    return { transient: true, code: 'lan_gpu_offline', detail };
+  }
+  if (
+    lower.includes('slot_unavailable')
+    || lower.includes('slot unavailable')
+    || lower.includes('no available slot')
+    || lower.includes('no slot available')
+    || lower.includes('slot overloaded')
+    || lower.includes('slot offline')
+  ) {
+    return { transient: true, code: 'slot_unavailable', detail };
+  }
+  if (
+    lower.includes('http 503')
+    || lower.includes('some(503)')
+    || lower.includes('status 503')
+    || lower.includes('status=503')
+    || lower.includes('service unavailable')
+    || lower.includes('service_unavailable')
+    || lower.includes('temporarily unavailable')
+    || /\b503\b/.test(lower)
+  ) {
+    return { transient: true, code: 'http_503', detail };
+  }
+  return { transient: false, code: null, detail };
+}
+
+function pushUniqueString(list, value) {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length > 0 && !list.includes(trimmed)) {
+      list.push(trimmed);
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractModelFromError(errMsg) {
+  if (typeof errMsg !== 'string') return null;
+  const match = errMsg.match(/model\s+['"]([^'"]+)['"]/i);
+  return match ? match[1].trim() : null;
+}
+
+async function extractFailedSlotAndModel({
+  dispatchRes,
+  terminalEntry,
+  lastRunningEntry,
+  errMsg,
+  mcpCaller,
+  mcpUrl,
+  auth,
+  jobId,
+}) {
+  let slotId = terminalEntry?.slotId
+    ?? terminalEntry?.slot_id
+    ?? terminalEntry?.result?.slotId
+    ?? terminalEntry?.result?.slot_id
+    ?? lastRunningEntry?.slotId
+    ?? lastRunningEntry?.slot_id
+    ?? dispatchRes?.slotId
+    ?? dispatchRes?.slot_id
+    ?? null;
+  let model = terminalEntry?.model
+    ?? terminalEntry?.result?.model
+    ?? lastRunningEntry?.model
+    ?? dispatchRes?.model
+    ?? extractModelFromError(errMsg)
+    ?? null;
+
+  if (!slotId && jobId && typeof mcpCaller === 'function') {
+    try {
+      const statusRes = await mcpCaller({
+        mcpUrl,
+        tool: 'axon_job_status',
+        args: { jobId },
+        auth,
+      });
+      slotId = statusRes?.slotId
+        ?? statusRes?.slot_id
+        ?? statusRes?.result?.slotId
+        ?? statusRes?.result?.slot_id
+        ?? slotId;
+      model = statusRes?.model
+        ?? statusRes?.result?.model
+        ?? model;
+    } catch {
+      // Best-effort lookup; mocks may not implement axon_job_status.
+    }
+  }
+
+  return {
+    slotId: typeof slotId === 'string' && slotId.trim().length > 0 ? slotId.trim() : null,
+    model: typeof model === 'string' && model.trim().length > 0 ? model.trim() : null,
+  };
+}
+
+function buildSlotExhaustedError(transientInfo, excludedSlots, excludedModels, slotRotations) {
+  const err = new Error(
+    `All free slots unavailable after ${slotRotations.length} rotation(s) (${transientInfo.code}): ${transientInfo.detail.slice(0, 240)}`,
+  );
+  err.code = 'slot_unavailable';
+  err.transientCode = transientInfo.code;
+  err.excludedSlots = [...excludedSlots];
+  err.excludedModels = [...excludedModels];
+  err.slotRotations = [...slotRotations];
+  return err;
 }
 
 export function buildBlindRepairPrompt(problem, previousFeedback = null) {
@@ -178,113 +464,230 @@ export async function dispatchBlindAttempt({
   auth,
   maxCostTier = DEFAULT_MAX_COST_TIER,
   excludeSlots = [],
+  excludeModels = [],
+  maxSlotRetries = 3,
+  workspaceKey = undefined,
+  title = undefined,
   waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS,
   maxWaitMs = DEFAULT_MAX_WAIT_MS,
   mcpCaller = callPoolMcp,
 }) {
-  const dispatchArgs = {
-    prompt,
-    role: 'readonly',
-    maxCostTier,
-    async: true,
-    ...(Array.isArray(excludeSlots) && excludeSlots.length > 0 ? { excludeSlots } : {}),
-  };
+  const effectiveExcludeSlots = Array.isArray(excludeSlots)
+    ? excludeSlots.filter(s => typeof s === 'string' && s.trim().length > 0)
+    : [];
+  const effectiveExcludeModels = Array.isArray(excludeModels)
+    ? excludeModels.filter(m => typeof m === 'string' && m.trim().length > 0)
+    : [];
+  const slotRetryCap = Number.isInteger(maxSlotRetries) && maxSlotRetries >= 0
+    ? maxSlotRetries
+    : 3;
+  const slotRotations = [];
+  const TERMINAL_SUCCESS = new Set(['completed', 'ok', 'succeeded', 'done']);
+  const TERMINAL_FAILURE = new Set(['failed', 'error', 'cancelled', 'timeout']);
 
-  const dispatchRes = await mcpCaller({
-    mcpUrl,
-    tool: 'axon_dispatch',
-    args: dispatchArgs,
-    auth,
-  });
+  for (let slotRetry = 0; slotRetry <= slotRetryCap; slotRetry++) {
+    const dispatchArgs = {
+      prompt,
+      role: 'readonly',
+      maxCostTier,
+      async: true,
+      ...(effectiveExcludeSlots.length > 0 ? { excludeSlots: [...effectiveExcludeSlots] } : {}),
+      ...(effectiveExcludeModels.length > 0 ? { excludeModels: [...effectiveExcludeModels] } : {}),
+      ...(workspaceKey ? { workspaceKey } : {}),
+      ...(title ? { title } : {}),
+    };
 
-  const jobId = dispatchRes?.jobId ?? dispatchRes?.job_id;
-  if (!jobId || typeof jobId !== 'string') {
-    throw new Error('axon_dispatch did not return a jobId');
-  }
+    let dispatchRes = null;
+    let jobId = null;
+    let lastRunningEntry = null;
+    let terminalEntry = null;
 
-  const deadline = Date.now() + maxWaitMs;
-  let terminalEntry = null;
-
-  while (true) {
-    const remainingMs = deadline - Date.now();
-    if (remainingMs <= 0) {
-      throw new Error(`Timed out waiting for job ${jobId} after ${maxWaitMs}ms`);
-    }
-
-    const waitRes = await mcpCaller({
-      mcpUrl,
-      tool: 'axon_wait',
-      args: {
-        jobIds: [jobId],
-        mode: 'any',
-        timeoutMs: Math.max(1, Math.min(waitTimeoutMs, remainingMs)),
-      },
-      auth,
-    });
-
-    const ready = Array.isArray(waitRes?.ready) ? waitRes.ready : [];
-    const match = ready.find(item => (item?.jobId ?? item?.job_id ?? item?.id) === jobId);
-    if (match && (match.status === 'completed' || match.status === 'failed')) {
-      terminalEntry = match;
-      break;
-    }
-  }
-
-  const result = terminalEntry?.result && typeof terminalEntry.result === 'object'
-    ? { ...terminalEntry, ...terminalEntry.result }
-    : terminalEntry;
-
-  let rawText = '';
-  if (result.fullTextTruncated && result.output?.handle) {
-    const handle = result.output.handle;
-    let offset = 0;
-    const chunks = [];
-    for (let pageIndex = 0; pageIndex < READ_OUTPUT_MAX_PAGES; pageIndex++) {
-      const page = await mcpCaller({
+    try {
+      dispatchRes = await mcpCaller({
         mcpUrl,
-        tool: 'axon_read_output',
-        args: { handle, offset, limit: READ_OUTPUT_PAGE_LIMIT },
+        tool: 'axon_dispatch',
+        args: dispatchArgs,
         auth,
       });
-      const chunk = typeof page?.text === 'string'
-        ? page.text
-        : typeof page?.content === 'string'
-          ? page.content
-          : typeof page?.chunk === 'string'
-            ? page.chunk
-            : '';
-      if (chunk.length > 0) {
-        chunks.push(chunk);
+
+      jobId = dispatchRes?.jobId ?? dispatchRes?.job_id ?? dispatchRes?.id;
+      if (!jobId || typeof jobId !== 'string') {
+        throw new Error('axon_dispatch did not return a jobId');
       }
-      const nextOffset = typeof page?.nextOffset === 'number'
-        ? page.nextOffset
-        : offset + chunk.length;
-      const reachedEnd = page?.eof === true
-        || page?.done === true
-        || page?.hasMore === false
-        || chunk.length === 0
-        || nextOffset <= offset
-        || (typeof page?.totalLength === 'number' && nextOffset >= page.totalLength)
-        || (typeof page?.totalChars === 'number' && nextOffset >= page.totalChars)
-        || (typeof page?.totalBytes === 'number' && nextOffset >= page.totalBytes);
-      if (reachedEnd) break;
-      offset = nextOffset;
+
+      const deadline = Date.now() + maxWaitMs;
+      while (true) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          throw new Error(`Timed out waiting for job ${jobId} after ${maxWaitMs}ms`);
+        }
+
+        const waitRes = await mcpCaller({
+          mcpUrl,
+          tool: 'axon_wait',
+          args: {
+            jobIds: [jobId],
+            mode: 'any',
+            timeoutMs: Math.max(1, Math.min(waitTimeoutMs, remainingMs)),
+          },
+          auth,
+        });
+
+        const ready = Array.isArray(waitRes?.ready) ? waitRes.ready : [];
+        const match = ready.find(item => (item?.jobId ?? item?.job_id ?? item?.id) === jobId);
+        if (!match) continue;
+        const status = String(match.status ?? match.state ?? '').toLowerCase();
+        if (status === 'running') {
+          lastRunningEntry = match;
+          continue;
+        }
+        if (TERMINAL_SUCCESS.has(status) || TERMINAL_FAILURE.has(status)) {
+          terminalEntry = match;
+          break;
+        }
+      }
+    } catch (err) {
+      const transient = classifyTransientSlotError(err);
+      if (transient.transient) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const failedSlot = err?.slotId ?? lastRunningEntry?.slotId ?? dispatchRes?.slotId ?? null;
+        const failedModel = err?.model ?? lastRunningEntry?.model ?? dispatchRes?.model ?? extractModelFromError(errMsg);
+        pushUniqueString(effectiveExcludeSlots, failedSlot);
+        pushUniqueString(effectiveExcludeModels, failedModel);
+        slotRotations.push({
+          retry: slotRetry + 1,
+          code: transient.code,
+          slotId: failedSlot,
+          model: failedModel,
+          detail: transient.detail.slice(0, 240),
+        });
+        if (slotRetry < slotRetryCap) {
+          continue;
+        }
+        throw buildSlotExhaustedError(transient, effectiveExcludeSlots, effectiveExcludeModels, slotRotations);
+      }
+      throw err;
     }
-    rawText = chunks.join('');
-  } else {
-    rawText = typeof result.fullText === 'string' ? result.fullText : '';
+
+    const terminalStatus = String(terminalEntry?.status ?? terminalEntry?.state ?? '').toLowerCase();
+    if (TERMINAL_FAILURE.has(terminalStatus)) {
+      const errMsg = String(
+        terminalEntry?.error
+        ?? terminalEntry?.reason
+        ?? terminalEntry?.result?.error
+        ?? `job status=${terminalStatus}`,
+      );
+      const transient = classifyTransientSlotError(errMsg);
+      const { slotId: failedSlot, model: failedModel } = await extractFailedSlotAndModel({
+        dispatchRes,
+        terminalEntry,
+        lastRunningEntry,
+        errMsg,
+        mcpCaller,
+        mcpUrl,
+        auth,
+        jobId,
+      });
+
+      if (transient.transient) {
+        pushUniqueString(effectiveExcludeSlots, failedSlot);
+        pushUniqueString(effectiveExcludeModels, failedModel);
+        slotRotations.push({
+          retry: slotRetry + 1,
+          code: transient.code,
+          slotId: failedSlot,
+          model: failedModel,
+          detail: errMsg.slice(0, 240),
+        });
+        if (slotRetry < slotRetryCap) {
+          continue;
+        }
+        throw buildSlotExhaustedError(transient, effectiveExcludeSlots, effectiveExcludeModels, slotRotations);
+      }
+
+      const failErr = new Error(errMsg);
+      failErr.code = 'dispatch_failed';
+      failErr.jobId = jobId;
+      failErr.slotId = failedSlot;
+      failErr.model = failedModel;
+      throw failErr;
+    }
+
+    const result = terminalEntry?.result && typeof terminalEntry.result === 'object'
+      ? { ...terminalEntry, ...terminalEntry.result }
+      : terminalEntry;
+
+    let rawText = '';
+    if (result.fullTextTruncated && result.output?.handle) {
+      const handle = result.output.handle;
+      let offset = 0;
+      const chunks = [];
+      for (let pageIndex = 0; pageIndex < READ_OUTPUT_MAX_PAGES; pageIndex++) {
+        const page = await mcpCaller({
+          mcpUrl,
+          tool: 'axon_read_output',
+          args: { handle, offset, limit: READ_OUTPUT_PAGE_LIMIT },
+          auth,
+        });
+        const chunk = typeof page?.text === 'string'
+          ? page.text
+          : typeof page?.content === 'string'
+            ? page.content
+            : typeof page?.chunk === 'string'
+              ? page.chunk
+              : '';
+        if (chunk.length > 0) {
+          chunks.push(chunk);
+        }
+        const nextOffset = typeof page?.nextOffset === 'number'
+          ? page.nextOffset
+          : offset + chunk.length;
+        const reachedEnd = page?.eof === true
+          || page?.done === true
+          || page?.hasMore === false
+          || chunk.length === 0
+          || nextOffset <= offset
+          || (typeof page?.totalLength === 'number' && nextOffset >= page.totalLength)
+          || (typeof page?.totalChars === 'number' && nextOffset >= page.totalChars)
+          || (typeof page?.totalBytes === 'number' && nextOffset >= page.totalBytes);
+        if (reachedEnd) break;
+        offset = nextOffset;
+      }
+      rawText = chunks.join('');
+    } else if (typeof result.fullText === 'string') {
+      rawText = result.fullText;
+    } else if (typeof result.text === 'string') {
+      rawText = result.text;
+    } else if (typeof result.output === 'string') {
+      rawText = result.output;
+    }
+
+    const extracted = extractCandidateJson(rawText);
+    return {
+      jobId,
+      rawText,
+      normalizedText: extracted.ok ? extracted.rawJson : (extracted.errorCode === 'empty_reply' ? '' : rawText.trim()),
+      extractedJson: extracted.ok ? extracted.parsed : null,
+      parseOk: extracted.ok,
+      parseErrorCode: extracted.ok ? null : extracted.errorCode,
+      parseSource: extracted.ok ? extracted.source : null,
+      slotId: result.slotId ?? result.slot_id ?? lastRunningEntry?.slotId ?? dispatchRes?.slotId ?? null,
+      model: result.model ?? lastRunningEntry?.model ?? dispatchRes?.model ?? null,
+      family: result.family ?? null,
+      costTier: result.costTier ?? maxCostTier,
+      latencyMs: result.latencyMs ?? null,
+      excludedSlots: [...effectiveExcludeSlots],
+      excludedModels: [...effectiveExcludeModels],
+      slotRotations,
+    };
   }
 
-  return {
-    jobId,
-    rawText,
-    normalizedText: normalizeCandidateReply(rawText),
-    slotId: result.slotId ?? null,
-    model: result.model ?? null,
-    family: result.family ?? null,
-    costTier: result.costTier ?? maxCostTier,
-    latencyMs: result.latencyMs ?? null,
-  };
+  throw buildSlotExhaustedError(
+    { code: 'slot_unavailable', detail: 'slot retry cap reached' },
+    effectiveExcludeSlots,
+    effectiveExcludeModels,
+    slotRotations,
+  );
 }
 
 function readJsonIfExists(filePath) {
@@ -401,16 +804,38 @@ export async function runBlindTask({
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const prompt = buildBlindRepairPrompt(problem, previousFeedback);
-    const dispatched = await dispatchBlindAttempt({
-      prompt,
-      mcpUrl,
-      auth,
-      maxCostTier,
-      excludeSlots: [...attemptExcludeSlots],
-      waitTimeoutMs,
-      maxWaitMs,
-      mcpCaller,
-    });
+    let dispatched;
+    try {
+      dispatched = await dispatchBlindAttempt({
+        prompt,
+        mcpUrl,
+        auth,
+        maxCostTier,
+        excludeSlots: [...attemptExcludeSlots],
+        waitTimeoutMs,
+        maxWaitMs,
+        mcpCaller,
+      });
+    } catch (err) {
+      if (err?.code === 'slot_unavailable') {
+        if (Array.isArray(err.excludedSlots)) {
+          for (const slotId of err.excludedSlots) rememberFailedSlot(slotId);
+        }
+        attempts.push({
+          attempt,
+          status: 'slot_unavailable',
+          error: err.message,
+          slotRotations: Array.isArray(err.slotRotations) ? err.slotRotations : [],
+          hiddenPassed: 0,
+        });
+        break;
+      }
+      throw err;
+    }
+
+    if (Array.isArray(dispatched.excludedSlots)) {
+      for (const slotId of dispatched.excludedSlots) rememberFailedSlot(slotId);
+    }
 
     const replyPath = join(taskDir, `attempt-${attempt}-reply.json`);
     const metaPath = join(taskDir, `attempt-${attempt}-meta.json`);

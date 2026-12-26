@@ -6,7 +6,9 @@ import { join } from 'node:path';
 import {
   buildBlindRepairPrompt,
   callPoolMcp,
+  classifyTransientSlotError,
   dispatchBlindAttempt,
+  extractCandidateJson,
   normalizeCandidateReply,
   runBlindSuite,
   runBlindTask,
@@ -21,7 +23,7 @@ test('normalizeCandidateReply handles raw JSON, json fences, plain fences, prose
   assert.equal(normalizeCandidateReply('```\n' + json + '\n```'), json);
 
   const prose = 'Here is the fix:\n```json\n' + json + '\n```\nHope that helps.';
-  assert.equal(normalizeCandidateReply(prose), prose);
+  assert.equal(normalizeCandidateReply(prose), json);
   assert.equal(normalizeCandidateReply('  plain prose without fences  '), 'plain prose without fences');
   assert.equal(normalizeCandidateReply(null), '');
   assert.equal(normalizeCandidateReply(undefined), '');
@@ -624,4 +626,212 @@ test('runBlindTask excludes failed slot on retry without mutating caller exclude
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
+});
+
+test('extractCandidateJson extracts prose-wrapped raw JSON without fences', () => {
+  const json = '{"file":"crates/demo/src/lib.rs","before":"a == 0","after":"a == 1"}';
+  const reply = `I analyzed the bug.\n\n${json}\n\nThat should resolve the issue.`;
+  const res = extractCandidateJson(reply);
+  assert.equal(res.ok, true);
+  assert.equal(res.source, 'balanced');
+  assert.equal(res.hasPatchFields, true);
+  assert.equal(res.rawJson, json);
+  assert.deepEqual(res.parsed, JSON.parse(json));
+  assert.equal(normalizeCandidateReply(reply), json);
+});
+
+test('extractCandidateJson picks the last valid patch object across multiple markdown fences', () => {
+  const firstPatch = '{"file":"a.rs","before":"old1","after":"new1"}';
+  const finalPatch = '{"edits":[{"file":"a.rs","before":"old2","after":"new2"}]}';
+  const metaJson = '{"note":"done","confidence":0.9}';
+  const reply = [
+    'First draft:',
+    '```json',
+    firstPatch,
+    '```',
+    'Actually, here is the corrected patch:',
+    '```json',
+    finalPatch,
+    '```',
+    'Summary metadata:',
+    '```json',
+    metaJson,
+    '```',
+  ].join('\n');
+
+  const res = extractCandidateJson(reply);
+  assert.equal(res.ok, true);
+  assert.equal(res.source, 'fence');
+  assert.equal(res.hasPatchFields, true);
+  assert.equal(res.rawJson, finalPatch);
+  assert.deepEqual(res.parsed, JSON.parse(finalPatch));
+});
+
+test('extractCandidateJson handles balanced braces with escaped quotes/braces and broken prose braces', () => {
+  const target = '{"file":"a.rs","before":"if (x) { return \\"}\\"; }","after":"if (x) { return \\"{\\"; }"}';
+  const reply = `Broken note { not json\nHere is the fix: ${target} trailing } brace`;
+  const res = extractCandidateJson(reply);
+  assert.equal(res.ok, true);
+  assert.equal(res.source, 'balanced');
+  assert.equal(res.rawJson, target);
+  assert.equal(res.parsed.before, 'if (x) { return "}"; }');
+  assert.equal(res.parsed.after, 'if (x) { return "{"; }');
+});
+
+test('extractCandidateJson returns structured error codes for empty and invalid replies', () => {
+  assert.equal(extractCandidateJson('').errorCode, 'empty_reply');
+  assert.equal(extractCandidateJson('   \n\t  ').errorCode, 'empty_reply');
+  assert.equal(extractCandidateJson(null).errorCode, 'empty_reply');
+
+  const proseOnly = extractCandidateJson('I could not fix this bug.');
+  assert.equal(proseOnly.ok, false);
+  assert.equal(proseOnly.errorCode, 'invalid_json');
+
+  const corruptJson = extractCandidateJson('```json\n{"file":"a.rs","before":"x"\n```');
+  assert.equal(corruptJson.ok, false);
+  assert.equal(corruptJson.errorCode, 'invalid_json');
+});
+
+test('classifyTransientSlotError detects lan_gpu_offline, 503, and slot_unavailable', () => {
+  assert.deepEqual(
+    classifyTransientSlotError('http error (Some(503)): {"error":{"type":"lan_gpu_offline"}}').code,
+    'lan_gpu_offline',
+  );
+  assert.equal(classifyTransientSlotError('MCP HTTP 503 Service Unavailable').code, 'http_503');
+  assert.equal(classifyTransientSlotError('slot_unavailable: pool busy').code, 'slot_unavailable');
+  assert.equal(classifyTransientSlotError('invalid_json syntax failure').transient, false);
+});
+
+test('dispatchBlindAttempt rotates past lan_gpu_offline / 503 / slot_unavailable and honors maxSlotRetries cap', async () => {
+  const callerExclude = ['pre-excluded'];
+  const seenExcludes = [];
+  const seenExcludeModels = [];
+  let seq = 0;
+
+  const mcpCaller = async ({ tool, args }) => {
+    if (tool === 'axon_dispatch') {
+      seq++;
+      seenExcludes.push(args.excludeSlots ? [...args.excludeSlots] : []);
+      seenExcludeModels.push(args.excludeModels ? [...args.excludeModels] : []);
+      return { jobId: `job_rot_${seq}`, slotId: `slot-${seq}` };
+    }
+    if (tool === 'axon_wait') {
+      const id = args.jobIds[0];
+      if (id === 'job_rot_1') {
+        return {
+          ready: [{
+            jobId: id,
+            status: 'failed',
+            slotId: 'slot-1',
+            error: 'http error (Some(503)): {"error":{"type":"lan_gpu_offline","message":"No online LAN GPU node currently serves model \'qwen3.5:4b\'"}}',
+          }],
+        };
+      }
+      if (id === 'job_rot_2') {
+        return {
+          ready: [{
+            jobId: id,
+            status: 'failed',
+            slotId: 'slot-2',
+            error: 'MCP HTTP 503 Service Unavailable',
+          }],
+        };
+      }
+      return {
+        ready: [{
+          jobId: id,
+          status: 'completed',
+          slotId: 'slot-3',
+          model: 'm-ok',
+          fullText: '{"edits":{"crates/demo/src/lib.rs":{"before":"0","after":"1"}}}',
+        }],
+      };
+    }
+    throw new Error(`unexpected tool: ${tool}`);
+  };
+
+  const dispatched = await dispatchBlindAttempt({
+    prompt: 'fix it',
+    excludeSlots: callerExclude,
+    maxSlotRetries: 3,
+    mcpCaller,
+  });
+
+  assert.equal(seq, 3);
+  assert.equal(dispatched.slotId, 'slot-3');
+  assert.equal(dispatched.parseOk, true);
+  assert.equal(dispatched.slotRotations.length, 2);
+  assert.deepEqual(seenExcludes, [
+    ['pre-excluded'],
+    ['pre-excluded', 'slot-1'],
+    ['pre-excluded', 'slot-1', 'slot-2'],
+  ]);
+  assert.deepEqual(seenExcludeModels, [
+    [],
+    ['qwen3.5:4b'],
+    ['qwen3.5:4b'],
+  ]);
+  assert.deepEqual(callerExclude, ['pre-excluded']);
+
+  // Verify runBlindTask does NOT consume semantic repair budget on transient rotation.
+  const workDir = mkdtempSync(join(tmpdir(), 'blind-task-rot-'));
+  try {
+    let taskSeq = 0;
+    const taskMcp = async ({ tool, args }) => {
+      if (tool === 'axon_dispatch') {
+        taskSeq++;
+        return { jobId: `job_trot_${taskSeq}` };
+      }
+      if (tool === 'axon_wait') {
+        const id = args.jobIds[0];
+        if (id === 'job_trot_1') {
+          return {
+            ready: [{ jobId: id, status: 'failed', slotId: 'slot-dead', error: 'slot_unavailable' }],
+          };
+        }
+        return {
+          ready: [{
+            jobId: id,
+            status: 'completed',
+            slotId: 'slot-live',
+            fullText: '{"edits":{"crates/demo/src/lib.rs":{"before":"0","after":"1"}}}',
+          }],
+        };
+      }
+      if (tool === 'axon_job_status') return {};
+      throw new Error(`unexpected tool: ${tool}`);
+    };
+    const { runner } = createFakeTrialRunner();
+    const res = await runBlindTask({
+      taskId: 'permit',
+      taskDir: join(workDir, 'permit'),
+      mcpCaller: taskMcp,
+      trialRunner: runner,
+    });
+    assert.equal(res.accepted, true);
+    assert.equal(res.firstHit, true);
+    assert.equal(res.attemptsCount, 1);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+
+  // Verify hard cap stops infinite rotation loop.
+  let capCalls = 0;
+  await assert.rejects(
+    () => dispatchBlindAttempt({
+      prompt: 'fix it',
+      maxSlotRetries: 2,
+      mcpCaller: async ({ tool }) => {
+        if (tool === 'axon_dispatch') {
+          capCalls++;
+          return { jobId: `job_cap_${capCalls}`, slotId: `slot-cap-${capCalls}` };
+        }
+        if (tool === 'axon_wait') {
+          return { ready: [{ jobId: `job_cap_${capCalls}`, status: 'failed', error: 'lan_gpu_offline' }] };
+        }
+        throw new Error(`unexpected tool: ${tool}`);
+      },
+    }),
+    err => err.code === 'slot_unavailable' && capCalls === 3 && err.slotRotations.length === 3,
+  );
 });

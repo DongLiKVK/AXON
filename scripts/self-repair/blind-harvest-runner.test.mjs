@@ -1,0 +1,505 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import {
+  buildHarvestRepairPrompt,
+  checkProblemLeakGuard,
+  parseCliArgs,
+  runBlindHarvestSuite,
+  runBlindHarvestTask,
+  validateCandidatePatch,
+  verifyHarvestCandidateInTempRepo,
+} from './blind-harvest-runner.mjs';
+import { harvestBugs } from './harvest-bugs.mjs';
+
+function makeMockMcp(handler) {
+  let seq = 0;
+  const jobs = new Map();
+  const calls = [];
+  const caller = async ({ tool, args }) => {
+    calls.push({ tool, args });
+    if (tool === 'axon_dispatch') {
+      const jobId = `job_mock_${++seq}`;
+      const outcome = await handler({ seq, args, jobId });
+      jobs.set(jobId, outcome);
+      return { jobId, slotId: outcome.slotId ?? null, model: outcome.model ?? null };
+    }
+    if (tool === 'axon_wait') {
+      const jobId = args.jobIds[0];
+      const item = jobs.get(jobId);
+      if (item?.status === 'failed') {
+        return {
+          ready: [{
+            jobId,
+            status: 'failed',
+            slotId: item.slotId ?? null,
+            model: item.model ?? null,
+            error: item.error ?? 'failed',
+          }],
+        };
+      }
+      return {
+        ready: [{
+          jobId,
+          status: 'completed',
+          slotId: item?.slotId ?? 'slot-default',
+          model: item?.model ?? 'mock-model',
+          fullText: item?.fullText ?? '',
+        }],
+      };
+    }
+    if (tool === 'axon_job_status') {
+      return {};
+    }
+    throw new Error(`unexpected mock MCP tool: ${tool}`);
+  };
+  return { caller, calls };
+}
+
+test('validateCandidatePatch accepts single-file, multi-file array, and map shapes', () => {
+  const singleProblem = {
+    taskId: 't-single',
+    allowFiles: ['crates/a/src/lib.rs'],
+  };
+  const singleSources = { 'crates/a/src/lib.rs': 'fn f() -> i32 { 0 }\n' };
+  const singleOk = validateCandidatePatch(
+    '{"file":"crates/a/src/lib.rs","before":"{ 0 }","after":"{ 1 }"}',
+    singleProblem,
+    singleSources,
+  );
+  assert.equal(singleOk.ok, true);
+  assert.equal(singleOk.shape, 'single_object');
+  assert.equal(singleOk.patchedFiles['crates/a/src/lib.rs'], 'fn f() -> i32 { 1 }\n');
+
+  const multiProblem = {
+    taskId: 't-multi',
+    allowFiles: ['crates/a/src/lib.rs', 'crates/b/src/lib.rs'],
+  };
+  const multiSources = {
+    'crates/a/src/lib.rs': 'pub const A: u32 = 1;\n',
+    'crates/b/src/lib.rs': 'pub const B: u32 = 2;\n',
+  };
+  const multiOk = validateCandidatePatch(
+    JSON.stringify({
+      edits: [
+        { file: 'crates/a/src/lib.rs', before: '= 1;', after: '= 10;' },
+        { file: 'crates/b/src/lib.rs', before: '= 2;', after: '= 20;' },
+      ],
+    }),
+    multiProblem,
+    multiSources,
+  );
+  assert.equal(multiOk.ok, true);
+  assert.equal(multiOk.shape, 'edits_array');
+  assert.equal(multiOk.patchedFiles['crates/a/src/lib.rs'], 'pub const A: u32 = 10;\n');
+  assert.equal(multiOk.patchedFiles['crates/b/src/lib.rs'], 'pub const B: u32 = 20;\n');
+
+  const mapOk = validateCandidatePatch(
+    JSON.stringify({ edits: { 'crates/a/src/lib.rs': { before: '= 1;', after: '= 9;' } } }),
+    multiProblem,
+    multiSources,
+  );
+  assert.equal(mapOk.ok, true);
+  assert.equal(mapOk.shape, 'edits_map');
+  assert.equal(mapOk.patchedFiles['crates/a/src/lib.rs'], 'pub const A: u32 = 9;\n');
+});
+
+test('validateCandidatePatch enforces out_of_scope, before_not_found, uniqueness, and schema rules', () => {
+  const problem = { taskId: 't-val', allowFiles: ['scripts/app.mjs'] };
+  const sources = { 'scripts/app.mjs': 'let x = 1;\nlet dup = 0;\nlet dup2 = 0;\n' };
+
+  const outScope = validateCandidatePatch(
+    '{"file":"scripts/other.mjs","before":"1","after":"2"}',
+    problem,
+    sources,
+  );
+  assert.equal(outScope.ok, false);
+  assert.equal(outScope.bucket, 'out_of_scope');
+
+  const traversal = validateCandidatePatch(
+    '{"file":"../secret.mjs","before":"1","after":"2"}',
+    problem,
+    sources,
+  );
+  assert.equal(traversal.ok, false);
+  assert.equal(traversal.bucket, 'out_of_scope');
+
+  const blacklisted = validateCandidatePatch(
+    '{"file":"scripts/self-repair/trial.mjs","before":"1","after":"2"}',
+    { taskId: 't-bl', allowFiles: ['scripts/self-repair/trial.mjs'] },
+    { 'scripts/self-repair/trial.mjs': 'const a = 1;' },
+  );
+  assert.equal(blacklisted.ok, false);
+  assert.equal(blacklisted.bucket, 'out_of_scope');
+
+  const missing = validateCandidatePatch(
+    '{"file":"scripts/app.mjs","before":"does_not_exist","after":"2"}',
+    problem,
+    sources,
+  );
+  assert.equal(missing.ok, false);
+  assert.equal(missing.bucket, 'before_not_found');
+
+  const nonUnique = validateCandidatePatch(
+    '{"file":"scripts/app.mjs","before":"= 0;","after":"= 9;"}',
+    problem,
+    sources,
+  );
+  assert.equal(nonUnique.ok, false);
+  assert.equal(nonUnique.bucket, 'before_not_found');
+  assert.equal(nonUnique.errorCode, 'before_not_unique');
+
+  const emptyAfter = validateCandidatePatch(
+    '{"file":"scripts/app.mjs","before":"let x = 1;","after":"   "}',
+    problem,
+    sources,
+  );
+  assert.equal(emptyAfter.ok, false);
+  assert.equal(emptyAfter.bucket, 'invalid_json');
+  assert.equal(emptyAfter.isFormatError, true);
+
+  const sameAfter = validateCandidatePatch(
+    '{"file":"scripts/app.mjs","before":"let x = 1;","after":"let x = 1;"}',
+    problem,
+    sources,
+  );
+  assert.equal(sameAfter.ok, false);
+  assert.equal(sameAfter.bucket, 'invalid_json');
+});
+
+test('checkProblemLeakGuard blocks commit SHA, hidden test names, fix diffs, and credentials', () => {
+  const cleanProblem = {
+    taskId: 'hist-single-111111111111',
+    symptom: 'Boundary off-by-one in calc',
+    allowFiles: ['crates/axon-core/src/calc.rs'],
+    source: 'pub fn add_one(x: u32) -> u32 { x }',
+  };
+  const hidden = {
+    commitSha: 'abcdef1234567890abcdef1234567890abcdef12',
+    parentSha: '1234567890abcdef1234567890abcdef12345678',
+    testFiles: ['crates/axon-core/tests/secret_calc.rs'],
+    hiddenTestNames: ['verifies_calc_boundary_hidden'],
+    referenceAddedLines: ['let safe_val = x.checked_add(1)?;'],
+    referenceDiff: '@@ -1,3 +1,3 @@\n-x\n+x.checked_add(1)?',
+  };
+
+  assert.equal(checkProblemLeakGuard(cleanProblem, hidden).ok, true);
+  assert.equal(checkProblemLeakGuard({ ...cleanProblem, symptom: 'from abcdef12' }, hidden).ok, false);
+  assert.equal(checkProblemLeakGuard({ ...cleanProblem, symptom: 'fix verifies_calc_boundary_hidden' }, hidden).ok, false);
+  assert.equal(checkProblemLeakGuard({ ...cleanProblem, source: 'diff --git a/x b/x\n@@ -1 +1 @@' }, hidden).ok, false);
+  const fakeKey = ['sk', '1234567890abcdefghijklmnop'].join('-');
+  assert.equal(checkProblemLeakGuard({ ...cleanProblem, symptom: fakeKey }, hidden).ok, false);
+});
+
+test('runBlindHarvestTask performs at most 1 format self-repair retry excluding failed slot', async () => {
+  const problem = {
+    taskId: 'hist-single-fmt',
+    tier: 'single_file',
+    allowFiles: ['scripts/demo.mjs'],
+    symptom: 'Wrong return value',
+    source: 'export const val = 0;\n',
+  };
+  const hidden = { commitSha: 'aaaaaaa111111111111111111111111111111111', parentSha: 'bbbbbbb222222222222222222222222222222222' };
+
+  // Case 1: invalid_json -> format retry succeeds on different slot.
+  const seenPrompts = [];
+  const seenExcludes = [];
+  const mock1 = makeMockMcp(({ seq, args }) => {
+    seenPrompts.push(args.prompt);
+    seenExcludes.push(args.excludeSlots ? [...args.excludeSlots] : []);
+    if (seq === 1) {
+      return { slotId: 'slot-bad-fmt', fullText: 'sorry, not json at all' };
+    }
+    return { slotId: 'slot-good-fmt', fullText: '{"file":"scripts/demo.mjs","before":"= 0;","after":"= 42;"}' };
+  });
+
+  const res1 = await runBlindHarvestTask({
+    taskMeta: { taskId: problem.taskId },
+    problem,
+    hidden,
+    mcpCaller: mock1.caller,
+    sourceLoader: () => ({ 'scripts/demo.mjs': 'export const val = 0;\n' }),
+    verifier: async () => ({ publicPassed: true, hiddenPassed: true, stage: 'mock_ok' }),
+  });
+
+  assert.equal(res1.passed, true);
+  assert.equal(res1.firstHit, false);
+  assert.equal(res1.formatRetriesUsed, 1);
+  assert.equal(res1.semanticAttemptsUsed, 1);
+  assert.deepEqual(seenExcludes, [[], ['slot-bad-fmt']]);
+  assert.ok(seenPrompts[1].includes('Format self-repair notice:'));
+  assert.ok(seenPrompts[1].includes('invalid_json'));
+
+  // Case 2: persistent invalid_json across 2 semantic attempts caps formatRetriesUsed at <= 1.
+  const mock2 = makeMockMcp(({ seq }) => ({ slotId: `slot-f-${seq}`, fullText: 'still broken json {' }));
+  const res2 = await runBlindHarvestTask({
+    taskMeta: { taskId: problem.taskId },
+    problem,
+    hidden,
+    maxFormatRetries: 1,
+    maxSemanticAttempts: 2,
+    mcpCaller: mock2.caller,
+    sourceLoader: () => ({ 'scripts/demo.mjs': 'export const val = 0;\n' }),
+    verifier: async () => { throw new Error('should not verify invalid json'); },
+  });
+
+  assert.equal(res2.outcome, 'invalid_json');
+  assert.equal(res2.formatRetriesUsed, 1);
+  assert.equal(res2.semanticAttemptsUsed, 2);
+  assert.equal(mock2.calls.filter(c => c.tool === 'axon_dispatch').length, 3);
+});
+
+test('runBlindHarvestTask withholds hidden failure details and skips hidden tests on public failure', async () => {
+  const problem = {
+    taskId: 'hist-single-hid',
+    tier: 'single_file',
+    allowFiles: ['scripts/demo.mjs'],
+    symptom: 'Returns wrong value for edge input',
+    source: 'export function f(x) { return x; }\n',
+  };
+  const hidden = {
+    commitSha: 'ccccccc111111111111111111111111111111111',
+    parentSha: 'ddddddd222222222222222222222222222222222',
+    hiddenTestNames: ['secret_edge_case_assertion'],
+  };
+
+  const prompts = [];
+  const mock = makeMockMcp(({ seq, args }) => {
+    prompts.push(args.prompt);
+    return {
+      slotId: `slot-h-${seq}`,
+      fullText: `{"file":"scripts/demo.mjs","before":"return x;","after":"return x + ${seq};"}`,
+    };
+  });
+
+  const res = await runBlindHarvestTask({
+    taskMeta: { taskId: problem.taskId },
+    problem,
+    hidden,
+    maxSemanticAttempts: 2,
+    mcpCaller: mock.caller,
+    sourceLoader: () => ({ 'scripts/demo.mjs': 'export function f(x) { return x; }\n' }),
+    verifier: async () => ({
+      publicPassed: true,
+      hiddenPassed: false,
+      stage: 'hidden_node_test',
+      detail: 'secret_edge_case_assertion FAILED expected 99 got 1',
+    }),
+  });
+
+  assert.equal(res.outcome, 'hidden_test_failed');
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[1].includes('hidden evaluation details withheld'));
+  assert.ok(!prompts[1].includes('secret_edge_case_assertion'));
+  assert.ok(!prompts[1].includes('expected 99 got 1'));
+
+  // Public failure skips hidden tests and reports public_test_failed.
+  const pubMock = makeMockMcp(() => ({
+    slotId: 'slot-pub',
+    fullText: '{"file":"scripts/demo.mjs","before":"return x;","after":"return x + 100;"}',
+  }));
+  const pubRes = await runBlindHarvestTask({
+    taskMeta: { taskId: problem.taskId },
+    problem,
+    hidden,
+    maxSemanticAttempts: 1,
+    mcpCaller: pubMock.caller,
+    sourceLoader: () => ({ 'scripts/demo.mjs': 'export function f(x) { return x; }\n' }),
+    verifier: async () => ({ publicPassed: false, hiddenPassed: false, stage: 'public_node_test' }),
+  });
+  assert.equal(pubRes.outcome, 'public_test_failed');
+  assert.equal(pubRes.hiddenPassed, false);
+});
+
+test('runBlindHarvestSuite aggregates all buckets, rates, leakGuardBlocked, and slot_unavailable', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'axon-blind-suite-'));
+  try {
+    mkdirSync(join(dir, 'problems'), { recursive: true });
+    mkdirSync(join(dir, 'hidden_tests'), { recursive: true });
+
+    const defs = [
+      { id: 's-pass', tier: 'single_file', allowFiles: ['scripts/a.mjs'], reply: '{"file":"scripts/a.mjs","before":"0","after":"1"}', ver: { publicPassed: true, hiddenPassed: true } },
+      { id: 'm-pass', tier: 'multi_file', allowFiles: ['scripts/a.mjs', 'scripts/b.mjs'], reply: '{"edits":[{"file":"scripts/a.mjs","before":"0","after":"1"},{"file":"scripts/b.mjs","before":"0","after":"1"}]}', ver: { publicPassed: true, hiddenPassed: true } },
+      { id: 's-badjson', tier: 'single_file', allowFiles: ['scripts/a.mjs'], reply: 'not json', ver: null },
+      { id: 's-scope', tier: 'single_file', allowFiles: ['scripts/a.mjs'], reply: '{"file":"scripts/evil.mjs","before":"0","after":"1"}', ver: null },
+      { id: 's-before', tier: 'single_file', allowFiles: ['scripts/a.mjs'], reply: '{"file":"scripts/a.mjs","before":"MISSING","after":"1"}', ver: null },
+      { id: 's-pub', tier: 'single_file', allowFiles: ['scripts/a.mjs'], reply: '{"file":"scripts/a.mjs","before":"0","after":"1"}', ver: { publicPassed: false, hiddenPassed: false } },
+      { id: 'm-hid', tier: 'multi_file', allowFiles: ['scripts/a.mjs', 'scripts/b.mjs'], reply: '{"edits":[{"file":"scripts/a.mjs","before":"0","after":"1"}]}', ver: { publicPassed: true, hiddenPassed: false } },
+      { id: 's-slot', tier: 'single_file', allowFiles: ['scripts/a.mjs'], failSlot: true, ver: null },
+      { id: 's-leak', tier: 'single_file', allowFiles: ['scripts/a.mjs'], leak: true, ver: null },
+    ];
+
+    const manifestTasks = [];
+    const byId = new Map();
+    for (const d of defs) {
+      byId.set(d.id, d);
+      const pDir = join(dir, 'problems', d.id);
+      mkdirSync(pDir, { recursive: true });
+      const problem = {
+        taskId: d.id,
+        tier: d.tier,
+        crossCrate: false,
+        allowFiles: d.allowFiles,
+        symptom: d.leak ? 'leaked sha deadbeef1234' : `issue in ${d.id}`,
+        source: 'export const x = 0;\n',
+      };
+      const hidden = {
+        taskId: d.id,
+        commitSha: 'deadbeef1234567890abcdef1234567890abcdef',
+        parentSha: 'cafebabe1234567890abcdef1234567890abcdef',
+        testFiles: [],
+        hiddenTestNames: [],
+        referenceAddedLines: [],
+      };
+      writeFileSync(join(pDir, 'problem.json'), JSON.stringify(problem), 'utf8');
+      writeFileSync(join(dir, 'hidden_tests', `${d.id}.json`), JSON.stringify(hidden), 'utf8');
+      manifestTasks.push({ taskId: d.id, tier: d.tier, crossCrate: false, problemPath: `problems/${d.id}/problem.json` });
+    }
+    writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ schemaVersion: 1, tasks: manifestTasks }), 'utf8');
+
+    const mock = makeMockMcp(({ args }) => {
+      const m = args.prompt.match(/^Task:\s+(\S+)/m);
+      const d = byId.get(m?.[1]);
+      if (d?.id === 's-leak') throw new Error('leak task must never dispatch');
+      if (d?.failSlot) return { status: 'failed', slotId: 'slot-dead', error: 'lan_gpu_offline' };
+      return { slotId: 'slot-ok', fullText: d?.reply ?? '' };
+    });
+
+    const outFile = join(dir, 'report.json');
+    const report = await runBlindHarvestSuite({
+      harvestDir: dir,
+      concurrency: 3,
+      maxSlotRetries: 1,
+      maxFormatRetries: 1,
+      maxSemanticAttempts: 1,
+      outFile,
+      mcpCaller: mock.caller,
+      sourceLoader: (p) => Object.fromEntries(p.allowFiles.map(f => [f, 'export const x = 0;\n'])),
+      verifier: async ({ problem }) => byId.get(problem.taskId).ver,
+    });
+
+    assert.equal(report.totalTasks, 9);
+    assert.equal(report.passed, 2);
+    assert.equal(report.passRate, 0.2222);
+    assert.equal(report.firstHitRate, 0.2222);
+    assert.equal(report.singleFilePassRate, 0.1429);
+    assert.equal(report.multiFilePassRate, 0.5);
+    assert.equal(report.hiddenPassCount, 2);
+    assert.equal(report.leakGuardBlocked, 1);
+    assert.deepEqual(report.counts, {
+      passed: 2,
+      invalid_json: 1,
+      out_of_scope: 1,
+      before_not_found: 1,
+      public_test_failed: 1,
+      hidden_test_failed: 1,
+      slot_unavailable: 1,
+    });
+
+    const written = JSON.parse(readFileSync(outFile, 'utf8'));
+    assert.deepEqual(written.counts, report.counts);
+
+    // Dry-run check skips MCP completely and still catches leak.
+    const dryReport = await runBlindHarvestSuite({
+      harvestDir: dir,
+      dryRun: true,
+      mcpCaller: async () => { throw new Error('dry-run must not call MCP'); },
+    });
+    assert.equal(dryReport.mode, 'dry_run_blind_harvest');
+    assert.equal(dryReport.leakGuardBlocked, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('end-to-end harvestBugs -> runBlindHarvestSuite -> verifyHarvestCandidateInTempRepo on JS fixture git repo', async () => {
+  const work = mkdtempSync(join(tmpdir(), 'axon-blind-e2e-'));
+  const repo = join(work, 'repo');
+  const harvestDir = join(work, 'harvest');
+  const git = (...args) => {
+    const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  try {
+    mkdirSync(join(repo, 'scripts'), { recursive: true });
+    git('init', '-q');
+    git('config', 'core.autocrlf', 'false');
+    git('config', 'user.email', 'test@example.invalid');
+    git('config', 'user.name', 'Test');
+
+    writeFileSync(join(repo, 'scripts', 'math.mjs'), 'export function clamp(v, max) { return v < max ? v : max; }\n', 'utf8');
+    writeFileSync(
+      join(repo, 'scripts', 'math.test.mjs'),
+      "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { clamp } from './math.mjs';\ntest('basic clamp', () => { assert.equal(clamp(5, 10), 5); });\n",
+      'utf8',
+    );
+    git('add', '.');
+    git('commit', '-qm', 'chore: init');
+
+    writeFileSync(join(repo, 'scripts', 'math.mjs'), 'export function clamp(v, max) { return v <= max ? v : max; }\n', 'utf8');
+    writeFileSync(
+      join(repo, 'scripts', 'math_hidden.test.mjs'),
+      "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { clamp } from './math.mjs';\ntest('clamp_exact_boundary', () => { assert.equal(clamp(10, 10), 10); });\n",
+      'utf8',
+    );
+    git('add', '.');
+    git('commit', '-qm', 'fix(scripts): preserve exact max boundary in clamp');
+
+    harvestBugs({ repoPath: repo, outDir: harvestDir, maxTasks: 5 });
+
+    const mock = makeMockMcp(() => ({
+      slotId: 'slot-e2e',
+      fullText: 'Explanation first:\n```json\n{"file":"scripts/math.mjs","before":"v < max","after":"v <= max"}\n```',
+    }));
+
+    const report = await runBlindHarvestSuite({
+      harvestDir,
+      repoPath: repo,
+      concurrency: 1,
+      mcpCaller: mock.caller,
+      verifier: verifyHarvestCandidateInTempRepo,
+    });
+
+    assert.equal(report.totalTasks, 1);
+    assert.equal(report.passed, 1);
+    assert.equal(report.passRate, 1);
+    assert.equal(report.firstHitRate, 1);
+    assert.equal(report.hiddenPassCount, 1);
+    assert.equal(report.leakGuardBlocked, 0);
+    assert.equal(report.counts.passed, 1);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test('parseCliArgs validates flags and buildHarvestRepairPrompt switches schema by file count', () => {
+  assert.throws(() => parseCliArgs([]), /--harvest-dir/);
+  const opts = parseCliArgs([
+    '--harvest-dir', './h',
+    '--max-tasks', '4',
+    '--concurrency', '2',
+    '--mcp-url', 'http://127.0.0.1:4771/mcp',
+    '--out', './out.json',
+    '--dry-run',
+    '--json',
+  ]);
+  assert.equal(opts.harvestDir, './h');
+  assert.equal(opts.maxTasks, 4);
+  assert.equal(opts.concurrency, 2);
+  assert.equal(opts.dryRun, true);
+  assert.equal(opts.json, true);
+
+  const singlePrompt = buildHarvestRepairPrompt({ taskId: 's', allowFiles: ['a.rs'], symptom: 'x', source: 'fn a(){}' });
+  assert.ok(singlePrompt.includes('"file": "a.rs"'));
+  const multiPrompt = buildHarvestRepairPrompt({ taskId: 'm', allowFiles: ['a.rs', 'b.rs'], symptom: 'x', source: 'fn a(){}' });
+  assert.ok(multiPrompt.includes('"edits"'));
+});
