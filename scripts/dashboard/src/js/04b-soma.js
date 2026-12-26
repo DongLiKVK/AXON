@@ -230,7 +230,7 @@
       <div class="kpi-card">
         <span class="muted">相对${pickedIdx >= 0 ? esc(peers[pickedIdx].short) : " 8 家中位"}</span>
         <strong class="num">${counts.ahead} 领先 · ${counts.tie} 同分 · ${counts.behind} 落后</strong>
-        <span class="small muted">较 ${esc(m.prevCommit || "上轮")}（3 领 · 2 平 · 9 落）半数追平或领先</span>
+        <span class="small muted">较 ${esc(m.prevCommit || "上轮")}（${esc(m.prevStandingLabel || "4 领 · 3 平 · 7 落")}）</span>
       </div>
       <div class="kpi-card">
         <span class="muted">最大差距项</span>

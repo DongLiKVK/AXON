@@ -2,33 +2,34 @@
   "meta": {
     "name": "Axon Soma",
     "repoPath": "d:\\DSH program\\axon-soma",
-    "branch": "feat/soma-harness-v3",
-    "commit": "978c684",
-    "commits": 39,
-    "prevCommit": "6a1609e",
-    "prevOverallScore": 72.2,
-    "prevDimTotal": 91,
+    "branch": "main",
+    "commit": "c015737",
+    "commits": 45,
+    "prevCommit": "978c684",
+    "prevOverallScore": 78.7,
+    "prevDimTotal": 99,
+    "prevStandingLabel": "4 领 · 3 平 · 7 落",
     "evaluatedAt": "2026-12-26 (UTC+9)",
-    "overallScore": 78.7,
-    "grade": "B+",
-    "dimTotal": 99,
+    "overallScore": 81.0,
+    "grade": "A-",
+    "dimTotal": 105,
     "dimMax": 140,
-    "dimAvg": 7.07,
+    "dimAvg": 7.5,
     "crateCount": 13,
     "memberCount": 14,
-    "rsFiles": 86,
-    "totalRsLoc": 72489,
-    "prodEstLoc": 49674,
-    "testFileLoc": 22815,
-    "uiFiles": 5,
-    "uiLoc": 7084,
-    "testsPassed": 388,
+    "rsFiles": 107,
+    "totalRsLoc": 86232,
+    "prodEstLoc": 57965,
+    "testFileLoc": 28267,
+    "uiFiles": 10,
+    "uiLoc": 8167,
+    "testsPassed": 480,
     "testsFailed": 0,
     "testsIgnored": 0,
     "unsafeCount": 0,
     "clippyWarnings": 0,
-    "headline": "四路并发零冲突合入 + Tauri v2 流水线就绪（78.7 / B+，+6.5 分），半数维度追平或领先 HF 中位",
-    "verdict": "Axon Soma（13 Crate + tests，86 .rs / 72,489 行，388/388 测试全绿，0 unsafe，clippy 0 告警）在 978c684 完成四路合入与打包基建：14 维 91→99/140（+8）、综合 72.2→78.7（B+），相对 8 家 HF 同行进化至 4 领先 · 3 同分 · 7 落后；仅剩真实 API 公开轨迹（3/10）、Windows 原生内核沙箱（6/10）与正式签名发版（5/10）三道临门一脚。",
+    "headline": "Wave-2 五路并发合入 main（81.0 / A-，+2.3 分），三大热点清零、9/14 维追平或领先 HF 中位",
+    "verdict": "Axon Soma（13 Crate + tests，107 .rs / 86,232 行，480/480 测试全绿，0 unsafe，clippy 0 告警）在 main@c015737 完成 Wave-2 五路并发合入并融合 30s 引导与独立单机模式：14 维 99→105/140（+6）、综合 78.7→81.0（A-），相对 8 家 HF 同行进化至 5 领先 · 4 同分 · 5 落后；只差真实 API 公开轨迹（3/10）、Windows 原生内核沙箱（6/10）与正式签名发版（5/10）。",
     "hfLinks": [
       {
         "label": "HF Harness Hub 组织",
@@ -50,55 +51,55 @@
   },
   "prevScores": {
     "核心工具与代码编辑": 7,
-    "协议与多模型适配": 8,
+    "协议与多模型适配": 9,
     "上下文压缩与缓存经济学": 9,
     "权限策略与审批门禁": 8,
-    "OS级沙箱隔离": 4,
+    "OS级沙箱隔离": 6,
     "会话持久化与时光机": 8,
     "扩展、MCP与Skills生态": 7,
     "多智能体与算力池协同": 6,
     "交互体验与多端覆盖": 7,
-    "无头自动化与Bench适配": 7,
+    "无头自动化与Bench适配": 8,
     "费用溯源与可观测账本": 9,
-    "跨会话记忆与自进化": 6,
-    "公开基准实证与HarnessTax": 2,
-    "分发成熟度与社区生态": 3
+    "跨会话记忆与自进化": 7,
+    "公开基准实证与HarnessTax": 3,
+    "分发成熟度与社区生态": 5
   },
   "indices": [
     {
       "name": "架构分层与零Unsafe纯净度",
       "weight": 20,
-      "score": 95,
+      "score": 98,
       "tone": "done",
-      "summary": "13 功能 Crate + tests 扩至 86 .rs / 72,489 行，全仓 0 unsafe、clippy -D warnings 零告警；2f899c2 已拆解 axon-live-cut/engine.rs，d6a966f 拆分 sandbox 子模块；待拆热点：bridge.rs (4,834L)、main.rs (1,981L)。"
+      "summary": "13 功能 Crate + tests 扩至 107 .rs / 86,232 行，全仓 0 unsafe、clippy -D warnings 零告警；bridge.rs (4,834L→8模块均<885L)、engine.rs (5模块)、app.js (3,354→928L)、soma-tui/main.rs 全部完成无损拆解。"
     },
     {
       "name": "上下文压缩与账本溯源",
       "weight": 20,
-      "score": 92,
+      "score": 93,
       "tone": "done",
-      "summary": "新增 100–200 轮长程压缩/缓存压测与零依赖 CSV/JSON 外部账单对账器（严格隔离 Real/Simulated）；扣分：仍待真实商业 API 账单误差 <1% 闭环验证。"
+      "summary": "100–200 轮长程压缩/缓存压测 + 零依赖 CSV/JSON 外部账单对账器 + 严格 Real/Simulated 溯源隔离 + Skills 提示体积防膨胀门禁；待真机商业账单误差 <1% 闭环。"
     },
     {
       "name": "14维Harness能力成熟度",
       "weight": 25,
-      "score": 71,
+      "score": 75,
       "tone": "doing",
-      "summary": "14 维实测总分 99 / 140（均分 7.07 / 10，71%，较 6a1609e 净增 +8）：4 项领先 HF 中位、3 项追平、7 项落后，半数维度达到或超过同行中位。"
+      "summary": "14 维实测总分 105 / 140（均分 7.50 / 10，75%，较 978c684 +6 / 较 6a1609e +14）：5 领先 · 4 同分 · 5 落后（9/14 维达标或领先 HF 中位）。"
     },
     {
       "name": "安全门禁与OS沙箱实效",
       "weight": 20,
-      "score": 80,
+      "score": 81,
       "tone": "done",
-      "summary": "d6a966f 补齐 Linux bwrap / macOS Seatbelt 策略生成与 Windows 零 unsafe 纵深防线（env 白名单/Junction/PS 拦截/树级清理，15 项红队全绿）；扣分：Windows 本地仍降级上报 degraded_reason，待接 4771 LPAC+Job。"
+      "summary": "三平台沙箱红队 15/15 全绿且 bridge 健康快照已诚实汇总 SandboxCapabilityMatrix 与 :4771 托管状态；扣分：Windows 本地仍上报 degraded_reason，待接 4771 LPAC+Job。"
     },
     {
       "name": "公开基准实证与分发生态",
       "weight": 15,
-      "score": 50,
+      "score": 52,
       "tone": "warn",
-      "summary": "packaging/tauri + release-desktop.yml 自动打包流水线与 Harbor/HarnessTax 离线烟雾 5/5 均已就绪；扣分：尚未产出真实 API 公开轨迹（3/10）与首个正式签名 Release tag（5/10）。"
+      "summary": "bf90ba3 加固 30s 引导/独立模式/脱敏诊断与 Tauri 销毁检查，Harbor/HarnessTax 离线烟雾 5/5 全通；扣分：仍缺真实 API 轨迹（3/10）与首个正式签名 Release tag（5/10）。"
     }
   ],
   "pillars": [
@@ -109,7 +110,7 @@
         "协议与多模型适配",
         "会话持久化与时光机"
       ],
-      "note": "fb8b734 加固四协议 SSE 后 axon-gateway 达 62 测试全绿（均分 8.00，较上轮 +0.33）。"
+      "note": "原子 multi_replace + 4 语言符号索引 + 63 测四协议网关（均分 8.33，较上轮 +0.33）。"
     },
     {
       "name": "上下文经济学与诚实账本",
@@ -117,7 +118,7 @@
         "上下文压缩与缓存经济学",
         "费用溯源与可观测账本"
       ],
-      "note": "新增 100–200 轮压测与 CSV/JSON 对账器，待真机账单闭环（均分 9.00，稳居最强护城河）。"
+      "note": "压缩护城河 + 账单对账器 + Skills 提示体积门禁（均分 9.00，稳居最强长板）。"
     },
     {
       "name": "权限审批与OS隔离边界",
@@ -125,7 +126,7 @@
         "权限策略与审批门禁",
         "OS级沙箱隔离"
       ],
-      "note": "d6a966f 补齐三平台防线与 15 项红队测试（均分 7.00，较上轮 +1.00）。"
+      "note": "三平台防线与 bridge 健康诚实矩阵就绪（均分 7.00，待接 4771 LPAC 消除降级）。"
     },
     {
       "name": "扩展、多端与算力池协同",
@@ -134,7 +135,7 @@
         "多智能体与算力池协同",
         "交互体验与多端覆盖"
       ],
-      "note": "双模 TUI/Desktop + stdio/http MCP 就绪；下一波待拆 bridge.rs 接 4771 Stage-2（均分 6.67）。"
+      "note": "Wave-2 三路齐发 +4 分，全线达到 8/10（均分 8.00，较上轮 +1.33）。"
     },
     {
       "name": "基准实证、进化与商业分发",
@@ -144,106 +145,106 @@
         "公开基准实证与HarnessTax",
         "分发成熟度与社区生态"
       ],
-      "note": "四路合入 + Tauri v2 打包拉升 +5 分（均分 5.75，较上轮 +1.25）；仅差真实 API 实跑与正式发版。"
+      "note": "evolver 已入主循环（8/10）；仅差真实 API 实跑与正式发版（均分 6.00，较上轮 +0.25）。"
     }
   ],
   "dims": [
     {
       "name": "核心工具与代码编辑",
-      "score": 7,
-      "evidence": "LocalWorkspaceOps 实现 list_files / read_file / search_text / write_file / run_command 五大核心工具，支持 unified diff 预览、>4 KiB 输出自动卸载到 ResultStore，以及后台进程树管理（128 KiB ring buffer）。",
-      "next": "补齐语义/AST 级精准编辑、批量 multi_replace 与 LSP 诊断联动，降低大文件 edit 返工率。",
-      "nextGate": "在 Terminal-Bench / SWE-bench 真实任务上验证编辑首击率与错误恢复。"
+      "score": 8,
+      "evidence": "a2d565e 落地原子多块 multi_replace（expected_occurrences 校验、行号提示锚点、CRLF/LF 原样保留、任意 hunk 失败整批零写入并返回最近似片段）、纯 Rust 四语言轻量符号索引（Rust/Python/TS/JS 骨架+起止行号）与定义加权搜索（.gitignore 栈 + 确定性截断）；tools_editing_e2e 25/25 全绿。",
+      "next": "补齐 LSP 诊断联动与语义级引用跳转，在真实任务集量化编辑首击率。",
+      "nextGate": "在 Terminal-Bench / SWE-bench 真实任务上验证多文件编辑首击率与 token 节省。"
     },
     {
       "name": "协议与多模型适配",
       "score": 9,
-      "evidence": "fb8b734 全面加固四协议（OpenAI Chat/Responses、Anthropic Messages、Gemini Native）流式 SSE：跨字节 UTF-8、\\r\\n 混排、注释行与超长帧上限保护；tool_calls/functionCall/tool_use 乱序分片安全拼接（零 panic、零 .unwrap()）；仅 pre-delta 允许重试与 CancelToken 即时中断；诚实解析 cached/reasoning usage。axon-gateway 测试由 25 扩充至 62 项全绿。",
+      "evidence": "fb8b734 + bf90ba3 四协议（OpenAI Chat/Responses、Anthropic Messages、Gemini Native）流式 SSE 抗畸形加固并新增单次 /models 连通探测；axon-gateway 测试 63/63 全绿。",
       "next": "在 3+ 家真实商业 API 与本地 Ollama 上完成同题集并发兼容性实测矩阵。",
       "nextGate": "产出跨供应商真实长流/工具调用回执兼容性报告（零未捕获解析故障）。"
     },
     {
       "name": "上下文压缩与缓存经济学",
       "score": 9,
-      "evidence": "2f899c2 将 axon-live-cut/src/engine.rs 拆分为 guard/planner/policy/stage_fold/engine 清晰模块并新增 axon-cache 与 axon-live-cut 的 100–200 轮长程压测（测试 20→22 / 7→9，ConfirmedWatermark 零回退、前缀指纹跨轮稳定）；因尚待真实商业账单验证，严守 9 分不虚涨。",
+      "evidence": "axon-live-cut 已拆分为 guard/planner/policy/stage_fold/engine 清晰模块并完成 100–200 轮长程压测（ConfirmedWatermark 零回退、前缀指纹稳定）；因尚待真实商业账单验证，严守 9 分不虚涨。",
       "next": "在真实长程商业 API 对话上量化压缩阈值 vs 缓存命中率与关键信息召回漏检率。",
       "nextGate": "产出与 Pi / Claude Code 同模型同题的真实缓存命中与实付字节对照。"
     },
     {
       "name": "权限策略与审批门禁",
       "score": 8,
-      "evidence": "支持 plan_only / safe_auto / auto_edit / ask_all 四档模式，.soma/permissions.json 细粒度规则与子命令拆分危险链拦截；write_file/run_command 经 pending_approvals 显式审批门禁并附统一 diff，密钥仅允许 api_key_env 引用。",
+      "evidence": "四档权限模式、.soma/permissions.json 细粒度规则与危险链拦截、pending_approvals 显式 diff 审批门禁；密钥仅允许 api_key_env 变量名引用。",
       "next": "补充细粒度命令参数白名单模板、目录级策略继承与审批历史审计回放 UI。",
       "nextGate": "用红队命令注入用例集（PowerShell/Bash 链路绕过）验证零误放行。"
     },
     {
       "name": "OS级沙箱隔离",
       "score": 6,
-      "evidence": "d6a966f 将沙箱拆分为 sandbox/{mod,capability,env,guard,unix}.rs 并加固 process_manager.rs：Linux bwrap 最小挂载/--unshare-net/--die-with-parent、macOS Seatbelt SBPL (deny default) 策略生成；Windows 在零 unsafe 内落地 env_clear()+白名单净化（剥离 API_KEY/TOKEN/SECRET）、NTFS Junction/重解析点/ADS/DOS 设备拦截、PowerShell 编码命令拦截及 taskkill /T /F 树级清理，15 项红队对抗测试全绿；Windows 本地仍诚实上报 degraded_reason（待接 4771 LPAC+Job），严守 6 分。",
-      "next": "通过 AxonManagedSandboxRouteSpec 将 Windows 隔离命令托管至 axon-rs :4771 原生 LPAC + AppContainer + Job Object 沙箱，并在 Linux/macOS CI 实跑 bwrap/sandbox-exec 冒烟。",
+      "evidence": "d6a966f 三平台沙箱模块 + 15 项红队对抗全绿，3090c55 已在 bridge 健康快照诚实汇总 SandboxCapabilityMatrix 与 :4771 托管可用性；Windows 本地仍诚实上报 degraded_reason，严守 6 分不虚涨。",
+      "next": "通过 AxonManagedSandboxRouteSpec 将 Windows 隔离命令托管至 axon-rs :4771 原生 LPAC + Job Object，并在 Linux/macOS CI 实跑 bwrap/sandbox-exec。",
       "nextGate": "Windows 端消除 degraded_reason 并实测阻断越界读写、凭据读取与未授权外联。"
     },
     {
       "name": "会话持久化与时光机",
       "score": 8,
-      "evidence": "axon-session 提供纯 Rust 追加式 JSONL 会话账本与 ConfirmedWatermark 重放；WorkspaceCheckpointStore 基于 SHA-256 内容寻址实现 /rewind（带 diff 预览）与 /fork 分支；支持按 seq 游标分页回溯。",
+      "evidence": "axon-session 追加式 JSONL 会话账本与 ConfirmedWatermark 重放、SHA-256 内容寻址 /rewind 与 /fork 分支；bridge/session_ops.rs 已独立拆出（738L）。",
       "next": "增加长会话索引加速、自动 checkpoint 清理配额与多端并发写锁校验。",
       "nextGate": "压测 1,000+ 轮长会话重启恢复时间与磁盘占用。"
     },
     {
       "name": "扩展、MCP与Skills生态",
-      "score": 7,
-      "evidence": "具备 Extension Contract v1、hooks.v1、mcp.stdio.v1 与远程流式 mcp.http.v1（含 Mcp-Session-Id），支持多层级 AGENTS.md/CLAUDE.md、渐进式 SKILL.md 目录 + load_skill 与自定义 .soma/commands/*.md（$ARGUMENTS）。",
-      "next": "提供插件/Skill 打包校验 CLI 与公开扩展模板库，降低第三方接入成本。",
-      "nextGate": "外部开发者可零改内核安装并跑通第三方 MCP + Skill 包。"
+      "score": 8,
+      "evidence": "d9f44da 新增 validate_skill_package / lint_skills_directory 静态校验与超长提示词体积门禁（防 HarnessTax 膨胀）；mcp_http 补齐 404/410 会话重握手、指数退避、SSE 帧上限与 Auth 脱敏；mcp_runtime 补齐重启退避与僵尸回收；hooks_runtime 硬超时与 block/error 分离；ecosystem_ext_e2e 全绿。",
+      "next": "提供公开第三方 MCP + Skill 包模板与一键安装校验 CLI。",
+      "nextGate": "外部开发者零改内核即可安装并跑通第三方 MCP + Skill 包。"
     },
     {
       "name": "多智能体与算力池协同",
-      "score": 6,
-      "evidence": "已预留 Stage-2 强类型 AxonMissionRequest / AxonPoolRaceHints DTO 与 127.0.0.1:4771 回环联动（状态/任务/Swarm 面板），支持基础子代理委派；但 Soma 自身尚未闭环满血 Mission/Steer/Race/Hedge 多路对冲编排与子代理预算刹车。",
-      "next": "完成 Stage-2 接入 axon-rs 4771 Mission/Steer/Race/Hedge，并吸取 HarnessTax 教训默认按需开启子代理避免 3× 无收益成本。",
-      "nextGate": "对比单代理 vs 按需派工在复杂任务上的墙钟加速与净实付成本。"
+      "score": 8,
+      "evidence": "5d338f2 将 engine.rs 拆为 engine/{mod,types,client,swarm,budget_guard}.rs，补齐 Stage-2 :4771 完整回环客户端（submit/status/steer/cancel/dispatch_with_race_hints/wait_jobs/apply_batch）及 HarnessTax 子代理成本刹车器（默认 SingleAgentFirst，超限自动熔断）；engine_stage2_e2e 22/22 全绿。",
+      "next": "在真实多卡/商业 API 复杂任务上对照单代理 vs 按需派工的端到端加速比与净实付成本。",
+      "nextGate": "产出 Stage-2 真实 4771 联调加速与零静默升档成本报告。"
     },
     {
       "name": "交互体验与多端覆盖",
-      "score": 7,
-      "evidence": "同一 soma-core 双端热切：纯 Rust ratatui soma-tui（side-by-side diff、@file 补全、/doctor、Usage 面板）与双模 soma-desktop（Studio ↔ Geek TUI Ctrl+Shift+T，纯 DOM 零 innerHTML，Responsive 至 848px），并补齐 DesktopServerHandle 窗口关闭通知辅助。",
-      "next": "补齐 IDE（VS Code / JetBrains）扩展/ACP 协议桥；拆分 ui/app.js（3,354 行）与 soma-tui/src/main.rs（1,981 行）提升维护性。",
-      "nextGate": "记录新用户零配置从安装到首轮对话成功的耗时与卡点。"
+      "score": 8,
+      "evidence": "bf90ba3 + c015737 落地 30s 模型引导弹窗（6 预设/行内探测/仅内存或本地安全保存）、独立单机模式、脱敏诊断复制、双语 /setup、沙箱边界胶囊与 Usage 溯源筛选；app.js（3,354→928L，拆 7 个零构建 JS，0 innerHTML）与 soma-tui/main.rs 均已完成模块化拆分，双端 --check 全通；因缺思考档位 UI、Edge 密码弹窗未彻底关闭与缺 IDE 桥，止步 8 分。",
+      "next": "补齐 Desktop/TUI reasoning_effort 与 thinking_budget_tokens 控件、关闭 Edge 保存密码弹窗，并规划 VS Code/ACP 轻量桥。",
+      "nextGate": "记录新用户零配置 30s 上手实测耗时与卡点。"
     },
     {
       "name": "无头自动化与Bench适配",
       "score": 8,
-      "evidence": "978c684 在 headless.rs 补齐机读 HarnessTax 关键指标（轮数、首轮提示词/前缀字节、累计/缓存/输出 token、provenance、工具调用与失败数、墙钟 ms），新增 benchmarks/harbor_soma_adapter.py 与 harnesstax_compare.py（零第三方依赖），headless_bench_e2e 8/8 与 5 道烟雾题全流程 5/5 跑通（3,388 ms）。",
-      "next": "接入真实 Harbor / Terminal-Bench 2.1 容器任务集并纳入 CI 定期烟雾回归。",
+      "evidence": "headless.rs 输出机读 HarnessTax 指标，配合 benchmarks/harbor_soma_adapter.py 与 harnesstax_compare.py 零依赖跑通 5 题烟雾（5/5）与 headless_bench_e2e 8/8。",
+      "next": "接入真实 Harbor / Terminal-Bench 2.1 容器任务集并纳入 CI 定期回归。",
       "nextGate": "在真实 Harbor/Terminal-Bench 容器环境完成端到端轨迹采集与评分回传。"
     },
     {
       "name": "费用溯源与可观测账本",
       "score": 9,
-      "evidence": "f567381 在 axon-budget/src/reconcile.rs 与 axon-observability/src/audit_reconcile.rs 新增零外部依赖 CSV/JSON 外部账单逐项对账器（时间窗/模型/请求 ID、总偏差率、未匹配与疑似漏记项、缓存实省），严格隔离 RealProviderReceipt 与 SimulatedMockServer（测试 18→22 / 15→17）；因尚缺真实商业账单误差 <1% 闭环，严守 9 分不虚涨。",
+      "evidence": "axon-budget/src/reconcile.rs 与 axon-observability/src/audit_reconcile.rs 提供零依赖 CSV/JSON 外部账单逐项对账器，严格隔离 RealProviderReceipt 与 SimulatedMockServer；因尚缺真实商业账单误差 <1% 闭环，严守 9 分不虚涨。",
       "next": "接入真实供应商导出 CSV 与 axon-rs 4771 槽位账本执行自动对账与超额熔断。",
       "nextGate": "完成至少一轮真实商业 API 账单误差 <1% 核对闭环。"
     },
     {
       "name": "跨会话记忆与自进化",
-      "score": 7,
-      "evidence": "33fbcea 在 axon-memory/src/evolver.rs 新增对标 Hermes 的离线轨迹自进化器（聚合高频失败/重试模式、生成带 candidate 状态/置信度/证据引用的候选记忆、强制 TrustTier 防升格、确定性验证门禁晋级/回退/去重淘汰），axon-memory 测试 10→16 全绿；因尚未接入 bridge.rs 实时主循环，止步 7 分。",
-      "next": "拆分 bridge.rs 后将 evolver 接入会话结束自动复盘与提示词/技能留出集回归门禁。",
+      "score": 8,
+      "evidence": "3090c55 通过 bridge/memory_evolve.rs（390L）将 axon-memory::evolver 正式接入会话主循环（从失败工具/重试事件提炼 candidate 候选教训，强制 TrustTier 不升格 + 确定性验证门禁晋级），配合 bridge_integration_v4 全栈验证全绿。",
+      "next": "增加基于留出集回归的自动技能/提示词演化报告与长期净收益量化曲线。",
       "nextGate": "在未见任务集上实测演化后候选记忆带来正向通过率或减轮收益。"
     },
     {
       "name": "公开基准实证与HarnessTax",
       "score": 3,
-      "evidence": "已建成可复现的 Harbor 适配器、HarnessTax 对比生成器与 5 道本地烟雾题，实测离线烟雾 5/5（pass@1 1.0，prompt 均 1,304.4B，cache 命中 49.44%）；但严格标注为 OFFLINE_MOCK_SMOKE / simulated_mock_server（is_real_api_run: false），仍缺任何真实模型公开基准轨迹，严守 3 分不虚高。",
-      "next": "P0：固定同一开源/商业模型，用 harnesstax_compare.py --mode real-api 与 Pi / OpenCode 同题实跑 Terminal-Bench / SWE-bench 子集，拿回首份真实 HarnessTax 账单报告。",
+      "evidence": "离线 Harbor 适配器、HarnessTax 对比生成器与 5 题烟雾（5/5）已就绪，但仍标记 OFFLINE_MOCK_SMOKE / simulated_mock_server（is_real_api_run: false），尚无真实 API 公开轨迹，严守 3 分不虚涨。",
+      "next": "P0：立即用已配好的真实 API 跑通 harnesstax_compare.py --mode real-api 与同模型基线对照，拿回首份真实轨迹报告。",
       "nextGate": "提交首份带完整 trajectory.jsonl 与真实 API 回执的公开基准对比报告。"
     },
     {
       "name": "分发成熟度与社区生态",
       "score": 5,
-      "evidence": "269d907 新增与根 GNU workspace 隔离的独立 packaging/tauri 桌面壳、纯标准库图标生成器（PNG/ICO）、docs/RELEASE-INSTALL.md 与 .github/workflows/release-desktop.yml（含 CI 门禁、可选 Authenticode/updater 签名、SHA256SUMS 与 Draft Release）；因尚未打出首个正式签名版本 tag 且缺外部用户安装数据，止步 5 分。",
-      "next": "在 MSVC/macOS/Linux Runner 实际跑通 release-desktop.yml 产物并发布首个正式签名 tag + 一键安装脚本。",
+      "evidence": "独立 packaging/tauri 桌面壳、纯标准库图标生成器与 release-desktop.yml 自动打包签名流水线已就绪（bf90ba3 进一步加固 Tauri 销毁检查与流水线容错）；因尚未打出首个正式签名 Release tag，严守 5 分不虚涨。",
+      "next": "推送 main 触发 GitHub Actions release-desktop.yml 产物并发布 v0.1.0 正式签名版。",
       "nextGate": "发布 v0.1.0 正式签名版并积累外部独立安装跑通记录。"
     }
   ],
@@ -1025,7 +1026,7 @@
       "unsafe": 0,
       "unwraps": "4",
       "hotspot": "src/lib.rs (359)",
-      "health": "+200轮压测",
+      "health": "200轮压测",
       "tone": "done"
     },
     {
@@ -1049,7 +1050,7 @@
       "unsafe": 0,
       "unwraps": "25",
       "hotspot": "src/reconcile.rs (1,200)",
-      "health": "+CSV/JSON对账",
+      "health": "CSV/JSON对账",
       "tone": "done"
     },
     {
@@ -1061,7 +1062,7 @@
       "unsafe": 0,
       "unwraps": "40",
       "hotspot": "src/evolver.rs (1,536)",
-      "health": "+自进化门禁",
+      "health": "已接主循环",
       "tone": "done"
     },
     {
@@ -1073,7 +1074,7 @@
       "unsafe": 0,
       "unwraps": "11",
       "hotspot": "src/audit_reconcile.rs (1,169)",
-      "health": "+溯源核账",
+      "health": "溯源核账",
       "tone": "done"
     },
     {
@@ -1085,7 +1086,7 @@
       "unsafe": 0,
       "unwraps": "13",
       "hotspot": "src/tests.rs (1,464)",
-      "health": "engine已拆",
+      "health": "模块整洁",
       "tone": "done"
     },
     {
@@ -1102,52 +1103,52 @@
     },
     {
       "name": "axon-gateway",
-      "layer": "L4 四协议流式抗故障",
+      "layer": "L4 四协议流式+探测",
       "files": 7,
-      "loc": 8139,
-      "tests": 62,
+      "loc": 8472,
+      "tests": 63,
       "unsafe": 0,
-      "unwraps": "0",
-      "hotspot": "src/openai.rs (1,919)",
-      "health": "62测·0 unwrap",
+      "unwraps": "5",
+      "hotspot": "src/tests.rs (1,997)",
+      "health": "63测·/models",
       "tone": "done"
     },
     {
       "name": "soma-core",
-      "layer": "L4.5 Bridge/沙箱/Headless",
-      "files": 26,
-      "loc": 30413,
-      "tests": 145,
+      "layer": "L4.5 全拆分核（8+5子模块）",
+      "files": 41,
+      "loc": 42545,
+      "tests": 229,
       "unsafe": 0,
-      "unwraps": "609 (多为测试)",
-      "hotspot": "src/bridge.rs (4,834)",
-      "health": "bridge待拆",
-      "tone": "warn"
+      "unwraps": "619 (多为测试)",
+      "hotspot": "src/tests.rs (5,518)",
+      "health": "bridge已拆清",
+      "tone": "done"
     },
     {
       "name": "soma-tui",
-      "layer": "L5 纯 Rust Ratatui 终端",
-      "files": 8,
-      "loc": 6682,
-      "tests": 21,
+      "layer": "L5 纯 Rust 终端（已拆）",
+      "files": 14,
+      "loc": 7069,
+      "tests": 25,
       "unsafe": 0,
       "unwraps": "19",
-      "hotspot": "src/main.rs (1,981)",
-      "health": "主文件偏大",
-      "tone": "doing"
+      "hotspot": "src/app.rs (1,530)",
+      "health": "/setup+拆模块",
+      "tone": "done"
     },
     {
       "name": "soma-desktop",
-      "layer": "L5 双模桌面壳+Tauri打包",
+      "layer": "L5 双模桌面+30s引导",
       "files": 6,
-      "loc": 2497,
-      "tests": 12,
+      "loc": 3388,
+      "tests": 15,
       "unsafe": 0,
-      "unwraps": "8",
-      "hotspot": "ui/app.js (3,354)",
-      "health": "+Tauri CI",
-      "tone": "doing",
-      "extraNote": "+5 UI 文件 / +7,084 行 + packaging/tauri"
+      "unwraps": "10",
+      "hotspot": "ui/panels.js (1,037)",
+      "health": "7JS·0 innerHTML",
+      "tone": "done",
+      "extraNote": "10 UI 文件 / 8,167 行 + packaging/tauri"
     },
     {
       "name": "tests",
@@ -1163,115 +1164,107 @@
     }
   ],
   "retrospective": {
-    "updatedAt": "2026-12-26 · feat/soma-harness-v3 @ 978c684（4 路零冲突合入）",
+    "updatedAt": "2026-12-26 · main @ c015737（Wave-2 五路并发线性合入）",
     "wins": [
       {
-        "tag": "4路并发合入",
-        "title": "零冲突线性栈 6 提交，测试 304 → 388 (+84 项) 全绿",
-        "detail": "独立 Worktree 并行完成 Gateway 加固、轨迹自进化器、账单对账器、live-cut 拆分与压测、OS 沙箱红队与 HarnessTax 评测套件；fmt/clippy -D warnings 0 告警，全仓 0 unsafe。"
+        "tag": "架构里程碑",
+        "title": "三大单文件热点全部清零，测试 388 → 480 (+92 项) 全绿",
+        "detail": "bridge.rs (4,834L) 拆为 8 子模块（均 <885L），engine.rs 拆为 5 子模块，app.js (3,354→928L) 拆为 7 个零构建 JS（0 innerHTML），soma-tui/main.rs 亦完成拆解；0 unsafe、clippy 0 告警。"
       },
       {
-        "tag": "四协议韧性",
-        "title": "axon-gateway 扩至 62 测试、零 unwrap 零 panic",
-        "detail": "覆盖跨字节 UTF-8、分片乱序 tool_calls、注释行/超长帧保护、仅 pre-delta 重试 + CancelToken 即时取消与诚实 usage 溯源解析。"
+        "tag": "工具与索引",
+        "title": "原子多块编辑 + 四语言符号索引落地（25/25 测试）",
+        "detail": "multi_replace 支持 expected_occurrences、行号提示与 CRLF/LF 原样保留，失败整批零写入并返回最近似片段；纯 Rust 骨架索引大幅降低大文件全量读取税。"
       },
       {
-        "tag": "沙箱跃升",
-        "title": "OS 沙箱 4 → 6（+2），15 项红队对抗全绿",
-        "detail": "Linux bwrap + macOS Seatbelt 策略生成就绪；Windows 零 unsafe 内落地 env 白名单净化、NTFS Junction/ADS 拦截、PowerShell 编码拦截与树级超时强杀，并保留 4771 LPAC 诚实接口。"
+        "tag": "4771 满血闭环",
+        "title": "Stage-2 算力池客户端 + HarnessTax 成本刹车器（22/22）",
+        "detail": "打通 submit/steer/cancel/race_hints/wait_jobs/apply_batch 回环客户端；默认 SingleAgentFirst 防 3.0× 子代理成本税，超阈值自动熔断并零静默升档。"
       },
       {
-        "tag": "核账与进化",
-        "title": "离线轨迹自进化器 + CSV/JSON 账单对账器落地",
-        "detail": "axon-memory/evolver.rs 对标 Hermes 实现候选教训门禁晋级/回退；axon-budget/observability 实现零依赖外部账单逐项核账并硬隔离 Real/Simulated。"
+        "tag": "生态与韧性",
+        "title": "Skill 静态检查/提示体积门禁 + HTTP MCP 会话重握手",
+        "detail": "拦截臃肿 Skill 提示词与路径穿越，补齐 MCP 404/410 重握手、退避与 Hooks 硬超时，ecosystem_ext_e2e 全绿。"
       },
       {
-        "tag": "基准基建",
-        "title": "Harbor 适配器与 HarnessTax 5 题烟雾全通（5/5）",
-        "detail": "soma-core run 输出标准机读 HarnessTax 指标；offline-mock 烟雾 3,388ms 跑通，并严格标记 OFFLINE_MOCK_SMOKE / simulated_mock_server。"
+        "tag": "主循环接线",
+        "title": "evolver 正式接入 bridge 主循环 + 沙箱矩阵诚实汇总",
+        "detail": "bridge/memory_evolve.rs 将失败/重试轨迹沉淀为受 TrustTier 保护的候选教训；健康快照诚实展示三平台沙箱能力矩阵与 :4771 可用性。"
       },
       {
-        "tag": "原生分发",
-        "title": "packaging/tauri 与 GitHub Actions 自动打包流水线就绪",
-        "detail": "独立隔离 Tauri v2 壳（不污染根 GNU Cargo.lock）、纯标准库图标生成、CI 门禁 + 可选签名 + SHA256SUMS + Draft Release 全套配置到位。"
+        "tag": "体验跃升",
+        "title": "30s 模型引导弹窗、独立单机模式与脱敏诊断融合",
+        "detail": "完整融合 bf90ba3（6 预设/行内 /models 探测/仅内存或本地安全保存/双语 /setup）与 Wave-1 沙箱边界胶囊、Usage 溯源筛选。"
       }
     ],
     "gaps": [
       {
         "prio": "P0",
-        "title": "公开基准真实 API 实跑仍为零（3/10，最大差距 -5）",
-        "detail": "离线烟雾 5/5 已通，但 is_real_api_run 仍为 false；必须固定同一商业/开源模型用 --mode real-api 与 Pi / OpenCode 实跑首份真实 HarnessTax 轨迹报告。"
+        "title": "公开基准真实 API 轨迹仍为零（3/10，最大差距 -5）",
+        "detail": "三轮自进化已把工程底座推到 81.0 / A-，但只要 is_real_api_run 仍为 false，真实竞争力就缺少硬账单背书。"
       },
       {
         "prio": "P0",
-        "title": "Windows 本地零 unsafe 沙箱仍有内核隔离缺口（6/10，落后 Codex -3）",
-        "detail": "需在拆分 bridge.rs 后通过 AxonManagedSandboxRouteSpec 托管执行至 axon-rs :4771 原生 LPAC + Job Object，彻底消除 Windows degraded_reason。"
+        "title": "Windows 本地仍缺原生内核沙箱（6/10，落后 Codex -3）",
+        "detail": "需实际接线并验证 axon-rs :4771 原生 LPAC + Job Object 托管执行，消除 degraded_reason。"
       },
       {
         "prio": "P1",
-        "title": "bridge.rs (4,834L) 仍是解锁剩余维度的唯一大热点",
-        "detail": "拆分 bridge/{tools,approvals,mcp_skills,swarm_engine,memory}.rs 后，即可把维度 1/4/7/8/12 主循环接线（含 evolver 实时闭环与 4771 托管沙箱）全速并行。"
+        "title": "Tauri v2 正式签名版本 tag 尚未发布（5/10，落后 -3.5）",
+        "detail": "需推送 main 触发 GitHub Actions release-desktop.yml 并实测三平台安装包与 SHA256SUMS。"
       },
       {
         "prio": "P1",
-        "title": "Tauri v2 尚未打出首个正式签名版本 tag（5/10）",
-        "detail": "流水线已写好，需在 GitHub Actions MSVC/macOS/Linux Runner 实际跑通产物、发布 v0.1.0 正式 tag 并验证零配置首装。"
-      },
-      {
-        "prio": "P1",
-        "title": "账单对账器与长程压缩尚缺真实商业 CSV 误差 <1% 闭环",
-        "detail": "虽已有离线对账器与 100–200 轮压测，但坚持未核真账不涨分的诚实纪律（维持 9/9）。"
+        "title": "Desktop 思考档位 UI 与 Edge「保存密码？」弹窗待修",
+        "detail": "后端 4 协议已支持 reasoning_effort / thinking_budget_tokens，但 gateway_drawer 尚未暴露控件；#gw-api-key 仍为 type=\"password\" 且 launcher 未关密码管理器。"
       },
       {
         "prio": "P2",
-        "title": "ui/app.js (3,354L) / main.rs (1,981L) 维护性与 IDE 桥缺口",
-        "detail": "需拆分桌面 UI 模块，后续补齐 VS Code / JetBrains 轻量扩展或 ACP 协议桥。"
+        "title": "IDE（VS Code / JetBrains）扩展或 ACP 协议桥待规划",
+        "detail": "补齐最后一公里编辑器内工作流，向 Cline / Claude Code 看齐。"
       }
     ],
     "actions": [
       {
         "prio": "P0",
         "tone": "bad",
-        "title": "跑通首轮真实 API HarnessTax 对照（3→6+）",
-        "detail": "使用已完成验证的 harnesstax_compare.py，切换 --mode real-api 对比 Soma 与同模型基线，产带真实回执的报告。",
-        "cmd": "python -I -B -X utf8 \"d:\\DSH program\\axon-soma\\benchmarks\\harnesstax_compare.py\" --mode real-api --tasks-dir \"d:\\DSH program\\axon-soma\\benchmarks\\smoke_tasks\""
+        "title": "用真实 API 跑通首轮 HarnessTax 对照（3→6+）",
+        "detail": "在终端设置 OPENAI_API_KEY / SOMA_RELAY_API_KEY 后执行 --mode real-api，拿回首份 is_real_api_run: true 的真实报告。",
+        "cmd": "python -I -B -X utf8 \"d:\\DSH program\\axon-soma\\benchmarks\\harnesstax_compare.py\" --mode real-api --tasks-dir \"d:\\DSH program\\axon-soma\\benchmarks\\smoke_tasks\" --output-dir \"d:\\DSH program\\axon-soma\\benchmarks\\out-real-api\""
       },
       {
         "prio": "P0",
         "tone": "warn",
-        "title": "拆分 bridge.rs 并接线 4771 LPAC 托管沙箱与 evolver 实时闭环",
-        "detail": "把 4,834 行 bridge.rs 按职责拆解为 5 个子模块，一次解锁维度 1/4/5/7/8/12 的主循环接线。",
-        "cmd": "cargo test --manifest-path \"d:\\DSH program\\axon-soma\\Cargo.toml\" --test sandbox_redteam_e2e --locked --offline"
+        "title": "补齐 Desktop 思考档位/预算控件 + 根治「保存密码？」弹窗",
+        "detail": "在 gateway_drawer.js/index.html 暴露 reasoning_effort 与 thinking_budget_tokens，将 Key 框改为 -webkit-text-security 并关闭 launcher 密码管理器。",
+        "cmd": "cargo test --manifest-path \"d:\\DSH program\\axon-soma\\Cargo.toml\" -p soma-desktop --locked --offline"
       },
       {
         "prio": "P1",
         "tone": "info",
-        "title": "用真实供应商 CSV 跑通账单对账误差 <1% 闭环",
-        "detail": "依托已合入的 axon-budget/src/reconcile.rs 与 axon-observability/src/audit_reconcile.rs 完成首轮真账核对。",
-        "cmd": "cargo test --manifest-path \"d:\\DSH program\\axon-soma\\Cargo.toml\" -p axon-budget -p axon-observability --locked --offline"
+        "title": "推送 main 触发 release-desktop.yml 发布首个 v0.1.0 正式版（5→7+）",
+        "detail": "在 MSVC/macOS/Linux Runner 实跑签名安装包与 SHA256SUMS 校验。",
+        "cmd": "git -C \"d:\\DSH program\\axon-soma\" log --oneline -n 8"
       },
       {
         "prio": "P1",
         "tone": "doing",
-        "title": "触发 GitHub Actions release-desktop.yml 并发布首个正式版 tag（5→7+）",
-        "detail": "在三平台 Runner 实测 Tauri v2 签名安装产物并校验 SHA256SUMS。",
-        "cmd": "git -C \"d:\\DSH program\\axon-soma\" log --oneline -n 8"
+        "title": "接线 :4771 LPAC+Job 托管沙箱消除 Windows degraded_reason（6→8+）",
+        "detail": "依托已拆分的 bridge/swarm_engine.rs 与 sandbox/capability.rs 在线验证内核级越权阻断。",
+        "cmd": "cargo test --manifest-path \"d:\\DSH program\\axon-soma\\Cargo.toml\" --test sandbox_redteam_e2e --locked --offline"
       }
     ],
     "keepVsCut": {
       "keep": [
-        "保留并放大：纯 Rust 零 unsafe + 零额外依赖构建（--locked --offline）",
-        "保留并放大：axon-live-cut 已拆模块 + 100–200 轮长程压测护城河",
-        "保留并放大：RealProviderReceipt / Simulated 硬隔离 + 零依赖 CSV/JSON 对账器",
-        "保留并放大：四协议 62 测试抗故障网关 + 无头 HarnessTax 适配器出口",
-        "保留并放大：三平台沙箱诚实探针契约（严禁用户态冒充内核态）"
+        "保留并放大：纯 Rust 零 unsafe + 零额外依赖构建（107 .rs / 480 测试全绿）",
+        "保留并放大：SingleAgentFirst 成本刹车器 + 原子 multi_replace + 四语言符号索引",
+        "保留并放大：Real/Simulated 硬隔离账本 + 零依赖 CSV/JSON 对账器",
+        "保留并放大：30s 引导 + 独立单机模式 + 纯 DOM 零 innerHTML 安全基线"
       ],
       "cut": [
-        "克制/暂缓：不要默认常驻开启多子代理（对齐 HarnessTax 3.0× 成本教训）",
-        "克制/暂缓：在未拿到真实 API 轨迹报告前，不继续堆砌离线 mock 指标刷分",
-        "收口/止损：不再维护 axon-rs/axon-client-foundation 与 axon-soma 双份分叉副本",
-        "暂缓：在 bridge.rs 拆分与正式版发版前，不盲目扩张移动端/社交网关",
-        "暂缓：不自造 V8/JS code-mode 解释器，坚持纯 Rust 强类型边界"
+        "克制/暂缓：在拿到真实 API HarnessTax 轨迹前，停止纯离线 mock 指标堆砌",
+        "克制/暂缓：保持默认单代理极简核，严禁默认常驻开子代理（防 3.0× 成本税）",
+        "收口/止损：不再维护 axon-rs/axon-client-foundation 分叉副本，保持 axon-soma 唯一真源"
       ]
     }
   }
