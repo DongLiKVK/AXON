@@ -329,6 +329,14 @@ fn prepare_cargo(
 }
 
 fn copy_registry(source: &Path, home: &Path) -> io::Result<bool> {
+    let src = env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".cargo")))
+        .ok_or_else(|| io::Error::other("missing Cargo cache"))?;
+    copy_registry_from(source, &src, home)
+}
+
+fn copy_registry_from(source: &Path, src: &Path, home: &Path) -> io::Result<bool> {
     const REGISTRY: &str = "index.crates.io-1949cf8c6b5b557f";
     let lock = fs::read_to_string(source.join("Cargo.lock"))?;
     let lock = lock.parse::<toml::Table>().map_err(io::Error::other)?;
@@ -336,12 +344,9 @@ fn copy_registry(source: &Path, home: &Path) -> io::Result<bool> {
         .get("package")
         .and_then(toml::Value::as_array)
         .ok_or_else(|| io::Error::other("invalid Cargo.lock packages"))?;
-    let src = env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".cargo")))
-        .ok_or_else(|| io::Error::other("missing Cargo cache"))?;
     let index = Path::new("registry/index").join(REGISTRY);
     let cache = Path::new("registry/cache").join(REGISTRY);
+    let src_root = Path::new("registry/src").join(REGISTRY);
     fs::create_dir_all(home.join(&index))?;
     fs::create_dir_all(home.join(&cache))?;
     fs::write(
@@ -396,6 +401,18 @@ fn copy_registry(source: &Path, home: &Path) -> io::Result<bool> {
                 }
                 mirror(&src.join(&rel), &dest)?;
             }
+        }
+        // Mirror already-unpacked verified crate sources so Cargo never needs to
+        // invoke tar::Entry::unpack_in (which calls canonicalize/GetFinalPathNameByHandleW
+        // and fails with ACCESS_DENIED inside Windows Server LPAC).
+        let unpacked = src_root.join(format!("{name}-{version}"));
+        let src_unpacked = src.join(&unpacked);
+        let dest_unpacked = home.join(&unpacked);
+        if !dest_unpacked.exists()
+            && src_unpacked.is_dir()
+            && src_unpacked.join(".cargo-ok").is_file()
+        {
+            mirror(&src_unpacked, &dest_unpacked)?;
         }
     }
     Ok(needs_cc)
@@ -467,5 +484,70 @@ socket.on('error', e => {
             .unwrap();
         assert!(st.success() && out.contains("isolated"), "{st:?} {out}");
         assert_eq!(fs::read_to_string(secret).unwrap(), "host");
+    }
+
+    #[test]
+    fn copy_registry_mirrors_unpacked_src_with_cargo_ok_and_skips_incomplete() {
+        const REG: &str = "index.crates.io-1949cf8c6b5b557f";
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let host_cargo = tmp.path().join("host-cargo");
+        let sandbox_cargo = tmp.path().join("sandbox-cargo");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&sandbox_cargo).unwrap();
+
+        fs::write(
+            project.join("Cargo.lock"),
+            r#"version = 4
+
+[[package]]
+name = "cc"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "partial"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#,
+        )
+        .unwrap();
+
+        let cache_dir = host_cargo.join("registry/cache").join(REG);
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(cache_dir.join("cc-1.15.0.crate"), b"cc-tarball").unwrap();
+        fs::write(cache_dir.join("partial-0.2.0.crate"), b"partial-tarball").unwrap();
+        fs::write(cache_dir.join("unlisted-9.9.9.crate"), b"ignored").unwrap();
+
+        let src_dir = host_cargo.join("registry/src").join(REG);
+        let cc_src = src_dir.join("cc-1.15.0");
+        fs::create_dir_all(cc_src.join("src")).unwrap();
+        fs::write(cc_src.join(".cargo-ok"), r#"{"v":1}"#).unwrap();
+        fs::write(cc_src.join("src/lib.rs"), "pub fn ok() {}").unwrap();
+
+        // Missing `.cargo-ok`: must NOT be mirrored into registry/src.
+        let partial_src = src_dir.join("partial-0.2.0");
+        fs::create_dir_all(&partial_src).unwrap();
+        fs::write(partial_src.join("Cargo.toml"), "[package]\n").unwrap();
+
+        // Unlisted package with `.cargo-ok`: must NOT be mirrored.
+        let unlisted_src = src_dir.join("unlisted-9.9.9");
+        fs::create_dir_all(&unlisted_src).unwrap();
+        fs::write(unlisted_src.join(".cargo-ok"), r#"{"v":1}"#).unwrap();
+
+        let needs_cc = copy_registry_from(&project, &host_cargo, &sandbox_cargo).unwrap();
+        assert!(needs_cc);
+
+        let dest_src = sandbox_cargo.join("registry/src").join(REG);
+        let dest_cache = sandbox_cargo.join("registry/cache").join(REG);
+        assert!(dest_src.join("cc-1.15.0/.cargo-ok").is_file());
+        assert_eq!(
+            fs::read_to_string(dest_src.join("cc-1.15.0/src/lib.rs")).unwrap(),
+            "pub fn ok() {}"
+        );
+        assert!(!dest_src.join("partial-0.2.0").exists());
+        assert!(dest_cache.join("partial-0.2.0.crate").is_file());
+        assert!(!dest_src.join("unlisted-9.9.9").exists());
+        assert!(!dest_cache.join("unlisted-9.9.9.crate").exists());
     }
 }

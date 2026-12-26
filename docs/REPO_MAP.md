@@ -16,7 +16,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-pool` | `crates` | 79 | 41421 | core, provider, router, security, store | `-p axon-pool --lib` |
 | `axon-provider` | `crates` | 7 | 2041 | - | `-p axon-provider --lib` |
 | `axon-router` | `crates` | 6 | 2787 | - | `-p axon-router --lib` |
-| `axon-sandbox` | `crates` | 7 | 3042 | - | `-p axon-sandbox --lib` |
+| `axon-sandbox` | `crates` | 7 | 3059 | - | `-p axon-sandbox --lib` |
 | `axon-security` | `crates` | 7 | 3163 | core | `-p axon-security --lib` |
 | `axon-store` | `crates` | 18 | 8421 | core | `-p axon-store --lib` |
 | `axon-swarm` | `crates` | 17 | 7708 | bench, core, security, store | `-p axon-swarm --lib` |

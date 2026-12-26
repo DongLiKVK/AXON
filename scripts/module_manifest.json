@@ -195,7 +195,7 @@
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib",
       "file_count": 7,
-      "prod_lines": 3042,
+      "prod_lines": 3059,
       "protected_tests": [
         "crates/axon-sandbox/tests/cargo_native.rs",
         "crates/axon-sandbox/tests/lpac_contract_boundaries.rs",
@@ -4599,13 +4599,13 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 797,
+      "budget_headroom": 780,
       "crate": "axon-sandbox",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib",
       "invariants": [],
       "path": "crates/axon-sandbox/src/lib.rs",
-      "prod_lines": 403,
+      "prod_lines": 420,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Process isolation for Windows test snapshots. No host path is granted new permissions."
