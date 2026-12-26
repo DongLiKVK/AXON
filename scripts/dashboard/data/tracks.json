@@ -37,12 +37,12 @@
       "repoUrl": "https://github.com/DongLiKVK/AXON",
       "license": "Apache-2.0 / Commercial",
       "goal": "少花套餐费、稳态高并发、零 unsafe 扩散与可证明预算账本",
-      "focus": "CI #51946228099 全绿 + :4771 已热切 1977a9e，待打 v0.2.0 tag 与公开仓库",
+      "focus": "v0.2.0 已正式发布并公开，待 Day 2 账单终审与协同客户端 H2H",
       "deepLinks": [
-        { "label": "架构全景", "goSub": "architecture:layers" },
-        { "label": "健康与 17 维", "goSub": "quality:overview" },
-        { "label": "迭代与想法", "goSub": "journal:iterations" },
-        { "label": "历史档案", "goSub": "archive:rounds" }
+        { "label": "引擎架构", "goSub": "engine/arch" },
+        { "label": "健康与 17 维", "goSub": "engine/quality" },
+        { "label": "引擎迭代", "goSub": "engine/iterations" },
+        { "label": "验收与档案", "goSub": "engine/archive" }
       ],
       "milestones": [
         {
@@ -82,19 +82,13 @@
         },
         {
           "id": "e6",
-          "title": "正式发布 v0.2.0 签名标签与公开仓库",
-          "status": "待推进",
-          "progress": 40,
-          "detail": "release.yml 与 SHA-256 校验安装器已就绪；待 CI 全绿后打 tag、热切 :4771 并切换 GitHub Public。"
+          "title": "正式发布 v0.2.0 Release 并公开仓库",
+          "status": "已完成",
+          "progress": 100,
+          "detail": "Release #51958731252 全绿上线（Win/Linux 包 + SHA256SUMS.txt），DongLiKVK/AXON 已切 PUBLIC。"
         }
       ],
       "actions": [
-        {
-          "prio": "P1",
-          "title": "打并推送 v0.2.0 tag 触发 release.yml，再切换仓库 Public",
-          "detail": "CI #51946228099 与本地预检均通过；先走 SHA256SUMS 校验发版，EV 签名后续补齐。",
-          "cmd": "git tag -a v0.2.0 -m \"AXON Rust v0.2.0\" && git push origin v0.2.0"
-        },
         {
           "prio": "P1",
           "title": "等待 Day 2 Google 官方结算 CSV 出账并走 audit.mjs 终审",
@@ -103,8 +97,14 @@
         },
         {
           "prio": "P2",
+          "title": "按需将本机 :4771 热切至含 1252117 修复的 v0.2.0",
+          "detail": "Release #51958731252 已公开；空闲时可重建替换本地守护进程。",
+          "cmd": "cargo build --release --locked --bin axon"
+        },
+        {
+          "prio": "P2",
           "title": "v0.3.0 企业加固（已延后）：全局配额 / 断电注入 / L3 VM",
-          "detail": "不阻塞 v0.2.0 发版，待首批外部反馈后开启。",
+          "detail": "待首批外部反馈后开启。",
           "cmd": "pwsh -File scripts/install.ps1 --help"
         }
       ]
@@ -122,10 +122,9 @@
       "goal": "纯 Rust 同核双端、零 unsafe、真实沙箱隔离与极低 HarnessTax",
       "focus": "推送领先提交触发 Release CI + 真实 API 15 题 H2H 对照实测",
       "deepLinks": [
-        { "label": "Soma 14 维评测", "goSub": "soma:peers" },
-        { "label": "Soma 概览", "goSub": "soma:overview" },
-        { "label": "客户端架构", "goSub": "architecture:layers" },
-        { "label": "引擎联动", "goSub": "overview:engine" }
+        { "label": "客户端架构", "goSub": "client/arch" },
+        { "label": "Harness 14 维", "goSub": "client/harness" },
+        { "label": "客户端迭代", "goSub": "client/iterations" }
       ],
       "milestones": [
         {
@@ -213,9 +212,9 @@
       "goal": "零 CDN 零 innerHTML 严格 CSP、诚实溯源口径、双语透明可复验",
       "focus": "提交工作树改动并绑定远端仓库 + 接入真实 H2H 与 v0.1.0 发布包",
       "deepLinks": [
-        { "label": "Soma 14 维评测", "goSub": "soma:peers" },
-        { "label": "客户端线主页", "goSub": "overview:client" },
-        { "label": "三线总控", "goSub": "overview:all" }
+        { "label": "官网架构", "goSub": "site/arch" },
+        { "label": "榜单与分发", "goSub": "site/data" },
+        { "label": "官网迭代", "goSub": "site/iterations" }
       ],
       "modules": [
         { "path": "public/", "role": "零构建静态门户（index.html / styles.css / i18n.js / app.js / charts.js / og-card.png）" },

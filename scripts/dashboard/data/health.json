@@ -1,16 +1,16 @@
 {
-  "evaluatedAt": "2026-12-26 21:52 (UTC+9)",
-  "commit": "1977a9e",
-  "fullCommit": "1977a9e372d156e6e2340153bc13cfa56f70db70",
-  "describe": "v0.2.0-ready (12 crates, CI #51946228099 green)",
+  "evaluatedAt": "2026-12-26 23:38 (UTC+9)",
+  "commit": "1252117",
+  "fullCommit": "12521177296b4f683f9c3294ec82c1871190b8d0",
+  "describe": "v0.2.0 (PUBLIC, Release #51958731252 green)",
   "binarySha256": "a8ea25b5005e7d408b2f9cbeea371b2f2e48eb6b702bd220cdb1c9ada2face95",
   "overallScore": 91.5,
   "grade": "A",
-  "verdict": "截至 main@1977a9e（91.5 / A，17 维严格维持 136/170 零虚涨）：origin/main 已推且双轨 CI #51946228099 全绿，:4771 已热切至 1977a9e（PID 20372）；12 crate 纯引擎、prod=0、inline_test=0、long_fn=18、unwrap=0。待打 v0.2.0 tag 与切换 GitHub Public。",
-  "headline": "v0.2.0 就绪（91.5 / A）：CI 全绿 + :4771 已热切至 1977a9e，待打标公开",
+  "verdict": "v0.2.0 已正式发布并公开（DongLiKVK/AXON PUBLIC，91.5 / A，17 维严守 136/170）：Release #51958731252 全绿（含排除槽位 pending 竞速修复 1252117），双平台安装包与 SHA256SUMS.txt 已上线；:4771 已热切 1977a9e（待空闲顺手切至 1252117）。",
+  "headline": "v0.2.0 已正式发布并开源（91.5 / A）：双平台安装包上线，待 Day 2 账单终审",
   "violations": 0,
   "retrospective": {
-    "updatedAt": "2026-12-26 21:52 · main@1977a9e",
+    "updatedAt": "2026-12-26 23:38 · v0.2.0 (1252117)",
     "wins": [
       {
         "tag": "30 轮免费池自举",
@@ -89,19 +89,19 @@
     ],
     "gaps": [
       {
-        "prio": "P2",
-        "title": "v0.2.0 正式发版与外部留存验证（4/10）",
-        "detail": "1977a9e 已推且 CI #51946228099 全绿，:4771 已热切（PID 20372）；先走 SHA256SUMS 发 v0.2.0 tag 并切换 Public，EV 签名留待后续补齐。"
-      },
-      {
         "prio": "P1",
         "title": "多商业供应商与多日长周期成本复测（7→9）",
         "detail": "Day 2 Google 官方直连 Track 2 已跑完，待出账导出 CSV 走 audit.mjs 终审（7→8）；后续补跨供应商复测与 Swarm v0→v2 核账。"
       },
       {
         "prio": "P2",
+        "title": "外部留存与 EV 代码签名证书（v0.2.0 已公开）",
+        "detail": "v0.2.0 已走 SHA256SUMS 正式发布并公开仓库；后续积累外部安装留存并按需配置 WINDOWS_CERTIFICATE。"
+      },
+      {
+        "prio": "P2",
         "title": "跨进程全局急停、磁盘配额与 L3 VM 隔离（已延至 v0.3.0）",
-        "detail": "Windows LPAC+Job 已达 9/10 零降级，够 v0.2.0 发版；跨运行配额、断电级注入与 L3 VM 明确列为 v0.3.0 企业加固项。"
+        "detail": "Windows LPAC+Job 已达 9/10 零降级；跨运行配额、断电级注入与 L3 VM 列为 v0.3.0 企业加固项。"
       }
     ]
   },
@@ -139,7 +139,7 @@
       "weight": 15,
       "score": 90,
       "tone": "done",
-      "summary": "1977a9e 已推 origin/main，Windows 双轨 CI #51946228099 全绿，race_* 已由 d8084e9 修复，:4771 已热切至新 release（PID 20372），axon_memory.py verify 一致。扣分：待打 v0.2.0 tag 与切换 GitHub Public。"
+      "summary": "v0.2.0 已在 1252117 正式发布并公开（Release #51958731252 4/4 全绿，Win/Linux 包与 SHA256SUMS.txt 上线），GitHub 仓库已切 PUBLIC；修复并发排除槽位 pending 误拒生产 Bug。扣分：EV 签名证书与外部留存待补。"
     }
   ],
   "pillars": [
@@ -341,13 +341,6 @@
     {
       "prio": "P1",
       "tone": "todo",
-      "title": "推送 v0.2.0 tag 触发 release.yml 并切换仓库 Public",
-      "detail": "CI #51946228099 全绿且本地预检已过；先走 SHA256SUMS 校验发版，签名证书后续补齐。",
-      "cmd": "git tag -a v0.2.0 -m \"AXON Rust v0.2.0\" && git push origin v0.2.0"
-    },
-    {
-      "prio": "P1",
-      "tone": "todo",
       "title": "等 Day 2 Google 官方结算 CSV 出账并终审（7→8）",
       "detail": "导出 2026/12/26 单日 CSV 走未改动 audit.mjs；后续再补 Swarm v0→v2 CSV 核账。",
       "cmd": "python -I -B -X utf8 scripts/remote_test.py --mode linux"
@@ -355,8 +348,15 @@
     {
       "prio": "P2",
       "tone": "todo",
-      "title": "v0.3.0 企业加固（已明确延后）：全局配额 / 断电注入 / L3 VM",
-      "detail": "不阻塞 v0.2.0 与 Soma v0.1.0 发版，待首批外部反馈后启动。",
+      "title": "按需将本机 :4771 热切至含 1252117 修复的 v0.2.0",
+      "detail": "Release #51958731252 已发版公开；空闲时可重建替换本地守护进程以带上 race pending 修复。",
+      "cmd": "cargo build --release --locked --bin axon"
+    },
+    {
+      "prio": "P2",
+      "tone": "todo",
+      "title": "v0.3.0 企业加固（已延后）：全局配额 / 断电注入 / L3 VM",
+      "detail": "不阻塞 v0.2.0 与 Soma v0.1.0 推广，待首批外部反馈后启动。",
       "cmd": "pwsh -File scripts/install.ps1 --help"
     }
   ],
