@@ -9,20 +9,29 @@
 //! `ContextMode::StaticWithDynamicFallback` automatically escalates to full context instead of
 //! silently dropping required dependencies.
 
+mod lexer;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::index::{FileIndex, ImportEdge, SourceLanguage, SymbolDef};
+use lexer::{
+    RustTok, collect_idents_in_slice, find_item_end, find_matching_delim, find_next_top_token,
+    find_semi_top, is_ident_like, lex_rust_top_tokens,
+};
+
+#[derive(Default)]
+struct RustParseState {
+    imports: Vec<ImportEdge>,
+    side_effect_imports: Vec<String>,
+    mod_decls: Vec<String>,
+    symbols: BTreeMap<String, SymbolDef>,
+    impl_blocks: Vec<(String, SymbolDef)>,
+}
 
 /// Parse a Rust source file into a structural [`FileIndex`].
 pub(crate) fn parse_rust_file(path: &str, source: &str, hash: String) -> FileIndex {
     let tokens = lex_rust_top_tokens(source);
-    let mut imports = Vec::new();
-    let mut side_effect_imports = Vec::new();
-    let mut mod_decls = Vec::new();
-    let mut symbols: BTreeMap<String, SymbolDef> = BTreeMap::new();
-    let mut impl_blocks: Vec<(String, SymbolDef)> = Vec::new();
-
-    let bytes = source.as_bytes();
+    let mut state = RustParseState::default();
     let mut idx = 0usize;
     let mut attr_start: Option<usize> = None;
 
@@ -34,11 +43,8 @@ pub(crate) fn parse_rust_file(path: &str, source: &str, hash: String) -> FileInd
             if attr_start.is_none() {
                 attr_start = Some(tok.start);
             }
-            if let Some(close) = find_matching_delim(&tokens, idx + 1, "[", "]") {
-                idx = close + 1;
-                continue;
-            }
-            idx += 1;
+            idx = find_matching_delim(&tokens, idx + 1, "[", "]")
+                .map_or(idx + 1, |close| close + 1);
             continue;
         }
         // Inner crate/module attributes `#![...]` do not attach to the following item.
@@ -53,212 +59,26 @@ pub(crate) fn parse_rust_file(path: &str, source: &str, hash: String) -> FileInd
         }
 
         let item_start = attr_start.take().unwrap_or(tok.start);
-        let mut cursor = idx;
-        let exported = if tokens.get(cursor).is_some_and(|t| t.text == "pub") {
-            cursor += 1;
-            if tokens.get(cursor).is_some_and(|t| t.text == "(")
-                && let Some(close) = find_matching_delim(&tokens, cursor, "(", ")")
-            {
-                cursor = close + 1;
-            }
-            true
-        } else {
-            false
-        };
-
-        // Optional modifiers: `default`, `unsafe`, `async`, `const` (when followed by `fn`), `extern "C"`
-        while let Some(mod_tok) = tokens.get(cursor) {
-            match mod_tok.text.as_str() {
-                "unsafe" | "async" | "default" => cursor += 1,
-                "extern" => {
-                    cursor += 1;
-                    if tokens.get(cursor).is_some_and(|t| t.is_string) {
-                        cursor += 1;
-                    }
-                }
-                "const" => {
-                    if tokens
-                        .get(cursor + 1)
-                        .is_some_and(|t| matches!(t.text.as_str(), "fn" | "unsafe" | "async"))
-                    {
-                        cursor += 1;
-                    } else {
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
-
+        let (cursor, exported) = skip_visibility_and_modifiers(&tokens, idx);
         let Some(kw) = tokens.get(cursor) else {
             break;
         };
 
-        match kw.text.as_str() {
-            "use" => {
-                if let Some(semi) = find_semi_top(&tokens, cursor + 1) {
-                    let end = tokens[semi].end;
-                    let raw = source[item_start..end].trim().to_string();
-                    let use_body = source[kw.end..tokens[semi].start].trim();
-                    let parsed = expand_use_tree(use_body);
-                    if parsed.is_empty() {
-                        side_effect_imports.push(raw.clone());
-                    } else {
-                        for (spec_path, imported_names) in parsed {
-                            imports.push(ImportEdge {
-                                spec_path,
-                                imported_names,
-                                raw_statement: raw.clone(),
-                            });
-                        }
-                    }
-                    // Preserve `pub use` re-exports as lightweight symbol entries for closure walking.
-                    if exported {
-                        let refs = collect_idents_in_slice(&source[item_start..end]);
-                        for (local, _) in expand_use_local_names(use_body) {
-                            if local != "*" && !symbols.contains_key(&local) {
-                                symbols.insert(
-                                    local.clone(),
-                                    SymbolDef {
-                                        name: local,
-                                        exported: true,
-                                        byte_start: item_start,
-                                        byte_end: end,
-                                        source_slice: raw.clone(),
-                                        referenced_identifiers: refs.clone(),
-                                        has_dynamic_lookup: use_body.contains('*'),
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    idx = semi + 1;
-                    continue;
-                }
-            }
-            "mod" => {
-                if let Some(name_tok) = tokens.get(cursor + 1)
-                    && is_ident_like(&name_tok.text)
-                    && let Some(next_tok) = tokens.get(cursor + 2)
-                {
-                    if next_tok.text == ";" {
-                        mod_decls.push(name_tok.text.clone());
-                        idx = cursor + 3;
-                        continue;
-                    } else if next_tok.text == "{"
-                        && let Some(close) = find_matching_delim(&tokens, cursor + 2, "{", "}")
-                    {
-                        let end = tokens[close].end;
-                        let slice = source[item_start..end].to_string();
-                        let refs = collect_idents_in_slice(&slice);
-                        let has_dyn = slice_has_rust_dynamic(&slice);
-                        symbols.insert(
-                            name_tok.text.clone(),
-                            SymbolDef {
-                                name: name_tok.text.clone(),
-                                exported,
-                                byte_start: item_start,
-                                byte_end: end,
-                                source_slice: slice,
-                                referenced_identifiers: refs,
-                                has_dynamic_lookup: has_dyn,
-                            },
-                        );
-                        idx = close + 1;
-                        continue;
-                    }
-                }
-            }
+        let next_idx = match kw.text.as_str() {
+            "use" => parse_use_item(source, &tokens, cursor, item_start, exported, &mut state),
+            "mod" => parse_mod_item(source, &tokens, cursor, item_start, exported, &mut state),
             "fn" | "struct" | "enum" | "trait" | "type" | "const" | "static" => {
-                if let Some(name_tok) = tokens.get(cursor + 1)
-                    && is_ident_like(&name_tok.text)
-                    && let Some(end_idx) = find_item_end(&tokens, cursor + 1, &kw.text)
-                {
-                    let end = tokens[end_idx].end;
-                    let start = include_leading_doc_comments(bytes, item_start);
-                    let slice = source[start..end].to_string();
-                    let mut refs = collect_idents_in_slice(&source[kw.start..end]);
-                    refs.remove(&name_tok.text);
-                    let has_dyn = slice_has_rust_dynamic(&slice);
-                    symbols.insert(
-                        name_tok.text.clone(),
-                        SymbolDef {
-                            name: name_tok.text.clone(),
-                            exported,
-                            byte_start: start,
-                            byte_end: end,
-                            source_slice: slice,
-                            referenced_identifiers: refs,
-                            has_dynamic_lookup: has_dyn,
-                        },
-                    );
-                    idx = end_idx + 1;
-                    continue;
-                }
+                parse_named_item(source, &tokens, cursor, item_start, exported, &mut state)
             }
-            "impl" => {
-                if let Some(brace_idx) = find_next_top_token(&tokens, cursor + 1, "{")
-                    && let Some(close) = find_matching_delim(&tokens, brace_idx, "{", "}")
-                {
-                    let start = include_leading_doc_comments(bytes, item_start);
-                    let end = tokens[close].end;
-                    let header = source[kw.end..tokens[brace_idx].start].trim();
-                    let target_type = extract_impl_target_type(header);
-                    let slice = source[start..end].to_string();
-                    let refs = collect_idents_in_slice(&slice);
-                    let has_dyn = slice_has_rust_dynamic(&slice);
-                    let synth_name = format!("impl_{target_type}_{start}");
-                    let def = SymbolDef {
-                        name: synth_name.clone(),
-                        exported: false,
-                        byte_start: start,
-                        byte_end: end,
-                        source_slice: slice,
-                        referenced_identifiers: refs,
-                        has_dynamic_lookup: has_dyn,
-                    };
-                    if !target_type.is_empty() {
-                        impl_blocks.push((target_type, def.clone()));
-                    }
-                    symbols.insert(synth_name, def);
-                    idx = close + 1;
-                    continue;
-                }
-            }
+            "impl" => parse_impl_item(source, &tokens, cursor, item_start, &mut state),
             "macro_rules" => {
-                if tokens.get(cursor + 1).is_some_and(|t| t.text == "!")
-                    && let Some(name_tok) = tokens.get(cursor + 2)
-                    && let Some(delim) = tokens.get(cursor + 3)
-                {
-                    let close_opt = match delim.text.as_str() {
-                        "{" => find_matching_delim(&tokens, cursor + 3, "{", "}"),
-                        "(" => find_matching_delim(&tokens, cursor + 3, "(", ")"),
-                        "[" => find_matching_delim(&tokens, cursor + 3, "[", "]"),
-                        _ => None,
-                    };
-                    if let Some(close) = close_opt {
-                        let start = include_leading_doc_comments(bytes, item_start);
-                        let end = tokens[close].end;
-                        let slice = source[start..end].to_string();
-                        let refs = collect_idents_in_slice(&slice);
-                        symbols.insert(
-                            name_tok.text.clone(),
-                            SymbolDef {
-                                name: name_tok.text.clone(),
-                                exported,
-                                byte_start: start,
-                                byte_end: end,
-                                source_slice: slice,
-                                referenced_identifiers: refs,
-                                has_dynamic_lookup: true,
-                            },
-                        );
-                        idx = close + 1;
-                        continue;
-                    }
-                }
+                parse_macro_rules_item(source, &tokens, cursor, item_start, exported, &mut state)
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(next) = next_idx {
+            idx = next;
+            continue;
         }
 
         // Advance past unknown top-level token or balanced block.
@@ -273,8 +93,8 @@ pub(crate) fn parse_rust_file(path: &str, source: &str, hash: String) -> FileInd
 
     // Link `impl` blocks onto their target type symbol's `referenced_identifiers` so selecting
     // a struct/enum/trait automatically pulls its methods and trait impls into the closure!
-    for (target_type, def) in impl_blocks {
-        if let Some(sym) = symbols.get_mut(&target_type) {
+    for (target_type, def) in state.impl_blocks {
+        if let Some(sym) = state.symbols.get_mut(&target_type) {
             sym.referenced_identifiers.insert(def.name.clone());
         }
     }
@@ -284,11 +104,247 @@ pub(crate) fn parse_rust_file(path: &str, source: &str, hash: String) -> FileInd
         language: SourceLanguage::Rust,
         content_sha256: hash,
         raw_source: source.to_string(),
-        imports,
-        side_effect_imports,
-        mod_decls,
-        symbols,
+        imports: state.imports,
+        side_effect_imports: state.side_effect_imports,
+        mod_decls: state.mod_decls,
+        symbols: state.symbols,
     }
+}
+
+fn skip_visibility_and_modifiers(tokens: &[RustTok], start: usize) -> (usize, bool) {
+    let mut cursor = start;
+    let exported = if tokens.get(cursor).is_some_and(|t| t.text == "pub") {
+        cursor += 1;
+        if tokens.get(cursor).is_some_and(|t| t.text == "(")
+            && let Some(close) = find_matching_delim(tokens, cursor, "(", ")")
+        {
+            cursor = close + 1;
+        }
+        true
+    } else {
+        false
+    };
+
+    // Optional modifiers: `default`, `unsafe`, `async`, `const` (when followed by `fn`), `extern "C"`
+    while let Some(mod_tok) = tokens.get(cursor) {
+        match mod_tok.text.as_str() {
+            "unsafe" | "async" | "default" => cursor += 1,
+            "extern" => {
+                cursor += 1;
+                if tokens.get(cursor).is_some_and(|t| t.is_string) {
+                    cursor += 1;
+                }
+            }
+            "const" => {
+                if tokens
+                    .get(cursor + 1)
+                    .is_some_and(|t| matches!(t.text.as_str(), "fn" | "unsafe" | "async"))
+                {
+                    cursor += 1;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    (cursor, exported)
+}
+
+fn parse_use_item(
+    source: &str,
+    tokens: &[RustTok],
+    cursor: usize,
+    item_start: usize,
+    exported: bool,
+    state: &mut RustParseState,
+) -> Option<usize> {
+    let kw = &tokens[cursor];
+    let semi = find_semi_top(tokens, cursor + 1)?;
+    let end = tokens[semi].end;
+    let raw = source[item_start..end].trim().to_string();
+    let use_body = source[kw.end..tokens[semi].start].trim();
+    let parsed = expand_use_tree(use_body);
+    if parsed.is_empty() {
+        state.side_effect_imports.push(raw.clone());
+    } else {
+        for (spec_path, imported_names) in parsed {
+            state.imports.push(ImportEdge {
+                spec_path,
+                imported_names,
+                raw_statement: raw.clone(),
+            });
+        }
+    }
+    // Preserve `pub use` re-exports as lightweight symbol entries for closure walking.
+    if exported {
+        let refs = collect_idents_in_slice(&source[item_start..end]);
+        for (local, _) in expand_use_local_names(use_body) {
+            if local != "*" && !state.symbols.contains_key(&local) {
+                state.symbols.insert(
+                    local.clone(),
+                    SymbolDef {
+                        name: local,
+                        exported: true,
+                        byte_start: item_start,
+                        byte_end: end,
+                        source_slice: raw.clone(),
+                        referenced_identifiers: refs.clone(),
+                        has_dynamic_lookup: use_body.contains('*'),
+                    },
+                );
+            }
+        }
+    }
+    Some(semi + 1)
+}
+
+fn parse_mod_item(
+    source: &str,
+    tokens: &[RustTok],
+    cursor: usize,
+    item_start: usize,
+    exported: bool,
+    state: &mut RustParseState,
+) -> Option<usize> {
+    let name_tok = tokens.get(cursor + 1)?;
+    if !is_ident_like(&name_tok.text) {
+        return None;
+    }
+    let next_tok = tokens.get(cursor + 2)?;
+    if next_tok.text == ";" {
+        state.mod_decls.push(name_tok.text.clone());
+        return Some(cursor + 3);
+    }
+    if next_tok.text == "{"
+        && let Some(close) = find_matching_delim(tokens, cursor + 2, "{", "}")
+    {
+        let end = tokens[close].end;
+        let slice = source[item_start..end].to_string();
+        let refs = collect_idents_in_slice(&slice);
+        let has_dyn = slice_has_rust_dynamic(&slice);
+        state.symbols.insert(
+            name_tok.text.clone(),
+            SymbolDef {
+                name: name_tok.text.clone(),
+                exported,
+                byte_start: item_start,
+                byte_end: end,
+                source_slice: slice,
+                referenced_identifiers: refs,
+                has_dynamic_lookup: has_dyn,
+            },
+        );
+        return Some(close + 1);
+    }
+    None
+}
+
+fn parse_named_item(
+    source: &str,
+    tokens: &[RustTok],
+    cursor: usize,
+    item_start: usize,
+    exported: bool,
+    state: &mut RustParseState,
+) -> Option<usize> {
+    let kw = &tokens[cursor];
+    let name_tok = tokens.get(cursor + 1)?;
+    if !is_ident_like(&name_tok.text) {
+        return None;
+    }
+    let end_idx = find_item_end(tokens, cursor + 1, &kw.text)?;
+    let end = tokens[end_idx].end;
+    let start = include_leading_doc_comments(source.as_bytes(), item_start);
+    let slice = source[start..end].to_string();
+    let mut refs = collect_idents_in_slice(&source[kw.start..end]);
+    refs.remove(&name_tok.text);
+    let has_dyn = slice_has_rust_dynamic(&slice);
+    state.symbols.insert(
+        name_tok.text.clone(),
+        SymbolDef {
+            name: name_tok.text.clone(),
+            exported,
+            byte_start: start,
+            byte_end: end,
+            source_slice: slice,
+            referenced_identifiers: refs,
+            has_dynamic_lookup: has_dyn,
+        },
+    );
+    Some(end_idx + 1)
+}
+
+fn parse_impl_item(
+    source: &str,
+    tokens: &[RustTok],
+    cursor: usize,
+    item_start: usize,
+    state: &mut RustParseState,
+) -> Option<usize> {
+    let kw = &tokens[cursor];
+    let brace_idx = find_next_top_token(tokens, cursor + 1, "{")?;
+    let close = find_matching_delim(tokens, brace_idx, "{", "}")?;
+    let start = include_leading_doc_comments(source.as_bytes(), item_start);
+    let end = tokens[close].end;
+    let header = source[kw.end..tokens[brace_idx].start].trim();
+    let target_type = extract_impl_target_type(header);
+    let slice = source[start..end].to_string();
+    let refs = collect_idents_in_slice(&slice);
+    let has_dyn = slice_has_rust_dynamic(&slice);
+    let synth_name = format!("impl_{target_type}_{start}");
+    let def = SymbolDef {
+        name: synth_name.clone(),
+        exported: false,
+        byte_start: start,
+        byte_end: end,
+        source_slice: slice,
+        referenced_identifiers: refs,
+        has_dynamic_lookup: has_dyn,
+    };
+    if !target_type.is_empty() {
+        state.impl_blocks.push((target_type, def.clone()));
+    }
+    state.symbols.insert(synth_name, def);
+    Some(close + 1)
+}
+
+fn parse_macro_rules_item(
+    source: &str,
+    tokens: &[RustTok],
+    cursor: usize,
+    item_start: usize,
+    exported: bool,
+    state: &mut RustParseState,
+) -> Option<usize> {
+    if !tokens.get(cursor + 1).is_some_and(|t| t.text == "!") {
+        return None;
+    }
+    let name_tok = tokens.get(cursor + 2)?;
+    let delim = tokens.get(cursor + 3)?;
+    let close = match delim.text.as_str() {
+        "{" => find_matching_delim(tokens, cursor + 3, "{", "}"),
+        "(" => find_matching_delim(tokens, cursor + 3, "(", ")"),
+        "[" => find_matching_delim(tokens, cursor + 3, "[", "]"),
+        _ => None,
+    }?;
+    let start = include_leading_doc_comments(source.as_bytes(), item_start);
+    let end = tokens[close].end;
+    let slice = source[start..end].to_string();
+    let refs = collect_idents_in_slice(&slice);
+    state.symbols.insert(
+        name_tok.text.clone(),
+        SymbolDef {
+            name: name_tok.text.clone(),
+            exported,
+            byte_start: start,
+            byte_end: end,
+            source_slice: slice,
+            referenced_identifiers: refs,
+            has_dynamic_lookup: true,
+        },
+    );
+    Some(close + 1)
 }
 
 /// Build the minimal dependency closure for a Rust `(start_file, start_symbol)`.
@@ -329,67 +385,91 @@ pub(crate) fn rust_static_closure(
             }
         }
 
-        // Cross-file `use` resolution for `crate::`, `super::`, `self::`, and local `mod` names.
-        for imp in &fi.imports {
-            let is_glob = imp.imported_names.values().any(|orig| orig == "*");
-            if is_glob {
-                if is_crate_local_spec(&imp.spec_path, &fi.mod_decls) {
-                    dynamic_reason.get_or_insert_with(|| {
-                        format!("glob use `{}` in `{file}` requires fallback", imp.spec_path)
-                    });
-                }
-                continue;
-            }
-            let referenced = imp
-                .imported_names
-                .keys()
-                .any(|local| sym.referenced_identifiers.contains(local));
-            if !referenced {
-                continue;
-            }
-            if !is_crate_local_spec(&imp.spec_path, &fi.mod_decls) {
-                // External/std crate import (`serde::...`, `std::...`).
-                continue;
-            }
-            let Some(resolved) = resolve_rust_module(files, &file, &imp.spec_path) else {
+        enqueue_cross_file_imports(
+            files,
+            &file,
+            fi,
+            sym,
+            &mut visited,
+            &mut queue,
+            &mut dynamic_reason,
+        );
+    }
+
+    let (out_files, selected_labels) = reconstruct_closure_slices(files, &visited);
+    (out_files, selected_labels, dynamic_reason)
+}
+
+/// Cross-file `use` resolution for `crate::`, `super::`, `self::`, and local `mod` names.
+fn enqueue_cross_file_imports(
+    files: &BTreeMap<String, FileIndex>,
+    file: &str,
+    fi: &FileIndex,
+    sym: &SymbolDef,
+    visited: &mut BTreeSet<(String, String)>,
+    queue: &mut VecDeque<(String, String)>,
+    dynamic_reason: &mut Option<String>,
+) {
+    for imp in &fi.imports {
+        let is_glob = imp.imported_names.values().any(|orig| orig == "*");
+        if is_glob {
+            if is_crate_local_spec(&imp.spec_path, &fi.mod_decls) {
                 dynamic_reason.get_or_insert_with(|| {
-                    format!(
-                        "cannot resolve crate-internal Rust import `{}` from `{file}`",
-                        imp.spec_path
-                    )
+                    format!("glob use `{}` in `{file}` requires fallback", imp.spec_path)
+                });
+            }
+            continue;
+        }
+        let referenced = imp
+            .imported_names
+            .keys()
+            .any(|local| sym.referenced_identifiers.contains(local));
+        if !referenced || !is_crate_local_spec(&imp.spec_path, &fi.mod_decls) {
+            continue;
+        }
+        let Some(resolved) = resolve_rust_module(files, file, &imp.spec_path) else {
+            dynamic_reason.get_or_insert_with(|| {
+                format!(
+                    "cannot resolve crate-internal Rust import `{}` from `{file}`",
+                    imp.spec_path
+                )
+            });
+            continue;
+        };
+        let Some(dep_fi) = files.get(&resolved) else {
+            continue;
+        };
+        for (local, original) in &imp.imported_names {
+            if !sym.referenced_identifiers.contains(local) {
+                continue;
+            }
+            if !dep_fi.symbols.contains_key(original) {
+                // Check if `resolved` is a module file declaring `mod <original>;`
+                let sub_spec = format!("{}::{}", imp.spec_path, original);
+                if resolve_rust_module(files, file, &sub_spec).is_some() {
+                    continue;
+                }
+                dynamic_reason.get_or_insert_with(|| {
+                    format!("cannot resolve Rust symbol `{resolved}::{original}` from `{file}`")
                 });
                 continue;
-            };
-            let Some(dep_fi) = files.get(&resolved) else {
-                continue;
-            };
-            for (local, original) in &imp.imported_names {
-                if !sym.referenced_identifiers.contains(local) {
-                    continue;
-                }
-                if !dep_fi.symbols.contains_key(original) {
-                    // Check if `resolved` is a module file declaring `mod <original>;`
-                    let sub_spec = format!("{}::{}", imp.spec_path, original);
-                    if resolve_rust_module(files, &file, &sub_spec).is_some() {
-                        continue;
-                    }
-                    dynamic_reason.get_or_insert_with(|| {
-                        format!("cannot resolve Rust symbol `{resolved}::{original}` from `{file}`")
-                    });
-                    continue;
-                }
-                let next = (resolved.clone(), original.clone());
-                if visited.insert(next.clone()) {
-                    queue.push_back(next);
-                }
+            }
+            let next = (resolved.clone(), original.clone());
+            if visited.insert(next.clone()) {
+                queue.push_back(next);
             }
         }
     }
+}
 
-    // Reconstruct minimal slices per file preserving declaration byte order.
+/// Reconstruct minimal slices per file preserving declaration byte order.
+fn reconstruct_closure_slices(
+    files: &BTreeMap<String, FileIndex>,
+    visited: &BTreeSet<(String, String)>,
+) -> (BTreeMap<String, String>, Vec<String>) {
     let mut by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut selected_labels = Vec::new();
-    for (f, s) in &visited {
+    for (f, s) in visited {
         by_file.entry(f.clone()).or_default().insert(s.clone());
         selected_labels.push(format!("{f}::{s}"));
     }
@@ -433,7 +513,7 @@ pub(crate) fn rust_static_closure(
         out_files.insert(file, format!("{}\n", parts.join("\n")));
     }
 
-    (out_files, selected_labels, dynamic_reason)
+    (out_files, selected_labels)
 }
 
 fn is_crate_local_spec(spec: &str, mod_decls: &[String]) -> bool {
@@ -712,362 +792,4 @@ fn include_leading_doc_comments(bytes: &[u8], start: usize) -> usize {
         }
     }
     cur
-}
-
-fn collect_idents_in_slice(slice: &str) -> BTreeSet<String> {
-    let mut idents = BTreeSet::new();
-    let bytes = slice.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let ch = bytes[i];
-        // Skip comments and strings quickly.
-        if ch == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if ch == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            let mut depth = 1usize;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if ch == b'"' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if ch.is_ascii_alphabetic() || ch == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let word = &slice[start..i];
-            if !is_rust_keyword(word) {
-                idents.insert(word.to_string());
-            }
-            continue;
-        }
-        i += 1;
-    }
-    idents
-}
-
-fn is_rust_keyword(w: &str) -> bool {
-    matches!(
-        w,
-        "as" | "async"
-            | "await"
-            | "break"
-            | "const"
-            | "continue"
-            | "crate"
-            | "dyn"
-            | "else"
-            | "enum"
-            | "extern"
-            | "false"
-            | "fn"
-            | "for"
-            | "if"
-            | "impl"
-            | "in"
-            | "let"
-            | "loop"
-            | "match"
-            | "mod"
-            | "move"
-            | "mut"
-            | "pub"
-            | "ref"
-            | "return"
-            | "self"
-            | "Self"
-            | "static"
-            | "struct"
-            | "super"
-            | "trait"
-            | "true"
-            | "type"
-            | "unsafe"
-            | "use"
-            | "where"
-            | "while"
-    )
-}
-
-#[derive(Debug, Clone)]
-struct RustTok {
-    text: String,
-    start: usize,
-    end: usize,
-    is_string: bool,
-}
-
-fn lex_rust_top_tokens(src: &str) -> Vec<RustTok> {
-    let b = src.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < b.len() {
-        let ch = b[i];
-        if ch.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if ch == b'/' && b.get(i + 1) == Some(&b'/') {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if ch == b'/' && b.get(i + 1) == Some(&b'*') {
-            i += 2;
-            let mut depth = 1usize;
-            while i < b.len() && depth > 0 {
-                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        // Raw string literal.
-        if (ch == b'r'
-            || (ch == b'b' && b.get(i + 1) == Some(&b'r'))
-            || (ch == b'c' && b.get(i + 1) == Some(&b'r')))
-            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
-        {
-            let r_pos = if ch == b'r' { i } else { i + 1 };
-            let mut j = r_pos + 1;
-            let mut hashes = 0usize;
-            while j < b.len() && b[j] == b'#' {
-                hashes += 1;
-                j += 1;
-            }
-            if b.get(j) == Some(&b'"') {
-                let start = i;
-                i = j + 1;
-                while i < b.len() {
-                    if b[i] == b'"'
-                        && i + 1 + hashes <= b.len()
-                        && b[i + 1..i + 1 + hashes].iter().all(|&x| x == b'#')
-                    {
-                        i += 1 + hashes;
-                        break;
-                    }
-                    i += 1;
-                }
-                out.push(RustTok {
-                    text: String::new(),
-                    start,
-                    end: i,
-                    is_string: true,
-                });
-                continue;
-            }
-        }
-        if ch == b'"' || (ch == b'b' && b.get(i + 1) == Some(&b'"')) {
-            let start = i;
-            i += if ch == b'"' { 1 } else { 2 };
-            while i < b.len() {
-                if b[i] == b'\\' {
-                    i = (i + 2).min(b.len());
-                    continue;
-                }
-                if b[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push(RustTok {
-                text: String::new(),
-                start,
-                end: i,
-                is_string: true,
-            });
-            continue;
-        }
-        if ch == b'\'' {
-            let start = i;
-            if b.get(i + 1) == Some(&b'\\') {
-                i += 2;
-                while i < b.len() && i <= start + 10 && b[i] != b'\'' {
-                    i += 1;
-                }
-                if i < b.len() && b[i] == b'\'' {
-                    i += 1;
-                }
-                out.push(RustTok {
-                    text: "'".into(),
-                    start,
-                    end: i,
-                    is_string: false,
-                });
-                continue;
-            }
-            if let Some(first_ch) = src[i + 1..].chars().next() {
-                let after = i + 1 + first_ch.len_utf8();
-                if b.get(after) == Some(&b'\'') {
-                    i = after + 1;
-                    out.push(RustTok {
-                        text: "'".into(),
-                        start,
-                        end: i,
-                        is_string: false,
-                    });
-                    continue;
-                }
-            }
-            i += 1;
-            out.push(RustTok {
-                text: "'".into(),
-                start,
-                end: i,
-                is_string: false,
-            });
-            continue;
-        }
-        if ch.is_ascii_alphabetic() || ch == b'_' {
-            let start = i;
-            i += 1;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            out.push(RustTok {
-                text: src[start..i].to_string(),
-                start,
-                end: i,
-                is_string: false,
-            });
-            continue;
-        }
-        let start = i;
-        let next_end = src[i..]
-            .chars()
-            .next()
-            .map(|c| i + c.len_utf8())
-            .unwrap_or(i + 1);
-        out.push(RustTok {
-            text: src[start..next_end].to_string(),
-            start,
-            end: next_end,
-            is_string: false,
-        });
-        i = next_end;
-    }
-    out
-}
-
-fn is_ident_like(s: &str) -> bool {
-    let mut bytes = s.bytes();
-    bytes
-        .next()
-        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn find_matching_delim(
-    tokens: &[RustTok],
-    open_idx: usize,
-    open: &str,
-    close: &str,
-) -> Option<usize> {
-    let mut depth = 0usize;
-    for (i, tok) in tokens.iter().enumerate().skip(open_idx) {
-        if tok.text == open {
-            depth += 1;
-        } else if tok.text == close {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-    }
-    None
-}
-
-fn find_semi_top(tokens: &[RustTok], start: usize) -> Option<usize> {
-    let mut brace = 0usize;
-    let mut paren = 0usize;
-    let mut bracket = 0usize;
-    for (i, tok) in tokens.iter().enumerate().skip(start) {
-        match tok.text.as_str() {
-            "{" => brace += 1,
-            "}" => brace = brace.saturating_sub(1),
-            "(" => paren += 1,
-            ")" => paren = paren.saturating_sub(1),
-            "[" => bracket += 1,
-            "]" => bracket = bracket.saturating_sub(1),
-            ";" if brace == 0 && paren == 0 && bracket == 0 => return Some(i),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn find_next_top_token(tokens: &[RustTok], start: usize, needle: &str) -> Option<usize> {
-    let mut paren = 0usize;
-    let mut bracket = 0usize;
-    for (i, tok) in tokens.iter().enumerate().skip(start) {
-        if paren == 0 && bracket == 0 && tok.text == needle {
-            return Some(i);
-        }
-        match tok.text.as_str() {
-            "(" => paren += 1,
-            ")" => paren = paren.saturating_sub(1),
-            "[" => bracket += 1,
-            "]" => bracket = bracket.saturating_sub(1),
-            ";" if paren == 0 && bracket == 0 => return None,
-            _ => {}
-        }
-    }
-    None
-}
-
-fn find_item_end(tokens: &[RustTok], start: usize, kw: &str) -> Option<usize> {
-    let needs_semi = matches!(kw, "type" | "const" | "static");
-    let mut paren = 0usize;
-    let mut bracket = 0usize;
-    for (i, tok) in tokens.iter().enumerate().skip(start) {
-        match tok.text.as_str() {
-            "(" => paren += 1,
-            ")" => paren = paren.saturating_sub(1),
-            "[" => bracket += 1,
-            "]" => bracket = bracket.saturating_sub(1),
-            ";" if paren == 0 && bracket == 0 => return Some(i),
-            "{" if paren == 0 && bracket == 0 && !needs_semi => {
-                return find_matching_delim(tokens, i, "{", "}");
-            }
-            _ => {}
-        }
-    }
-    None
 }

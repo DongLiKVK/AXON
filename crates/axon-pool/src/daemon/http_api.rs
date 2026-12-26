@@ -89,316 +89,20 @@ pub(super) fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) 
         return;
     }
     match (req.method.as_str(), route_path) {
-        ("GET", "/" | "/dashboard") => {
-            let html =
-                crate::dashboard::render_dashboard_html(state.bind_addr.port(), &state.ui_token);
-            let extra = format!(
-                "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: {DASHBOARD_CSP}\r\n"
-            );
-            send_raw_response(
-                &mut stream,
-                200,
-                "OK",
-                "text/html; charset=utf-8",
-                &extra,
-                html.as_bytes(),
-            );
-        }
+        ("GET", "/" | "/dashboard") => handle_dashboard(&mut stream, &state),
         ("GET", "/health") => handle_health(&mut stream, &state),
         ("GET", "/api/status") => handle_api_status(&mut stream, &state),
-        ("GET", "/api/endpoints") => {
-            if let Err((status, reason, body)) = check_ui_or_control_auth(&req.headers, &state) {
-                send_json_response_with_headers(
-                    &mut stream,
-                    status,
-                    reason,
-                    "Cache-Control: no-store\r\n",
-                    &body,
-                );
-                return;
-            }
-            let sched = state.scheduler();
-            let body = crate::endpoint_admin::list_endpoints_payload(sched.config(), &sched);
-            send_json_response_with_headers(
-                &mut stream,
-                200,
-                "OK",
-                "Cache-Control: no-store\r\n",
-                &body,
-            );
-        }
+        ("GET", "/api/endpoints") => handle_list_endpoints(&req, &mut stream, &state),
         ("POST", "/api/endpoints/models") => {
-            if let Err((status, reason, body)) = check_ui_or_control_auth(&req.headers, &state) {
-                send_json_response_with_headers(
-                    &mut stream,
-                    status,
-                    reason,
-                    "Cache-Control: no-store\r\n",
-                    &body,
-                );
-                return;
-            }
-            let sched = state.scheduler();
-            match crate::endpoint_admin::fetch_models_action(
-                &req.body,
-                sched.config(),
-                &sched,
-                &state.shutdown,
-            ) {
-                Ok(body) => send_json_response_with_headers(
-                    &mut stream,
-                    200,
-                    "OK",
-                    "Cache-Control: no-store\r\n",
-                    &body,
-                ),
-                Err((status, reason, msg)) => send_json_response_with_headers(
-                    &mut stream,
-                    status,
-                    reason,
-                    "Cache-Control: no-store\r\n",
-                    &json!({"ok": false, "error": msg}),
-                ),
-            }
+            handle_fetch_endpoint_models(&req, &mut stream, &state)
         }
-        ("POST", "/api/endpoints") => {
-            if let Err((status, reason, body)) = check_ui_or_control_auth(&req.headers, &state) {
-                send_json_response_with_headers(
-                    &mut stream,
-                    status,
-                    reason,
-                    "Cache-Control: no-store\r\n",
-                    &body,
-                );
-                return;
-            }
-            let _admin = state.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let sched = state.scheduler();
-            let (next_cfg, id, created) = match crate::endpoint_admin::upsert_endpoint_action(
-                &req.body,
-                sched.config(),
-                &state.secret_store,
-            ) {
-                Ok(res) => res,
-                Err((status, reason, msg)) => {
-                    send_json_response_with_headers(
-                        &mut stream,
-                        status,
-                        reason,
-                        "Cache-Control: no-store\r\n",
-                        &json!({"ok": false, "error": msg}),
-                    );
-                    return;
-                }
-            };
-            let max_tier = next_cfg.policy.max_cost_tier.as_str().to_string();
-            match reload_daemon_scheduler(&state, next_cfg) {
-                Ok(()) => send_json_response_with_headers(
-                    &mut stream,
-                    200,
-                    "OK",
-                    "Cache-Control: no-store\r\n",
-                    &json!({
-                        "ok": true,
-                        "id": id,
-                        "created": created,
-                        "maxCostTier": max_tier,
-                    }),
-                ),
-                Err(msg) => send_json_response_with_headers(
-                    &mut stream,
-                    500,
-                    "Internal Server Error",
-                    "Cache-Control: no-store\r\n",
-                    &json!({"ok": false, "error": msg}),
-                ),
-            }
-        }
+        ("POST", "/api/endpoints") => handle_upsert_endpoint(&req, &mut stream, &state),
         ("DELETE", p) if p.starts_with("/api/endpoints/") => {
-            if let Err((status, reason, body)) = check_ui_or_control_auth(&req.headers, &state) {
-                send_json_response_with_headers(
-                    &mut stream,
-                    status,
-                    reason,
-                    "Cache-Control: no-store\r\n",
-                    &body,
-                );
-                return;
-            }
-            let raw_id = p.strip_prefix("/api/endpoints/").unwrap_or("");
-            if raw_id.is_empty() || raw_id.contains('/') {
-                send_json_response_with_headers(
-                    &mut stream,
-                    400,
-                    "Bad Request",
-                    "Cache-Control: no-store\r\n",
-                    &json!({"ok": false, "error": "无效的端点 ID 路径"}),
-                );
-                return;
-            }
-            let decoded_id = match percent_decode_path_segment(raw_id) {
-                Ok(id) => id,
-                Err(msg) => {
-                    send_json_response_with_headers(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        "Cache-Control: no-store\r\n",
-                        &json!({"ok": false, "error": msg}),
-                    );
-                    return;
-                }
-            };
-            let _admin = state.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let sched = state.scheduler();
-            let next_cfg = match crate::endpoint_admin::delete_endpoint_action(
-                &decoded_id,
-                sched.config(),
-                &state.secret_store,
-            ) {
-                Ok(cfg) => cfg,
-                Err((status, reason, msg)) => {
-                    send_json_response_with_headers(
-                        &mut stream,
-                        status,
-                        reason,
-                        "Cache-Control: no-store\r\n",
-                        &json!({"ok": false, "error": msg}),
-                    );
-                    return;
-                }
-            };
-            match reload_daemon_scheduler(&state, next_cfg) {
-                Ok(()) => send_json_response_with_headers(
-                    &mut stream,
-                    200,
-                    "OK",
-                    "Cache-Control: no-store\r\n",
-                    &json!({
-                        "ok": true,
-                        "deleted": true,
-                        "id": decoded_id,
-                    }),
-                ),
-                Err(msg) => send_json_response_with_headers(
-                    &mut stream,
-                    500,
-                    "Internal Server Error",
-                    "Cache-Control: no-store\r\n",
-                    &json!({"ok": false, "error": msg}),
-                ),
-            }
+            handle_delete_endpoint(&req, p, &mut stream, &state)
         }
-        ("GET", "/api/jobs") => match handle_list_jobs(&req.path, &state) {
-            Ok(body) => send_json_response_with_headers(
-                &mut stream,
-                200,
-                "OK",
-                "Cache-Control: no-store\r\n",
-                &body,
-            ),
-            Err(msg) => send_json_response(
-                &mut stream,
-                500,
-                "Internal Server Error",
-                &json!({"ok": false, "error": msg}),
-            ),
-        },
-        ("GET", "/api/jobs/wait") => match handle_wait_jobs(&req.path, &state) {
-            Ok(body) => send_json_response(&mut stream, 200, "OK", &body),
-            Err(msg) => send_json_response(
-                &mut stream,
-                400,
-                "Bad Request",
-                &json!({"ok": false, "error": msg}),
-            ),
-        },
-        ("POST", "/api/verify-feedback") => {
-            if !check_bearer_header(&req.headers, &state.control_token) {
-                send_json_response(
-                    &mut stream,
-                    401,
-                    "Unauthorized",
-                    &json!({"ok": false, "error": "invalid control token"}),
-                );
-                return;
-            }
-            let body: Value = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(_) => {
-                    send_json_response(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        &json!({"ok": false, "error": "invalid JSON body"}),
-                    );
-                    return;
-                }
-            };
-            let Some(request_id) = body
-                .get("requestId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                send_json_response(
-                    &mut stream,
-                    400,
-                    "Bad Request",
-                    &json!({"ok": false, "error": "missing non-empty requestId"}),
-                );
-                return;
-            };
-            let Some(outcome_raw) = body.get("outcome").and_then(Value::as_str) else {
-                send_json_response(
-                    &mut stream,
-                    400,
-                    "Bad Request",
-                    &json!({"ok": false, "error": "missing outcome"}),
-                );
-                return;
-            };
-            let Some(parsed) = VerificationOutcome::parse(outcome_raw) else {
-                send_json_response(
-                    &mut stream,
-                    400,
-                    "Bad Request",
-                    &json!({"ok": false, "error": format!("invalid outcome `{outcome_raw}`")}),
-                );
-                return;
-            };
-            let failure_signature = body.get("failureSignature").and_then(Value::as_str);
-            let tests_run = body
-                .get("testsRun")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok());
-            let baseline_tests_run = body
-                .get("baselineTestsRun")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok());
-            let verify_ms = body.get("verifyMs").and_then(Value::as_u64);
-            let update = StoredDispatchVerification {
-                outcome: parsed,
-                failure_signature,
-                tests_run,
-                baseline_tests_run,
-                verify_ms,
-            };
-            match state.scheduler().record_verification(request_id, &update) {
-                Ok(updated) => send_json_response(
-                    &mut stream,
-                    200,
-                    "OK",
-                    &json!({"ok": true, "updated": updated, "requestId": request_id, "outcome": parsed.as_str()}),
-                ),
-                Err(e) => send_json_response(
-                    &mut stream,
-                    500,
-                    "Internal Server Error",
-                    &json!({"ok": false, "error": e.to_string()}),
-                ),
-            }
-        }
+        ("GET", "/api/jobs") => handle_list_jobs_route(&req, &mut stream, &state),
+        ("GET", "/api/jobs/wait") => handle_wait_jobs_route(&req, &mut stream, &state),
+        ("POST", "/api/verify-feedback") => handle_verify_feedback(&req, &mut stream, &state),
         ("POST", "/shutdown") => handle_shutdown(&req, &mut stream, &state),
         ("GET" | "DELETE", "/mcp") => {
             send_json_response_with_headers(
@@ -409,76 +113,326 @@ pub(super) fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) 
                 &json!({"ok": false, "error": "method not allowed"}),
             );
         }
-        ("POST", "/mcp") => {
-            if let Some(expected) = state.mcp_token.as_deref()
-                && !check_bearer_header(&req.headers, expected)
-            {
+        ("POST", "/mcp") => handle_mcp_post(&req, &mut stream, &state),
+        _ => {
+            if !try_handle_job_subroute(&req, route_path, &mut stream, &state) {
                 send_json_response(
                     &mut stream,
-                    401,
-                    "Unauthorized",
-                    &json!({"ok": false, "error": "unauthorized"}),
+                    404,
+                    "Not Found",
+                    &json!({"ok": false, "error": "route not found"}),
                 );
-                return;
             }
-            match handle_mcp_request(&req.body, &state) {
-                Some(resp) => send_json_response(&mut stream, 200, "OK", &resp),
-                None => send_empty_response(&mut stream, 202, "Accepted"),
-            }
-        }
-        ("GET", p) if parse_job_subroute(p, "/output").is_some() => {
-            let job_id = parse_job_subroute(p, "/output").unwrap_or("");
-            let (status, reason, body) = handle_job_output(job_id, &req.path, &state);
-            send_json_response_with_headers(
-                &mut stream,
-                status,
-                reason,
-                "Cache-Control: no-store\r\n",
-                &body,
-            );
-        }
-        ("GET", p) if parse_job_subroute(p, "/diff").is_some() => {
-            let job_id = parse_job_subroute(p, "/diff").unwrap_or("");
-            let (status, reason, body) = handle_job_diff(job_id, &state);
-            send_json_response_with_headers(
-                &mut stream,
-                status,
-                reason,
-                "Cache-Control: no-store\r\n",
-                &body,
-            );
-        }
-        ("POST", p) if parse_job_subroute(p, "/cancel").is_some() => {
-            let job_id = parse_job_subroute(p, "/cancel").unwrap_or("");
-            let (status, reason, body) = handle_job_cancel(job_id, &req.headers, &state);
-            send_json_response_with_headers(
-                &mut stream,
-                status,
-                reason,
-                "Cache-Control: no-store\r\n",
-                &body,
-            );
-        }
-        ("POST", p) if parse_job_subroute(p, "/archive").is_some() => {
-            let job_id = parse_job_subroute(p, "/archive").unwrap_or("");
-            let (status, reason, body) = handle_job_archive(job_id, &req.headers, &state);
-            send_json_response_with_headers(
-                &mut stream,
-                status,
-                reason,
-                "Cache-Control: no-store\r\n",
-                &body,
-            );
-        }
-        _ => {
-            send_json_response(
-                &mut stream,
-                404,
-                "Not Found",
-                &json!({"ok": false, "error": "route not found"}),
-            );
         }
     }
+}
+
+fn send_no_store_json(stream: &mut TcpStream, status: u16, reason: &str, body: &Value) {
+    send_json_response_with_headers(stream, status, reason, "Cache-Control: no-store\r\n", body);
+}
+
+fn handle_dashboard(stream: &mut TcpStream, state: &DaemonState) {
+    let html = crate::dashboard::render_dashboard_html(state.bind_addr.port(), &state.ui_token);
+    let extra = format!(
+        "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: {DASHBOARD_CSP}\r\n"
+    );
+    send_raw_response(
+        stream,
+        200,
+        "OK",
+        "text/html; charset=utf-8",
+        &extra,
+        html.as_bytes(),
+    );
+}
+
+fn handle_list_endpoints(req: &HttpRequest, stream: &mut TcpStream, state: &DaemonState) {
+    if let Err((status, reason, body)) = check_ui_or_control_auth(&req.headers, state) {
+        send_no_store_json(stream, status, reason, &body);
+        return;
+    }
+    let sched = state.scheduler();
+    let body = crate::endpoint_admin::list_endpoints_payload(sched.config(), &sched);
+    send_no_store_json(stream, 200, "OK", &body);
+}
+
+fn handle_fetch_endpoint_models(req: &HttpRequest, stream: &mut TcpStream, state: &DaemonState) {
+    if let Err((status, reason, body)) = check_ui_or_control_auth(&req.headers, state) {
+        send_no_store_json(stream, status, reason, &body);
+        return;
+    }
+    let sched = state.scheduler();
+    match crate::endpoint_admin::fetch_models_action(
+        &req.body,
+        sched.config(),
+        &sched,
+        &state.shutdown,
+    ) {
+        Ok(body) => send_no_store_json(stream, 200, "OK", &body),
+        Err((status, reason, msg)) => {
+            send_no_store_json(stream, status, reason, &json!({"ok": false, "error": msg}))
+        }
+    }
+}
+
+fn handle_upsert_endpoint(req: &HttpRequest, stream: &mut TcpStream, state: &Arc<DaemonState>) {
+    if let Err((status, reason, body)) = check_ui_or_control_auth(&req.headers, state) {
+        send_no_store_json(stream, status, reason, &body);
+        return;
+    }
+    let _admin = state.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let sched = state.scheduler();
+    let (next_cfg, id, created) = match crate::endpoint_admin::upsert_endpoint_action(
+        &req.body,
+        sched.config(),
+        &state.secret_store,
+    ) {
+        Ok(res) => res,
+        Err((status, reason, msg)) => {
+            send_no_store_json(stream, status, reason, &json!({"ok": false, "error": msg}));
+            return;
+        }
+    };
+    let max_tier = next_cfg.policy.max_cost_tier.as_str().to_string();
+    match reload_daemon_scheduler(state, next_cfg) {
+        Ok(()) => send_no_store_json(
+            stream,
+            200,
+            "OK",
+            &json!({
+                "ok": true,
+                "id": id,
+                "created": created,
+                "maxCostTier": max_tier,
+            }),
+        ),
+        Err(msg) => send_no_store_json(
+            stream,
+            500,
+            "Internal Server Error",
+            &json!({"ok": false, "error": msg}),
+        ),
+    }
+}
+
+fn handle_delete_endpoint(
+    req: &HttpRequest,
+    route_path: &str,
+    stream: &mut TcpStream,
+    state: &Arc<DaemonState>,
+) {
+    if let Err((status, reason, body)) = check_ui_or_control_auth(&req.headers, state) {
+        send_no_store_json(stream, status, reason, &body);
+        return;
+    }
+    let raw_id = route_path.strip_prefix("/api/endpoints/").unwrap_or("");
+    if raw_id.is_empty() || raw_id.contains('/') {
+        send_no_store_json(
+            stream,
+            400,
+            "Bad Request",
+            &json!({"ok": false, "error": "无效的端点 ID 路径"}),
+        );
+        return;
+    }
+    let decoded_id = match percent_decode_path_segment(raw_id) {
+        Ok(id) => id,
+        Err(msg) => {
+            send_no_store_json(stream, 400, "Bad Request", &json!({"ok": false, "error": msg}));
+            return;
+        }
+    };
+    let _admin = state.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let sched = state.scheduler();
+    let next_cfg = match crate::endpoint_admin::delete_endpoint_action(
+        &decoded_id,
+        sched.config(),
+        &state.secret_store,
+    ) {
+        Ok(cfg) => cfg,
+        Err((status, reason, msg)) => {
+            send_no_store_json(stream, status, reason, &json!({"ok": false, "error": msg}));
+            return;
+        }
+    };
+    match reload_daemon_scheduler(state, next_cfg) {
+        Ok(()) => send_no_store_json(
+            stream,
+            200,
+            "OK",
+            &json!({
+                "ok": true,
+                "deleted": true,
+                "id": decoded_id,
+            }),
+        ),
+        Err(msg) => send_no_store_json(
+            stream,
+            500,
+            "Internal Server Error",
+            &json!({"ok": false, "error": msg}),
+        ),
+    }
+}
+
+fn handle_list_jobs_route(req: &HttpRequest, stream: &mut TcpStream, state: &DaemonState) {
+    match handle_list_jobs(&req.path, state) {
+        Ok(body) => send_no_store_json(stream, 200, "OK", &body),
+        Err(msg) => send_json_response(
+            stream,
+            500,
+            "Internal Server Error",
+            &json!({"ok": false, "error": msg}),
+        ),
+    }
+}
+
+fn handle_wait_jobs_route(req: &HttpRequest, stream: &mut TcpStream, state: &DaemonState) {
+    match handle_wait_jobs(&req.path, state) {
+        Ok(body) => send_json_response(stream, 200, "OK", &body),
+        Err(msg) => send_json_response(
+            stream,
+            400,
+            "Bad Request",
+            &json!({"ok": false, "error": msg}),
+        ),
+    }
+}
+
+fn handle_verify_feedback(req: &HttpRequest, stream: &mut TcpStream, state: &DaemonState) {
+    if !check_bearer_header(&req.headers, &state.control_token) {
+        send_json_response(
+            stream,
+            401,
+            "Unauthorized",
+            &json!({"ok": false, "error": "invalid control token"}),
+        );
+        return;
+    }
+    let body: Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(_) => {
+            send_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &json!({"ok": false, "error": "invalid JSON body"}),
+            );
+            return;
+        }
+    };
+    let Some(request_id) = body
+        .get("requestId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        send_json_response(
+            stream,
+            400,
+            "Bad Request",
+            &json!({"ok": false, "error": "missing non-empty requestId"}),
+        );
+        return;
+    };
+    let Some(outcome_raw) = body.get("outcome").and_then(Value::as_str) else {
+        send_json_response(
+            stream,
+            400,
+            "Bad Request",
+            &json!({"ok": false, "error": "missing outcome"}),
+        );
+        return;
+    };
+    let Some(parsed) = VerificationOutcome::parse(outcome_raw) else {
+        send_json_response(
+            stream,
+            400,
+            "Bad Request",
+            &json!({"ok": false, "error": format!("invalid outcome `{outcome_raw}`")}),
+        );
+        return;
+    };
+    let failure_signature = body.get("failureSignature").and_then(Value::as_str);
+    let tests_run = body
+        .get("testsRun")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let baseline_tests_run = body
+        .get("baselineTestsRun")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let verify_ms = body.get("verifyMs").and_then(Value::as_u64);
+    let update = StoredDispatchVerification {
+        outcome: parsed,
+        failure_signature,
+        tests_run,
+        baseline_tests_run,
+        verify_ms,
+    };
+    match state.scheduler().record_verification(request_id, &update) {
+        Ok(updated) => send_json_response(
+            stream,
+            200,
+            "OK",
+            &json!({"ok": true, "updated": updated, "requestId": request_id, "outcome": parsed.as_str()}),
+        ),
+        Err(e) => send_json_response(
+            stream,
+            500,
+            "Internal Server Error",
+            &json!({"ok": false, "error": e.to_string()}),
+        ),
+    }
+}
+
+fn handle_mcp_post(req: &HttpRequest, stream: &mut TcpStream, state: &Arc<DaemonState>) {
+    if let Some(expected) = state.mcp_token.as_deref()
+        && !check_bearer_header(&req.headers, expected)
+    {
+        send_json_response(
+            stream,
+            401,
+            "Unauthorized",
+            &json!({"ok": false, "error": "unauthorized"}),
+        );
+        return;
+    }
+    match handle_mcp_request(&req.body, state) {
+        Some(resp) => send_json_response(stream, 200, "OK", &resp),
+        None => send_empty_response(stream, 202, "Accepted"),
+    }
+}
+
+fn try_handle_job_subroute(
+    req: &HttpRequest,
+    route_path: &str,
+    stream: &mut TcpStream,
+    state: &DaemonState,
+) -> bool {
+    let (status, reason, body) = match req.method.as_str() {
+        "GET" => {
+            if let Some(job_id) = parse_job_subroute(route_path, "/output") {
+                handle_job_output(job_id, &req.path, state)
+            } else if let Some(job_id) = parse_job_subroute(route_path, "/diff") {
+                handle_job_diff(job_id, state)
+            } else {
+                return false;
+            }
+        }
+        "POST" => {
+            if let Some(job_id) = parse_job_subroute(route_path, "/cancel") {
+                handle_job_cancel(job_id, &req.headers, state)
+            } else if let Some(job_id) = parse_job_subroute(route_path, "/archive") {
+                handle_job_archive(job_id, &req.headers, state)
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    };
+    send_no_store_json(stream, status, reason, &body);
+    true
 }
 
 fn handle_shutdown(req: &HttpRequest, stream: &mut TcpStream, state: &DaemonState) {

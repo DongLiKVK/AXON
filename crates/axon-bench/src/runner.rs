@@ -145,61 +145,14 @@ pub fn run_self_check(
 /// Run real `node --test` self-check with fixed-suite count and source verification.
 pub fn run_loaded_self_check(loaded: &LoadedSuite, config: &BenchConfig) -> SelfCheckReport {
     let t0 = Instant::now();
-    let tasks = &loaded.tasks;
-    let workers = config.concurrency.max(1).min(tasks.len().max(1));
-
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(workers)
-        .build()
-        .ok();
-
-    let results: Vec<TaskCheckResult> = match pool {
-        Some(p) => p.install(|| {
-            tasks
-                .par_iter()
-                .map(|task| check_single_task(task, config))
-                .collect()
-        }),
-        None => tasks
-            .iter()
-            .map(|task| check_single_task(task, config))
-            .collect(),
-    };
+    let results = execute_self_check_tasks(&loaded.tasks, config);
 
     let mut starters_failed_as_expected = 0usize;
     let mut refs_passed = 0usize;
     let mut infra_errors = 0usize;
     let mut anomalies = Vec::new();
 
-    for err in &loaded.source_errors {
-        anomalies.push(BenchAnomaly {
-            id: loaded.suite.as_str().to_string(),
-            stage: "source".into(),
-            reason: err.clone(),
-            repro_hint: format!("verify input files for suite `{}`", loaded.suite.as_str()),
-            output_excerpt: String::new(),
-        });
-    }
-
-    if let Some(expected) = loaded.expected_tasks
-        && results.len() != expected
-    {
-        anomalies.push(BenchAnomaly {
-            id: loaded.suite.as_str().to_string(),
-            stage: "suite".into(),
-            reason: format!(
-                "suite {} requires exactly {} tasks, got {}",
-                loaded.suite.as_str(),
-                expected,
-                results.len()
-            ),
-            repro_hint: format!(
-                "supply the complete fixed `{}` corpus",
-                loaded.suite.as_str()
-            ),
-            output_excerpt: String::new(),
-        });
-    }
+    collect_suite_anomalies(loaded, results.len(), &mut anomalies);
 
     for r in &results {
         if r.starter_failed_as_expected {
@@ -208,70 +161,7 @@ pub fn run_loaded_self_check(loaded: &LoadedSuite, config: &BenchConfig) -> Self
         if r.ref_passed {
             refs_passed += 1;
         }
-        if r.starter.infra_error.is_some() {
-            infra_errors += 1;
-            anomalies.push(BenchAnomaly {
-                id: r.id.clone(),
-                stage: "starter".into(),
-                reason: format!("infra error: {:?}", r.starter.infra_error),
-                repro_hint: format!(
-                    "rerun task `{}` starter files with `node --test --test-reporter=tap`",
-                    r.id
-                ),
-                output_excerpt: r.starter.output_excerpt.clone(),
-            });
-        } else if !r.starter_failed_as_expected {
-            anomalies.push(BenchAnomaly {
-                id: r.id.clone(),
-                stage: "starter".into(),
-                reason: if r.starter.passed {
-                    "starter unexpectedly passed acceptance tests".into()
-                } else {
-                    format!(
-                        "starter exited {:?} without failing test assertions (tests_run={}, tests_failed={}, tests_skipped={}, tests_todo={}, tests_cancelled={})",
-                        r.starter.exit_code,
-                        r.starter.tests_run,
-                        r.starter.tests_failed,
-                        r.starter.tests_skipped,
-                        r.starter.tests_todo,
-                        r.starter.tests_cancelled
-                    )
-                },
-                repro_hint: format!("inspect starter files and tests for task `{}`", r.id),
-                output_excerpt: r.starter.output_excerpt.clone(),
-            });
-        }
-
-        if r.reference.infra_error.is_some() {
-            infra_errors += 1;
-            anomalies.push(BenchAnomaly {
-                id: r.id.clone(),
-                stage: "reference".into(),
-                reason: format!("infra error: {:?}", r.reference.infra_error),
-                repro_hint: format!(
-                    "rerun task `{}` referenceSolution with `node --test --test-reporter=tap`",
-                    r.id
-                ),
-                output_excerpt: r.reference.output_excerpt.clone(),
-            });
-        } else if !r.ref_passed {
-            anomalies.push(BenchAnomaly {
-                id: r.id.clone(),
-                stage: "reference".into(),
-                reason: format!(
-                    "reference solution did not cleanly pass all tests (exit={:?}, tests_run={}, tests_passed={}, tests_failed={}, tests_skipped={}, tests_todo={}, tests_cancelled={})",
-                    r.reference.exit_code,
-                    r.reference.tests_run,
-                    r.reference.tests_passed,
-                    r.reference.tests_failed,
-                    r.reference.tests_skipped,
-                    r.reference.tests_todo,
-                    r.reference.tests_cancelled
-                ),
-                repro_hint: format!("inspect referenceSolution and tests for task `{}`", r.id),
-                output_excerpt: r.reference.output_excerpt.clone(),
-            });
-        }
+        record_task_anomalies(r, &mut infra_errors, &mut anomalies);
     }
 
     let ok = !results.is_empty()
@@ -295,6 +185,134 @@ pub fn run_loaded_self_check(loaded: &LoadedSuite, config: &BenchConfig) -> Self
         sources: loaded.sources.clone(),
         results,
         anomalies,
+    }
+}
+
+fn execute_self_check_tasks(tasks: &[BenchTask], config: &BenchConfig) -> Vec<TaskCheckResult> {
+    let workers = config.concurrency.max(1).min(tasks.len().max(1));
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .build()
+        .ok();
+
+    match pool {
+        Some(p) => p.install(|| {
+            tasks
+                .par_iter()
+                .map(|task| check_single_task(task, config))
+                .collect()
+        }),
+        None => tasks
+            .iter()
+            .map(|task| check_single_task(task, config))
+            .collect(),
+    }
+}
+
+fn collect_suite_anomalies(
+    loaded: &LoadedSuite,
+    result_count: usize,
+    anomalies: &mut Vec<BenchAnomaly>,
+) {
+    for err in &loaded.source_errors {
+        anomalies.push(BenchAnomaly {
+            id: loaded.suite.as_str().to_string(),
+            stage: "source".into(),
+            reason: err.clone(),
+            repro_hint: format!("verify input files for suite `{}`", loaded.suite.as_str()),
+            output_excerpt: String::new(),
+        });
+    }
+
+    if let Some(expected) = loaded.expected_tasks
+        && result_count != expected
+    {
+        anomalies.push(BenchAnomaly {
+            id: loaded.suite.as_str().to_string(),
+            stage: "suite".into(),
+            reason: format!(
+                "suite {} requires exactly {} tasks, got {}",
+                loaded.suite.as_str(),
+                expected,
+                result_count
+            ),
+            repro_hint: format!(
+                "supply the complete fixed `{}` corpus",
+                loaded.suite.as_str()
+            ),
+            output_excerpt: String::new(),
+        });
+    }
+}
+
+fn record_task_anomalies(
+    r: &TaskCheckResult,
+    infra_errors: &mut usize,
+    anomalies: &mut Vec<BenchAnomaly>,
+) {
+    if r.starter.infra_error.is_some() {
+        *infra_errors += 1;
+        anomalies.push(BenchAnomaly {
+            id: r.id.clone(),
+            stage: "starter".into(),
+            reason: format!("infra error: {:?}", r.starter.infra_error),
+            repro_hint: format!(
+                "rerun task `{}` starter files with `node --test --test-reporter=tap`",
+                r.id
+            ),
+            output_excerpt: r.starter.output_excerpt.clone(),
+        });
+    } else if !r.starter_failed_as_expected {
+        anomalies.push(BenchAnomaly {
+            id: r.id.clone(),
+            stage: "starter".into(),
+            reason: if r.starter.passed {
+                "starter unexpectedly passed acceptance tests".into()
+            } else {
+                format!(
+                    "starter exited {:?} without failing test assertions (tests_run={}, tests_failed={}, tests_skipped={}, tests_todo={}, tests_cancelled={})",
+                    r.starter.exit_code,
+                    r.starter.tests_run,
+                    r.starter.tests_failed,
+                    r.starter.tests_skipped,
+                    r.starter.tests_todo,
+                    r.starter.tests_cancelled
+                )
+            },
+            repro_hint: format!("inspect starter files and tests for task `{}`", r.id),
+            output_excerpt: r.starter.output_excerpt.clone(),
+        });
+    }
+
+    if r.reference.infra_error.is_some() {
+        *infra_errors += 1;
+        anomalies.push(BenchAnomaly {
+            id: r.id.clone(),
+            stage: "reference".into(),
+            reason: format!("infra error: {:?}", r.reference.infra_error),
+            repro_hint: format!(
+                "rerun task `{}` referenceSolution with `node --test --test-reporter=tap`",
+                r.id
+            ),
+            output_excerpt: r.reference.output_excerpt.clone(),
+        });
+    } else if !r.ref_passed {
+        anomalies.push(BenchAnomaly {
+            id: r.id.clone(),
+            stage: "reference".into(),
+            reason: format!(
+                "reference solution did not cleanly pass all tests (exit={:?}, tests_run={}, tests_passed={}, tests_failed={}, tests_skipped={}, tests_todo={}, tests_cancelled={})",
+                r.reference.exit_code,
+                r.reference.tests_run,
+                r.reference.tests_passed,
+                r.reference.tests_failed,
+                r.reference.tests_skipped,
+                r.reference.tests_todo,
+                r.reference.tests_cancelled
+            ),
+            repro_hint: format!("inspect referenceSolution and tests for task `{}`", r.id),
+            output_excerpt: r.reference.output_excerpt.clone(),
+        });
     }
 }
 
@@ -339,36 +357,70 @@ pub fn run_task_variant(
     config: &BenchConfig,
 ) -> RunOutcome {
     let t0 = Instant::now();
-    if let Err(e) = axon_security::Operation::GeneratedCode.check(axon_security::Level::L0) {
-        return infra_outcome(InfraErrorKind::NodeMissingOrSpawnFailed, t0, e.to_string());
-    }
-    let dir = match TempDir::new() {
+    let dir = match prepare_variant_dir(code_files, tests, t0) {
         Ok(d) => d,
-        Err(e) => {
-            return infra_outcome(
-                InfraErrorKind::SandboxWriteFailed,
-                t0,
-                format!("failed to create tempdir: {e}"),
-            );
-        }
+        Err(outcome) => return outcome,
     };
+    let test_files: Vec<String> = tests.keys().cloned().collect();
+    let mut cmd = build_node_test_command(dir.path(), &test_files, config);
+    let capture = match execute_sandboxed_node(dir.path(), &mut cmd, config, t0) {
+        Ok(c) => c,
+        Err(outcome) => return outcome,
+    };
+    classify_node_execution(capture, &test_files, t0)
+}
 
+struct NodeExecCapture {
+    status: std::io::Result<std::process::ExitStatus>,
+    timed_out: bool,
+    stdout_parse_text: String,
+    stderr_text: String,
+    stderr_tail_text: String,
+    truncated: bool,
+    excerpt: String,
+}
+
+fn prepare_variant_dir(
+    code_files: &BTreeMap<String, String>,
+    tests: &BTreeMap<String, String>,
+    t0: Instant,
+) -> Result<TempDir, RunOutcome> {
+    if let Err(e) = axon_security::Operation::GeneratedCode.check(axon_security::Level::L0) {
+        return Err(infra_outcome(
+            InfraErrorKind::NodeMissingOrSpawnFailed,
+            t0,
+            e.to_string(),
+        ));
+    }
+    let dir = TempDir::new().map_err(|e| {
+        infra_outcome(
+            InfraErrorKind::SandboxWriteFailed,
+            t0,
+            format!("failed to create tempdir: {e}"),
+        )
+    })?;
     if let Err(err) = safe_write_files(dir.path(), code_files) {
-        return infra_outcome(InfraErrorKind::SandboxWriteFailed, t0, err);
+        return Err(infra_outcome(InfraErrorKind::SandboxWriteFailed, t0, err));
     }
     if let Err(err) = safe_write_files(dir.path(), tests) {
-        return infra_outcome(InfraErrorKind::SandboxWriteFailed, t0, err);
+        return Err(infra_outcome(InfraErrorKind::SandboxWriteFailed, t0, err));
     }
+    Ok(dir)
+}
 
-    let test_files: Vec<String> = tests.keys().cloned().collect();
+fn build_node_test_command(
+    dir: &std::path::Path,
+    test_files: &[String],
+    config: &BenchConfig,
+) -> Command {
     let mut cmd = Command::new(&config.node_bin);
     #[cfg(windows)]
     cmd.arg("--test-isolation=none");
     cmd.arg("--test")
         .arg("--test-reporter=tap")
         .arg("--")
-        .args(&test_files)
-        .current_dir(dir.path())
+        .args(test_files)
+        .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -379,27 +431,29 @@ pub fn run_task_variant(
             cmd.env_remove(k);
         }
     }
+    cmd
+}
 
-    let sandbox = match crate::sandbox::prepare(dir.path(), Some(&config.node_bin)) {
-        Ok(s) => s,
-        Err(e) => {
-            return infra_outcome(
-                InfraErrorKind::NodeMissingOrSpawnFailed,
-                t0,
-                format!("Node sandbox setup failed: {e}"),
-            );
-        }
-    };
-    let mut child = match sandbox.spawn(&mut cmd) {
-        Ok(c) => c,
-        Err(e) => {
-            return infra_outcome(
-                InfraErrorKind::NodeMissingOrSpawnFailed,
-                t0,
-                format!("failed to spawn `{}`: {e}", config.node_bin),
-            );
-        }
-    };
+fn execute_sandboxed_node(
+    dir: &std::path::Path,
+    cmd: &mut Command,
+    config: &BenchConfig,
+    t0: Instant,
+) -> Result<NodeExecCapture, RunOutcome> {
+    let sandbox = crate::sandbox::prepare(dir, Some(&config.node_bin)).map_err(|e| {
+        infra_outcome(
+            InfraErrorKind::NodeMissingOrSpawnFailed,
+            t0,
+            format!("Node sandbox setup failed: {e}"),
+        )
+    })?;
+    let mut child = sandbox.spawn(cmd).map_err(|e| {
+        infra_outcome(
+            InfraErrorKind::NodeMissingOrSpawnFailed,
+            t0,
+            format!("failed to spawn `{}`: {e}", config.node_bin),
+        )
+    })?;
     let exec_started = Instant::now();
 
     let stdout_pipe = child.stdout.take();
@@ -443,27 +497,39 @@ pub fn run_task_variant(
     } else {
         stdout_text.to_string()
     };
-    let stderr_text = String::from_utf8_lossy(&stderr_buf);
-    let stderr_tail_text = String::from_utf8_lossy(&stderr_tail);
+    let stderr_text = String::from_utf8_lossy(&stderr_buf).into_owned();
+    let stderr_tail_text = String::from_utf8_lossy(&stderr_tail).into_owned();
     let combined = format!("{stdout_text}\n{stderr_text}").trim().to_string();
     let excerpt = truncate_chars(&combined, 1200);
 
+    Ok(NodeExecCapture {
+        status,
+        timed_out,
+        stdout_parse_text,
+        stderr_text,
+        stderr_tail_text,
+        truncated,
+        excerpt,
+    })
+}
+
+fn classify_node_execution(
+    capture: NodeExecCapture,
+    test_files: &[String],
+    t0: Instant,
+) -> RunOutcome {
+    let NodeExecCapture {
+        status,
+        timed_out,
+        stdout_parse_text,
+        stderr_text,
+        stderr_tail_text,
+        truncated,
+        excerpt,
+    } = capture;
+
     if timed_out {
-        return RunOutcome {
-            sandbox: crate::sandbox::evidence(false),
-            passed: false,
-            exit_code: None,
-            tests_run: 0,
-            tests_passed: 0,
-            tests_failed: 0,
-            tests_skipped: 0,
-            tests_todo: 0,
-            tests_cancelled: 0,
-            infra_error: Some(InfraErrorKind::Timeout),
-            duration_ms: t0.elapsed().as_millis() as u64,
-            output_truncated: truncated,
-            output_excerpt: excerpt,
-        };
+        return sandboxed_infra_outcome(None, InfraErrorKind::Timeout, None, t0, truncated, excerpt);
     }
 
     let exit_status = match status {
@@ -485,24 +551,17 @@ pub fn run_task_variant(
             .to_ascii_lowercase()
             .contains("skipping running files");
     if skipped_recursive {
-        return RunOutcome {
-            sandbox: crate::sandbox::evidence(false),
-            passed: false,
+        return sandboxed_infra_outcome(
             exit_code,
-            tests_run: 0,
-            tests_passed: 0,
-            tests_failed: 0,
-            tests_skipped: 0,
-            tests_todo: 0,
-            tests_cancelled: 0,
-            infra_error: Some(InfraErrorKind::SkippedRecursiveFiles),
-            duration_ms: t0.elapsed().as_millis() as u64,
-            output_truncated: truncated,
-            output_excerpt: excerpt,
-        };
+            InfraErrorKind::SkippedRecursiveFiles,
+            None,
+            t0,
+            truncated,
+            excerpt,
+        );
     }
 
-    let tap = parse_tap_summary(&stdout_parse_text, &test_files);
+    let tap = parse_tap_summary(&stdout_parse_text, test_files);
 
     // Module/dependency load failures and top-level parse/import crashes before any test runs
     // must NEVER be counted as expected starter assertion failures.
@@ -510,83 +569,64 @@ pub fn run_task_variant(
         && (tap.only_failing_file_placeholders
             || has_module_load_error(&stdout_parse_text, &stderr_text, &stderr_tail_text))
     {
-        return RunOutcome {
-            sandbox: crate::sandbox::evidence(false),
-            passed: false,
+        return sandboxed_infra_outcome(
             exit_code,
-            tests_run: 0,
-            tests_passed: 0,
-            tests_failed: 0,
-            tests_skipped: 0,
-            tests_todo: 0,
-            tests_cancelled: 0,
-            infra_error: Some(InfraErrorKind::ModuleLoadFailed),
-            duration_ms: t0.elapsed().as_millis() as u64,
-            output_truncated: truncated,
-            output_excerpt: excerpt,
-        };
+            InfraErrorKind::ModuleLoadFailed,
+            None,
+            t0,
+            truncated,
+            excerpt,
+        );
     }
 
+    classify_tap_outcome(tap, exit_code, t0, truncated, excerpt)
+}
+
+fn classify_tap_outcome(
+    mut tap: TapCounts,
+    exit_code: Option<i32>,
+    t0: Instant,
+    truncated: bool,
+    excerpt: String,
+) -> RunOutcome {
     if tap.tests_run == 0 || tap.only_passing_file_placeholders {
-        return RunOutcome {
-            sandbox: crate::sandbox::evidence(false),
-            passed: false,
+        return sandboxed_infra_outcome(
             exit_code,
-            tests_run: 0,
-            tests_passed: 0,
-            tests_failed: 0,
-            tests_skipped: 0,
-            tests_todo: 0,
-            tests_cancelled: 0,
-            infra_error: Some(InfraErrorKind::NoTestsDiscovered),
-            duration_ms: t0.elapsed().as_millis() as u64,
-            output_truncated: truncated,
-            output_excerpt: excerpt,
-        };
+            InfraErrorKind::NoTestsDiscovered,
+            None,
+            t0,
+            truncated,
+            excerpt,
+        );
     }
 
     if tap.tests_cancelled > 0 {
-        return RunOutcome {
-            sandbox: crate::sandbox::evidence(false),
-            passed: false,
+        return sandboxed_infra_outcome(
             exit_code,
-            tests_run: tap.tests_run,
-            tests_passed: tap.tests_passed,
-            tests_failed: tap.tests_failed,
-            tests_skipped: tap.tests_skipped,
-            tests_todo: tap.tests_todo,
-            tests_cancelled: tap.tests_cancelled,
-            infra_error: Some(InfraErrorKind::TestsCancelled),
-            duration_ms: t0.elapsed().as_millis() as u64,
-            output_truncated: truncated,
-            output_excerpt: excerpt,
-        };
+            InfraErrorKind::TestsCancelled,
+            Some(&tap),
+            t0,
+            truncated,
+            excerpt,
+        );
     }
 
     if tap.tests_passed == 0
         && tap.tests_failed == 0
         && (tap.tests_skipped > 0 || tap.tests_todo > 0)
     {
-        return RunOutcome {
-            sandbox: crate::sandbox::evidence(false),
-            passed: false,
+        return sandboxed_infra_outcome(
             exit_code,
-            tests_run: tap.tests_run,
-            tests_passed: tap.tests_passed,
-            tests_failed: tap.tests_failed,
-            tests_skipped: tap.tests_skipped,
-            tests_todo: tap.tests_todo,
-            tests_cancelled: tap.tests_cancelled,
-            infra_error: Some(InfraErrorKind::AllTestsSkipped),
-            duration_ms: t0.elapsed().as_millis() as u64,
-            output_truncated: truncated,
-            output_excerpt: excerpt,
-        };
+            InfraErrorKind::AllTestsSkipped,
+            Some(&tap),
+            t0,
+            truncated,
+            excerpt,
+        );
     }
 
     // In-process Node has no parent test runner to report a late exit as a failed file.
     // Preserve the failed-file verdict when a passing TAP plan is followed by a crash.
-    let mut tap = tap;
     if exit_code != Some(0) && tap.tests_failed == 0 && tap.tests_passed > 0 {
         tap.tests_run = tap.tests_run.saturating_add(1);
         tap.tests_failed = 1;
@@ -610,6 +650,31 @@ pub fn run_task_variant(
         tests_todo: tap.tests_todo,
         tests_cancelled: tap.tests_cancelled,
         infra_error: None,
+        duration_ms: t0.elapsed().as_millis() as u64,
+        output_truncated: truncated,
+        output_excerpt: excerpt,
+    }
+}
+
+fn sandboxed_infra_outcome(
+    exit_code: Option<i32>,
+    kind: InfraErrorKind,
+    tap: Option<&TapCounts>,
+    t0: Instant,
+    truncated: bool,
+    excerpt: String,
+) -> RunOutcome {
+    RunOutcome {
+        sandbox: crate::sandbox::evidence(false),
+        passed: false,
+        exit_code,
+        tests_run: tap.map_or(0, |t| t.tests_run),
+        tests_passed: tap.map_or(0, |t| t.tests_passed),
+        tests_failed: tap.map_or(0, |t| t.tests_failed),
+        tests_skipped: tap.map_or(0, |t| t.tests_skipped),
+        tests_todo: tap.map_or(0, |t| t.tests_todo),
+        tests_cancelled: tap.map_or(0, |t| t.tests_cancelled),
+        infra_error: Some(kind),
         duration_ms: t0.elapsed().as_millis() as u64,
         output_truncated: truncated,
         output_excerpt: excerpt,
