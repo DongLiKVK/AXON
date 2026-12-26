@@ -15,7 +15,7 @@ import tempfile
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_REPO = SCRIPT_DIR.parents[1]
-DATA_FILES = ("health", "abilities", "ideas", "archive", "architecture")
+DATA_FILES = ("health", "abilities", "ideas", "archive", "architecture", "soma_harness")
 ITERATIONS_TAG = '<script type="application/json" id="axonIterations">'
 JSON_SCRIPT_RE = re.compile(
     r'<script\b[^>]*type=["\']application/json["\'][^>]*>(.*?)</script>',
@@ -628,6 +628,7 @@ def build_dashboard(
         "ideas": loaded_data["ideas"],
         "archive": loaded_data["archive"],
         "architecture": architecture,
+        "somaHarness": loaded_data["soma_harness"],
     }
 
     app_data_json = canonical_json(app_data)

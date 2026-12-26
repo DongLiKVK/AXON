@@ -112,7 +112,7 @@ async function copyText(str) {
   return false;
 }
 
-const TABS = ["overview", "architecture", "quality", "journal", "archive"];
+const TABS = ["overview", "architecture", "quality", "soma", "journal", "archive"];
 
 const LEGACY_HASH_MAP = {
   home: ["overview", ""],
@@ -123,7 +123,10 @@ const LEGACY_HASH_MAP = {
   ideas: ["journal", "ideas"],
   rounds: ["archive", "rounds"],
   versions: ["archive", "versions"],
-  records: ["archive", "records"]
+  records: ["archive", "records"],
+  soma: ["soma", "peers"],
+  somaPeers: ["soma", "peers"],
+  harness: ["soma", "peers"]
 };
 
 const _tabRegistry = Object.create(null);

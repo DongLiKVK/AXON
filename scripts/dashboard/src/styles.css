@@ -274,7 +274,7 @@ footer.site-foot { margin-top: 28px; padding-top: 16px; border-top: 1px solid va
 @media (max-width: 780px) {
   .topbar { height: auto; }
   .topbar-inner { flex-wrap: wrap; padding: 8px 0; gap: 8px; }
-  .nav-tabs { order: 3; width: 100%; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 2px; border-top: 1px solid var(--line); padding-top: 4px; }
+  .nav-tabs { order: 3; width: 100%; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 2px; border-top: 1px solid var(--line); padding-top: 4px; }
   .nav-tabs button { padding: 8px 2px; font-size: 12px; text-align: center; }
   .nav-tabs button[aria-current="true"]::after { left: 4px; right: 4px; }
   .connect-label { display: none; }

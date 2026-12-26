@@ -1,0 +1,1278 @@
+{
+  "meta": {
+    "name": "Axon Soma",
+    "repoPath": "d:\\DSH program\\axon-soma",
+    "branch": "feat/soma-harness-v3",
+    "commit": "978c684",
+    "commits": 39,
+    "prevCommit": "6a1609e",
+    "prevOverallScore": 72.2,
+    "prevDimTotal": 91,
+    "evaluatedAt": "2026-12-26 (UTC+9)",
+    "overallScore": 78.7,
+    "grade": "B+",
+    "dimTotal": 99,
+    "dimMax": 140,
+    "dimAvg": 7.07,
+    "crateCount": 13,
+    "memberCount": 14,
+    "rsFiles": 86,
+    "totalRsLoc": 72489,
+    "prodEstLoc": 49674,
+    "testFileLoc": 22815,
+    "uiFiles": 5,
+    "uiLoc": 7084,
+    "testsPassed": 388,
+    "testsFailed": 0,
+    "testsIgnored": 0,
+    "unsafeCount": 0,
+    "clippyWarnings": 0,
+    "headline": "四路并发零冲突合入 + Tauri v2 流水线就绪（78.7 / B+，+6.5 分），半数维度追平或领先 HF 中位",
+    "verdict": "Axon Soma（13 Crate + tests，86 .rs / 72,489 行，388/388 测试全绿，0 unsafe，clippy 0 告警）在 978c684 完成四路合入与打包基建：14 维 91→99/140（+8）、综合 72.2→78.7（B+），相对 8 家 HF 同行进化至 4 领先 · 3 同分 · 7 落后；仅剩真实 API 公开轨迹（3/10）、Windows 原生内核沙箱（6/10）与正式签名发版（5/10）三道临门一脚。",
+    "hfLinks": [
+      {
+        "label": "HF Harness Hub 组织",
+        "url": "https://huggingface.co/harness-hub"
+      },
+      {
+        "label": "HF Harness Leaderboard",
+        "url": "https://huggingface.co/spaces/harness-hub/harness-leaderboard"
+      },
+      {
+        "label": "HF Harness Lens 对比词典",
+        "url": "https://huggingface.co/spaces/harness-hub/harness-lens"
+      },
+      {
+        "label": "HarnessTax 研究页",
+        "url": "https://huggingface.co/papers"
+      }
+    ]
+  },
+  "prevScores": {
+    "核心工具与代码编辑": 7,
+    "协议与多模型适配": 8,
+    "上下文压缩与缓存经济学": 9,
+    "权限策略与审批门禁": 8,
+    "OS级沙箱隔离": 4,
+    "会话持久化与时光机": 8,
+    "扩展、MCP与Skills生态": 7,
+    "多智能体与算力池协同": 6,
+    "交互体验与多端覆盖": 7,
+    "无头自动化与Bench适配": 7,
+    "费用溯源与可观测账本": 9,
+    "跨会话记忆与自进化": 6,
+    "公开基准实证与HarnessTax": 2,
+    "分发成熟度与社区生态": 3
+  },
+  "indices": [
+    {
+      "name": "架构分层与零Unsafe纯净度",
+      "weight": 20,
+      "score": 95,
+      "tone": "done",
+      "summary": "13 功能 Crate + tests 扩至 86 .rs / 72,489 行，全仓 0 unsafe、clippy -D warnings 零告警；2f899c2 已拆解 axon-live-cut/engine.rs，d6a966f 拆分 sandbox 子模块；待拆热点：bridge.rs (4,834L)、main.rs (1,981L)。"
+    },
+    {
+      "name": "上下文压缩与账本溯源",
+      "weight": 20,
+      "score": 92,
+      "tone": "done",
+      "summary": "新增 100–200 轮长程压缩/缓存压测与零依赖 CSV/JSON 外部账单对账器（严格隔离 Real/Simulated）；扣分：仍待真实商业 API 账单误差 <1% 闭环验证。"
+    },
+    {
+      "name": "14维Harness能力成熟度",
+      "weight": 25,
+      "score": 71,
+      "tone": "doing",
+      "summary": "14 维实测总分 99 / 140（均分 7.07 / 10，71%，较 6a1609e 净增 +8）：4 项领先 HF 中位、3 项追平、7 项落后，半数维度达到或超过同行中位。"
+    },
+    {
+      "name": "安全门禁与OS沙箱实效",
+      "weight": 20,
+      "score": 80,
+      "tone": "done",
+      "summary": "d6a966f 补齐 Linux bwrap / macOS Seatbelt 策略生成与 Windows 零 unsafe 纵深防线（env 白名单/Junction/PS 拦截/树级清理，15 项红队全绿）；扣分：Windows 本地仍降级上报 degraded_reason，待接 4771 LPAC+Job。"
+    },
+    {
+      "name": "公开基准实证与分发生态",
+      "weight": 15,
+      "score": 50,
+      "tone": "warn",
+      "summary": "packaging/tauri + release-desktop.yml 自动打包流水线与 Harbor/HarnessTax 离线烟雾 5/5 均已就绪；扣分：尚未产出真实 API 公开轨迹（3/10）与首个正式签名 Release tag（5/10）。"
+    }
+  ],
+  "pillars": [
+    {
+      "name": "核心工具、协议与执行闭环",
+      "dims": [
+        "核心工具与代码编辑",
+        "协议与多模型适配",
+        "会话持久化与时光机"
+      ],
+      "note": "fb8b734 加固四协议 SSE 后 axon-gateway 达 62 测试全绿（均分 8.00，较上轮 +0.33）。"
+    },
+    {
+      "name": "上下文经济学与诚实账本",
+      "dims": [
+        "上下文压缩与缓存经济学",
+        "费用溯源与可观测账本"
+      ],
+      "note": "新增 100–200 轮压测与 CSV/JSON 对账器，待真机账单闭环（均分 9.00，稳居最强护城河）。"
+    },
+    {
+      "name": "权限审批与OS隔离边界",
+      "dims": [
+        "权限策略与审批门禁",
+        "OS级沙箱隔离"
+      ],
+      "note": "d6a966f 补齐三平台防线与 15 项红队测试（均分 7.00，较上轮 +1.00）。"
+    },
+    {
+      "name": "扩展、多端与算力池协同",
+      "dims": [
+        "扩展、MCP与Skills生态",
+        "多智能体与算力池协同",
+        "交互体验与多端覆盖"
+      ],
+      "note": "双模 TUI/Desktop + stdio/http MCP 就绪；下一波待拆 bridge.rs 接 4771 Stage-2（均分 6.67）。"
+    },
+    {
+      "name": "基准实证、进化与商业分发",
+      "dims": [
+        "无头自动化与Bench适配",
+        "跨会话记忆与自进化",
+        "公开基准实证与HarnessTax",
+        "分发成熟度与社区生态"
+      ],
+      "note": "四路合入 + Tauri v2 打包拉升 +5 分（均分 5.75，较上轮 +1.25）；仅差真实 API 实跑与正式发版。"
+    }
+  ],
+  "dims": [
+    {
+      "name": "核心工具与代码编辑",
+      "score": 7,
+      "evidence": "LocalWorkspaceOps 实现 list_files / read_file / search_text / write_file / run_command 五大核心工具，支持 unified diff 预览、>4 KiB 输出自动卸载到 ResultStore，以及后台进程树管理（128 KiB ring buffer）。",
+      "next": "补齐语义/AST 级精准编辑、批量 multi_replace 与 LSP 诊断联动，降低大文件 edit 返工率。",
+      "nextGate": "在 Terminal-Bench / SWE-bench 真实任务上验证编辑首击率与错误恢复。"
+    },
+    {
+      "name": "协议与多模型适配",
+      "score": 9,
+      "evidence": "fb8b734 全面加固四协议（OpenAI Chat/Responses、Anthropic Messages、Gemini Native）流式 SSE：跨字节 UTF-8、\\r\\n 混排、注释行与超长帧上限保护；tool_calls/functionCall/tool_use 乱序分片安全拼接（零 panic、零 .unwrap()）；仅 pre-delta 允许重试与 CancelToken 即时中断；诚实解析 cached/reasoning usage。axon-gateway 测试由 25 扩充至 62 项全绿。",
+      "next": "在 3+ 家真实商业 API 与本地 Ollama 上完成同题集并发兼容性实测矩阵。",
+      "nextGate": "产出跨供应商真实长流/工具调用回执兼容性报告（零未捕获解析故障）。"
+    },
+    {
+      "name": "上下文压缩与缓存经济学",
+      "score": 9,
+      "evidence": "2f899c2 将 axon-live-cut/src/engine.rs 拆分为 guard/planner/policy/stage_fold/engine 清晰模块并新增 axon-cache 与 axon-live-cut 的 100–200 轮长程压测（测试 20→22 / 7→9，ConfirmedWatermark 零回退、前缀指纹跨轮稳定）；因尚待真实商业账单验证，严守 9 分不虚涨。",
+      "next": "在真实长程商业 API 对话上量化压缩阈值 vs 缓存命中率与关键信息召回漏检率。",
+      "nextGate": "产出与 Pi / Claude Code 同模型同题的真实缓存命中与实付字节对照。"
+    },
+    {
+      "name": "权限策略与审批门禁",
+      "score": 8,
+      "evidence": "支持 plan_only / safe_auto / auto_edit / ask_all 四档模式，.soma/permissions.json 细粒度规则与子命令拆分危险链拦截；write_file/run_command 经 pending_approvals 显式审批门禁并附统一 diff，密钥仅允许 api_key_env 引用。",
+      "next": "补充细粒度命令参数白名单模板、目录级策略继承与审批历史审计回放 UI。",
+      "nextGate": "用红队命令注入用例集（PowerShell/Bash 链路绕过）验证零误放行。"
+    },
+    {
+      "name": "OS级沙箱隔离",
+      "score": 6,
+      "evidence": "d6a966f 将沙箱拆分为 sandbox/{mod,capability,env,guard,unix}.rs 并加固 process_manager.rs：Linux bwrap 最小挂载/--unshare-net/--die-with-parent、macOS Seatbelt SBPL (deny default) 策略生成；Windows 在零 unsafe 内落地 env_clear()+白名单净化（剥离 API_KEY/TOKEN/SECRET）、NTFS Junction/重解析点/ADS/DOS 设备拦截、PowerShell 编码命令拦截及 taskkill /T /F 树级清理，15 项红队对抗测试全绿；Windows 本地仍诚实上报 degraded_reason（待接 4771 LPAC+Job），严守 6 分。",
+      "next": "通过 AxonManagedSandboxRouteSpec 将 Windows 隔离命令托管至 axon-rs :4771 原生 LPAC + AppContainer + Job Object 沙箱，并在 Linux/macOS CI 实跑 bwrap/sandbox-exec 冒烟。",
+      "nextGate": "Windows 端消除 degraded_reason 并实测阻断越界读写、凭据读取与未授权外联。"
+    },
+    {
+      "name": "会话持久化与时光机",
+      "score": 8,
+      "evidence": "axon-session 提供纯 Rust 追加式 JSONL 会话账本与 ConfirmedWatermark 重放；WorkspaceCheckpointStore 基于 SHA-256 内容寻址实现 /rewind（带 diff 预览）与 /fork 分支；支持按 seq 游标分页回溯。",
+      "next": "增加长会话索引加速、自动 checkpoint 清理配额与多端并发写锁校验。",
+      "nextGate": "压测 1,000+ 轮长会话重启恢复时间与磁盘占用。"
+    },
+    {
+      "name": "扩展、MCP与Skills生态",
+      "score": 7,
+      "evidence": "具备 Extension Contract v1、hooks.v1、mcp.stdio.v1 与远程流式 mcp.http.v1（含 Mcp-Session-Id），支持多层级 AGENTS.md/CLAUDE.md、渐进式 SKILL.md 目录 + load_skill 与自定义 .soma/commands/*.md（$ARGUMENTS）。",
+      "next": "提供插件/Skill 打包校验 CLI 与公开扩展模板库，降低第三方接入成本。",
+      "nextGate": "外部开发者可零改内核安装并跑通第三方 MCP + Skill 包。"
+    },
+    {
+      "name": "多智能体与算力池协同",
+      "score": 6,
+      "evidence": "已预留 Stage-2 强类型 AxonMissionRequest / AxonPoolRaceHints DTO 与 127.0.0.1:4771 回环联动（状态/任务/Swarm 面板），支持基础子代理委派；但 Soma 自身尚未闭环满血 Mission/Steer/Race/Hedge 多路对冲编排与子代理预算刹车。",
+      "next": "完成 Stage-2 接入 axon-rs 4771 Mission/Steer/Race/Hedge，并吸取 HarnessTax 教训默认按需开启子代理避免 3× 无收益成本。",
+      "nextGate": "对比单代理 vs 按需派工在复杂任务上的墙钟加速与净实付成本。"
+    },
+    {
+      "name": "交互体验与多端覆盖",
+      "score": 7,
+      "evidence": "同一 soma-core 双端热切：纯 Rust ratatui soma-tui（side-by-side diff、@file 补全、/doctor、Usage 面板）与双模 soma-desktop（Studio ↔ Geek TUI Ctrl+Shift+T，纯 DOM 零 innerHTML，Responsive 至 848px），并补齐 DesktopServerHandle 窗口关闭通知辅助。",
+      "next": "补齐 IDE（VS Code / JetBrains）扩展/ACP 协议桥；拆分 ui/app.js（3,354 行）与 soma-tui/src/main.rs（1,981 行）提升维护性。",
+      "nextGate": "记录新用户零配置从安装到首轮对话成功的耗时与卡点。"
+    },
+    {
+      "name": "无头自动化与Bench适配",
+      "score": 8,
+      "evidence": "978c684 在 headless.rs 补齐机读 HarnessTax 关键指标（轮数、首轮提示词/前缀字节、累计/缓存/输出 token、provenance、工具调用与失败数、墙钟 ms），新增 benchmarks/harbor_soma_adapter.py 与 harnesstax_compare.py（零第三方依赖），headless_bench_e2e 8/8 与 5 道烟雾题全流程 5/5 跑通（3,388 ms）。",
+      "next": "接入真实 Harbor / Terminal-Bench 2.1 容器任务集并纳入 CI 定期烟雾回归。",
+      "nextGate": "在真实 Harbor/Terminal-Bench 容器环境完成端到端轨迹采集与评分回传。"
+    },
+    {
+      "name": "费用溯源与可观测账本",
+      "score": 9,
+      "evidence": "f567381 在 axon-budget/src/reconcile.rs 与 axon-observability/src/audit_reconcile.rs 新增零外部依赖 CSV/JSON 外部账单逐项对账器（时间窗/模型/请求 ID、总偏差率、未匹配与疑似漏记项、缓存实省），严格隔离 RealProviderReceipt 与 SimulatedMockServer（测试 18→22 / 15→17）；因尚缺真实商业账单误差 <1% 闭环，严守 9 分不虚涨。",
+      "next": "接入真实供应商导出 CSV 与 axon-rs 4771 槽位账本执行自动对账与超额熔断。",
+      "nextGate": "完成至少一轮真实商业 API 账单误差 <1% 核对闭环。"
+    },
+    {
+      "name": "跨会话记忆与自进化",
+      "score": 7,
+      "evidence": "33fbcea 在 axon-memory/src/evolver.rs 新增对标 Hermes 的离线轨迹自进化器（聚合高频失败/重试模式、生成带 candidate 状态/置信度/证据引用的候选记忆、强制 TrustTier 防升格、确定性验证门禁晋级/回退/去重淘汰），axon-memory 测试 10→16 全绿；因尚未接入 bridge.rs 实时主循环，止步 7 分。",
+      "next": "拆分 bridge.rs 后将 evolver 接入会话结束自动复盘与提示词/技能留出集回归门禁。",
+      "nextGate": "在未见任务集上实测演化后候选记忆带来正向通过率或减轮收益。"
+    },
+    {
+      "name": "公开基准实证与HarnessTax",
+      "score": 3,
+      "evidence": "已建成可复现的 Harbor 适配器、HarnessTax 对比生成器与 5 道本地烟雾题，实测离线烟雾 5/5（pass@1 1.0，prompt 均 1,304.4B，cache 命中 49.44%）；但严格标注为 OFFLINE_MOCK_SMOKE / simulated_mock_server（is_real_api_run: false），仍缺任何真实模型公开基准轨迹，严守 3 分不虚高。",
+      "next": "P0：固定同一开源/商业模型，用 harnesstax_compare.py --mode real-api 与 Pi / OpenCode 同题实跑 Terminal-Bench / SWE-bench 子集，拿回首份真实 HarnessTax 账单报告。",
+      "nextGate": "提交首份带完整 trajectory.jsonl 与真实 API 回执的公开基准对比报告。"
+    },
+    {
+      "name": "分发成熟度与社区生态",
+      "score": 5,
+      "evidence": "269d907 新增与根 GNU workspace 隔离的独立 packaging/tauri 桌面壳、纯标准库图标生成器（PNG/ICO）、docs/RELEASE-INSTALL.md 与 .github/workflows/release-desktop.yml（含 CI 门禁、可选 Authenticode/updater 签名、SHA256SUMS 与 Draft Release）；因尚未打出首个正式签名版本 tag 且缺外部用户安装数据，止步 5 分。",
+      "next": "在 MSVC/macOS/Linux Runner 实际跑通 release-desktop.yml 产物并发布首个正式签名 tag + 一键安装脚本。",
+      "nextGate": "发布 v0.1.0 正式签名版并积累外部独立安装跑通记录。"
+    }
+  ],
+  "peers": [
+    {
+      "short": "Claude Code",
+      "name": "Claude Code (Anthropic)",
+      "area": "商业标杆 CLI/IDE",
+      "links": [
+        "https://docs.anthropic.com/en/docs/claude-code/overview",
+        "https://huggingface.co/spaces/harness-hub/harness-leaderboard",
+        "https://huggingface.co/spaces/harness-hub/harness-lens"
+      ]
+    },
+    {
+      "short": "Codex",
+      "name": "OpenAI Codex CLI",
+      "area": "Rust 原生沙箱标杆",
+      "links": [
+        "https://github.com/openai/codex",
+        "https://github.com/openai/codex/blob/main/codex-rs/windows-sandbox-rs/src/lib.rs",
+        "https://huggingface.co/spaces/harness-hub/harness-leaderboard"
+      ]
+    },
+    {
+      "short": "Pi (+Oppi)",
+      "name": "Pi Coding Agent / Oppi",
+      "area": "极简零税帕累托前沿",
+      "links": [
+        "https://github.com/earendil-works/pi",
+        "https://huggingface.co/spaces/harness-hub/harness-leaderboard",
+        "https://huggingface.co/spaces/harness-hub/harness-lens"
+      ]
+    },
+    {
+      "short": "OpenCode",
+      "name": "OpenCode (Anomaly)",
+      "area": "多端 200+ 模型主力",
+      "links": [
+        "https://github.com/anomalyco/opencode",
+        "https://opencode.ai",
+        "https://huggingface.co/spaces/harness-hub/harness-leaderboard"
+      ]
+    },
+    {
+      "short": "Hermes",
+      "name": "Hermes Agent (Nous)",
+      "area": "记忆与自进化 Harness",
+      "links": [
+        "https://github.com/NousResearch/hermes-agent",
+        "https://github.com/NousResearch/hermes-agent-self-evolution",
+        "https://huggingface.co/spaces/harness-hub/harness-leaderboard"
+      ]
+    },
+    {
+      "short": "Cline",
+      "name": "Cline & @cline/sdk",
+      "area": "IDE 扩展 + 统一 SDK",
+      "links": [
+        "https://github.com/cline/cline",
+        "https://cline.bot",
+        "https://huggingface.co/spaces/harness-hub/harness-leaderboard"
+      ]
+    },
+    {
+      "short": "Qwen Code",
+      "name": "Qwen Code (Alibaba)",
+      "area": "模型协同 + Agent Teams",
+      "links": [
+        "https://github.com/QwenLM/qwen-code",
+        "https://huggingface.co/spaces/harness-hub/harness-leaderboard"
+      ]
+    },
+    {
+      "short": "DSH",
+      "name": "DeepSeek Harness",
+      "area": "Cordis 全插件化多端",
+      "links": [
+        "https://github.com/deepseek-ai/deepseek-harness",
+        "https://huggingface.co/spaces/harness-hub/harness-leaderboard"
+      ]
+    }
+  ],
+  "peerScores": {
+    "核心工具与代码编辑": [
+      [
+        9,
+        "成熟的文件编辑、检索、终端与子任务工具链，IDE/CLI 协同紧密。",
+        0
+      ],
+      [
+        9,
+        "成熟 patch/exec 工具链与 code-mode 结构化协议。",
+        0
+      ],
+      [
+        8,
+        "极简 4 工具（read/write/edit/bash），在 HarnessTax 与 Leaderboard 证明极少工具也能高效完赛。",
+        0
+      ],
+      [
+        8,
+        "完整的 TUI/Desktop 文件编辑、diff 审查与多工具执行循环。",
+        0
+      ],
+      [
+        8,
+        "精简核心循环 + 丰富模块插件，面向仓库维护与自动化 PR。",
+        0
+      ],
+      [
+        9,
+        "深度耦合 IDE 语义上下文、文件 diff、终端与浏览器控制。",
+        0
+      ],
+      [
+        8,
+        "与 Qwen 模型协同设计工具调用与代码验证闭环。",
+        0
+      ],
+      [
+        8,
+        "插件化工具层（Cordis），支持按需组合扩展工具。",
+        0
+      ]
+    ],
+    "协议与多模型适配": [
+      [
+        6,
+        "原生深度绑定 Anthropic Claude 模型生态，对第三方异构模型支持有限。",
+        0
+      ],
+      [
+        7,
+        "可配模型提供方与协议，但仍以 OpenAI Responses 与自家模型为第一公民。",
+        0
+      ],
+      [
+        8,
+        "模型无关扩展友好，广泛用于 HF Harness Leaderboard 跨开源模型评测。",
+        1
+      ],
+      [
+        9,
+        "原生支持 200+ LLM 供应商、Ollama/LM Studio 本地模型与托管层。",
+        1
+      ],
+      [
+        8,
+        "模型无关设计，常与 HF harness-adapter LoRA 协同评测。",
+        2
+      ],
+      [
+        9,
+        "@cline/sdk 抽象无关框架层，兼容 OpenAI/Anthropic/本地及 Vercel AI SDK 适配器。",
+        1
+      ],
+      [
+        8,
+        "支持 OpenAI/Anthropic/Gemini/Qwen 多提供方接入。",
+        0
+      ],
+      [
+        8,
+        "面向多模型与 DeepSeek 开发预览集成，插件化路由可扩展。",
+        0
+      ]
+    ],
+    "上下文压缩与缓存经济学": [
+      [
+        8,
+        "具备自动上下文压缩与提示词缓存优化，但 HarnessTax 指出重系统提示/工具定义带来较高 token 底税。",
+        2
+      ],
+      [
+        8,
+        "codex-rs 内置专门 compact.rs 摘要与历史替换实现，Harness Lens 重点剖析项。",
+        0
+      ],
+      [
+        9,
+        "HarnessTax 研究显示 Pi 以极简系统提示和 4 工具常驻成本-成功率帕累托前沿。",
+        1
+      ],
+      [
+        7,
+        "具备会话压缩与工具按需组织，但默认提示词与多代理上下文开销高于极简方案。",
+        2
+      ],
+      [
+        7,
+        "核心循环保持精简并隔离插件体积，以控制常驻上下文。",
+        0
+      ],
+      [
+        7,
+        "支持上下文管理与文件引用，IDE 场景下默认上下文较重。",
+        0
+      ],
+      [
+        7,
+        "针对长窗口代码验证循环做协同优化，缺公开 HarnessTax 量化报告。",
+        0
+      ],
+      [
+        7,
+        "按插件按需加载减少无关提示注入，公开缓存/压缩量化数据较少。",
+        0
+      ]
+    ],
+    "权限策略与审批门禁": [
+      [
+        9,
+        "完善的权限模式、工具白名单、hooks 拦截与人工审批体验。",
+        0
+      ],
+      [
+        9,
+        "声明式 execpolicy（allow/prompt/deny）先于执行评估，边界清晰。",
+        0
+      ],
+      [
+        6,
+        "刻意极简、高度可定制，默认审批护栏不如商业 CLI 完整，需靠扩展补充。",
+        0
+      ],
+      [
+        8,
+        "提供清晰的授权与 diff 审批流，支持桌面/移动端远程批准。",
+        1
+      ],
+      [
+        7,
+        "提供自动化策略与 PR 审查关卡，面向后台无人值守场景。",
+        0
+      ],
+      [
+        9,
+        "老牌交互式审批 UX，逐次确认命令/写入与自动批准粒度成熟。",
+        0
+      ],
+      [
+        7,
+        "支持目标范围与边界约束校验，权限粒度较商业标杆略简。",
+        0
+      ],
+      [
+        7,
+        "通过插件化机制控制工具权限与后台任务审批。",
+        0
+      ]
+    ],
+    "OS级沙箱隔离": [
+      [
+        8,
+        "macOS Seatbelt / Linux Bubblewrap 等 OS 级命令隔离成熟（Windows 原生沙箱弱于 Codex）。",
+        0
+      ],
+      [
+        9,
+        "原生 Rust 沙箱标杆，含独立 windows-sandbox-rs 与跨平台强隔离默认开启。",
+        1
+      ],
+      [
+        5,
+        "极简运行时默认直接运行 bash，依赖外部容器（如 Harbor）或用户扩展提供隔离。",
+        0
+      ],
+      [
+        7,
+        "支持基础沙箱与工作区边界限制，重隔离仍多依赖外部容器。",
+        0
+      ],
+      [
+        6,
+        "依赖容器/外部环境执行隔离，自身偏轻核调度。",
+        0
+      ],
+      [
+        7,
+        "提供沙箱执行模式，深度结合编辑器宿主边界。",
+        0
+      ],
+      [
+        6,
+        "主要依赖宿主终端/容器隔离与静态边界校验。",
+        0
+      ],
+      [
+        6,
+        "依赖宿主运行环境与插件边界，未见类似 Codex 的独立 Windows 内核沙箱。",
+        0
+      ]
+    ],
+    "会话持久化与时光机": [
+      [
+        8,
+        "成熟会话恢复、rewind/checkpoint 与历史上下文延续。",
+        0
+      ],
+      [
+        9,
+        "append-only rollout 日志 + thread-store + 暖/冷/恢复会话语义极其扎实。",
+        0
+      ],
+      [
+        7,
+        "支持 JSON/RPC 会话控制与扩展记录，重轻量而非完整审计回放。",
+        0
+      ],
+      [
+        8,
+        "跨终端/桌面/移动端的会话同步与恢复体验良好。",
+        1
+      ],
+      [
+        8,
+        "支持长期后台会话管理与维护任务持久化。",
+        0
+      ],
+      [
+        9,
+        "内置 Shadow Git Checkpoints，每次工具调用自动快照支持 /undo 即时回滚。",
+        0
+      ],
+      [
+        7,
+        "支持任务状态持续与多阶段过程保存。",
+        0
+      ],
+      [
+        7,
+        "支持独立后台会话与跨端（web/mobile）状态跟踪。",
+        0
+      ]
+    ],
+    "扩展、MCP与Skills生态": [
+      [
+        9,
+        "MCP、Skills、Hooks、CLAUDE.md、Slash Commands 行业事实标准生态。",
+        0
+      ],
+      [
+        8,
+        "支持 MCP、AGENTS.md、Skills 与插件配置 schema。",
+        0
+      ],
+      [
+        9,
+        "npm/git 可分享 Pi packages、扩展、主题、模板，催生 Oppi 等高分插件。",
+        0
+      ],
+      [
+        9,
+        "庞大的开源社区生态，覆盖 SDK、多端客户端、MCP 与主题扩展。",
+        0
+      ],
+      [
+        9,
+        "模块化插件目录（Home Assistant / Spotify / GitHub PR 等）与技能体系。",
+        0
+      ],
+      [
+        9,
+        "MCP 生态极早且丰富，另有 @cline/sdk 与 Vercel AI SDK 适配器。",
+        1
+      ],
+      [
+        8,
+        "支持 MCP、自定义 skill 包与多客户端扩展。",
+        0
+      ],
+      [
+        9,
+        "践行“一切皆插件”的 Cordis 架构与 Creator Mode 对话式动态造插件。",
+        0
+      ]
+    ],
+    "多智能体与算力池协同": [
+      [
+        9,
+        "成熟的 subagents 与后台任务委派机制，工作流完善。",
+        0
+      ],
+      [
+        8,
+        "支持多智能体与并行任务，但 HarnessTax 实测开启子代理在 TB 2.0 上成本达 3.0× 且成功率未明显提升。",
+        0
+      ],
+      [
+        6,
+        "刻意不做默认重型 subagents，保持极简核（由扩展按需挂载）。",
+        0
+      ],
+      [
+        8,
+        "内置多代理切换与后台搜索/执行子代理。",
+        0
+      ],
+      [
+        8,
+        "擅长 cron/webhook 触发的多后台自动化代理与 PR 审查协作。",
+        0
+      ],
+      [
+        7,
+        "核心偏单会话无状态 SDK，多代理多由上层宿主编排。",
+        1
+      ],
+      [
+        9,
+        "主打 Agent Teams 分阶段并行协作、子任务拆分与汇总。",
+        0
+      ],
+      [
+        8,
+        "dsh-superagent 支撑主动式后台代理与独立会话回传 PR。",
+        0
+      ]
+    ],
+    "交互体验与多端覆盖": [
+      [
+        9,
+        "终端、IDE 插件、Web/桌面协同齐全，交互打磨处于行业顶尖。",
+        0
+      ],
+      [
+        9,
+        "CLI、IDE 与桌面应用入口齐全，安装与上手体验成熟。",
+        0
+      ],
+      [
+        7,
+        "极简快速 TUI + print/JSON + RPC + TS SDK，不追求大而全桌面端。",
+        0
+      ],
+      [
+        9,
+        "原生覆盖 Terminal、Desktop、Web、Mobile 伴侣应用与 SDK。",
+        1
+      ],
+      [
+        8,
+        "TUI + 多网关（Slack/Discord 等）与自动化看板覆盖广。",
+        0
+      ],
+      [
+        9,
+        "VS Code / JetBrains 深度 IDE 体验 + CLI + 统一 SDK。",
+        1
+      ],
+      [
+        8,
+        "覆盖终端、IDE 与多客户端形态。",
+        0
+      ],
+      [
+        8,
+        "提供 Desktop、Web UI（dsh web）、TUI 与 Mobile 伴侣网关。",
+        0
+      ]
+    ],
+    "无头自动化与Bench适配": [
+      [
+        9,
+        "非交互输出与 CI/Harbor/Terminal-Bench 适配器高度成熟。",
+        1
+      ],
+      [
+        9,
+        "完善的非交互 CLI 与 Harbor 评测适配，长期驻留 HF 榜单。",
+        2
+      ],
+      [
+        9,
+        "天然适合 RPC/JSON 自动化与大规模轨迹采集（Oppi 即基于大规模轨迹优化）。",
+        1
+      ],
+      [
+        8,
+        "支持 SDK 脚本与 Harbor 评测，多模型榜单主力之一。",
+        2
+      ],
+      [
+        8,
+        "原生支持 cron/webhook 与 GitHub Actions，常驻 HF Harness Leaderboard。",
+        2
+      ],
+      [
+        8,
+        "支持 CLI 与 SDK 嵌入自动化，并登上 HF 榜单。",
+        2
+      ],
+      [
+        8,
+        "支持脚本与静态检查/测试闭环联动，接入 HF 评测生态。",
+        1
+      ],
+      [
+        8,
+        "已进入 HF Harness Leaderboard 参评名单，支持后台自动化流程。",
+        1
+      ]
+    ],
+    "费用溯源与可观测账本": [
+      [
+        7,
+        "具备基础 token/cost 统计与会话消费显示，未强调严格 Real/Simulated 溯源隔离。",
+        2
+      ],
+      [
+        7,
+        "含 otel 与 rollout-trace 诊断，但以供应商遥测为主，缺本机零信任账本。",
+        0
+      ],
+      [
+        6,
+        "偏轻量透明，常由外部评测框架（Harbor/HarnessTax）统计真实费用。",
+        1
+      ],
+      [
+        6,
+        "支持统计与 Zen/Go 托管层级计费，缺严苛的本地溯源防伪造门禁。",
+        1
+      ],
+      [
+        5,
+        "公开资料侧重插件与自进化，未突出本地财务级对账账本。",
+        0
+      ],
+      [
+        6,
+        "IDE 内置消费估算与展示，缺多供应商 CSV 对账校验链。",
+        0
+      ],
+      [
+        5,
+        "未见公开文档强调本地财务级溯源门禁账本。",
+        0
+      ],
+      [
+        5,
+        "未见公开文档强调本地财务级溯源门禁账本。",
+        0
+      ]
+    ],
+    "跨会话记忆与自进化": [
+      [
+        8,
+        "CLAUDE.md 层级记忆与 auto-memory 体验成熟，但无自动代码/提示词进化框架。",
+        0
+      ],
+      [
+        7,
+        "具备 history 与 memories/{read,write} 分离设计。",
+        0
+      ],
+      [
+        7,
+        "核极简，但生态插件（如 Oppi）利用 TB 级成功/失败轨迹反哺策略优化。",
+        1
+      ],
+      [
+        7,
+        "提供基础会话历史与扩展挂载记忆，侧重实时多端体验。",
+        0
+      ],
+      [
+        9,
+        "标杆级定位：伴生 hermes-agent-self-evolution，在留出集上自动演化 skills/工具描述/提示词。",
+        1
+      ],
+      [
+        6,
+        "偏当前任务与工作区检查点，长期记忆多靠外部 MCP。",
+        0
+      ],
+      [
+        7,
+        "侧重模型协同与团队工作流，公开自进化框架较少。",
+        0
+      ],
+      [
+        8,
+        "Creator Mode 可对话式生成/演化新插件，具备较高运行时可塑性。",
+        0
+      ]
+    ],
+    "公开基准实证与HarnessTax": [
+      [
+        9,
+        "长期在 Terminal-Bench 2.1 / DeepSWE / SWE-bench Pro 与 HarnessTax 中拥有完整公开轨迹。",
+        1
+      ],
+      [
+        9,
+        "在 HF Harness Leaderboard 与 HarnessTax 中全量可查，含子代理成本拆解实证。",
+        2
+      ],
+      [
+        10,
+        "HF 榜单与 HarnessTax 标杆：以极简 4 工具稳居成本-成功率帕累托前沿，Oppi 显著抬升解率。",
+        1
+      ],
+      [
+        8,
+        "HF Harness Leaderboard 主力开源参评项，公开多模型对照轨迹。",
+        2
+      ],
+      [
+        8,
+        "在 HF Harness Leaderboard 与 harness-adapter RL 实验中有明确公开成绩。",
+        2
+      ],
+      [
+        7,
+        "已纳入 HF 榜单生态与第三方基准，但轨迹密度低于 Pi/Codex/Claude Code。",
+        2
+      ],
+      [
+        8,
+        "已纳入 HF Harness Leaderboard 参评项，公开面向 Qwen 系列的表现。",
+        1
+      ],
+      [
+        7,
+        "已进入 HF Harness Leaderboard 参评名单，处于持续积累轨迹阶段。",
+        1
+      ]
+    ],
+    "分发成熟度与社区生态": [
+      [
+        10,
+        "商业级分发、一键安装、海量社区教程与企业级用户基础。",
+        0
+      ],
+      [
+        9,
+        "官方开源 + 强发行节奏 + 极高社区采用度与文档完善度。",
+        0
+      ],
+      [
+        8,
+        "轻快易装、活跃开发者社区与 npm/git 包生态。",
+        0
+      ],
+      [
+        9,
+        "极高开源活跃度、多平台安装包与跨端生态。",
+        1
+      ],
+      [
+        8,
+        "Nous Research 背书，插件与自动化工作流社区活跃。",
+        0
+      ],
+      [
+        9,
+        "VS Code 市场千万级生态沉淀 + 独立 SDK 分发。",
+        0
+      ],
+      [
+        8,
+        "官方开源并持续跟进模型发布节奏，社区活跃。",
+        0
+      ],
+      [
+        8,
+        "DeepSeek 官方背书，提供桌面/Web/移动端多形态分发。",
+        0
+      ]
+    ]
+  },
+  "peerRef": {
+    "核心工具与代码编辑": [
+      8,
+      8
+    ],
+    "协议与多模型适配": [
+      8,
+      8
+    ],
+    "上下文压缩与缓存经济学": [
+      7,
+      8
+    ],
+    "权限策略与审批门禁": [
+      7.5,
+      8
+    ],
+    "OS级沙箱隔离": [
+      6.5,
+      8
+    ],
+    "会话持久化与时光机": [
+      8,
+      8
+    ],
+    "扩展、MCP与Skills生态": [
+      9,
+      8
+    ],
+    "多智能体与算力池协同": [
+      8,
+      8
+    ],
+    "交互体验与多端覆盖": [
+      8.5,
+      8
+    ],
+    "无头自动化与Bench适配": [
+      8,
+      8
+    ],
+    "费用溯源与可观测账本": [
+      6,
+      8
+    ],
+    "跨会话记忆与自进化": [
+      7,
+      8
+    ],
+    "公开基准实证与HarnessTax": [
+      8,
+      8
+    ],
+    "分发成熟度与社区生态": [
+      8.5,
+      8
+    ]
+  },
+  "leaderRef": {
+    "核心工具与代码编辑": 9,
+    "协议与多模型适配": 9,
+    "上下文压缩与缓存经济学": 9,
+    "权限策略与审批门禁": 9,
+    "OS级沙箱隔离": 9,
+    "会话持久化与时光机": 9,
+    "扩展、MCP与Skills生态": 9,
+    "多智能体与算力池协同": 9,
+    "交互体验与多端覆盖": 9,
+    "无头自动化与Bench适配": 9,
+    "费用溯源与可观测账本": 7,
+    "跨会话记忆与自进化": 9,
+    "公开基准实证与HarnessTax": 10,
+    "分发成熟度与社区生态": 10
+  },
+  "crates": [
+    {
+      "name": "axon-protocol",
+      "layer": "L0 零 IO 协议契约",
+      "files": 1,
+      "loc": 1848,
+      "tests": 12,
+      "unsafe": 0,
+      "unwraps": "0",
+      "hotspot": "src/lib.rs (1,848)",
+      "health": "健康稳固",
+      "tone": "done"
+    },
+    {
+      "name": "axon-ops-adapter",
+      "layer": "L1 工具目录与策略门禁",
+      "files": 2,
+      "loc": 2218,
+      "tests": 16,
+      "unsafe": 0,
+      "unwraps": "17",
+      "hotspot": "src/lib.rs (1,373)",
+      "health": "健康稳固",
+      "tone": "done"
+    },
+    {
+      "name": "axon-cache",
+      "layer": "L1 前缀指纹与长程压测",
+      "files": 3,
+      "loc": 912,
+      "tests": 9,
+      "unsafe": 0,
+      "unwraps": "4",
+      "hotspot": "src/lib.rs (359)",
+      "health": "+200轮压测",
+      "tone": "done"
+    },
+    {
+      "name": "axon-session",
+      "layer": "L1 会话账本与水位重放",
+      "files": 4,
+      "loc": 2512,
+      "tests": 13,
+      "unsafe": 0,
+      "unwraps": "0",
+      "hotspot": "src/tests.rs (1,094)",
+      "health": "零 unwrap",
+      "tone": "done"
+    },
+    {
+      "name": "axon-budget",
+      "layer": "L1 预算与账单对账器",
+      "files": 3,
+      "loc": 2809,
+      "tests": 22,
+      "unsafe": 0,
+      "unwraps": "25",
+      "hotspot": "src/reconcile.rs (1,200)",
+      "health": "+CSV/JSON对账",
+      "tone": "done"
+    },
+    {
+      "name": "axon-memory",
+      "layer": "L1 记忆与轨迹自进化器",
+      "files": 5,
+      "loc": 3034,
+      "tests": 16,
+      "unsafe": 0,
+      "unwraps": "40",
+      "hotspot": "src/evolver.rs (1,536)",
+      "health": "+自进化门禁",
+      "tone": "done"
+    },
+    {
+      "name": "axon-observability",
+      "layer": "L1 JSONL审计与核账",
+      "files": 4,
+      "loc": 3002,
+      "tests": 17,
+      "unsafe": 0,
+      "unwraps": "11",
+      "hotspot": "src/audit_reconcile.rs (1,169)",
+      "health": "+溯源核账",
+      "tone": "done"
+    },
+    {
+      "name": "axon-live-cut",
+      "layer": "L2 水位压缩（已拆模块）",
+      "files": 11,
+      "loc": 5051,
+      "tests": 22,
+      "unsafe": 0,
+      "unwraps": "13",
+      "hotspot": "src/tests.rs (1,464)",
+      "health": "engine已拆",
+      "tone": "done"
+    },
+    {
+      "name": "axon-client-context",
+      "layer": "L3 上下文编排与附件",
+      "files": 4,
+      "loc": 1497,
+      "tests": 11,
+      "unsafe": 0,
+      "unwraps": "0",
+      "hotspot": "src/tests.rs (696)",
+      "health": "零 unwrap",
+      "tone": "done"
+    },
+    {
+      "name": "axon-gateway",
+      "layer": "L4 四协议流式抗故障",
+      "files": 7,
+      "loc": 8139,
+      "tests": 62,
+      "unsafe": 0,
+      "unwraps": "0",
+      "hotspot": "src/openai.rs (1,919)",
+      "health": "62测·0 unwrap",
+      "tone": "done"
+    },
+    {
+      "name": "soma-core",
+      "layer": "L4.5 Bridge/沙箱/Headless",
+      "files": 26,
+      "loc": 30413,
+      "tests": 145,
+      "unsafe": 0,
+      "unwraps": "609 (多为测试)",
+      "hotspot": "src/bridge.rs (4,834)",
+      "health": "bridge待拆",
+      "tone": "warn"
+    },
+    {
+      "name": "soma-tui",
+      "layer": "L5 纯 Rust Ratatui 终端",
+      "files": 8,
+      "loc": 6682,
+      "tests": 21,
+      "unsafe": 0,
+      "unwraps": "19",
+      "hotspot": "src/main.rs (1,981)",
+      "health": "主文件偏大",
+      "tone": "doing"
+    },
+    {
+      "name": "soma-desktop",
+      "layer": "L5 双模桌面壳+Tauri打包",
+      "files": 6,
+      "loc": 2497,
+      "tests": 12,
+      "unsafe": 0,
+      "unwraps": "8",
+      "hotspot": "ui/app.js (3,354)",
+      "health": "+Tauri CI",
+      "tone": "doing",
+      "extraNote": "+5 UI 文件 / +7,084 行 + packaging/tauri"
+    },
+    {
+      "name": "tests",
+      "layer": "L5 全栈离线 E2E 套件",
+      "files": 2,
+      "loc": 1875,
+      "tests": 10,
+      "unsafe": 0,
+      "unwraps": "9",
+      "hotspot": "tests/e2e_integration.rs (1,574)",
+      "health": "全栈全绿",
+      "tone": "done"
+    }
+  ],
+  "retrospective": {
+    "updatedAt": "2026-12-26 · feat/soma-harness-v3 @ 978c684（4 路零冲突合入）",
+    "wins": [
+      {
+        "tag": "4路并发合入",
+        "title": "零冲突线性栈 6 提交，测试 304 → 388 (+84 项) 全绿",
+        "detail": "独立 Worktree 并行完成 Gateway 加固、轨迹自进化器、账单对账器、live-cut 拆分与压测、OS 沙箱红队与 HarnessTax 评测套件；fmt/clippy -D warnings 0 告警，全仓 0 unsafe。"
+      },
+      {
+        "tag": "四协议韧性",
+        "title": "axon-gateway 扩至 62 测试、零 unwrap 零 panic",
+        "detail": "覆盖跨字节 UTF-8、分片乱序 tool_calls、注释行/超长帧保护、仅 pre-delta 重试 + CancelToken 即时取消与诚实 usage 溯源解析。"
+      },
+      {
+        "tag": "沙箱跃升",
+        "title": "OS 沙箱 4 → 6（+2），15 项红队对抗全绿",
+        "detail": "Linux bwrap + macOS Seatbelt 策略生成就绪；Windows 零 unsafe 内落地 env 白名单净化、NTFS Junction/ADS 拦截、PowerShell 编码拦截与树级超时强杀，并保留 4771 LPAC 诚实接口。"
+      },
+      {
+        "tag": "核账与进化",
+        "title": "离线轨迹自进化器 + CSV/JSON 账单对账器落地",
+        "detail": "axon-memory/evolver.rs 对标 Hermes 实现候选教训门禁晋级/回退；axon-budget/observability 实现零依赖外部账单逐项核账并硬隔离 Real/Simulated。"
+      },
+      {
+        "tag": "基准基建",
+        "title": "Harbor 适配器与 HarnessTax 5 题烟雾全通（5/5）",
+        "detail": "soma-core run 输出标准机读 HarnessTax 指标；offline-mock 烟雾 3,388ms 跑通，并严格标记 OFFLINE_MOCK_SMOKE / simulated_mock_server。"
+      },
+      {
+        "tag": "原生分发",
+        "title": "packaging/tauri 与 GitHub Actions 自动打包流水线就绪",
+        "detail": "独立隔离 Tauri v2 壳（不污染根 GNU Cargo.lock）、纯标准库图标生成、CI 门禁 + 可选签名 + SHA256SUMS + Draft Release 全套配置到位。"
+      }
+    ],
+    "gaps": [
+      {
+        "prio": "P0",
+        "title": "公开基准真实 API 实跑仍为零（3/10，最大差距 -5）",
+        "detail": "离线烟雾 5/5 已通，但 is_real_api_run 仍为 false；必须固定同一商业/开源模型用 --mode real-api 与 Pi / OpenCode 实跑首份真实 HarnessTax 轨迹报告。"
+      },
+      {
+        "prio": "P0",
+        "title": "Windows 本地零 unsafe 沙箱仍有内核隔离缺口（6/10，落后 Codex -3）",
+        "detail": "需在拆分 bridge.rs 后通过 AxonManagedSandboxRouteSpec 托管执行至 axon-rs :4771 原生 LPAC + Job Object，彻底消除 Windows degraded_reason。"
+      },
+      {
+        "prio": "P1",
+        "title": "bridge.rs (4,834L) 仍是解锁剩余维度的唯一大热点",
+        "detail": "拆分 bridge/{tools,approvals,mcp_skills,swarm_engine,memory}.rs 后，即可把维度 1/4/7/8/12 主循环接线（含 evolver 实时闭环与 4771 托管沙箱）全速并行。"
+      },
+      {
+        "prio": "P1",
+        "title": "Tauri v2 尚未打出首个正式签名版本 tag（5/10）",
+        "detail": "流水线已写好，需在 GitHub Actions MSVC/macOS/Linux Runner 实际跑通产物、发布 v0.1.0 正式 tag 并验证零配置首装。"
+      },
+      {
+        "prio": "P1",
+        "title": "账单对账器与长程压缩尚缺真实商业 CSV 误差 <1% 闭环",
+        "detail": "虽已有离线对账器与 100–200 轮压测，但坚持未核真账不涨分的诚实纪律（维持 9/9）。"
+      },
+      {
+        "prio": "P2",
+        "title": "ui/app.js (3,354L) / main.rs (1,981L) 维护性与 IDE 桥缺口",
+        "detail": "需拆分桌面 UI 模块，后续补齐 VS Code / JetBrains 轻量扩展或 ACP 协议桥。"
+      }
+    ],
+    "actions": [
+      {
+        "prio": "P0",
+        "tone": "bad",
+        "title": "跑通首轮真实 API HarnessTax 对照（3→6+）",
+        "detail": "使用已完成验证的 harnesstax_compare.py，切换 --mode real-api 对比 Soma 与同模型基线，产带真实回执的报告。",
+        "cmd": "python -I -B -X utf8 \"d:\\DSH program\\axon-soma\\benchmarks\\harnesstax_compare.py\" --mode real-api --tasks-dir \"d:\\DSH program\\axon-soma\\benchmarks\\smoke_tasks\""
+      },
+      {
+        "prio": "P0",
+        "tone": "warn",
+        "title": "拆分 bridge.rs 并接线 4771 LPAC 托管沙箱与 evolver 实时闭环",
+        "detail": "把 4,834 行 bridge.rs 按职责拆解为 5 个子模块，一次解锁维度 1/4/5/7/8/12 的主循环接线。",
+        "cmd": "cargo test --manifest-path \"d:\\DSH program\\axon-soma\\Cargo.toml\" --test sandbox_redteam_e2e --locked --offline"
+      },
+      {
+        "prio": "P1",
+        "tone": "info",
+        "title": "用真实供应商 CSV 跑通账单对账误差 <1% 闭环",
+        "detail": "依托已合入的 axon-budget/src/reconcile.rs 与 axon-observability/src/audit_reconcile.rs 完成首轮真账核对。",
+        "cmd": "cargo test --manifest-path \"d:\\DSH program\\axon-soma\\Cargo.toml\" -p axon-budget -p axon-observability --locked --offline"
+      },
+      {
+        "prio": "P1",
+        "tone": "doing",
+        "title": "触发 GitHub Actions release-desktop.yml 并发布首个正式版 tag（5→7+）",
+        "detail": "在三平台 Runner 实测 Tauri v2 签名安装产物并校验 SHA256SUMS。",
+        "cmd": "git -C \"d:\\DSH program\\axon-soma\" log --oneline -n 8"
+      }
+    ],
+    "keepVsCut": {
+      "keep": [
+        "保留并放大：纯 Rust 零 unsafe + 零额外依赖构建（--locked --offline）",
+        "保留并放大：axon-live-cut 已拆模块 + 100–200 轮长程压测护城河",
+        "保留并放大：RealProviderReceipt / Simulated 硬隔离 + 零依赖 CSV/JSON 对账器",
+        "保留并放大：四协议 62 测试抗故障网关 + 无头 HarnessTax 适配器出口",
+        "保留并放大：三平台沙箱诚实探针契约（严禁用户态冒充内核态）"
+      ],
+      "cut": [
+        "克制/暂缓：不要默认常驻开启多子代理（对齐 HarnessTax 3.0× 成本教训）",
+        "克制/暂缓：在未拿到真实 API 轨迹报告前，不继续堆砌离线 mock 指标刷分",
+        "收口/止损：不再维护 axon-rs/axon-client-foundation 与 axon-soma 双份分叉副本",
+        "暂缓：在 bridge.rs 拆分与正式版发版前，不盲目扩张移动端/社交网关",
+        "暂缓：不自造 V8/JS code-mode 解释器，坚持纯 Rust 强类型边界"
+      ]
+    }
+  }
+}

@@ -188,14 +188,19 @@ class DashboardBuildTests(unittest.TestCase):
         self.assertEqual(len(health_crates), expected_crates, f"Expected {expected_crates} health crates, got {len(health_crates)}")
         self.assertIsInstance(app_data.get("health", {}).get("retrospective"), dict, "Expected health.retrospective dict")
 
-        # Assert total HTML size excluding events.jsonl payload is < 550_000 bytes
+        soma_harness = app_data.get("somaHarness")
+        self.assertIsInstance(soma_harness, dict, "Expected somaHarness to be a dict")
+        self.assertEqual(len(_pick_list(soma_harness, "dims")), 14, "Expected 14 somaHarness dims")
+        self.assertEqual(len(_pick_list(soma_harness, "peers")), 8, "Expected 8 somaHarness peers")
+
+        # Assert total HTML size excluding events.jsonl payload is < 680_000 bytes
         html_size = len(html.encode("utf-8"))
         events_payload_size = len(iterations_raw.encode("utf-8"))
         net_size = html_size - events_payload_size
         self.assertLess(
             net_size,
-            550_000,
-            f"HTML size excluding events payload ({net_size} bytes) must be < 550,000 bytes",
+            680_000,
+            f"HTML size excluding events payload ({net_size} bytes) must be < 680,000 bytes",
         )
 
     def test_assembled_js_syntax(self) -> None:
