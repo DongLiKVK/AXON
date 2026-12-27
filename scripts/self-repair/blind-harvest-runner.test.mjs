@@ -503,3 +503,174 @@ test('parseCliArgs validates flags and buildHarvestRepairPrompt switches schema 
   const multiPrompt = buildHarvestRepairPrompt({ taskId: 'm', allowFiles: ['a.rs', 'b.rs'], symptom: 'x', source: 'fn a(){}' });
   assert.ok(multiPrompt.includes('"edits"'));
 });
+
+function createMinimalHarvestDir(dir, taskIds) {
+  mkdirSync(join(dir, 'problems'), { recursive: true });
+  mkdirSync(join(dir, 'hidden_tests'), { recursive: true });
+  const tasks = [];
+  for (const id of taskIds) {
+    const pDir = join(dir, 'problems', id);
+    mkdirSync(pDir, { recursive: true });
+    writeFileSync(
+      join(pDir, 'problem.json'),
+      JSON.stringify({
+        taskId: id,
+        tier: 'single_file',
+        crossCrate: false,
+        allowFiles: ['scripts/a.mjs'],
+        symptom: `issue in ${id}`,
+        source: 'export const x = 0;\n',
+      }),
+      'utf8',
+    );
+    writeFileSync(
+      join(dir, 'hidden_tests', `${id}.json`),
+      JSON.stringify({
+        taskId: id,
+        commitSha: '1111111111111111111111111111111111111111',
+        parentSha: '2222222222222222222222222222222222222222',
+        testFiles: [],
+        hiddenTestNames: [],
+        referenceAddedLines: [],
+      }),
+      'utf8',
+    );
+    tasks.push({ taskId: id, tier: 'single_file', crossCrate: false, problemPath: `problems/${id}/problem.json` });
+  }
+  writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ schemaVersion: 1, tasks }), 'utf8');
+}
+
+test('runBlindHarvestSuite soft-excludes slot after 2 consecutive transient failures and resets on healthy attempt', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'axon-blind-soft-excl-'));
+  try {
+    createMinimalHarvestDir(dir, ['t1', 't2', 't3']);
+    const initialExcludesByTask = new Map();
+    const taskCallCounts = new Map();
+
+    const mock = makeMockMcp(({ args }) => {
+      const taskId = args.prompt.match(/^Task:\s+(\S+)/m)?.[1];
+      const n = (taskCallCounts.get(taskId) ?? 0) + 1;
+      taskCallCounts.set(taskId, n);
+      if (n === 1) {
+        initialExcludesByTask.set(taskId, args.excludeSlots ? [...args.excludeSlots] : []);
+      }
+      if ((taskId === 't1' || taskId === 't2') && n === 1) {
+        return { status: 'failed', slotId: 'slot-flaky', error: 'empty output received from slot `slot-flaky`' };
+      }
+      return { slotId: 'slot-healthy', fullText: '{"file":"scripts/a.mjs","before":"0","after":"1"}' };
+    });
+
+    const report = await runBlindHarvestSuite({
+      harvestDir: dir,
+      concurrency: 1,
+      excludeSlots: ['slot-caller'],
+      maxSemanticAttempts: 1,
+      maxSlotRetries: 3,
+      mcpCaller: mock.caller,
+      sourceLoader: () => ({ 'scripts/a.mjs': 'export const x = 0;\n' }),
+      verifier: async () => ({ publicPassed: true, hiddenPassed: true }),
+    });
+
+    assert.equal(report.passed, 3);
+    assert.deepEqual(initialExcludesByTask.get('t1'), ['slot-caller']);
+    assert.deepEqual(initialExcludesByTask.get('t2'), ['slot-caller']);
+    assert.deepEqual(initialExcludesByTask.get('t3'), ['slot-caller', 'slot-flaky']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Healthy attempt resets transient failure streak so slot is not soft-excluded.
+  const dirReset = mkdtempSync(join(tmpdir(), 'axon-blind-soft-reset-'));
+  try {
+    createMinimalHarvestDir(dirReset, ['r1', 'r2', 'r3', 'r4']);
+    const initialExcludesByTask = new Map();
+    const taskCallCounts = new Map();
+
+    const mock = makeMockMcp(({ args }) => {
+      const taskId = args.prompt.match(/^Task:\s+(\S+)/m)?.[1];
+      const n = (taskCallCounts.get(taskId) ?? 0) + 1;
+      taskCallCounts.set(taskId, n);
+      if (n === 1) {
+        initialExcludesByTask.set(taskId, args.excludeSlots ? [...args.excludeSlots] : []);
+      }
+      if ((taskId === 'r1' || taskId === 'r3') && n === 1) {
+        return { status: 'failed', slotId: 'slot-flaky', error: 'timeout' };
+      }
+      if (taskId === 'r2') {
+        return { slotId: 'slot-flaky', fullText: '{"file":"scripts/a.mjs","before":"0","after":"1"}' };
+      }
+      return { slotId: 'slot-healthy', fullText: '{"file":"scripts/a.mjs","before":"0","after":"1"}' };
+    });
+
+    const report = await runBlindHarvestSuite({
+      harvestDir: dirReset,
+      concurrency: 1,
+      maxSemanticAttempts: 1,
+      maxSlotRetries: 3,
+      mcpCaller: mock.caller,
+      sourceLoader: () => ({ 'scripts/a.mjs': 'export const x = 0;\n' }),
+      verifier: async () => ({ publicPassed: true, hiddenPassed: true }),
+    });
+
+    assert.equal(report.passed, 4);
+    assert.deepEqual(initialExcludesByTask.get('r1'), []);
+    assert.deepEqual(initialExcludesByTask.get('r2'), []);
+    assert.deepEqual(initialExcludesByTask.get('r3'), []);
+    assert.deepEqual(initialExcludesByTask.get('r4'), []);
+  } finally {
+    rmSync(dirReset, { recursive: true, force: true });
+  }
+});
+
+test('runBlindHarvestSuite clears softExcludedSlots and retries once on no available slot', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'axon-blind-soft-clear-'));
+  try {
+    createMinimalHarvestDir(dir, ['c1', 'c2', 'c3', 'c4']);
+    const t3Calls = [];
+    const t4InitialExcludes = [];
+    const counts = new Map();
+
+    const mock = makeMockMcp(({ args }) => {
+      const taskId = args.prompt.match(/^Task:\s+(\S+)/m)?.[1];
+      const n = (counts.get(taskId) ?? 0) + 1;
+      counts.set(taskId, n);
+      const ex = args.excludeSlots ? [...args.excludeSlots] : [];
+
+      if ((taskId === 'c1' || taskId === 'c2') && n === 1) {
+        return { status: 'failed', slotId: 'slot-only', error: 'lan_gpu_offline' };
+      }
+      if ((taskId === 'c1' || taskId === 'c2') && n === 2) {
+        return { slotId: 'slot-backup', fullText: '{"file":"scripts/a.mjs","before":"0","after":"1"}' };
+      }
+      if (taskId === 'c3') {
+        t3Calls.push(ex);
+        if (ex.includes('slot-only')) {
+          return { status: 'failed', error: 'no available slot for free_pool' };
+        }
+        return { slotId: 'slot-only', fullText: '{"file":"scripts/a.mjs","before":"0","after":"1"}' };
+      }
+      if (taskId === 'c4' && n === 1) {
+        t4InitialExcludes.push(...ex);
+      }
+      return { slotId: 'slot-only', fullText: '{"file":"scripts/a.mjs","before":"0","after":"1"}' };
+    });
+
+    const report = await runBlindHarvestSuite({
+      harvestDir: dir,
+      concurrency: 1,
+      excludeSlots: ['slot-base'],
+      maxSemanticAttempts: 1,
+      maxSlotRetries: 1,
+      mcpCaller: mock.caller,
+      sourceLoader: () => ({ 'scripts/a.mjs': 'export const x = 0;\n' }),
+      verifier: async () => ({ publicPassed: true, hiddenPassed: true }),
+    });
+
+    assert.equal(report.passed, 4);
+    assert.ok(t3Calls.some(ex => ex.includes('slot-only')));
+    assert.ok(t3Calls.some(ex => !ex.includes('slot-only') && ex.includes('slot-base')));
+    assert.deepEqual(t4InitialExcludes, ['slot-base']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

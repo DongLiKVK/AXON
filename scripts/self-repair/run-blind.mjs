@@ -8,7 +8,7 @@ const DEFAULT_MCP_URL = 'http://127.0.0.1:4771/mcp';
 const DEFAULT_TASKS = ['permit', 'budget', 'context', 'recovery'];
 const DEFAULT_CONCURRENCY = 4;
 const DEFAULT_MAX_COST_TIER = 'free_pool';
-const DEFAULT_WAIT_TIMEOUT_MS = 90_000;
+const DEFAULT_WAIT_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_WAIT_MS = 360_000;
 const READ_OUTPUT_PAGE_LIMIT = 65_536;
 const READ_OUTPUT_MAX_PAGES = 1024;
@@ -323,6 +323,33 @@ export function classifyTransientSlotError(errorOrMessage) {
   ) {
     return { transient: true, code: 'http_503', detail };
   }
+  if (
+    lower.includes('empty output')
+    || lower.includes('empty_output')
+    || lower.includes('empty reply')
+  ) {
+    return { transient: true, code: 'empty_output', detail };
+  }
+  if (
+    lower.includes('timeout')
+    || lower.includes('timed out')
+    || lower.includes('deadline exceeded')
+    || /cli\s+driver\s+error:.*timeout/i.test(detail)
+  ) {
+    return { transient: true, code: 'slot_timeout', detail };
+  }
+  if (
+    lower.includes('fetch failed')
+    || lower.includes('econnreset')
+    || lower.includes('econnrefused')
+    || lower.includes('socket hang up')
+    || lower.includes('http 502')
+    || lower.includes('http 504')
+    || lower.includes('bad gateway')
+    || lower.includes('gateway timeout')
+  ) {
+    return { transient: true, code: 'transport_error', detail };
+  }
   return { transient: false, code: null, detail };
 }
 
@@ -335,6 +362,19 @@ function pushUniqueString(list, value) {
     }
   }
   return false;
+}
+
+function extractSlotFromError(errMsg) {
+  if (typeof errMsg !== 'string') return null;
+  const slotMatch = errMsg.match(/slot\s+[`'"]([^`'"]+)[`'"]/i);
+  if (slotMatch && slotMatch[1].trim().length > 0) {
+    return slotMatch[1].trim();
+  }
+  const cliMatch = errMsg.match(/cli\s+driver\s+error:\s*([a-z0-9_-]+)/i);
+  if (cliMatch && cliMatch[1].trim().length > 0) {
+    return `cli:${cliMatch[1].toLowerCase()}`;
+  }
+  return null;
 }
 
 function extractModelFromError(errMsg) {
@@ -361,6 +401,7 @@ async function extractFailedSlotAndModel({
     ?? lastRunningEntry?.slot_id
     ?? dispatchRes?.slotId
     ?? dispatchRes?.slot_id
+    ?? extractSlotFromError(errMsg)
     ?? null;
   let model = terminalEntry?.model
     ?? terminalEntry?.result?.model
@@ -522,15 +563,17 @@ export async function dispatchBlindAttempt({
           throw new Error(`Timed out waiting for job ${jobId} after ${maxWaitMs}ms`);
         }
 
+        const perCallWaitMs = Math.max(1, Math.min(waitTimeoutMs, remainingMs));
         const waitRes = await mcpCaller({
           mcpUrl,
           tool: 'axon_wait',
           args: {
             jobIds: [jobId],
             mode: 'any',
-            timeoutMs: Math.max(1, Math.min(waitTimeoutMs, remainingMs)),
+            timeoutMs: perCallWaitMs,
           },
           auth,
+          timeoutMs: Math.max(perCallWaitMs + 30_000, 120_000),
         });
 
         const ready = Array.isArray(waitRes?.ready) ? waitRes.ready : [];
@@ -550,7 +593,7 @@ export async function dispatchBlindAttempt({
       const transient = classifyTransientSlotError(err);
       if (transient.transient) {
         const errMsg = err instanceof Error ? err.message : String(err);
-        const failedSlot = err?.slotId ?? lastRunningEntry?.slotId ?? dispatchRes?.slotId ?? null;
+        const failedSlot = err?.slotId ?? lastRunningEntry?.slotId ?? dispatchRes?.slotId ?? extractSlotFromError(errMsg) ?? null;
         const failedModel = err?.model ?? lastRunningEntry?.model ?? dispatchRes?.model ?? extractModelFromError(errMsg);
         pushUniqueString(effectiveExcludeSlots, failedSlot);
         pushUniqueString(effectiveExcludeModels, failedModel);

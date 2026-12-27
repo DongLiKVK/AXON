@@ -22,7 +22,9 @@ const DEFAULT_MAX_COST_TIER = 'free_pool';
 const DEFAULT_CONCURRENCY = 4;
 const DEFAULT_MAX_FORMAT_RETRIES = 1;
 const DEFAULT_MAX_SEMANTIC_ATTEMPTS = 2;
-const DEFAULT_MAX_SLOT_RETRIES = 3;
+const DEFAULT_MAX_SLOT_RETRIES = 5;
+const SOFT_EXCLUDE_THRESHOLD = 2;
+const SOFT_EXCLUDE_CODES = new Set(['empty_output', 'slot_timeout', 'lan_gpu_offline']);
 const DEFAULT_MAX_PROMPT_BYTES = 15_800;
 const DEFAULT_TIMEOUT_MS = 180_000;
 const MIN_TEST_NAME_CHARS = 6;
@@ -777,7 +779,7 @@ export async function runBlindHarvestTask({
   maxSemanticAttempts = DEFAULT_MAX_SEMANTIC_ATTEMPTS,
   maxSlotRetries = DEFAULT_MAX_SLOT_RETRIES,
   timeoutMs = DEFAULT_TIMEOUT_MS,
-  waitTimeoutMs = 90_000,
+  waitTimeoutMs = 60_000,
   maxWaitMs = 240_000,
   mcpCaller = callPoolMcp,
   sourceLoader = null,
@@ -1112,7 +1114,7 @@ export async function runBlindHarvestSuite({
   maxSemanticAttempts = DEFAULT_MAX_SEMANTIC_ATTEMPTS,
   maxSlotRetries = DEFAULT_MAX_SLOT_RETRIES,
   timeoutMs = DEFAULT_TIMEOUT_MS,
-  waitTimeoutMs = 90_000,
+  waitTimeoutMs = 60_000,
   maxWaitMs = 240_000,
   dryRun = false,
   outFile = null,
@@ -1131,6 +1133,53 @@ export async function runBlindHarvestSuite({
 
   const parsedConc = Number.isFinite(Number(concurrency)) ? Math.trunc(Number(concurrency)) : DEFAULT_CONCURRENCY;
   const clampedConcurrency = Math.max(1, Math.min(8, parsedConc));
+
+  const baseExcludeSlots = Array.isArray(excludeSlots)
+    ? excludeSlots.filter(s => typeof s === 'string' && s.trim().length > 0).map(s => s.trim())
+    : [];
+  const slotFailureStreaks = new Map();
+  const softExcludedSlots = new Set();
+
+  const mergedExcludeSlots = () => (
+    softExcludedSlots.size === 0
+      ? [...baseExcludeSlots]
+      : [...new Set([...baseExcludeSlots, ...softExcludedSlots])]
+  );
+
+  const isNoAvailableSlotResult = (res) => {
+    if (res?.outcome !== 'slot_unavailable') return false;
+    const text = String(res?.reason ?? '').toLowerCase();
+    return text.includes('no available slot')
+      || text.includes('no slot available')
+      || text.includes('no eligible');
+  };
+
+  const recordTaskSlotHealth = (taskResult) => {
+    if (Array.isArray(taskResult?.slotRotations)) {
+      for (const rot of taskResult.slotRotations) {
+        const slotId = typeof rot?.slotId === 'string' ? rot.slotId.trim() : '';
+        if (!slotId || !SOFT_EXCLUDE_CODES.has(rot?.code)) continue;
+        const nextStreak = (slotFailureStreaks.get(slotId) ?? 0) + 1;
+        slotFailureStreaks.set(slotId, nextStreak);
+        if (nextStreak >= SOFT_EXCLUDE_THRESHOLD) {
+          softExcludedSlots.add(slotId);
+        }
+      }
+    }
+    if (Array.isArray(taskResult?.attempts)) {
+      for (const att of taskResult.attempts) {
+        const slotId = typeof att?.slotId === 'string' ? att.slotId.trim() : '';
+        if (!slotId) continue;
+        const isHealthy = att.kind === 'verify'
+          || att.outcome === 'passed'
+          || (att.outcome && att.outcome !== 'slot_unavailable' && att.errorCode !== 'empty_reply');
+        if (isHealthy) {
+          slotFailureStreaks.set(slotId, 0);
+          softExcludedSlots.delete(slotId);
+        }
+      }
+    }
+  };
 
   const results = new Array(selectedTasks.length);
   let nextIdx = 0;
@@ -1167,7 +1216,8 @@ export async function runBlindHarvestSuite({
         continue;
       }
 
-      results[idx] = await runBlindHarvestTask({
+      const hadSoftExclusions = softExcludedSlots.size > 0;
+      let taskResult = await runBlindHarvestTask({
         taskMeta: meta,
         problem,
         hidden,
@@ -1175,7 +1225,7 @@ export async function runBlindHarvestSuite({
         mcpUrl,
         auth,
         maxCostTier,
-        excludeSlots,
+        excludeSlots: mergedExcludeSlots(),
         maxFormatRetries,
         maxSemanticAttempts,
         maxSlotRetries,
@@ -1186,6 +1236,33 @@ export async function runBlindHarvestSuite({
         sourceLoader,
         verifier,
       });
+
+      if (hadSoftExclusions && isNoAvailableSlotResult(taskResult)) {
+        softExcludedSlots.clear();
+        slotFailureStreaks.clear();
+        taskResult = await runBlindHarvestTask({
+          taskMeta: meta,
+          problem,
+          hidden,
+          repoPath,
+          mcpUrl,
+          auth,
+          maxCostTier,
+          excludeSlots: [...baseExcludeSlots],
+          maxFormatRetries,
+          maxSemanticAttempts,
+          maxSlotRetries,
+          timeoutMs,
+          waitTimeoutMs,
+          maxWaitMs,
+          mcpCaller,
+          sourceLoader,
+          verifier,
+        });
+      }
+
+      recordTaskSlotHealth(taskResult);
+      results[idx] = taskResult;
     }
   }));
 

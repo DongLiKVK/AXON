@@ -835,3 +835,131 @@ test('dispatchBlindAttempt rotates past lan_gpu_offline / 503 / slot_unavailable
     err => err.code === 'slot_unavailable' && capCalls === 3 && err.slotRotations.length === 3,
   );
 });
+
+test('classifyTransientSlotError classifies empty_output, slot_timeout, and transport_error', () => {
+  assert.equal(classifyTransientSlotError('empty output received from slot `foo`').code, 'empty_output');
+  assert.equal(classifyTransientSlotError('empty_output from worker').code, 'empty_output');
+  assert.equal(classifyTransientSlotError('empty reply').code, 'empty_output');
+
+  assert.equal(classifyTransientSlotError('timeout').code, 'slot_timeout');
+  assert.equal(classifyTransientSlotError('MCP call "axon_wait" timed out after 120000ms').code, 'slot_timeout');
+  assert.equal(classifyTransientSlotError('cli driver error: bar: TIMEOUT').code, 'slot_timeout');
+  assert.equal(classifyTransientSlotError('deadline exceeded').code, 'slot_timeout');
+
+  assert.equal(classifyTransientSlotError('fetch failed').code, 'transport_error');
+  assert.equal(classifyTransientSlotError('read ECONNRESET').code, 'transport_error');
+  assert.equal(classifyTransientSlotError('connect ECONNREFUSED').code, 'transport_error');
+  assert.equal(classifyTransientSlotError('socket hang up').code, 'transport_error');
+  assert.equal(classifyTransientSlotError('MCP HTTP 502 Bad Gateway').code, 'transport_error');
+  assert.equal(classifyTransientSlotError('MCP HTTP 504 Gateway Timeout').code, 'slot_timeout');
+  assert.equal(classifyTransientSlotError('Bad Gateway').code, 'transport_error');
+  assert.equal(classifyTransientSlotError('invalid_json syntax failure').transient, false);
+});
+
+test('dispatchBlindAttempt extracts slotId from backticked slot and cli driver errors during rotation', async () => {
+  const seenExcludes = [];
+  let seq = 0;
+
+  const mcpCaller = async ({ tool, args }) => {
+    if (tool === 'axon_dispatch') {
+      seq++;
+      seenExcludes.push(args.excludeSlots ? [...args.excludeSlots] : []);
+      return { jobId: `job_parse_${seq}` };
+    }
+    if (tool === 'axon_wait') {
+      const id = args.jobIds[0];
+      if (id === 'job_parse_1') {
+        return {
+          ready: [{
+            jobId: id,
+            status: 'failed',
+            error: 'empty output received from slot `foo`',
+          }],
+        };
+      }
+      if (id === 'job_parse_2') {
+        return {
+          ready: [{
+            jobId: id,
+            status: 'failed',
+            error: 'cli driver error: bar: TIMEOUT',
+          }],
+        };
+      }
+      return {
+        ready: [{
+          jobId: id,
+          status: 'completed',
+          slotId: 'slot-ok',
+          fullText: '{"edits":{"crates/demo/src/lib.rs":{"before":"0","after":"1"}}}',
+        }],
+      };
+    }
+    if (tool === 'axon_job_status') {
+      return {};
+    }
+    throw new Error(`unexpected tool: ${tool}`);
+  };
+
+  const res = await dispatchBlindAttempt({
+    prompt: 'fix it',
+    maxSlotRetries: 3,
+    mcpCaller,
+  });
+
+  assert.equal(seq, 3);
+  assert.equal(res.slotId, 'slot-ok');
+  assert.equal(res.slotRotations.length, 2);
+  assert.equal(res.slotRotations[0].code, 'empty_output');
+  assert.equal(res.slotRotations[0].slotId, 'foo');
+  assert.equal(res.slotRotations[1].code, 'slot_timeout');
+  assert.equal(res.slotRotations[1].slotId, 'cli:bar');
+  assert.deepEqual(seenExcludes, [
+    [],
+    ['foo'],
+    ['foo', 'cli:bar'],
+  ]);
+});
+
+test('dispatchBlindAttempt passes axon_wait HTTP timeoutMs >= per-call waitTimeoutMs + 30s', async () => {
+  const waitTimeouts = [];
+  const mcpCaller = async ({ tool, args, timeoutMs }) => {
+    if (tool === 'axon_dispatch') return { jobId: 'job_http_to' };
+    if (tool === 'axon_wait') {
+      waitTimeouts.push({ httpTimeoutMs: timeoutMs, argTimeoutMs: args.timeoutMs });
+      return {
+        ready: [{
+          jobId: 'job_http_to',
+          status: 'completed',
+          slotId: 'slot-fast',
+          fullText: '{"edits":{"crates/demo/src/lib.rs":{"before":"0","after":"1"}}}',
+        }],
+      };
+    }
+    throw new Error(`unexpected tool: ${tool}`);
+  };
+
+  await dispatchBlindAttempt({
+    prompt: 'fix it',
+    waitTimeoutMs: 110_000,
+    maxWaitMs: 240_000,
+    mcpCaller,
+  });
+  assert.equal(waitTimeouts.length, 1);
+  assert.equal(waitTimeouts[0].argTimeoutMs, 110_000);
+  assert.ok(
+    waitTimeouts[0].httpTimeoutMs >= waitTimeouts[0].argTimeoutMs + 30_000,
+    `expected httpTimeoutMs >= argTimeoutMs + 30000, got ${JSON.stringify(waitTimeouts[0])}`,
+  );
+  assert.equal(waitTimeouts[0].httpTimeoutMs, 140_000);
+
+  waitTimeouts.length = 0;
+  await dispatchBlindAttempt({
+    prompt: 'fix it',
+    waitTimeoutMs: 60_000,
+    maxWaitMs: 240_000,
+    mcpCaller,
+  });
+  assert.equal(waitTimeouts[0].argTimeoutMs, 60_000);
+  assert.equal(waitTimeouts[0].httpTimeoutMs, 120_000);
+});
