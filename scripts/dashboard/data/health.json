@@ -1,17 +1,27 @@
 {
-  "evaluatedAt": "2026-12-27 08:10 (UTC+9)",
-  "commit": "79b818f",
-  "fullCommit": "79b818fa71f91b6b27a7eff79e4338ca529bd182",
-  "describe": "v0.2.1-11-g79b818f (boot-v2 Phase-1 收尾 · 138/170 · :4771 PID 22180 运行中)",
-  "binarySha256": "e9d2b0d364ecb269d80fb4911cd90a1fd1d729450f03d058db27ceb5d5fd37fb",
+  "evaluatedAt": "2026-12-27 13:05 (UTC+9)",
+  "commit": "c918419",
+  "fullCommit": "c918419f55dae97a2ac06d48e459c627d276b9e4",
+  "describe": "v0.2.1-24-gc918419 (S3A 热路径+闭环 · S2 强模型 7/20 · 138/170 · :4771 PID 41128)",
+  "binarySha256": "d6aa110b3e9d2e68be3c262e9bca69e3f3d0f53e423fcb8619e3df05b80f767a",
   "overallScore": 91.8,
   "grade": "A",
-  "verdict": "v0.2.1 已公开 Latest（DongLiKVK/AXON，9/9 资产完整）；boot-v2 第一阶段收尾完成（79b818f 已推 origin/main，临时工作树与分支已清零，handoff 已归档），:4771 常驻守护已拉起（PID 22180，SHA256 e9d2b0d3...，balanced 36/18/10）。健康 91.8 / A，violations=0（long_fn=17），17 维复议更新为 138/170（形式化验证 8→9，商业化成熟度 4→5）。axon-soma HEAD 已清理并提交至 fe535f8，但因未推送历史 d92ce3d 仍含 3 处合成夹具字面量，push 被秘密守卫拦截。",
-  "headline": "boot-v2 第一阶段收尾完成 · 17 维 138/170 · :4771 运行中（91.8 / A）",
+  "verdict": "S3A 11 参数热路径与 policy-evo 自动下发/回滚已上线（:4771 PID 41128）；c918419 修复 NO_ANSWER/HTTP 400 换槽与公共诊断泄密误拦（leak=0）。S2 20 题分层强模型复测（54 paid）达 7/20（35%，single 30%/multi 40%，14/20 过公开测，invalid_json=0，slot_unavailable=2）。严守 138/170，main 领先 7 提交未推。",
+  "headline": "S3A 热路径+闭环 · S2 强模型盲修 4/20→7/20 (35%) · 138/170 · :4771 PID 41128",
   "violations": 0,
   "retrospective": {
-    "updatedAt": "2026-12-27 07:50 · boot-v2 + 5 缺陷修复 (79b818f)",
+    "updatedAt": "2026-12-27 13:05 · S2 强模型复测 (c918419)",
     "wins": [
+      {
+        "tag": "S2/S3A 补齐",
+        "title": "S3A 热路径+闭环 + S2 盲修 0→3→4→7/20 (c918419)",
+        "detail": "11 参数接热路径且 policy-evo 闭环全绿；c918419 修 NO_ANSWER/400 换槽与诊断脱敏，20 题分层强模型复测（54 paid）7/20（35%，multi 10%→40%，14/20 过公开测，leak=0）。"
+      },
+      {
+        "tag": "boot-v2 Stage 2",
+        "title": "S1/S2/S3A 合入热切 PID 89380 + 三大实证窗突破（0a05f5c）",
+        "detail": "S1 全范围突变 12/12 击杀（逃逸率 91.67%→0%）；S2 20 题真历史盲修破冰 3/20（0 invalid_json、leakGuardBlocked=0，含 2 题跨 Crate）；S3A /api/policy-profile 热载与原子回滚上线且与 S3B soma-desktop 对接 :4771 实机冒烟全绿；LAN 7 节点热态 64 并发 63/64 通过、531.74 tok/s、P95 9.51s。"
+      },
       {
         "tag": "boot-v2",
         "title": "五线合入、5 缺陷修复与 :4771 热切（79b818f）",
@@ -49,6 +59,20 @@
       }
     ],
     "benchmarks": [
+      {
+        "name": "S2 强模型盲修与 S3A 闭环 (c918419)",
+        "delivery": "7/20 (35%) · 14/20 过公开测",
+        "result": "0→3→4(free)→7/20 · single 30%/multi 40% · leak=0 · invalid_json=0",
+        "tone": "ok",
+        "note": "54 paid; pub=3/hid=7/before=1/slot=2; gemini-api-deep 2/7, gpt-local-proxy 2/9"
+      },
+      {
+        "name": "boot-v2 Stage 2 Z2 实证验收 (0a05f5c)",
+        "delivery": "突变 12/12 · 盲修 3/20 · LAN 63/64",
+        "result": "S1 逃逸率 0% · S2 0 invalid_json (leak=0) · S3A+S3B 全绿 · 64c 531.74 tok/s (P95 9.51s)",
+        "tone": "ok",
+        "note": "Window 1 pending（无已结算 CSV/未授权付费）；S2 余 14 题 slot_unavailable；LAN 冷态 cap=24/32 有超时且主机采样仅收尾单点"
+      },
       {
         "name": "boot-v2 Z 总控验收 + 5 缺陷修复 (79b818f)",
         "delivery": "64/64 · 强停0孤儿",
@@ -127,9 +151,14 @@
         "detail": "Swarm v0→v2 核账（-49.38%）、Gfg 第 2 天复测（-78.46%）与 Track 1 跨供应商反例（+150.88%）均已完结；Day 2 Google 零混杂单日实时 -58.06%（待 Google 已结算 CSV 转正走 reconcile-track2-day2.mjs 终审 7→8）；冲 9 分待补第 3 家 DeepSeek 官方同供应商内 A/B。"
       },
       {
+        "prio": "P1",
+        "title": "S2 盲修冲 ≥60%（当前 7/20）与 Window 1 终审",
+        "detail": "c918419 强模型复测达 7/20（35%，multi 40%，leak=0，54 paid），但余 7 题卡隐藏边缘测且受 9.5KB 单轮片段限制，2 题超时/无槽。需更长上下文或多轮检索；Window 1 待已结算 CSV。"
+      },
+      {
         "prio": "P2",
-        "title": "v0.2.1 已公开；待 EV 代码签名与 axon-soma 历史夹具清理推送",
-        "detail": "v0.2.1 四平台 Release 已公开 Latest（9/9 资产完整），axon-rs 79b818f 已推 origin/main；axon-soma fe535f8 已在 HEAD 清理夹具，但未推送历史 d92ce3d 仍含 3 处合成字面量被秘密守卫拦截。后续按需配置 WINDOWS_CERTIFICATE 并积累外部留存。"
+        "title": "v0.2.1 已公开；S3B 待合入 axon-soma main，EV 签名与外部留存待补",
+        "detail": "axon-rs 0a05f5c 已推 origin/main；axon-soma main（66902c2）已不含 d92ce3d 夹具拦截，待主工作区干净后由人工决定 cherry-pick/rebase S3B（ffebcb1）；后续配置 WINDOWS_CERTIFICATE 并积累外部留存。"
       },
       {
         "prio": "P2",
@@ -151,28 +180,28 @@
       "weight": 20,
       "score": 98,
       "tone": "done",
-      "summary": "main@79b818f 全仓 Rust 905 #[test]、Node 217 项（self-repair/evolution/cost-audit/first-run 全绿）、Python 16 项（scripts/tests）；本机与 axon-lab Linux Lean 4.37.1 3/3（含 StagingLeaseModel.lean）+ Kani 6/6（0/46 failed）+ 1128 态租约 BFS 全绿。扣分：--lib 突变扫描 11/12 逃逸待补测。"
+      "summary": "main@c918419 全仓 Rust 963 #[test]、Node 251 项、Python 16 项；S1 突变 12/12（0% 逃逸）；S2 盲修 0→3→4→7/20（leak=0）；Lean4 3/3 + Kani 6/6 + 1128 态 BFS 全绿。"
     },
     {
       "name": "17维技术能力成熟度",
       "weight": 25,
       "score": 81,
       "tone": "done",
-      "summary": "经实证复议由 136 更新为 138 / 170（均分 8.12 / 10）：形式化验证 8→9（StagingLeaseModel.lean 本机+axon-lab 双绿、Kani 6/6、1128 态 BFS 并捕获 epoch 围栏缺陷），商业化成熟度 4→5（v0.2.1 四平台已公开且冷启动 6/6）。其余 15 维维持原分，≤5 分短板仅剩商业化成熟度 5 分。"
+      "summary": "严守 138 / 170（均分 8.12 / 10，零自动涨分）；Z2 报告建议人工复议大规模 Swarm 8→9 与自动化验证 9→10（或扩样至 40+ 突变后升）。≤5 分短板仅剩商业化成熟度 5 分。"
     },
     {
       "name": "代码结构与可维护性",
       "weight": 20,
       "score": 97,
       "tone": "done",
-      "summary": "引擎仓 12 纯引擎 Crate / 249 源码 .rs（总计 372 .rs）；prod_line_ceilings=0、inline_test_ceilings=0、long_fn_budgets=17（收紧 host_guard.rs）、violations=0、prod unwrap=0。扣分：余 17 项长函数与 31 条软告警。"
+      "summary": "引擎仓 12 纯引擎 Crate / 251 源码 .rs（总计 379 .rs）；prod_line_ceilings=0、inline_test_ceilings=0、long_fn_budgets=17、violations=0、prod unwrap=0。扣分：余 17 项长函数与 31 条软告警。"
     },
     {
       "name": "工程卫生与发布同步",
       "weight": 15,
       "score": 90,
       "tone": "done",
-      "summary": "v0.2.1 已公开 Latest（9/9 资产）；boot-v2 临时工作树/分支已清零，79b818f 已推 origin/main，:4771 已拉起（PID 22180）。扣分：axon-soma HEAD 已清理提交 fe535f8，但未推送历史 d92ce3d 仍含 3 处合成夹具字面量被秘密守卫拦截；EV 签名与外部留存待补。"
+      "summary": "v0.2.1 已公开 Latest（9/9 资产）；0a05f5c 已推 origin/main，:4771 已热切 PID 89380（备份 axon.exe.bak-e9d2b0d3），axon-soma main 已不含 d92ce3d。扣分：S3B（ffebcb1）待合入干净 axon-soma main；EV 签名与外部留存待补。"
     }
   ],
   "pillars": [
@@ -228,13 +257,13 @@
     {
       "name": "axon-pool",
       "layer": "原生算力池与 /mcp 守护",
-      "files": 123,
-      "loc": 68488,
-      "tests": 334,
+      "files": 127,
+      "loc": 70665,
+      "tests": 365,
       "unsafe": 0,
       "unwraps": 0,
       "hotspot": "worktree.rs (1,191) / daemon/dispatch.rs (1,181)",
-      "health": "SSE fail-closed+三档+用量API",
+      "health": "策略热载+SSE+用量API",
       "tone": "done"
     },
     {
@@ -242,7 +271,7 @@
       "layer": "接入与编排 CLI",
       "files": 99,
       "loc": 49833,
-      "tests": 210,
+      "tests": 216,
       "unsafe": 0,
       "unwraps": 0,
       "hotspot": "setup.rs (1,104) / hook_cmd.rs (1,046)",
@@ -264,9 +293,9 @@
     {
       "name": "axon-store",
       "layer": "SQLite WAL 账本与重放",
-      "files": 28,
-      "loc": 14577,
-      "tests": 55,
+      "files": 29,
+      "loc": 15457,
+      "tests": 58,
       "unsafe": 0,
       "unwraps": 0,
       "hotspot": "store.rs (931) / scheduler/recovery.rs (829)",
@@ -276,9 +305,9 @@
     {
       "name": "axon-core",
       "layer": "零 IO 状态机与 Kani 证明核",
-      "files": 14,
-      "loc": 8675,
-      "tests": 34,
+      "files": 15,
+      "loc": 8795,
+      "tests": 36,
       "unsafe": 0,
       "unwraps": 0,
       "hotspot": "kani_proofs.rs (1,005) / state.rs (652)",
@@ -290,7 +319,7 @@
       "layer": "符号打包、折叠与差分读",
       "files": 19,
       "loc": 5457,
-      "tests": 29,
+      "tests": 33,
       "unsafe": 0,
       "unwraps": 0,
       "hotspot": "rust_index.rs (795) / symbol_pack.rs (621)",
@@ -300,9 +329,9 @@
     {
       "name": "axon-router",
       "layer": "双字段正交池与极速路由",
-      "files": 12,
-      "loc": 5624,
-      "tests": 39,
+      "files": 13,
+      "loc": 5709,
+      "tests": 42,
       "unsafe": 0,
       "unwraps": 0,
       "hotspot": "online.rs (1,180) / v41_pool.rs (735)",
@@ -326,7 +355,7 @@
       "layer": "L0 预检、脱敏与只读探针",
       "files": 8,
       "loc": 3770,
-      "tests": 19,
+      "tests": 25,
       "unsafe": 0,
       "unwraps": 0,
       "hotspot": "l0_preflight/lexical.rs (718) / l0_command.rs (621)",
@@ -381,16 +410,16 @@
     {
       "prio": "P1",
       "tone": "todo",
-      "title": "处置 axon-soma 未推送历史 d92ce3d 夹具拦截并推送 origin/main",
-      "detail": "axon-rs 已推送 79b818f；axon-soma fe535f8 已在工作树 HEAD 清理夹具并过 E2E 6/6 + clippy + health，但未推送历史 d92ce3d 仍含 3 处合成字面量被秘密守卫拦截。",
-      "cmd": "git -C \"D:\\DSH program\\axon-soma\" log --oneline origin/main..HEAD"
+      "title": "合入 S3B（ffebcb1）至干净 axon-soma main",
+      "detail": "axon-rs 已推送 0a05f5c；axon-soma main（66902c2）已不含 d92ce3d 夹具拦截，待主工作区未提交修改收尾后 cherry-pick/rebase S3B。",
+      "cmd": "git -C \"D:\\DSH program\\axon-soma\" log --oneline origin/main..boot-v2-s2/s3b-soma-ui"
     },
     {
       "prio": "P2",
       "tone": "todo",
-      "title": "LAN 7 节点上电复测 64 并发 + 核心突变逃逸补测",
-      "detail": "物理节点上电后复跑 lan-gpu-bench.mjs --caps 24,32,64；并对 L1 11 项 --lib 逃逸突变用 --verify-scope all 复筛补单测。",
-      "cmd": "node scripts/swarm-scale/lan-gpu-bench.mjs --base-url http://<LAN_GPU_HOST>:11430 --caps 24,32,64"
+      "title": "提升 S2 盲修解题率（7/20 → ≥60%）",
+      "detail": "分层强模型复测达 7/20（single 30%/multi 40%，14/20 过公开测，leak=0，54 paid），卡点转向 9.5KB 单轮截断与 7 题隐藏测边缘用例；待评估多轮读档或更强求解器。",
+      "cmd": "node scripts/self-repair/blind-harvest-runner.mjs --help"
     }
   ],
   "baselines": {

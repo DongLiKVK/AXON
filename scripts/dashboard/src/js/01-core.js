@@ -127,7 +127,7 @@ async function copyText(str) {
   return false;
 }
 
-const PANELS = ["overview", "architecture", "client-arch", "site-arch", "quality", "soma", "journal", "archive"];
+const PANELS = ["overview", "architecture", "client-arch", "site-arch", "quality", "soma", "client-charts", "journal", "archive"];
 
 const DOMAIN_CONFIG = {
   hub: {
@@ -163,6 +163,7 @@ const DOMAIN_CONFIG = {
       { id: "overview", label: "客户端概览", panel: "overview", makeArg: () => "client" },
       { id: "arch", label: "客户端架构", panel: "client-arch", makeArg: v => v || "layers", badge: () => `${((APP.architecture && APP.architecture.clientRepo && Array.isArray(APP.architecture.clientRepo.crates)) ? APP.architecture.clientRepo.crates.length : 13)} Crates` },
       { id: "harness", label: "Harness 14 维评测", panel: "soma", makeArg: v => v || "peers", badge: () => `${(APP.somaHarness && APP.somaHarness.meta && APP.somaHarness.meta.overallScore) || "84.2"}` },
+      { id: "charts", label: "迭代数据图", panel: "client-charts", makeArg: v => v || "all", badge: () => { const s = APP.somaHarness && APP.somaHarness.iterationSeries; return (s && s.latestWave) || "W12.1"; } },
       { id: "iterations", label: "客户端迭代", panel: "journal", makeArg: () => ({ mode: "iterations", track: "client" }), badge: () => `${countIterationsFor("client")}` }
     ]
   },
@@ -211,6 +212,8 @@ const LEGACY_ROUTE_MAP = {
   "soma:peers": ["client", "harness", "peers"],
   "soma:overview": ["client", "harness", "overview"],
   "soma:dims": ["client", "harness", "dims"],
+  "client-charts": ["client", "charts", "all"],
+  charts: ["client", "charts", "all"],
   journal: ["hub", "iterations", ""],
   iterations: ["hub", "iterations", ""],
   "journal:iterations": ["hub", "iterations", ""],

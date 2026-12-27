@@ -1,7 +1,7 @@
 {
   "edition": "Rust 2024 · MSRV 1.89",
   "unsafePolicy": "unsafe_code = \"forbid\"（唯一 FFI 舱：axon-sandbox 55 处）",
-  "nodeTests": 217,
+  "nodeTests": 245,
   "crateMeta": {
     "axon-cli": {
       "layer": "L0 / L1 接入与编排入口",
@@ -1184,22 +1184,22 @@
     },
     {
       "layer": "L4 · 回归测试与健康棘轮",
-      "scope": "905 Rust #[test] + 217 Node + 16 Python(scripts/tests) + check_code_health.py + axon-lab",
+      "scope": "963 Rust #[test] + 245 Node + 16 Python(scripts/tests) + S1 12/12 突变击杀 + check_code_health.py + axon-lab",
       "detail": "配合 `docs/REPO_MAP.md`、10 项裁判黑名单、`leak_guard` 防答案穿越守卫、误导经验反向计分与 `axon-lab` 远程全套验证。"
     }
   ],
   "boundaries": {
     "live": [
-      "12 个 `axon-rs` 纯引擎 Crate（`v0.2.1` + `v0.2.2` 基线 `bc5d7bd`，`prod=0 / inline_test=0 / unwrap=0`）",
-      "`127.0.0.1:4771` 守护进程（PID 73468，SHA256 `ea26c11698d3...`）、10 MCP、28 HTTP/SSE/OpenAI 路由、23 CLI（含独立 `emergency-stop`）",
-      "`v0.2.0` 已正式公开（`DongLiKVK/AXON` PUBLIC），`v0.2.1` 四平台 Draft Release `#51988639290` 6/6 全绿（9 资产待 Publish）",
-      "v3 12 题长程纯商业付费 API（`relay-tier`）Gfg CSV 终审通过（`12/12`、`-80.25%` 实付、`0` 强脑、`-15.7%` 耗时）",
-      "4 层验证护栏（GitHub CI + `axon-lab` 双重 Lean4 / Kani 6/6 / BFS / 893 Rust + 178 Node + 42 Python）与 0 违规健康棘轮"
+      "12 个 `axon-rs` 纯引擎 Crate（`f97766b`，`251` 源码 `.rs`，`prod=0 / inline_test=0 / unwrap=0`）",
+      "`127.0.0.1:4771` 守护进程（PID 41128，SHA256 `d6aa110b3e9d...`）、10 MCP、HTTP/SSE/OpenAI 路由（含 `/api/policy-profile` 11 参数实时热路径 + `policy-evo.mjs` 自动回滚闭环）、23 CLI（含独立 `emergency-stop`）",
+      "`v0.2.1` 四平台 Release 已公开 Latest（`DongLiKVK/AXON` PUBLIC，9/9 资产完整）",
+      "v3 12 题长程纯商业付费 API（`relay-tier`）Gfg CSV 终审通过（`12/12`、`-80.25%` 实付、`0` 强脑、`-15.7%` 耗时）；LAN 7 节点热态 64 并发 `63/64`（`531.74 tok/s`）",
+      "4 层验证护栏（GitHub CI + `axon-lab` 双重 Lean4 / Kani 6/6 / BFS / S1 全范围 12/12 突变 0% 逃逸 / S2 20/20 零故障进验证 / 963 Rust + 245 Node + 16 Python）与 0 违规健康棘轮"
     ],
     "paused": [
-      "`v0.2.1` Draft Release `#51988639290` 待人工复核点 Publish，`v0.2.2` 基线 `bc5d7bd` 领先 `origin/main` 1 个提交待推送",
-      "Day 2 Google 官方账单 CSV 终审（7→8）与 Swarm v0→v2 / 多商业供应商长周期核账",
-      "余 18 项 `long_fn_budgets` 与 31 条 >800L 软告警持续收敛（`prod_line_ceilings` 已归零）"
+      "Window 1 商业账单终审：Google Day 2 Settled CSV 待出账（7→8）与第 3 家 DeepSeek 官方消融待授权",
+      "S2 盲修模型解题率提升（工程故障已清零 `slot_unavailable=0`，当前 `4/20` 目标 `≥60%`）",
+      "余 17 项 `long_fn_budgets` 与 33 条 >800L 软告警持续收敛（`prod_line_ceilings` 已归零）"
     ],
     "deferred": [
       "`axon-monty` L3 实验解释器（默认阻断，受控封存）",

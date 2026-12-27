@@ -22,7 +22,7 @@
       "label": "三线同步发布门禁",
       "status": "筹备中",
       "tone": "doing",
-      "detail": "引擎 v0.2.1 已公开 Latest（9/9 资产），boot-v2 Phase-1 收尾完成（138/170），79b818f 已推 origin/main 并拉起 :4771（PID 22180）；客户端 fe535f8 待处置 d92ce3d 历史夹具后推送、官网 axonsoma.com 协同发布。"
+      "detail": "引擎 v0.2.1 已公开 Latest（9/9 资产），boot-v2 Stage 2 验收完成并已推送 origin/main（0a05f5c，:4771 PID 89380），严守 138/170 零自动涨分；axon-soma main 已不含 d92ce3d，S3B（ffebcb1）待主工作区干净后合入。"
     }
   ],
   "tracks": {
@@ -37,7 +37,7 @@
       "repoUrl": "https://github.com/DongLiKVK/AXON",
       "license": "AGPL-3.0-only / MIT (sdk)",
       "goal": "少花套餐费、稳态高并发、零 unsafe 扩散与可证明预算账本",
-      "focus": "boot-v2 第一阶段收尾完成（138/170，:4771 PID 22180 运行中），进入第二阶段准备",
+      "focus": "S3A 热路径+闭环 · S2 强模型盲修 4/20→7/20 (35%, leak=0) · :4771 PID 41128",
       "deepLinks": [
         {
           "label": "引擎架构",
@@ -98,6 +98,20 @@
           "status": "已完成",
           "progress": 100,
           "detail": "v0.2.1 已公开 Latest；boot-v2 临时工作树/分支已清零，handoff 已归档；79b818f 已推 origin/main 并拉起 :4771（PID 22180，balanced 36/18/10）；17 维实证复议更新为 138/170（形式化验证 8→9，商业化成熟度 4→5）。"
+        },
+        {
+          "id": "e7",
+          "title": "boot-v2 第二阶段 Z2 验收与推送（0a05f5c）",
+          "status": "已完成",
+          "progress": 100,
+          "detail": "合入 S1/S2/S3A 并热切 :4771（PID 89380，SHA fa3d3a4e...）；S1 全范围突变 12/12（逃逸率 0%）、S2 真盲修破冰 3/20（0 invalid_json、leak=0）、S3A /api/policy-profile 热载回滚与 S3B 实机冒烟全绿、LAN 7 节点热态 64 并发 63/64（531.74 tok/s、P95 9.51s）。"
+        },
+        {
+          "id": "e8",
+          "title": "S3A 闭环 + S2 强模型盲修 4/20→7/20（c918419）",
+          "status": "已完成",
+          "progress": 100,
+          "detail": "11 参数接热路径且 policy-evo 闭环全绿；c918419 修 NO_ANSWER/400 换槽与公共诊断脱敏，20 题分层强模型（54 paid）7/20（35%，multi 40%，14/20 过公开测，leak=0）。"
         }
       ],
       "actions": [
@@ -109,15 +123,15 @@
         },
         {
           "prio": "P1",
-          "title": "处置 axon-soma 历史提交 d92ce3d 夹具拦截并推送 origin/main",
-          "detail": "axon-soma fe535f8 已在 HEAD 清理夹具并过 E2E 6/6 + clippy + health；push 仍被未推送历史 d92ce3d 3 处合成字面量拦截，待人工决策处理历史后推送。",
-          "cmd": "git -C \"D:\\DSH program\\axon-soma\" log --oneline origin/main..HEAD"
+          "title": "合入 S3B（ffebcb1）至干净 axon-soma main",
+          "detail": "axon-soma main 已不含 d92ce3d 夹具拦截，待主工作区未提交修改收尾后 cherry-pick/rebase S3B。",
+          "cmd": "git -C \"D:\\DSH program\\axon-soma\" log --oneline origin/main..boot-v2-s2/s3b-soma-ui"
         },
         {
           "prio": "P2",
-          "title": "LAN 7 节点上电复测 64 并发与突变逃逸补测",
-          "detail": "节点上线后重跑 lan-gpu-bench.mjs --caps 24,32,64；复筛 L1 11 项 --lib 逃逸突变。",
-          "cmd": "node scripts/swarm-scale/lan-gpu-bench.mjs --base-url http://<LAN_GPU_HOST>:11430 --caps 24,32,64"
+          "title": "提升 S2 盲修模型解题率（7/20 → ≥60%）",
+          "detail": "分层强模型复测达 7/20（multi 10%→40%，leak=0，54 paid）；余 7 题卡隐藏边缘测，下一步评估多轮/全文上下文。",
+          "cmd": "node scripts/self-repair/blind-harvest-runner.mjs --help"
         }
       ]
     },
@@ -132,7 +146,7 @@
       "repoUrl": "https://github.com/DongLiKVK/axon-soma",
       "license": "MITNC-1.1",
       "goal": "纯 Rust 同核双端、零 unsafe、真实沙箱隔离与极低 HarnessTax",
-      "focus": "fe535f8 已完成 v0.2.2 桥接清理并过测；待处置 d92ce3d 历史夹具拦截后推 origin/main",
+      "focus": "main 已不含 d92ce3d；S3B（ffebcb1）完成 :4771 实机冒烟，待主工作区干净后合入",
       "deepLinks": [
         {
           "label": "客户端架构",
@@ -199,18 +213,18 @@
         },
         {
           "id": "c8",
-          "title": "v0.2.2 桥接已提交 fe535f8，待处置 d92ce3d 历史拦截后推送",
+          "title": "S3B（ffebcb1）完成 :4771 实机非破坏冒烟，待合入干净 main",
           "status": "进行中",
-          "progress": 75,
-          "detail": "origin/main 领先 3 提交（d92ce3d/7f0a8c7/fe535f8）；L3 工作树已清理，fe535f8 通过 E2E 6/6 + clippy + health；因未推送历史 d92ce3d 含 3 处合成夹具字面量被秘密守卫拦截，待人工决定如何处理历史。"
+          "progress": 90,
+          "detail": "axon-soma main（66902c2）已不含 d92ce3d 夹具拦截；S3B（boot-v2-s2/s3b-soma-ui @ ffebcb1）通过 E2E 6/6、check_code_health 0 违规，并与线上 :4771 跑通 /desktop/v022/* 实机非破坏冒烟。"
         }
       ],
       "actions": [
         {
           "prio": "P0",
-          "title": "处置未推送历史 d92ce3d 夹具拦截并推送 origin/main",
-          "detail": "HEAD fe535f8 已改用运行期拼接且全绿；d92ce3d 仍含 3 处合成字面量导致 Git Secret Guard 拒绝推送。",
-          "cmd": "git -C \"D:\\DSH program\\axon-soma\" log --oneline origin/main..HEAD"
+          "title": "主工作区干净后合入 S3B（ffebcb1）",
+          "detail": "S3B 基于 fe535f8，待主工作区 apps/soma-desktop/ 未提交改动收尾后 cherry-pick/rebase 至 main。",
+          "cmd": "git -C \"D:\\DSH program\\axon-soma\" log --oneline origin/main..boot-v2-s2/s3b-soma-ui"
         },
         {
           "prio": "P0",

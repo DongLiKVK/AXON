@@ -152,6 +152,7 @@ class DashboardBuildTests(unittest.TestCase):
             'data-domain-nav="site"',
             'id="domainSubbar"',
             'id="tab-client-arch"',
+            'id="tab-client-charts"',
             'id="tab-site-arch"',
         ):
             self.assertIn(token, html, f"Expected three-domain token {token} in generated HTML")
@@ -201,6 +202,10 @@ class DashboardBuildTests(unittest.TestCase):
         self.assertIsInstance(soma_harness, dict, "Expected somaHarness to be a dict")
         self.assertEqual(len(_pick_list(soma_harness, "dims")), 14, "Expected 14 somaHarness dims")
         self.assertEqual(len(_pick_list(soma_harness, "peers")), 8, "Expected 8 somaHarness peers")
+        iter_series = soma_harness.get("iterationSeries")
+        self.assertIsInstance(iter_series, dict, "Expected somaHarness.iterationSeries dict")
+        self.assertTrue(iter_series.get("allRows"), "Expected non-empty allRows series")
+        self.assertTrue(iter_series.get("toolEvo"), "Expected non-empty toolEvo series")
 
         tracks = app_data.get("tracks")
         self.assertIsInstance(tracks, dict, "Expected tracks to be a dict")
