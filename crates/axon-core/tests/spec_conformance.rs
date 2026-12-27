@@ -362,6 +362,8 @@ fn settlement_does_not_spend_unknown_holds_on_error() {
     account.apply_reserve(80).unwrap();
     account.apply_mark_unknown(50).unwrap();
     let before = account.clone();
+    let mut raw = account.balances();
+    let raw_before = raw;
 
     // A refund, an exact charge and an overrun must all leave the hold intact.
     for actual in [0, 31, 32] {
@@ -370,6 +372,11 @@ fn settlement_does_not_spend_unknown_holds_on_error() {
             Err(CoreError::ConservationViolated { .. })
         ));
         assert_eq!(account, before);
+        assert!(matches!(
+            raw.apply_settle(31, actual),
+            Err(axon_core::budget::BudgetOpError::ConservationViolated { .. })
+        ));
+        assert_eq!(raw, raw_before);
     }
     account.apply_settle(30, 31).unwrap();
     assert_eq!((account.reserved, account.unknown_held), (50, 50));
@@ -379,6 +386,77 @@ fn settlement_does_not_spend_unknown_holds_on_error() {
         (20, 0, 80)
     );
     account.verify_conservation().unwrap();
+    raw.apply_settle(30, 31).unwrap();
+    assert_eq!((raw.reserved, raw.unknown_held), (50, 50));
+    raw.apply_reconcile_unknown(50, 49).unwrap();
+    assert_eq!(raw, account.balances());
+    raw.verify_conservation().unwrap();
+}
+
+#[test]
+fn raw_balances_boundary_rejections_preserve_state() {
+    use axon_core::budget::{BudgetBalances, BudgetOpError};
+
+    let mut raw = BudgetBalances::new(100);
+    raw.apply_reserve(80).unwrap();
+    raw.apply_mark_unknown(50).unwrap();
+    let before = raw;
+
+    // Releasing beyond the active reserve (30) must fail without mutating raw balances.
+    assert!(matches!(
+        raw.apply_release(31),
+        Err(BudgetOpError::ConservationViolated { .. })
+    ));
+    assert_eq!(raw, before);
+
+    // Settling 1 unit past held + available (30 + 20) must reject with BudgetOverrun unchanged.
+    assert_eq!(
+        raw.apply_settle(30, 51),
+        Err(BudgetOpError::BudgetOverrun {
+            reserved: 30,
+            actual: 51,
+            available: 20,
+        })
+    );
+    assert_eq!(raw, before);
+
+    // Reconciling 1 unit past unknown_held + available (50 + 20) must roll back unknown_held/count.
+    assert_eq!(
+        raw.apply_reconcile_unknown(50, 71),
+        Err(BudgetOpError::BudgetOverrun {
+            reserved: 50,
+            actual: 71,
+            available: 20,
+        })
+    );
+    assert_eq!(raw, before);
+
+    // Exact capacity settlement on the active reserve, followed by exact reconciliation.
+    raw.apply_settle(30, 50).unwrap();
+    assert_eq!(
+        (
+            raw.available,
+            raw.reserved,
+            raw.settled,
+            raw.unknown_pending_count,
+            raw.unknown_held,
+        ),
+        (0, 50, 50, 1, 50)
+    );
+    raw.verify_conservation().unwrap();
+
+    raw.apply_reconcile_unknown(50, 50).unwrap();
+    assert_eq!(
+        (
+            raw.available,
+            raw.reserved,
+            raw.settled,
+            raw.unknown_pending_count,
+            raw.unknown_held,
+        ),
+        (0, 0, 100, 0, 0)
+    );
+    raw.verify_conservation().unwrap();
 }
 
 #[test]

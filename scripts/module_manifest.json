@@ -30,7 +30,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib",
       "file_count": 70,
-      "prod_lines": 32856,
+      "prod_lines": 33134,
       "protected_tests": [
         "crates/axon-cli/tests/build_identity.rs",
         "crates/axon-cli/tests/c_line_double_recovery.rs",
@@ -942,7 +942,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 527,
+      "budget_headroom": 525,
       "crate": "axon-cli",
       "deps": [
         "axon-bench",
@@ -960,7 +960,7 @@
         "test_guard"
       ],
       "path": "crates/axon-cli/src/harness/phase.rs",
-      "prod_lines": 673,
+      "prod_lines": 675,
       "protected_tests": [
         "crates/axon-cli/tests/daemon_mcp_bridge.rs",
         "crates/axon-cli/tests/harness_pool.rs",
@@ -1018,7 +1018,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 574,
+      "budget_headroom": 522,
       "crate": "axon-cli",
       "deps": [
         "axon-bench",
@@ -1034,7 +1034,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib phase_plan",
       "invariants": [],
       "path": "crates/axon-cli/src/harness/phase_plan.rs",
-      "prod_lines": 626,
+      "prod_lines": 678,
       "protected_tests": [],
       "role": "pure_core",
       "summary": "Request parsing, planner prompt construction, and phase plan validation."
@@ -1064,7 +1064,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 757,
+      "budget_headroom": 534,
       "crate": "axon-cli",
       "deps": [
         "axon-bench",
@@ -1080,14 +1080,14 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib phase_tests",
       "invariants": [],
       "path": "crates/axon-cli/src/harness/phase_tests.rs",
-      "prod_lines": 443,
+      "prod_lines": 666,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Rust module phase_tests"
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 859,
+      "budget_headroom": 858,
       "crate": "axon-cli",
       "deps": [
         "axon-bench",
@@ -1105,7 +1105,7 @@
         "test_guard"
       ],
       "path": "crates/axon-cli/src/harness/policy.rs",
-      "prod_lines": 341,
+      "prod_lines": 342,
       "protected_tests": [
         "crates/axon-cli/tests/cargo_verifier.rs",
         "crates/axon-cli/tests/daemon_mcp_bridge.rs",

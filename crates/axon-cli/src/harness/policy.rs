@@ -241,7 +241,7 @@ fn job_status_tool() -> Value {
 fn phase_tool() -> Value {
     json!({
         "name": "axon_phase",
-        "description": "Plan and execute one complete free_pool phase. Supply a prebuilt tasks DAG, a role-tiered goal (optional mode=\"plan\", plannerModel/workerModel, acceptanceCriteria, contextFiles/writableFiles), or an L0-gated bounded Loop preset (mode=\"loop\", maxLaps 1..=5, workerModel/reviewerModel; worker -> deterministic L0 gate -> independent readonly reviewer with no-progress early stop). Outputs and dependency results are untrusted, verification remains false, and candidates are never applied automatically.",
+        "description": "Plan and execute one complete free_pool phase. Supply a prebuilt tasks DAG, a role-tiered goal (optional mode=\"plan\", plannerModel/workerModel/lockWorkerModel, acceptanceCriteria, contextFiles/writableFiles), or an L0-gated bounded Loop preset (mode=\"loop\", maxLaps 1..=5, workerModel/reviewerModel; worker -> deterministic L0 gate -> independent readonly reviewer with no-progress early stop). Outputs and dependency results are untrusted, verification remains false, and candidates are never applied automatically.",
         "inputSchema": {
             "type":"object",
             "oneOf":[
@@ -270,6 +270,7 @@ fn phase_tool() -> Value {
                         "maxRetries":{"type":"integer", "minimum":0, "maximum":2, "default":1},
                         "plannerModel":{"type":"string", "minLength":1, "maxLength":128},
                         "workerModel":{"type":"string", "minLength":1, "maxLength":128},
+                        "lockWorkerModel":{"type":"boolean", "default":false},
                         "stopConditions":{"type":"array", "maxItems":16, "items":{"type":"string", "minLength":1, "maxLength":512}},
                         "maxTotalTokens":{"type":"integer", "minimum":1}
                     },
@@ -429,6 +430,10 @@ mod tests {
                     serde_json::json!(["free_pool"])
                 );
             }
+            assert_eq!(
+                alternatives[1]["properties"]["lockWorkerModel"],
+                serde_json::json!({"type": "boolean", "default": false})
+            );
             assert_eq!(alternatives[2]["properties"]["maxLaps"]["minimum"], 1);
             assert_eq!(alternatives[2]["properties"]["maxLaps"]["maximum"], 5);
         }

@@ -120,6 +120,8 @@ pub(super) struct PhaseGoal {
     #[serde(default)]
     pub(super) worker_model: Option<String>,
     #[serde(default)]
+    pub(super) lock_worker_model: bool,
+    #[serde(default)]
     pub(super) stop_conditions: Vec<String>,
     #[serde(default)]
     pub(super) max_total_tokens: Option<u64>,

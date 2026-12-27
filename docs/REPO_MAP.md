@@ -9,7 +9,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | Crate | Root | Files | ProdL | Deps | Verify |
 | --- | --- | ---: | ---: | --- | --- |
 | `axon-bench` | `crates` | 7 | 2485 | security | `-p axon-bench --lib` |
-| `axon-cli` | `crates` | 70 | 32856 | bench, context, core, pool, provider, router, security, store, swarm | `-p axon-cli --lib` |
+| `axon-cli` | `crates` | 70 | 33134 | bench, context, core, pool, provider, router, security, store, swarm | `-p axon-cli --lib` |
 | `axon-context` | `crates` | 12 | 4144 | bench | `-p axon-context --lib` |
 | `axon-core` | `crates` | 11 | 4868 | - | `-p axon-core --lib` |
 | `axon-monty` | `crates` | 3 | 841 | security | `-p axon-monty --lib` |

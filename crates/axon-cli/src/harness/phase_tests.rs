@@ -65,6 +65,61 @@ fn parses_bounded_goal_requests_and_rejects_mixed_input_modes() {
 }
 
 #[test]
+fn explicit_plan_mode_routes_to_goal_without_colliding_with_loop() {
+    let PhaseRequest::Goal(bare_plan) = parse_request(json!({
+        "mode": "plan",
+        "goal": "g",
+        "acceptanceCriteria": ["a"]
+    }))
+    .unwrap() else {
+        panic!("expected bare explicit plan to parse as Goal");
+    };
+    assert_eq!(bare_plan.mode.as_deref(), Some("plan"));
+    assert_eq!(bare_plan.goal, "g");
+    assert_eq!(bare_plan.acceptance_criteria, ["a"]);
+
+    let PhaseRequest::Goal(worker_only_plan) = parse_request(json!({
+        "mode": "plan",
+        "goal": "g",
+        "acceptanceCriteria": ["a"],
+        "workerModel": "gemini-4-helium-low"
+    }))
+    .unwrap() else {
+        panic!("expected explicit plan with workerModel only to parse as Goal");
+    };
+    assert_eq!(worker_only_plan.mode.as_deref(), Some("plan"));
+    assert_eq!(
+        worker_only_plan.worker_model.as_deref(),
+        Some("gemini-4-helium-low")
+    );
+
+    let PhaseRequest::Loop(loop_req) = parse_request(json!({
+        "mode": "loop",
+        "goal": "g",
+        "acceptanceCriteria": ["a"],
+        "workerModel": "gemini-4-helium-low"
+    }))
+    .unwrap() else {
+        panic!("expected explicit loop to parse as Loop");
+    };
+    assert_eq!(loop_req.mode, "loop");
+    assert_eq!(
+        loop_req.worker_model.as_deref(),
+        Some("gemini-4-helium-low")
+    );
+
+    for invalid in [
+        json!({"mode": "plan", "goal": "g", "acceptanceCriteria": ["a"], "maxLaps": 2}),
+        json!({"mode": "plan", "goal": "g", "acceptanceCriteria": ["a"], "reviewerModel": "gemini-4-neon-medium"}),
+        json!({"mode": "plan", "goal": "g", "acceptanceCriteria": ["a"], "tasks": [readonly("a", &[])]}),
+        json!({"mode": "loop", "goal": "g", "acceptanceCriteria": ["a"], "plannerModel": "gemini-4-neon-medium"}),
+        json!({"mode": "other", "goal": "g", "acceptanceCriteria": ["a"]}),
+    ] {
+        assert!(parse_request(invalid).is_err());
+    }
+}
+
+#[test]
 fn generated_plan_must_stay_within_declared_context_and_write_scopes() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.path().join("src")).unwrap();
@@ -440,4 +495,172 @@ fn legacy_phase_goal_and_plan_payloads_remain_compatible() {
         }))
         .is_err()
     );
+    assert!(!goal.lock_worker_model);
+}
+
+#[test]
+fn lock_worker_model_requires_valid_worker_model_before_planning() {
+    let root = tempfile::tempdir().unwrap();
+    let missing_err = parse_request(json!({
+        "mode": "plan",
+        "goal": "Audit module",
+        "acceptanceCriteria": ["Cite findings"],
+        "lockWorkerModel": true
+    }))
+    .unwrap_err();
+    assert!(missing_err.contains("lockWorkerModel"), "{missing_err}");
+    assert!(missing_err.contains("workerModel"), "{missing_err}");
+
+    let blank_err = parse_request(json!({
+        "mode": "plan",
+        "goal": "Audit module",
+        "acceptanceCriteria": ["Cite findings"],
+        "workerModel": "   ",
+        "lockWorkerModel": true
+    }))
+    .unwrap_err();
+    assert!(blank_err.contains("workerModel"), "{blank_err}");
+
+    let invalid_err = parse_request(json!({
+        "mode": "plan",
+        "goal": "Audit module",
+        "acceptanceCriteria": ["Cite findings"],
+        "workerModel": "bad model!",
+        "lockWorkerModel": true
+    }))
+    .unwrap_err();
+    assert!(invalid_err.contains("workerModel"), "{invalid_err}");
+
+    // Direct planner_prompt call also rejects lockWorkerModel without a valid workerModel.
+    let mut goal = match parse_request(json!({
+        "mode": "plan",
+        "goal": "Audit module",
+        "acceptanceCriteria": ["Cite findings"],
+        "lockWorkerModel": false
+    }))
+    .unwrap()
+    {
+        PhaseRequest::Goal(g) => g,
+        _ => panic!("expected goal"),
+    };
+    goal.lock_worker_model = true;
+    let prompt_err = planner_prompt(root.path(), &goal, false).unwrap_err();
+    assert!(prompt_err.contains("lockWorkerModel"), "{prompt_err}");
+}
+
+#[test]
+fn lock_worker_model_informs_planner_and_enforces_matching_or_inherited_models() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.rs"), "pub fn a() {}\n").unwrap();
+
+    let PhaseRequest::Goal(locked_goal) = parse_request(json!({
+        "mode": "plan",
+        "goal": "Audit a.rs",
+        "acceptanceCriteria": ["Cite a"],
+        "contextFiles": ["a.rs"],
+        "plannerModel": "gemini-4-neon-medium",
+        "workerModel": " gemini-4-helium-low ",
+        "lockWorkerModel": true
+    }))
+    .unwrap() else {
+        panic!("expected goal");
+    };
+    assert!(locked_goal.lock_worker_model);
+
+    let prompt = planner_prompt(root.path(), &locked_goal, false).unwrap();
+    assert!(prompt.contains("\"lockWorkerModel\":true"), "{prompt}");
+    assert!(
+        prompt.contains("\"workerModel\":\"gemini-4-helium-low\""),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("lockWorkerModel=true, workerModel=gemini-4-helium-low"),
+        "{prompt}"
+    );
+
+    // Tasks omitting model inherit workerModel; tasks matching workerModel are accepted.
+    let valid_generated = json!({
+        "tasks": [
+            {"taskId": "t1", "prompt": "inherit model", "files": ["a.rs"], "query": "pub fn a"},
+            {"taskId": "t2", "prompt": "match model", "files": ["a.rs"], "model": " gemini-4-helium-low "}
+        ],
+        "maxCostTier": "free_pool",
+        "maxRetries": 0
+    })
+    .to_string();
+    let plan =
+        parse_generated_plan_with_mode(root.path(), false, false, &locked_goal, &valid_generated)
+            .unwrap();
+    assert_eq!(plan.tasks[0].model.as_deref(), Some("gemini-4-helium-low"));
+    assert_eq!(plan.tasks[1].model.as_deref(), Some("gemini-4-helium-low"));
+
+    // Conflicting task model is rejected before execution.
+    let conflicting_generated = json!({
+        "tasks": [
+            {"taskId": "t1", "prompt": "inherit model", "files": ["a.rs"]},
+            {"taskId": "t2", "prompt": "override model", "files": ["a.rs"], "model": "custom-worker"}
+        ],
+        "maxCostTier": "free_pool",
+        "maxRetries": 0
+    })
+    .to_string();
+    let conflict_err = parse_generated_plan_with_mode(
+        root.path(),
+        false,
+        false,
+        &locked_goal,
+        &conflicting_generated,
+    )
+    .unwrap_err();
+    assert!(conflict_err.contains("t2"), "{conflict_err}");
+    assert!(conflict_err.contains("custom-worker"), "{conflict_err}");
+    assert!(
+        conflict_err.contains("gemini-4-helium-low"),
+        "{conflict_err}"
+    );
+}
+
+#[test]
+fn lock_worker_model_false_preserves_legacy_prompt_and_per_task_overrides() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.rs"), "pub fn a() {}\n").unwrap();
+
+    for payload in [
+        json!({
+            "mode": "plan",
+            "goal": "Audit a.rs",
+            "acceptanceCriteria": ["Cite a"],
+            "contextFiles": ["a.rs"],
+            "workerModel": "gemini-4-helium-low"
+        }),
+        json!({
+            "mode": "plan",
+            "goal": "Audit a.rs",
+            "acceptanceCriteria": ["Cite a"],
+            "contextFiles": ["a.rs"],
+            "workerModel": "gemini-4-helium-low",
+            "lockWorkerModel": false
+        }),
+    ] {
+        let PhaseRequest::Goal(goal) = parse_request(payload).unwrap() else {
+            panic!("expected goal");
+        };
+        assert!(!goal.lock_worker_model);
+        let prompt = planner_prompt(root.path(), &goal, false).unwrap();
+        assert!(!prompt.contains("lockWorkerModel"), "{prompt}");
+
+        let generated = json!({
+            "tasks": [
+                {"taskId": "t1", "prompt": "inherit", "files": ["a.rs"]},
+                {"taskId": "t2", "prompt": "override", "files": ["a.rs"], "model": "custom-worker"}
+            ],
+            "maxCostTier": "free_pool",
+            "maxRetries": 0
+        })
+        .to_string();
+        let plan =
+            parse_generated_plan_with_mode(root.path(), false, false, &goal, &generated).unwrap();
+        assert_eq!(plan.tasks[0].model.as_deref(), Some("gemini-4-helium-low"));
+        assert_eq!(plan.tasks[1].model.as_deref(), Some("custom-worker"));
+    }
 }
