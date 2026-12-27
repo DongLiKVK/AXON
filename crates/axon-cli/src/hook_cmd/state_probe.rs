@@ -10,9 +10,158 @@ use serde_json::Value;
 use tempfile::Builder;
 
 use super::{
-    DEFAULT_MAX_STATE_FILES, HookHost, MAX_PENDING_JOB_IDS, MAX_STATE_FILE_BYTES, MAX_STATUS_BYTES,
-    STATE_TTL_MS, SessionState, default_state_dir, wall_now_ms,
+    DEFAULT_MAX_STATE_FILES, DEFAULT_SCOUT_GRACE, EvalConfig, HookHost, HookMode,
+    MAX_PENDING_JOB_IDS, MAX_STATE_FILE_BYTES, MAX_STATUS_BYTES, STATE_TTL_MS, SessionState,
+    default_state_dir, lookup_str_arg, normalize_tool_leaf, wall_now_ms,
 };
+
+const READONLY_SCOUT_SUBAGENT_TYPES: &[&str] = &["scout", "research"];
+const WRITER_ANTIGRAVITY_TYPES: &[&str] = &["worker", "self"];
+const EXEMPT_SUBAGENT_TYPES: &[&str] = &["browser", "image-generator", "runner"];
+const DSH_SUBAGENT_TOOLS: &[&str] = &[
+    "subagent",
+    "invoke_subagent",
+    "spawn_subagent",
+    "spawn_agent",
+    "agent",
+    "task",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GatedSubagentKind {
+    ReadOnlyScout,
+    GeneralOrWriter,
+}
+
+pub(super) fn parse_scout_grace_env() -> Option<u32> {
+    env::var("AXON_HOOK_SCOUT_GRACE")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+}
+
+/// Resolve opening read-only scout grace quota from CLI flag, env override, or default `2`.
+pub fn resolve_scout_grace(arg_grace: Option<u32>, env_grace: Option<u32>) -> u32 {
+    arg_grace.or(env_grace).unwrap_or(DEFAULT_SCOUT_GRACE)
+}
+
+pub(super) fn classify_gated_subagent(
+    host: HookHost,
+    tool_name: &str,
+    tool_args: Option<&Value>,
+) -> Option<GatedSubagentKind> {
+    if tool_name.is_empty() {
+        return None;
+    }
+    match host {
+        HookHost::Antigravity => {
+            if !tool_name.eq_ignore_ascii_case("invoke_subagent") {
+                return None;
+            }
+            let ty = lookup_str_arg(tool_args, &["TypeName", "typeName"]).to_ascii_lowercase();
+            if READONLY_SCOUT_SUBAGENT_TYPES.contains(&ty.as_str()) {
+                Some(GatedSubagentKind::ReadOnlyScout)
+            } else if WRITER_ANTIGRAVITY_TYPES.contains(&ty.as_str()) {
+                Some(GatedSubagentKind::GeneralOrWriter)
+            } else {
+                None
+            }
+        }
+        HookHost::Claude => {
+            if !tool_name.eq_ignore_ascii_case("agent") && !tool_name.eq_ignore_ascii_case("task") {
+                return None;
+            }
+            let sub =
+                lookup_str_arg(tool_args, &["subagent_type", "subagentType"]).to_ascii_lowercase();
+            if EXEMPT_SUBAGENT_TYPES.contains(&sub.as_str()) {
+                None
+            } else if READONLY_SCOUT_SUBAGENT_TYPES.contains(&sub.as_str()) {
+                Some(GatedSubagentKind::ReadOnlyScout)
+            } else {
+                Some(GatedSubagentKind::GeneralOrWriter)
+            }
+        }
+        HookHost::Codex => {
+            let lower = tool_name.trim().to_ascii_lowercase();
+            if lower == "spawn_agent"
+                || lower == "fork_thread"
+                || lower.ends_with("__spawn_agent")
+                || lower.ends_with("__fork_thread")
+            {
+                Some(GatedSubagentKind::GeneralOrWriter)
+            } else {
+                None
+            }
+        }
+        HookHost::Dsh => {
+            let leaf = normalize_tool_leaf(tool_name);
+            if !DSH_SUBAGENT_TOOLS.contains(&leaf.as_str()) {
+                return None;
+            }
+            let sub = lookup_str_arg(
+                tool_args,
+                &[
+                    "TypeName",
+                    "typeName",
+                    "subagent_type",
+                    "subagentType",
+                    "type",
+                    "kind",
+                ],
+            )
+            .to_ascii_lowercase();
+            if EXEMPT_SUBAGENT_TYPES.contains(&sub.as_str()) {
+                None
+            } else if READONLY_SCOUT_SUBAGENT_TYPES.contains(&sub.as_str()) {
+                Some(GatedSubagentKind::ReadOnlyScout)
+            } else {
+                Some(GatedSubagentKind::GeneralOrWriter)
+            }
+        }
+    }
+}
+
+pub(super) fn try_consume_scout_grace(
+    cfg: &EvalConfig,
+    session_id: &str,
+    kind: GatedSubagentKind,
+    state: &mut SessionState,
+) -> bool {
+    if cfg.mode != HookMode::FillPool
+        || kind != GatedSubagentKind::ReadOnlyScout
+        || state.axon_dispatches != 0
+        || state.scout_grace_used >= u64::from(cfg.scout_grace)
+        || session_id.is_empty()
+    {
+        return false;
+    }
+    let Some(dir) = cfg.state_dir.as_deref() else {
+        return false;
+    };
+    state.scout_grace_used = state.scout_grace_used.saturating_add(1);
+    state.updated_at = cfg.now_ms;
+    save_state(dir, session_id, state, cfg.now_ms, cfg.max_state_files);
+    true
+}
+
+pub(super) fn should_skip_post_subagent_count(
+    cfg: &EvalConfig,
+    session_id: &str,
+    tool_name: &str,
+    tool_args: Option<&Value>,
+) -> bool {
+    if cfg.mode != HookMode::FillPool
+        || classify_gated_subagent(cfg.host, tool_name, tool_args)
+            != Some(GatedSubagentKind::ReadOnlyScout)
+        || session_id.is_empty()
+    {
+        return false;
+    }
+    let Some(dir) = cfg.state_dir.as_deref() else {
+        return false;
+    };
+    let state = load_state(dir, session_id, cfg.now_ms);
+    state.axon_dispatches == 0 && state.scout_grace_used > 0
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PoolProbe {
@@ -146,6 +295,7 @@ pub(super) fn save_state(
     let payload = SessionState {
         axon_dispatches: state.axon_dispatches,
         subagent_allowed: state.subagent_allowed,
+        scout_grace_used: state.scout_grace_used,
         unpolled_async_dispatches: state.unpolled_async_dispatches,
         pending_job_ids,
         last_axon_activity_at: state.last_axon_activity_at,
@@ -449,12 +599,24 @@ pub(super) fn build_subagent_deny_reason(
     pool: &PoolProbe,
     state: &SessionState,
     ratio: u32,
+    scout_grace: u32,
+    kind: GatedSubagentKind,
 ) -> String {
     let ratio_note = if state.axon_dispatches > 0 {
         format!(
             "（当前会话已派 Axon {} 单，已放行溢出子代理 {} 次，配比 1:{ratio}）",
             state.axon_dispatches, state.subagent_allowed
         )
+    } else if kind == GatedSubagentKind::ReadOnlyScout
+        && scout_grace > 0
+        && state.scout_grace_used >= u64::from(scout_grace)
+    {
+        format!(
+            "（当前会话尚未向 Axon 派工，开局只读探路豁免已用尽 {}/{scout_grace} 次）",
+            state.scout_grace_used
+        )
+    } else if kind == GatedSubagentKind::GeneralOrWriter && scout_grace > 0 {
+        "（当前会话尚未向 Axon 派工；写/通用子代理不享有开局探路豁免）".to_string()
     } else {
         "（当前会话尚未向 Axon 派工）".to_string()
     };

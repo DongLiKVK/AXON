@@ -21,6 +21,8 @@ pub const DEFAULT_PORT: u16 = 4771;
 pub const DEFAULT_TIMEOUT_MS: u64 = 800;
 /// Default fair-share ratio (allowed overflow subagents per Axon dispatch).
 pub const DEFAULT_RATIO: u32 = 2;
+/// Default opening read-only scout grace quota in `fill-pool` mode before first Axon dispatch.
+pub const DEFAULT_SCOUT_GRACE: u32 = 2;
 /// Maximum allowed stdin event size (2 MiB).
 pub const MAX_STDIN_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum HTTP response size accepted from `/api/status` (512 KiB).
@@ -39,17 +41,6 @@ pub(super) const WORKTREE_OWNER_STAMP_FILE: &str = "axon-pool-worktree-owner.jso
 const MAX_WORKTREE_ANCESTOR_DEPTH: usize = 16;
 /// Maximum bytes accepted for a worktree owner stamp JSON file.
 const MAX_WORKTREE_STAMP_BYTES: u64 = 64 * 1024;
-
-const GATED_ANTIGRAVITY_TYPES: &[&str] = &["scout", "worker", "research", "self"];
-const EXEMPT_SUBAGENT_TYPES: &[&str] = &["browser", "image-generator", "runner"];
-const DSH_SUBAGENT_TOOLS: &[&str] = &[
-    "subagent",
-    "invoke_subagent",
-    "spawn_subagent",
-    "spawn_agent",
-    "agent",
-    "task",
-];
 
 pub(super) const DIRECT_EDIT_TOOLS: &[&str] = &[
     "write_file",
@@ -232,6 +223,9 @@ pub struct HookOptions {
     /// Overflow subagent fair-share ratio per successful Axon dispatch (`1:ratio`).
     #[arg(long, default_value_t = DEFAULT_RATIO)]
     pub ratio: u32,
+    /// Opening read-only scout/research grace quota in `fill-pool` mode (defaults to `AXON_HOOK_SCOUT_GRACE` or `2`; `0` restores legacy blocking).
+    #[arg(long = "scout-grace")]
+    pub scout_grace: Option<u32>,
 }
 
 /// Environment snapshot controlling bypass flags and default overrides.
@@ -240,6 +234,7 @@ pub struct EvalEnv {
     pub axon_hook_off: bool,
     pub axon_worker: bool,
     pub pool_port: Option<u16>,
+    pub scout_grace: Option<u32>,
     pub state_dir_override: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
 }
@@ -257,6 +252,7 @@ impl EvalEnv {
             axon_hook_off: env::var("AXON_HOOK_OFF").ok().as_deref() == Some("1"),
             axon_worker: env::var("AXON_WORKER").ok().as_deref() == Some("1"),
             pool_port,
+            scout_grace: state_probe::parse_scout_grace_env(),
             state_dir_override,
             cwd: env::current_dir().ok(),
         }
@@ -271,6 +267,7 @@ pub struct EvalConfig {
     pub port: u16,
     pub timeout_ms: u64,
     pub ratio: u32,
+    pub scout_grace: u32,
     pub state_dir: Option<PathBuf>,
     pub max_state_files: usize,
     pub now_ms: u64,
@@ -286,12 +283,14 @@ impl EvalConfig {
             options.timeout_ms
         };
         let state_dir = env.state_dir_override.clone().or_else(default_state_dir);
+        let scout_grace = state_probe::resolve_scout_grace(options.scout_grace, env.scout_grace);
         Self {
             host: options.host,
             mode: options.mode,
             port,
             timeout_ms,
             ratio: options.ratio,
+            scout_grace,
             state_dir,
             max_state_files: DEFAULT_MAX_STATE_FILES,
             now_ms: wall_now_ms(),
@@ -455,6 +454,8 @@ pub(super) struct SessionState {
     #[serde(default)]
     pub(super) subagent_allowed: u64,
     #[serde(default)]
+    pub(super) scout_grace_used: u64,
+    #[serde(default)]
     pub(super) unpolled_async_dispatches: u64,
     #[serde(default)]
     pub(super) pending_job_ids: Vec<String>,
@@ -495,12 +496,14 @@ pub fn evaluate_event(payload: Option<&Value>, cfg: &EvalConfig) -> Value {
     let session_id = extract_session_id(obj);
 
     if matches!(event_kind, HookEventKind::PostToolUse) {
-        stop_guard::handle_post_tool_use(obj, cfg, &session_id, tool_name, tool_args);
+        if !state_probe::should_skip_post_subagent_count(cfg, &session_id, tool_name, tool_args) {
+            stop_guard::handle_post_tool_use(obj, cfg, &session_id, tool_name, tool_args);
+        }
         return allow_output(cfg.host, false);
     }
 
     // PreToolUse
-    let gated_subagent = is_gated_subagent(cfg.host, tool_name, tool_args);
+    let subagent_kind = state_probe::classify_gated_subagent(cfg.host, tool_name, tool_args);
     let strict_edit_reason = if cfg.mode == HookMode::Strict {
         let (workspace_roots, effective_cwd) = extract_workspace_roots(obj, cfg.env.cwd.as_deref());
         inspect_strict_source_edit_in_workspace(
@@ -513,7 +516,7 @@ pub fn evaluate_event(payload: Option<&Value>, cfg: &EvalConfig) -> Value {
         None
     };
 
-    if !gated_subagent && strict_edit_reason.is_none() {
+    if subagent_kind.is_none() && strict_edit_reason.is_none() {
         return fallback;
     }
 
@@ -531,13 +534,20 @@ pub fn evaluate_event(payload: Option<&Value>, cfg: &EvalConfig) -> Value {
         );
     }
 
-    let state = match cfg.state_dir.as_deref() {
+    let mut state = match cfg.state_dir.as_deref() {
         Some(dir) if !session_id.is_empty() => load_state(dir, &session_id, cfg.now_ms),
         _ => SessionState {
             updated_at: cfg.now_ms,
             ..SessionState::default()
         },
     };
+
+    let Some(kind) = subagent_kind else {
+        return fallback;
+    };
+    if state_probe::try_consume_scout_grace(cfg, &session_id, kind, &mut state) {
+        return fallback;
+    }
 
     let allowance = state.axon_dispatches.saturating_mul(u64::from(cfg.ratio));
     if state.axon_dispatches >= 1 && state.subagent_allowed < allowance {
@@ -546,7 +556,7 @@ pub fn evaluate_event(payload: Option<&Value>, cfg: &EvalConfig) -> Value {
 
     deny_output(
         cfg.host,
-        build_subagent_deny_reason(cfg.host, &pool, &state, cfg.ratio),
+        build_subagent_deny_reason(cfg.host, &pool, &state, cfg.ratio, cfg.scout_grace, kind),
     )
 }
 
@@ -843,7 +853,7 @@ pub(super) fn normalize_tool_leaf(tool_name: &str) -> String {
         .to_string()
 }
 
-fn lookup_str_arg<'a>(args: Option<&'a Value>, keys: &[&str]) -> &'a str {
+pub(super) fn lookup_str_arg<'a>(args: Option<&'a Value>, keys: &[&str]) -> &'a str {
     let Some(map) = args.and_then(Value::as_object) else {
         return "";
     };
@@ -856,52 +866,7 @@ fn lookup_str_arg<'a>(args: Option<&'a Value>, keys: &[&str]) -> &'a str {
 }
 
 fn is_gated_subagent(host: HookHost, tool_name: &str, tool_args: Option<&Value>) -> bool {
-    if tool_name.is_empty() {
-        return false;
-    }
-    match host {
-        HookHost::Antigravity => {
-            if !tool_name.eq_ignore_ascii_case("invoke_subagent") {
-                return false;
-            }
-            let ty = lookup_str_arg(tool_args, &["TypeName", "typeName"]).to_ascii_lowercase();
-            GATED_ANTIGRAVITY_TYPES.contains(&ty.as_str())
-        }
-        HookHost::Claude => {
-            if !tool_name.eq_ignore_ascii_case("agent") && !tool_name.eq_ignore_ascii_case("task") {
-                return false;
-            }
-            let sub =
-                lookup_str_arg(tool_args, &["subagent_type", "subagentType"]).to_ascii_lowercase();
-            sub.is_empty() || !EXEMPT_SUBAGENT_TYPES.contains(&sub.as_str())
-        }
-        HookHost::Codex => {
-            let lower = tool_name.trim().to_ascii_lowercase();
-            lower == "spawn_agent"
-                || lower == "fork_thread"
-                || lower.ends_with("__spawn_agent")
-                || lower.ends_with("__fork_thread")
-        }
-        HookHost::Dsh => {
-            let leaf = normalize_tool_leaf(tool_name);
-            if !DSH_SUBAGENT_TOOLS.contains(&leaf.as_str()) {
-                return false;
-            }
-            let sub = lookup_str_arg(
-                tool_args,
-                &[
-                    "TypeName",
-                    "typeName",
-                    "subagent_type",
-                    "subagentType",
-                    "type",
-                    "kind",
-                ],
-            )
-            .to_ascii_lowercase();
-            sub.is_empty() || !EXEMPT_SUBAGENT_TYPES.contains(&sub.as_str())
-        }
-    }
+    state_probe::classify_gated_subagent(host, tool_name, tool_args).is_some()
 }
 
 fn is_axon_tool_name(name: &str) -> bool {
@@ -1040,7 +1005,7 @@ pub use source_guard::{is_dev_code_path, is_dev_code_path_in_workspace};
 #[cfg(test)]
 use state_probe::*;
 use state_probe::{build_strict_deny_reason, build_subagent_deny_reason, load_state, probe_pool};
-pub use state_probe::{prune_state_dir, record_waited_jobs_from_env};
+pub use state_probe::{prune_state_dir, record_waited_jobs_from_env, resolve_scout_grace};
 use stop_guard::evaluate_stop_event;
 #[cfg(test)]
 use stop_guard::extract_axon_job_response;

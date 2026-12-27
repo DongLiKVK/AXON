@@ -179,6 +179,7 @@ fn make_test_cfg(host: HookHost, state_dir: &Path, now_ms: u64) -> EvalConfig {
         port: 0,
         timeout_ms: DEFAULT_TIMEOUT_MS,
         ratio: DEFAULT_RATIO,
+        scout_grace: DEFAULT_SCOUT_GRACE,
         state_dir: Some(state_dir.to_path_buf()),
         max_state_files: DEFAULT_MAX_STATE_FILES,
         now_ms,
@@ -436,6 +437,7 @@ fn axon_worker_worktree_stamp_bypasses_hooks_safely() {
         axon_hook_off: false,
         axon_worker: false,
         pool_port: None,
+        scout_grace: None,
         state_dir_override: None,
         cwd: None,
     };
@@ -554,6 +556,7 @@ fn record_waited_jobs_clears_pending_and_unpolled() {
     let seeded = SessionState {
         axon_dispatches: 2,
         subagent_allowed: 0,
+        scout_grace_used: 0,
         unpolled_async_dispatches: 1,
         pending_job_ids: vec!["j1".into(), "j2".into()],
         last_axon_activity_at: now_ms,
@@ -837,4 +840,341 @@ fn pool_probe_legacy_status_json_falls_back_to_global_free_slots() {
     assert_eq!(full_probe.free_slots, 0);
     assert!(!has_free_slots_for(&full_probe, true));
     assert!(!has_free_slots_for(&full_probe, false));
+}
+
+struct TestStatusServer {
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TestStatusServer {
+    fn start_ready() -> Self {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test status server");
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let body = json!({
+            "ok": true,
+            "pool": {
+                "readyForDispatch": true,
+                "globalInFlight": 0,
+                "maxGlobalConcurrency": 4
+            }
+        })
+        .to_string();
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 1024];
+                let mut total = 0;
+                while total < buf.len() {
+                    match stream.read(&mut buf[total..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            total += n;
+                            if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        Self {
+            port,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for TestStatusServer {
+    fn drop(&mut self) {
+        use std::net::TcpStream;
+        use std::sync::atomic::Ordering;
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn agy_subagent_event(phase: &str, conv_id: &str, type_name: &str) -> Value {
+    json!({
+        "hookEventName": phase,
+        "conversationId": conv_id,
+        "toolCall": {
+            "name": "invoke_subagent",
+            "args": { "TypeName": type_name }
+        }
+    })
+}
+
+fn make_live_cfg(
+    host: HookHost,
+    mode: HookMode,
+    port: u16,
+    scout_grace: u32,
+    state_dir: &Path,
+    now_ms: u64,
+) -> EvalConfig {
+    EvalConfig {
+        host,
+        mode,
+        port,
+        timeout_ms: 2000,
+        ratio: DEFAULT_RATIO,
+        scout_grace,
+        state_dir: Some(state_dir.to_path_buf()),
+        max_state_files: DEFAULT_MAX_STATE_FILES,
+        now_ms,
+        env: EvalEnv::default(),
+    }
+}
+
+#[test]
+fn fill_pool_scout_grace_allows_first_two_and_blocks_third_without_eating_post_dispatch_ratio() {
+    let dir = tempdir().unwrap();
+    let server = TestStatusServer::start_ready();
+    let now = 40_000_000_000u64;
+    let cfg = make_live_cfg(
+        HookHost::Antigravity,
+        HookMode::FillPool,
+        server.port,
+        DEFAULT_SCOUT_GRACE,
+        dir.path(),
+        now,
+    );
+    let cid = "conv-scout-grace-1";
+
+    for i in 1..=2 {
+        let pre = evaluate_event(Some(&agy_subagent_event("PreToolUse", cid, "scout")), &cfg);
+        assert_eq!(pre, json!({ "decision": "allow" }), "scout #{i} allowed");
+        let post = evaluate_event(Some(&agy_subagent_event("PostToolUse", cid, "scout")), &cfg);
+        assert_eq!(post, json!({}));
+    }
+
+    let state = load_state(dir.path(), cid, now);
+    assert_eq!(state.scout_grace_used, 2);
+    assert_eq!(state.subagent_allowed, 0);
+
+    let pre3 = evaluate_event(Some(&agy_subagent_event("PreToolUse", cid, "scout")), &cfg);
+    assert_eq!(pre3["decision"], "deny");
+    let reason = pre3["reason"].as_str().unwrap();
+    assert!(reason.contains("axon_dispatch"), "{reason}");
+    assert!(reason.contains("2/2"), "{reason}");
+
+    let dispatch = json!({
+        "hookEventName": "PostToolUse",
+        "conversationId": cid,
+        "toolCall": {
+            "name": "call_mcp_tool",
+            "args": {
+                "ServerName": "axon-rs_pool",
+                "ToolName": "axon_dispatch",
+                "Arguments": {}
+            }
+        },
+        "toolResponse": { "isError": false }
+    });
+    assert_eq!(evaluate_event(Some(&dispatch), &cfg), json!({}));
+
+    for i in 1..=2 {
+        let pre = evaluate_event(Some(&agy_subagent_event("PreToolUse", cid, "worker")), &cfg);
+        assert_eq!(pre, json!({ "decision": "allow" }), "worker #{i} allowed");
+        evaluate_event(
+            Some(&agy_subagent_event("PostToolUse", cid, "worker")),
+            &cfg,
+        );
+    }
+    let worker3 = evaluate_event(Some(&agy_subagent_event("PreToolUse", cid, "worker")), &cfg);
+    assert_eq!(worker3["decision"], "deny");
+}
+
+#[test]
+fn fill_pool_scout_grace_shares_quota_with_research_and_blocks_worker_self_immediately() {
+    let dir = tempdir().unwrap();
+    let server = TestStatusServer::start_ready();
+    let now = 40_000_001_000u64;
+    let cfg = make_live_cfg(
+        HookHost::Antigravity,
+        HookMode::FillPool,
+        server.port,
+        DEFAULT_SCOUT_GRACE,
+        dir.path(),
+        now,
+    );
+
+    let worker_deny = evaluate_event(
+        Some(&agy_subagent_event("PreToolUse", "conv-w", "worker")),
+        &cfg,
+    );
+    assert_eq!(worker_deny["decision"], "deny");
+    assert!(
+        worker_deny["reason"]
+            .as_str()
+            .unwrap()
+            .contains("写/通用子代理")
+    );
+    assert_eq!(load_state(dir.path(), "conv-w", now).scout_grace_used, 0);
+
+    let self_deny = evaluate_event(
+        Some(&agy_subagent_event("PreToolUse", "conv-s", "self")),
+        &cfg,
+    );
+    assert_eq!(self_deny["decision"], "deny");
+    assert_eq!(load_state(dir.path(), "conv-s", now).scout_grace_used, 0);
+
+    let cid = "conv-mixed-readonly";
+    assert_eq!(
+        evaluate_event(Some(&agy_subagent_event("PreToolUse", cid, "scout")), &cfg),
+        json!({ "decision": "allow" })
+    );
+    assert_eq!(
+        evaluate_event(
+            Some(&agy_subagent_event("PreToolUse", cid, "research")),
+            &cfg
+        ),
+        json!({ "decision": "allow" })
+    );
+    let research3 = evaluate_event(
+        Some(&agy_subagent_event("PreToolUse", cid, "research")),
+        &cfg,
+    );
+    assert_eq!(research3["decision"], "deny");
+    assert!(research3["reason"].as_str().unwrap().contains("2/2"));
+}
+
+#[test]
+fn fill_pool_scout_grace_zero_cli_and_env_restore_legacy_block() {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        hook: HookOptions,
+    }
+
+    let parsed_zero =
+        TestCli::try_parse_from(["axon", "--host", "antigravity", "--scout-grace", "0"])
+            .unwrap()
+            .hook;
+    assert_eq!(parsed_zero.scout_grace, Some(0));
+
+    let parsed_three =
+        TestCli::try_parse_from(["axon", "--host", "antigravity", "--scout-grace", "3"])
+            .unwrap()
+            .hook;
+    assert_eq!(parsed_three.scout_grace, Some(3));
+
+    let parsed_default = TestCli::try_parse_from(["axon", "--host", "antigravity"])
+        .unwrap()
+        .hook;
+    assert_eq!(parsed_default.scout_grace, None);
+
+    let env_five = EvalEnv {
+        scout_grace: Some(5),
+        ..EvalEnv::default()
+    };
+    assert_eq!(
+        EvalConfig::from_options(parsed_zero.clone(), env_five).scout_grace,
+        0
+    );
+
+    let env_zero = EvalEnv {
+        scout_grace: Some(0),
+        ..EvalEnv::default()
+    };
+    assert_eq!(
+        EvalConfig::from_options(parsed_default.clone(), env_zero).scout_grace,
+        0
+    );
+    assert_eq!(
+        EvalConfig::from_options(parsed_default, EvalEnv::default()).scout_grace,
+        DEFAULT_SCOUT_GRACE
+    );
+
+    let dir = tempdir().unwrap();
+    let server = TestStatusServer::start_ready();
+    let cfg = make_live_cfg(
+        HookHost::Antigravity,
+        HookMode::FillPool,
+        server.port,
+        0,
+        dir.path(),
+        40_000_002_000,
+    );
+    let deny = evaluate_event(
+        Some(&agy_subagent_event("PreToolUse", "conv-zero", "scout")),
+        &cfg,
+    );
+    assert_eq!(deny["decision"], "deny");
+    let reason = deny["reason"].as_str().unwrap();
+    assert!(reason.contains("当前会话尚未向 Axon 派工）"), "{reason}");
+    assert!(!reason.contains("豁免"), "{reason}");
+}
+
+#[test]
+fn strict_mode_preserves_source_edit_and_subagent_blocking() {
+    let dir = tempdir().unwrap();
+    let server = TestStatusServer::start_ready();
+    let cfg = make_live_cfg(
+        HookHost::Antigravity,
+        HookMode::Strict,
+        server.port,
+        DEFAULT_SCOUT_GRACE,
+        dir.path(),
+        40_000_003_000,
+    );
+    let edit_evt = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "conv-strict",
+        "cwd": dir.path().to_string_lossy(),
+        "toolCall": {
+            "name": "edit_file",
+            "args": { "Path": "crates/axon-cli/src/main.rs" }
+        }
+    });
+    let edit_res = evaluate_event(Some(&edit_evt), &cfg);
+    assert_eq!(edit_res["decision"], "deny");
+    assert!(
+        edit_res["reason"]
+            .as_str()
+            .unwrap()
+            .contains("严格主控门禁")
+    );
+
+    let scout_res = evaluate_event(
+        Some(&agy_subagent_event("PreToolUse", "conv-strict", "scout")),
+        &cfg,
+    );
+    assert_eq!(scout_res["decision"], "deny");
+    assert_eq!(
+        load_state(dir.path(), "conv-strict", 40_000_003_000).scout_grace_used,
+        0
+    );
 }
