@@ -270,9 +270,72 @@ name = "axon-pool"
 version = "0.2.2"
 dependencies = [
  "axon-core",
+ "axon-pool-daemon",
+ "axon-pool-scheduler",
+ "axon-pool-transport",
+ "axon-pool-worktree",
+ "axon-provider",
+ "axon-router",
+ "axon-security",
+ "axon-store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
+name = "axon-pool-daemon"
+version = "0.2.2"
+dependencies = [
+ "axon-core",
+ "axon-pool-scheduler",
+ "axon-pool-transport",
+ "axon-pool-worktree",
  "axon-provider",
  "axon-router",
  "axon-sandbox",
+ "axon-security",
+ "axon-store",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml",
+ "uuid",
+]
+
+[[package]]
+name = "axon-pool-scheduler"
+version = "0.2.2"
+dependencies = [
+ "axon-core",
+ "axon-pool-transport",
+ "axon-pool-worktree",
+ "axon-provider",
+ "axon-router",
+ "axon-security",
+ "axon-store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml",
+ "uuid",
+]
+
+[[package]]
+name = "axon-pool-transport"
+version = "0.2.2"
+dependencies = [
+ "axon-core",
+ "axon-provider",
+ "axon-router",
  "axon-security",
  "axon-store",
  "rusqlite",
@@ -285,6 +348,23 @@ dependencies = [
  "toml",
  "uuid",
  "webpki-root-certs",
+]
+
+[[package]]
+name = "axon-pool-worktree"
+version = "0.2.2"
+dependencies = [
+ "axon-core",
+ "axon-pool-transport",
+ "axon-provider",
+ "axon-security",
+ "axon-store",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml",
+ "uuid",
 ]
 
 [[package]]

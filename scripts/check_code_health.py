@@ -68,11 +68,44 @@ DEFAULT_CRATE_DEPENDENCY_RULES: dict[str, dict[str, list[str]]] = {
         "axon-bench": ["axon-security"],
         "axon-monty": ["axon-security"],
         "axon-context": ["axon-bench"],
-        "axon-pool": [
+        "axon-pool-transport": [
             "axon-core",
             "axon-provider",
             "axon-router",
             "axon-security",
+            "axon-store",
+        ],
+        "axon-pool-worktree": [
+            "axon-core",
+            "axon-pool-transport",
+            "axon-provider",
+            "axon-security",
+            "axon-store",
+        ],
+        "axon-pool-scheduler": [
+            "axon-core",
+            "axon-pool-transport",
+            "axon-pool-worktree",
+            "axon-provider",
+            "axon-router",
+            "axon-security",
+            "axon-store",
+        ],
+        "axon-pool-daemon": [
+            "axon-core",
+            "axon-pool-scheduler",
+            "axon-pool-transport",
+            "axon-pool-worktree",
+            "axon-provider",
+            "axon-router",
+            "axon-security",
+            "axon-store",
+        ],
+        "axon-pool": [
+            "axon-pool-daemon",
+            "axon-pool-scheduler",
+            "axon-pool-transport",
+            "axon-pool-worktree",
             "axon-store",
         ],
         "axon-swarm": [
@@ -122,6 +155,8 @@ REPO_MAP_MAX_BYTES = 8192
 REFEREE_PROTECTED_EXACT_PATHS: tuple[str, ...] = (
     "crates/axon-pool/src/file_budget.rs",
     "crates/axon-pool/src/test_guard.rs",
+    "crates/axon-pool-worktree/src/file_budget.rs",
+    "crates/axon-pool-worktree/src/test_guard.rs",
     "crates/axon-core/src/kani_proofs.rs",
     "crates/axon-store/tests/protocol_model_check.rs",
     "scripts/check_code_health.py",
@@ -196,7 +231,7 @@ LEAN4_INVARIANT_PATHS: frozenset[str] = frozenset(
         "crates/axon-core/src/state.rs",
         "crates/axon-core/src/lib.rs",
         "crates/axon-store/src/store.rs",
-        "crates/axon-pool/src/merge_queue.rs",
+        "crates/axon-pool-worktree/src/merge_queue.rs",
     }
 )
 PROTOCOL_MODEL_CHECK_PATHS: frozenset[str] = frozenset(
@@ -213,15 +248,17 @@ PROTOCOL_MODEL_CHECK_PATHS: frozenset[str] = frozenset(
 PUBLIC_API_GUARD_PATHS: frozenset[str] = frozenset(
     {
         "crates/axon-pool/src/fast_path.rs",
-        "crates/axon-pool/src/mission_exec.rs",
-        "crates/axon-pool/src/mission_exec/planning.rs",
+        "crates/axon-pool-worktree/src/fast_path.rs",
+        "crates/axon-pool-scheduler/src/mission_exec.rs",
+        "crates/axon-pool-scheduler/src/mission_exec/planning.rs",
     }
 )
 TEST_GUARD_PATHS: frozenset[str] = frozenset(
     {
         "crates/axon-pool/src/test_guard.rs",
-        "crates/axon-pool/src/mission_exec.rs",
-        "crates/axon-pool/src/staging.rs",
+        "crates/axon-pool-scheduler/src/mission_exec.rs",
+        "crates/axon-pool-worktree/src/staging.rs",
+        "crates/axon-pool-worktree/src/test_guard.rs",
     }
 )
 REPO_MAP_HOTSPOT_INVARIANTS: frozenset[str] = frozenset(

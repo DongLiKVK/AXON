@@ -19,13 +19,14 @@ export const TARGET_CRATES = Object.freeze([
   'axon-core',
   'axon-router',
   'axon-pool',
+  'axon-pool-scheduler',
   'axon-store',
 ]);
 
 export const PRIORITY_FILES = Object.freeze([
   'crates/axon-core/src/budget.rs',
   'crates/axon-router/src/online.rs',
-  'crates/axon-pool/src/scheduler.rs',
+  'crates/axon-pool-scheduler/src/scheduler.rs',
   'crates/axon-store/src/mission_leases.rs',
 ]);
 

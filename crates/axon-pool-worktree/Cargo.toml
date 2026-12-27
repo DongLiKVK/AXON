@@ -1,0 +1,25 @@
+[package]
+name = "axon-pool-worktree"
+description = "Isolated Git worktree manager, referee/file-budget/test guards, staging merge queue, and constrained HTTP tool writer for AXON compute pool."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+axon-core.workspace = true
+axon-pool-transport.workspace = true
+axon-provider.workspace = true
+axon-security.workspace = true
+axon-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+toml = { version = "1", default-features = false, features = ["parse", "display", "serde"] }
+uuid.workspace = true
+
+[lints]
+workspace = true

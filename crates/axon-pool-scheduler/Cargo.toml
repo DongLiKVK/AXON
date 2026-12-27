@@ -1,0 +1,28 @@
+[package]
+name = "axon-pool-scheduler"
+description = "Cost-capped multi-slot scheduler, writer policy engine, batch applier, endpoint admin, and Mission orchestrator for AXON compute pool."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+axon-core.workspace = true
+axon-pool-transport.workspace = true
+axon-pool-worktree.workspace = true
+axon-provider.workspace = true
+axon-router.workspace = true
+axon-security.workspace = true
+axon-store.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+toml = { version = "1", default-features = false, features = ["parse", "display", "serde"] }
+uuid.workspace = true
+
+[lints]
+workspace = true

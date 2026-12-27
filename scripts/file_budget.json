@@ -65,9 +65,42 @@
         "axon-security"
       ],
       "axon-pool": [
+        "axon-pool-daemon",
+        "axon-pool-scheduler",
+        "axon-pool-transport",
+        "axon-pool-worktree",
+        "axon-store"
+      ],
+      "axon-pool-daemon": [
+        "axon-core",
+        "axon-pool-scheduler",
+        "axon-pool-transport",
+        "axon-pool-worktree",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "axon-pool-scheduler": [
+        "axon-core",
+        "axon-pool-transport",
+        "axon-pool-worktree",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "axon-pool-transport": [
         "axon-core",
         "axon-provider",
         "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "axon-pool-worktree": [
+        "axon-core",
+        "axon-pool-transport",
+        "axon-provider",
         "axon-security",
         "axon-store"
       ],
@@ -148,11 +181,11 @@
       "count": 2,
       "max_lines": 190
     },
-    "crates/axon-pool/src/endpoint_admin.rs": {
+    "crates/axon-pool-scheduler/src/endpoint_admin.rs": {
       "count": 1,
       "max_lines": 245
     },
-    "crates/axon-pool/src/worktree.rs": {
+    "crates/axon-pool-worktree/src/worktree.rs": {
       "count": 2,
       "max_lines": 228
     },

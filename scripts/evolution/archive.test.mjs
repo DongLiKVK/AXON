@@ -48,7 +48,7 @@ function makeNode(overrides = {}) {
 }
 
 test('referee blacklist parity with file_budget.rs', () => {
-  assert.equal(PROTECTED_REFEREE_PATHS.length, 9)
+  assert.equal(PROTECTED_REFEREE_PATHS.length, 11)
   assert.deepEqual(PROTECTED_REFEREE_PREFIXES, [
     'scripts/self-repair/hidden/',
     'tests/hidden/',

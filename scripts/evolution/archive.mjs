@@ -12,6 +12,8 @@ import { basename, dirname, extname } from 'node:path'
 export const PROTECTED_REFEREE_PATHS = Object.freeze([
   'crates/axon-pool/src/file_budget.rs',
   'crates/axon-pool/src/test_guard.rs',
+  'crates/axon-pool-worktree/src/file_budget.rs',
+  'crates/axon-pool-worktree/src/test_guard.rs',
   'crates/axon-core/src/kani_proofs.rs',
   'crates/axon-store/tests/protocol_model_check.rs',
   'scripts/check_code_health.py',

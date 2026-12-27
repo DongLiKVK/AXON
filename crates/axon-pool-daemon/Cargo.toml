@@ -1,0 +1,33 @@
+[package]
+name = "axon-pool-daemon"
+description = "Loopback HTTP, MCP JSON-RPC 2.0, OpenAI gateway control plane daemon and live dashboard for AXON compute pool."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+axon-core.workspace = true
+axon-pool-scheduler.workspace = true
+axon-pool-transport.workspace = true
+axon-pool-worktree.workspace = true
+axon-provider.workspace = true
+axon-router.workspace = true
+axon-security.workspace = true
+axon-store.workspace = true
+rusqlite.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+toml = { version = "1", default-features = false, features = ["parse", "display", "serde"] }
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+axon-sandbox = { path = "../axon-sandbox" }
+
+[lints]
+workspace = true

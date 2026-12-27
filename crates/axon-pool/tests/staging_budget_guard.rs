@@ -569,7 +569,7 @@ pub fn tricky_lexer<'a, 'b>(s: &'a str, t: &'b str) -> &'a str {
 
 #[test]
 fn referee_lock_blocks_all_exact_protected_paths_and_variants() {
-    assert_eq!(PROTECTED_REFEREE_PATHS.len(), 9);
+    assert_eq!(PROTECTED_REFEREE_PATHS.len(), 11);
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();

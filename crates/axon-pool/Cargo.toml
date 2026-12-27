@@ -1,6 +1,6 @@
 [package]
 name = "axon-pool"
-description = "Pure-Rust compute pool configuration, secret-safe legacy importer, HTTP/HTTPS OpenAI-compatible client, SQLite WAL ledger, and cost-capped scheduler."
+description = "Pure-Rust compute pool compatibility facade re-exporting transport, worktree, scheduler, and daemon sub-crates."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,24 +9,23 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+axon-pool-daemon.workspace = true
+axon-pool-scheduler.workspace = true
+axon-pool-transport.workspace = true
+axon-pool-worktree.workspace = true
+axon-store.workspace = true
+
+[dev-dependencies]
 axon-core.workspace = true
 axon-provider.workspace = true
 axon-router.workspace = true
 axon-security.workspace = true
-axon-store.workspace = true
 rusqlite.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-thiserror.workspace = true
 toml = { version = "1", default-features = false, features = ["parse", "display", "serde"] }
-uuid.workspace = true
-webpki-root-certs = "1.0"
-
-[target.'cfg(windows)'.dependencies]
-axon-sandbox = { path = "../axon-sandbox" }
 
 [lints]
 workspace = true
