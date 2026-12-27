@@ -205,7 +205,7 @@
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib",
       "file_count": 8,
-      "prod_lines": 3663,
+      "prod_lines": 3781,
       "protected_tests": [
         "crates/axon-sandbox/tests/cargo_native.rs",
         "crates/axon-sandbox/tests/emergency_stop_v022.rs",
@@ -4889,7 +4889,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 299,
+      "budget_headroom": 181,
       "crate": "axon-sandbox",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib workspace_exec",
@@ -4897,7 +4897,7 @@
         "test_guard"
       ],
       "path": "crates/axon-sandbox/src/workspace_exec.rs",
-      "prod_lines": 901,
+      "prod_lines": 1019,
       "protected_tests": [
         "crates/axon-sandbox/tests/workspace_exec_kernel_redteam.rs"
       ],

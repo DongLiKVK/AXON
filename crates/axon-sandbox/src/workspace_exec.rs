@@ -412,8 +412,99 @@ fn is_sensitive_env_key(key: &str) -> bool {
         || FORBIDDEN_SUFFIXES.iter().any(|s| upper.ends_with(s))
 }
 
-/// Returns verified, non-reparse system and standard Git toolchain directories for LPAC `PATH`.
-/// Does not modify any host ACLs; callers rely on existing OS/installer LPAC RX grants.
+fn is_regular_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|md| md.is_dir() && md.file_attributes() & 0x400 == 0)
+}
+
+fn push_regular_dir(dirs: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !is_regular_dir(&candidate) {
+        return;
+    }
+    let key = candidate.to_string_lossy().to_ascii_lowercase();
+    if !dirs
+        .iter()
+        .any(|existing| existing.to_string_lossy().to_ascii_lowercase() == key)
+    {
+        dirs.push(candidate);
+    }
+}
+
+fn resolve_rustup_home() -> Option<PathBuf> {
+    env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join(".rustup")))
+        .filter(|p| is_regular_dir(p))
+}
+
+fn resolve_active_rust_toolchain_bin(rustup_home: &Path) -> Option<PathBuf> {
+    let toolchains_dir = rustup_home.join("toolchains");
+    if !is_regular_dir(&toolchains_dir) {
+        return None;
+    }
+    let has_cargo_and_rustc = |bin: &Path| {
+        is_regular_dir(bin) && bin.join("cargo.exe").is_file() && bin.join("rustc.exe").is_file()
+    };
+    if let Ok(settings) = fs::read_to_string(rustup_home.join("settings.toml")) {
+        for line in settings.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("default_toolchain")
+                && let Some(val) = rest.trim_start().strip_prefix('=')
+            {
+                let name = val.trim().trim_matches('"').trim_matches('\'');
+                if !name.is_empty() && !name.contains(['/', '\\']) {
+                    let bin = toolchains_dir.join(name).join("bin");
+                    if has_cargo_and_rustc(&bin) {
+                        return Some(bin);
+                    }
+                }
+            }
+        }
+    }
+    let mut entries: Vec<(String, PathBuf)> = fs::read_dir(&toolchains_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let bin = e.path().join("bin");
+            has_cargo_and_rustc(&bin).then_some((name, bin))
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        let a_stable = !a.0.to_ascii_lowercase().starts_with("stable-");
+        let b_stable = !b.0.to_ascii_lowercase().starts_with("stable-");
+        a_stable.cmp(&b_stable).then_with(|| a.0.cmp(&b.0))
+    });
+    entries.into_iter().next().map(|(_, bin)| bin)
+}
+
+fn push_python_dirs(dirs: &mut Vec<PathBuf>, parent: &Path) {
+    if !is_regular_dir(parent) {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(parent) else {
+        return;
+    };
+    let mut py_dirs: Vec<(String, PathBuf)> = read_dir
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.to_ascii_lowercase().starts_with("python3") {
+                return None;
+            }
+            let path = entry.path();
+            (is_regular_dir(&path) && path.join("python.exe").is_file()).then_some((name, path))
+        })
+        .collect();
+    py_dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, dir) in py_dirs {
+        let scripts = dir.join("Scripts");
+        push_regular_dir(dirs, dir);
+        push_regular_dir(dirs, scripts);
+    }
+}
+
+/// Returns verified, non-reparse system and local toolchain directories for LPAC `PATH`.
+/// Does not modify any host ACLs; callers rely on existing OS/user-authorized LPAC RX grants.
 fn safe_toolchain_path_dirs(system_root: &Path) -> Vec<PathBuf> {
     let sys32 = system_root.join("System32");
     let pwsh_dir = sys32.join("WindowsPowerShell").join("v1.0");
@@ -422,12 +513,31 @@ fn safe_toolchain_path_dirs(system_root: &Path) -> Vec<PathBuf> {
         let Some(base) = env::var_os(env_key) else {
             continue;
         };
-        let git_cmd = PathBuf::from(base).join("Git").join("cmd");
-        let is_regular_dir = fs::symlink_metadata(&git_cmd)
-            .is_ok_and(|md| md.is_dir() && md.file_attributes() & 0x400 == 0);
-        if is_regular_dir && !dirs.iter().any(|existing| existing == &git_cmd) {
-            dirs.push(git_cmd);
-        }
+        let base_path = PathBuf::from(base);
+        push_regular_dir(&mut dirs, base_path.join("Git").join("cmd"));
+        push_regular_dir(&mut dirs, base_path.join("nodejs"));
+    }
+    // Prefer the active Rust toolchain bin before `.cargo\bin` so cargo/rustc run directly
+    // without needing rustup proxy writes.
+    if let Some(rustup_home) = resolve_rustup_home()
+        && let Some(toolchain_bin) = resolve_active_rust_toolchain_bin(&rustup_home)
+    {
+        push_regular_dir(&mut dirs, toolchain_bin);
+    }
+    if let Some(cargo_bin) = env::var_os("CARGO_HOME")
+        .map(|p| PathBuf::from(p).join("bin"))
+        .or_else(|| env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join(".cargo").join("bin")))
+    {
+        push_regular_dir(&mut dirs, cargo_bin);
+    }
+    if let Some(local_appdata) = env::var_os("LOCALAPPDATA") {
+        push_python_dirs(
+            &mut dirs,
+            &PathBuf::from(local_appdata).join("Programs").join("Python"),
+        );
+    }
+    if let Some(program_files) = env::var_os("ProgramFiles") {
+        push_python_dirs(&mut dirs, &PathBuf::from(program_files));
     }
     dirs
 }
@@ -468,6 +578,14 @@ fn build_env_block(
             continue;
         }
         vars.insert(key.to_string(), OsString::from(v));
+    }
+    // Keep Cargo state isolated in writable scratch so host `.cargo/config.toml` (e.g. sccache)
+    // and lockfiles are never touched inside LPAC.
+    if let Some(rustup_home) = resolve_rustup_home() {
+        vars.insert("RUSTUP_HOME".into(), rustup_home.into_os_string());
+        vars.insert("CARGO_HOME".into(), scratch.join("cargo").into_os_string());
+        vars.insert("RUSTC_WRAPPER".into(), OsString::new());
+        vars.insert("CARGO_BUILD_RUSTC_WRAPPER".into(), OsString::new());
     }
 
     let mut block = Vec::new();
@@ -595,7 +713,7 @@ fn resolve_program_exe(
             in_ws
         } else {
             return Err(WorkspaceExecError::Validation(format!(
-                "program '{program}' not found in System32, WindowsPowerShell, Git, or workspace"
+                "program '{program}' not found in System32, WindowsPowerShell, configured toolchains, or workspace"
             )));
         }
     };
@@ -952,6 +1070,103 @@ mod tests {
             res.stdout.to_ascii_lowercase().contains("git version"),
             "unexpected git stdout: {}",
             res.stdout
+        );
+        assert_eq!(res.cleanup_state, "clean");
+    }
+
+    #[test]
+    fn toolchains_run_inside_lpac_when_installed() {
+        let sys_root = env::var_os("SystemRoot")
+            .or_else(|| env::var_os("SYSTEMROOT"))
+            .map(PathBuf::from)
+            .expect("SystemRoot");
+        let dirs = safe_toolchain_path_dirs(&sys_root);
+        let has_exe = |name: &str| dirs.iter().any(|d| d.join(name).is_file());
+        let cases = [
+            ("node.exe", "node --version", "v"),
+            ("python.exe", "python --version", "python "),
+            ("cargo.exe", "cargo --version", "cargo "),
+            ("rustc.exe", "rustc --version", "rustc "),
+        ];
+        let mut ran = 0usize;
+        for (exe, cmd, expected) in cases {
+            if !has_exe(exe) {
+                continue;
+            }
+            let host = tempfile::tempdir().unwrap();
+            let ws = host.path().join("ws");
+            fs::create_dir(&ws).unwrap();
+            let spec = WorkspaceExecSpec {
+                workspace_root: ws,
+                command: Some(cmd.to_string()),
+                program: None,
+                args: Vec::new(),
+                profile: WorkspaceExecProfile::Strict,
+                limits: WorkspaceExecLimits::default(),
+                timeout_ms: 15_000,
+                max_output_bytes: 64 * 1024,
+                env_allowlist: BTreeMap::new(),
+            };
+            let res = execute_workspace_command(&spec, None).expect(cmd);
+            assert!(res.ok, "{cmd} failed in LPAC: {res:?}");
+            let combined = format!("{}\n{}", res.stdout, res.stderr).to_ascii_lowercase();
+            assert!(
+                combined.contains(expected),
+                "{cmd} missing '{expected}' in output: {combined}"
+            );
+            assert_eq!(res.cleanup_state, "clean", "{cmd}: {}", res.cleanup_state);
+            ran += 1;
+        }
+        assert!(ran > 0, "no toolchain binaries found to verify in LPAC");
+    }
+
+    #[test]
+    fn minimal_rust_crate_compiles_and_tests_inside_lpac() {
+        let sys_root = env::var_os("SystemRoot")
+            .or_else(|| env::var_os("SYSTEMROOT"))
+            .map(PathBuf::from)
+            .expect("SystemRoot");
+        let dirs = safe_toolchain_path_dirs(&sys_root);
+        if !dirs.iter().any(|d| d.join("cargo.exe").is_file())
+            || !dirs.iter().any(|d| d.join("rustc.exe").is_file())
+        {
+            return;
+        }
+        let host = tempfile::tempdir().unwrap();
+        let ws = host.path().join("mini_crate");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"mini_lpac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src/lib.rs"),
+            "#[test]\nfn it_works() { assert_eq!(2 + 2, 4); }\n",
+        )
+        .unwrap();
+        let spec = WorkspaceExecSpec {
+            workspace_root: ws,
+            command: Some("cargo test --offline".to_string()),
+            program: None,
+            args: Vec::new(),
+            profile: WorkspaceExecProfile::Strict,
+            limits: WorkspaceExecLimits {
+                active_processes: 48,
+                memory_mib: 2048,
+                cpu_percent: 80,
+            },
+            timeout_ms: 60_000,
+            max_output_bytes: 256 * 1024,
+            env_allowlist: BTreeMap::new(),
+        };
+        let res = execute_workspace_command(&spec, None).expect("cargo test in LPAC");
+        assert!(res.ok, "cargo test failed in LPAC: {res:?}");
+        assert!(
+            res.stdout.contains("test it_works ... ok"),
+            "missing test pass in stdout: {}\nstderr: {}",
+            res.stdout,
+            res.stderr
         );
         assert_eq!(res.cleanup_state, "clean");
     }
