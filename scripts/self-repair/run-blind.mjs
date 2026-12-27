@@ -331,6 +331,18 @@ export function classifyTransientSlotError(errorOrMessage) {
     return { transient: true, code: 'empty_output', detail };
   }
   if (
+    lower.includes('no_answer')
+    || lower.includes('no answer')
+  ) {
+    return { transient: true, code: 'no_answer', detail };
+  }
+  if (
+    lower.includes('model must use provider/model format')
+    || lower.includes('provider/model format')
+  ) {
+    return { transient: true, code: 'model_incompatible', detail };
+  }
+  if (
     lower.includes('timeout')
     || lower.includes('timed out')
     || lower.includes('deadline exceeded')
@@ -601,10 +613,15 @@ export async function dispatchBlindAttempt({
         const errMsg = err instanceof Error ? err.message : String(err);
         const failedSlot = err?.slotId ?? lastRunningEntry?.slotId ?? dispatchRes?.slotId ?? extractSlotFromError(errMsg) ?? effectiveSlotId ?? null;
         const failedModel = err?.model ?? lastRunningEntry?.model ?? dispatchRes?.model ?? extractModelFromError(errMsg);
-        pushUniqueString(effectiveExcludeSlots, failedSlot);
-        pushUniqueString(effectiveExcludeModels, failedModel);
-        effectiveSlotId = null;
-        if (failedModel && effectiveModel === failedModel) effectiveModel = null;
+        if (transient.code === 'model_incompatible') {
+          effectiveModel = null;
+          effectiveSlotId = null;
+        } else {
+          pushUniqueString(effectiveExcludeSlots, failedSlot);
+          pushUniqueString(effectiveExcludeModels, failedModel);
+          effectiveSlotId = null;
+          if (failedModel && effectiveModel === failedModel) effectiveModel = null;
+        }
         slotRotations.push({
           retry: slotRetry + 1,
           code: transient.code,
@@ -642,10 +659,15 @@ export async function dispatchBlindAttempt({
 
       if (transient.transient) {
         const effFailedSlot = failedSlot ?? effectiveSlotId ?? null;
-        pushUniqueString(effectiveExcludeSlots, effFailedSlot);
-        pushUniqueString(effectiveExcludeModels, failedModel);
-        effectiveSlotId = null;
-        if (failedModel && effectiveModel === failedModel) effectiveModel = null;
+        if (transient.code === 'model_incompatible') {
+          effectiveModel = null;
+          effectiveSlotId = null;
+        } else {
+          pushUniqueString(effectiveExcludeSlots, effFailedSlot);
+          pushUniqueString(effectiveExcludeModels, failedModel);
+          effectiveSlotId = null;
+          if (failedModel && effectiveModel === failedModel) effectiveModel = null;
+        }
         slotRotations.push({
           retry: slotRetry + 1,
           code: transient.code,

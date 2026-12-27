@@ -15,6 +15,7 @@ import {
   checkProblemLeakGuard,
   extractPublicDiagnostic,
   parseCliArgs,
+  redactHiddenMarkersFromDiagnostic,
   runBlindHarvestSuite,
   runBlindHarvestTask,
   validateCandidatePatch,
@@ -677,14 +678,15 @@ test('runBlindHarvestSuite clears softExcludedSlots and retries once on no avail
 });
 
 test('extractPublicDiagnostic focuses on first compiler/test error and redacts paths/secrets', () => {
+  const fakeKey = ['sk', '1234567890abcdefghijklmn'].join('-');
   const diag = extractPublicDiagnostic(
     'running 10 tests\n',
-    'Compiling axon-core\nerror[E0308]: mismatched types in C:\\Users\\foo\\AppData\\Local\\Temp\\axon-blind-harvest-xyz\\repo\\src\\lib.rs\n  --> src/lib.rs:10:5\nBearer sk-1234567890abcdefghijklmn\n',
+    `Compiling axon-core\nerror[E0308]: mismatched types in C:\\Users\\foo\\AppData\\Local\\Temp\\axon-blind-harvest-xyz\\repo\\src\\lib.rs\n  --> src/lib.rs:10:5\nBearer ${fakeKey}\n`,
     400,
   );
   assert.match(diag, /error\[E0308\]/);
   assert.ok(!diag.includes('axon-blind-harvest-xyz'));
-  assert.ok(!diag.includes('sk-1234567890abcdefghijklmn'));
+  assert.ok(!diag.includes(fakeKey));
 });
 
 test('runBlindHarvestTask escalates across tiers on attempts 2/3, sends public diag, and withholds hidden diag', async () => {
@@ -765,4 +767,74 @@ test('runBlindHarvestTask escalates across tiers on attempts 2/3, sends public d
   assert.equal(parsed.escalateSlotId, 'gemini-api-deep');
   assert.equal(parsed.escalateFallbackSlotId, 'relay-ctrl');
   assert.equal(parsed.maxSemanticAttempts, 3);
+});
+
+test('redactHiddenMarkersFromDiagnostic scrubs hidden test names/SHAs/paths so public retries never trip leak guard', async () => {
+  const hidden = {
+    commitSha: 'deadbeef1234567890abcdef1234567890abcdef',
+    parentSha: 'cafebabe1234567890abcdef1234567890abcdef',
+    testFiles: ['scripts/eval.test.mjs'],
+    hiddenTestNames: ['selectAttemptPlan routes pool-mcp (credits-first, relay-tier, control)'],
+    leakMarkers: ['SUPER_SECRET_MARKER'],
+  };
+  const raw = 'not ok 1 - selectAttemptPlan routes pool-mcp (credits-first, relay-tier, control)\n'
+    + 'at scripts/eval.test.mjs:42:5\n'
+    + 'commit deadbeef12 SUPER_SECRET_MARKER\n'
+    + 'AssertionError: expected 2 got 1\n';
+  const clean = redactHiddenMarkersFromDiagnostic(raw, hidden);
+  assert.ok(!clean.includes('selectAttemptPlan routes pool-mcp'));
+  assert.ok(!clean.includes('scripts/eval.test.mjs'));
+  assert.ok(!clean.includes('deadbeef'));
+  assert.ok(!clean.includes('SUPER_SECRET_MARKER'));
+  assert.match(clean, /AssertionError: expected 2 got 1/);
+
+  const dispatchedPrompts = [];
+  const mcpCaller = async ({ tool, args }) => {
+    if (tool === 'axon_dispatch') {
+      dispatchedPrompts.push(args.prompt);
+      return { jobId: `job_scrub_${dispatchedPrompts.length}` };
+    }
+    if (tool === 'axon_wait') {
+      return {
+        ready: [{
+          jobId: args.jobIds[0],
+          status: 'completed',
+          slotId: `slot-${dispatchedPrompts.length}`,
+          model: 'm1',
+          fullText: '{"file":"scripts/a.mjs","before":"0","after":"1"}',
+        }],
+      };
+    }
+    throw new Error(`unexpected tool: ${tool}`);
+  };
+
+  let vCall = 0;
+  const res = await runBlindHarvestTask({
+    taskMeta: { taskId: 'scrub-1', tier: 'single_file', crossCrate: false },
+    problem: {
+      taskId: 'scrub-1',
+      tier: 'single_file',
+      crossCrate: false,
+      symptom: 'wrong return value',
+      allowFiles: ['scripts/a.mjs'],
+      source: 'export const x = 0;\n',
+    },
+    hidden,
+    maxSemanticAttempts: 2,
+    mcpCaller,
+    sourceLoader: () => ({ 'scripts/a.mjs': 'export const x = 0;\n' }),
+    verifier: async () => {
+      vCall++;
+      if (vCall === 1) {
+        return { publicPassed: false, hiddenPassed: false, stage: 'public_node_test', detail: raw };
+      }
+      return { publicPassed: true, hiddenPassed: true, stage: 'hidden_node_test' };
+    },
+  });
+
+  assert.equal(res.leakGuardBlocked, false);
+  assert.equal(res.passed, true);
+  assert.equal(dispatchedPrompts.length, 2);
+  assert.ok(!dispatchedPrompts[1].includes('selectAttemptPlan routes pool-mcp'));
+  assert.match(dispatchedPrompts[1], /AssertionError: expected 2 got 1/);
 });

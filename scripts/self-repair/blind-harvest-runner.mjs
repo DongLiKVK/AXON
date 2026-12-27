@@ -24,7 +24,7 @@ const DEFAULT_MAX_FORMAT_RETRIES = 1;
 const DEFAULT_MAX_SEMANTIC_ATTEMPTS = 2;
 const DEFAULT_MAX_SLOT_RETRIES = 5;
 const SOFT_EXCLUDE_THRESHOLD = 2;
-const SOFT_EXCLUDE_CODES = new Set(['empty_output', 'slot_timeout', 'lan_gpu_offline']);
+const SOFT_EXCLUDE_CODES = new Set(['empty_output', 'no_answer', 'slot_timeout', 'lan_gpu_offline']);
 const DEFAULT_MAX_PROMPT_BYTES = 15_800;
 const DEFAULT_TIMEOUT_MS = 180_000;
 const MIN_TEST_NAME_CHARS = 6;
@@ -524,6 +524,67 @@ function exportParentToTempDir(repoPath, parentSha, tempRepoDir) {
 function extractCrateFromPath(relPath) {
   const m = normalizeRelPath(relPath).match(/^crates\/([^/]+)\//);
   return m ? m[1] : null;
+}
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function redactHiddenMarkersFromDiagnostic(detail, hiddenBundle = null) {
+  let text = String(detail ?? '').replaceAll('\r\n', '\n');
+  if (!text.trim()) return '';
+
+  text = text.replace(/^diff --git a\/.+ b\/.+$/gm, '<redacted>');
+
+  if (hiddenBundle && typeof hiddenBundle === 'object') {
+    const refDiff = typeof hiddenBundle.referenceDiff === 'string'
+      ? hiddenBundle.referenceDiff.trim()
+      : '';
+    if (refDiff.length >= 24 && text.includes(refDiff)) {
+      text = text.replaceAll(refDiff, '<redacted>');
+    }
+
+    for (const rawSha of [hiddenBundle.commitSha, hiddenBundle.parentSha]) {
+      const sha = String(rawSha ?? '').trim();
+      if (sha.length < 7) continue;
+      for (const candidate of [sha, sha.slice(0, 8), sha.slice(0, 7)]) {
+        if (candidate.length >= 7) {
+          text = text.replace(new RegExp(escapeRegExp(candidate), 'gi'), '<redacted-sha>');
+        }
+      }
+    }
+
+    for (const name of hiddenBundle.hiddenTestNames ?? []) {
+      if (typeof name === 'string' && name.length >= MIN_TEST_NAME_CHARS) {
+        text = text.replace(new RegExp(escapeRegExp(name), 'gi'), '<redacted-test>');
+      }
+    }
+
+    for (const tf of hiddenBundle.testFiles ?? []) {
+      const norm = normalizeRelPath(tf);
+      if (!norm) continue;
+      text = text.replace(new RegExp(escapeRegExp(norm), 'gi'), '<redacted-test-file>');
+      const win = norm.replaceAll('/', '\\');
+      if (win !== norm) {
+        text = text.replace(new RegExp(escapeRegExp(win), 'gi'), '<redacted-test-file>');
+      }
+    }
+
+    for (const marker of hiddenBundle.leakMarkers ?? []) {
+      if (typeof marker === 'string' && marker.length >= 4) {
+        text = text.replace(new RegExp(escapeRegExp(marker), 'gi'), '<redacted>');
+      }
+    }
+  }
+
+  for (const pat of SECRET_PATTERNS) {
+    text = text.replace(
+      new RegExp(pat.regex.source, pat.regex.flags.includes('g') ? pat.regex.flags : `${pat.regex.flags}g`),
+      '<redacted>',
+    );
+  }
+
+  return text.trim();
 }
 
 export function extractPublicDiagnostic(stdout, stderr, maxChars = 900) {
@@ -1110,11 +1171,17 @@ export async function runBlindHarvestTask({
       });
       if (dispatched.slotId) recordExcludedSlot(taskExcludeSlots, dispatched.slotId);
       const rawPubDetail = typeof ver?.detail === 'string' && ver.detail.trim().length > 0
-        ? extractPublicDiagnostic('', ver.detail, 900)
+        ? redactHiddenMarkersFromDiagnostic(extractPublicDiagnostic('', ver.detail, 900), hidden)
         : '';
-      feedback = rawPubDetail
-        ? { status: 'public-failed', detail: rawPubDetail }
-        : sanitizeFeedback({ status: 'public-failed' });
+      if (rawPubDetail) {
+        const candidateFeedback = { status: 'public-failed', detail: rawPubDetail };
+        const candidatePrompt = buildHarvestRepairPrompt(problem, { feedback: candidateFeedback });
+        feedback = checkProblemLeakGuard(problem, hidden, candidatePrompt).ok
+          ? candidateFeedback
+          : sanitizeFeedback({ status: 'public-failed' });
+      } else {
+        feedback = sanitizeFeedback({ status: 'public-failed' });
+      }
       continue;
     }
 

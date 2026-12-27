@@ -993,3 +993,68 @@ test('dispatchBlindAttempt forwards model/slotId and unbinds slotId after transi
   assert.equal(seen[1].slotId, null);
   assert.deepEqual(seen[1].excludeSlots, ['slot-a']);
 });
+
+test('classifyTransientSlotError detects no_answer and model_incompatible', () => {
+  assert.equal(classifyTransientSlotError('cli driver error: md: NO_ANSWER').code, 'no_answer');
+  assert.equal(classifyTransientSlotError('cli driver error: jie: NO ANSWER').code, 'no_answer');
+  assert.equal(
+    classifyTransientSlotError('http error (Some(400)): {"error":{"message":"model must use provider/model format"}}').code,
+    'model_incompatible',
+  );
+});
+
+test('dispatchBlindAttempt rotates on NO_ANSWER and clears model without excluding slot on model_incompatible', async () => {
+  const seen = [];
+  const mcpCaller = async ({ tool, args }) => {
+    if (tool === 'axon_dispatch') {
+      seen.push({
+        model: args.model ?? null,
+        slotId: args.slotId ?? null,
+        excludeSlots: args.excludeSlots ? [...args.excludeSlots] : [],
+      });
+      return { jobId: `job_compat_${seen.length}` };
+    }
+    if (tool === 'axon_wait') {
+      const id = args.jobIds[0];
+      if (id === 'job_compat_1') {
+        return { ready: [{ jobId: id, status: 'failed', error: 'cli driver error: md: NO_ANSWER' }] };
+      }
+      if (id === 'job_compat_2') {
+        return {
+          ready: [{
+            jobId: id,
+            status: 'failed',
+            slotId: 'deepseek-credits-pool',
+            error: 'http error (Some(400)): {"error":{"message":"model must use provider/model format"}}',
+          }],
+        };
+      }
+      return {
+        ready: [{
+          jobId: id,
+          status: 'completed',
+          slotId: 'deepseek-credits-pool',
+          fullText: '{"file":"a.rs","before":"0","after":"1"}',
+        }],
+      };
+    }
+    if (tool === 'axon_job_status') return {};
+    throw new Error(`unexpected tool: ${tool}`);
+  };
+
+  const res = await dispatchBlindAttempt({
+    prompt: 'fix it',
+    model: 'gemini-4-neon-high',
+    maxSlotRetries: 3,
+    mcpCaller,
+  });
+
+  assert.equal(res.slotId, 'deepseek-credits-pool');
+  assert.equal(seen.length, 3);
+  assert.equal(seen[0].model, 'gemini-4-neon-high');
+  assert.deepEqual(seen[1].excludeSlots, ['cli:md']);
+  assert.equal(seen[1].model, 'gemini-4-neon-high');
+  // model_incompatible clears model and does NOT exclude the healthy HTTP slot.
+  assert.equal(seen[2].model, null);
+  assert.deepEqual(seen[2].excludeSlots, ['cli:md']);
+});
