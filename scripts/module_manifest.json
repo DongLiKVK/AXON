@@ -30,7 +30,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib",
       "file_count": 70,
-      "prod_lines": 32341,
+      "prod_lines": 32339,
       "protected_tests": [
         "crates/axon-cli/tests/build_identity.rs",
         "crates/axon-cli/tests/c_line_double_recovery.rs",
@@ -121,7 +121,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
       "file_count": 84,
-      "prod_lines": 44119,
+      "prod_lines": 44120,
       "protected_tests": [
         "crates/axon-pool/tests/adaptive_admission_v3.rs",
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
@@ -205,7 +205,7 @@
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib",
       "file_count": 8,
-      "prod_lines": 3616,
+      "prod_lines": 3663,
       "protected_tests": [
         "crates/axon-sandbox/tests/cargo_native.rs",
         "crates/axon-sandbox/tests/emergency_stop_v022.rs",
@@ -1866,7 +1866,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 997,
+      "budget_headroom": 999,
       "crate": "axon-cli",
       "deps": [
         "axon-bench",
@@ -1882,7 +1882,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib sandbox_cmd",
       "invariants": [],
       "path": "crates/axon-cli/src/sandbox_cmd.rs",
-      "prod_lines": 203,
+      "prod_lines": 201,
       "protected_tests": [],
       "role": "cli_entry",
       "summary": "Sidecar CLI handlers for `axon sandbox-probe` and `axon sandbox-exec`."
@@ -3267,7 +3267,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 870,
+      "budget_headroom": 869,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3279,7 +3279,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib sandbox_api",
       "invariants": [],
       "path": "crates/axon-pool/src/daemon/sandbox_api.rs",
-      "prod_lines": 330,
+      "prod_lines": 331,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Loopback HTTP routes for managed Windows LPAC + Job Object workspace execution."
@@ -4889,7 +4889,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 346,
+      "budget_headroom": 299,
       "crate": "axon-sandbox",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib workspace_exec",
@@ -4897,7 +4897,7 @@
         "test_guard"
       ],
       "path": "crates/axon-sandbox/src/workspace_exec.rs",
-      "prod_lines": 854,
+      "prod_lines": 901,
       "protected_tests": [
         "crates/axon-sandbox/tests/workspace_exec_kernel_redteam.rs"
       ],

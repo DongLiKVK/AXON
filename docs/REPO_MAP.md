@@ -9,14 +9,14 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | Crate | Root | Files | ProdL | Deps | Verify |
 | --- | --- | ---: | ---: | --- | --- |
 | `axon-bench` | `crates` | 7 | 2464 | security | `-p axon-bench --lib` |
-| `axon-cli` | `crates` | 70 | 32341 | bench, context, core, pool, provider, router, security, store, swarm | `-p axon-cli --lib` |
+| `axon-cli` | `crates` | 70 | 32339 | bench, context, core, pool, provider, router, security, store, swarm | `-p axon-cli --lib` |
 | `axon-context` | `crates` | 12 | 4144 | bench | `-p axon-context --lib` |
 | `axon-core` | `crates` | 11 | 4868 | - | `-p axon-core --lib` |
 | `axon-monty` | `crates` | 3 | 839 | security | `-p axon-monty --lib` |
-| `axon-pool` | `crates` | 84 | 44119 | core, provider, router, security, store | `-p axon-pool --lib` |
+| `axon-pool` | `crates` | 84 | 44120 | core, provider, router, security, store | `-p axon-pool --lib` |
 | `axon-provider` | `crates` | 7 | 2041 | - | `-p axon-provider --lib` |
 | `axon-router` | `crates` | 6 | 2787 | - | `-p axon-router --lib` |
-| `axon-sandbox` | `crates` | 8 | 3616 | - | `-p axon-sandbox --lib` |
+| `axon-sandbox` | `crates` | 8 | 3663 | - | `-p axon-sandbox --lib` |
 | `axon-security` | `crates` | 7 | 3163 | core | `-p axon-security --lib` |
 | `axon-store` | `crates` | 19 | 8820 | core | `-p axon-store --lib` |
 | `axon-swarm` | `crates` | 17 | 7708 | bench, core, security, store | `-p axon-swarm --lib` |
@@ -45,10 +45,10 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `crates/axon-pool/src/host_guard.rs` | 927 | `io_shell` | test_guard |
 | `crates/axon-bench/src/runner.rs` | 925 | `io_shell` | - |
 | `crates/axon-pool/src/merge_queue.rs` | 914 | `io_shell` | lean4 |
+| `crates/axon-sandbox/src/workspace_exec.rs` | 901 | `io_shell` | test_guard |
 | `crates/axon-pool/src/scheduler.rs` | 882 | `io_shell` | test_guard |
 | `crates/axon-pool/src/file_budget.rs` | 863 | `io_shell` | referee_protected, test_guard |
 | `crates/axon-swarm/src/worktree.rs` | 857 | `io_shell` | test_guard |
-| `crates/axon-sandbox/src/workspace_exec.rs` | 854 | `io_shell` | test_guard |
 | `crates/axon-pool/src/daemon/http_api.rs` | 846 | `io_shell` | - |
 | `crates/axon-pool/src/scheduler_writer_policy.rs` | 841 | `pure_core` | test_guard |
 | `crates/axon-cli/src/hook_cmd/tests.rs` | 840 | `test_helper` | test_guard |

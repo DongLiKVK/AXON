@@ -138,10 +138,8 @@ pub fn run_sandbox_exec(opts: SandboxExecArgs) -> ExitCode {
             Err(err) => {
                 let payload = serde_json::json!({
                     "ok": false,
-                    "error_kind": match err {
-                        axon_sandbox::WorkspaceExecError::Validation(_) => "validation_error",
-                        axon_sandbox::WorkspaceExecError::Sandbox(_) => "sandbox_error",
-                    },
+                    "error_kind": err.http_status().2,
+                    "error_code": err.error_code(),
                     "error": err.to_string(),
                 });
                 println!(

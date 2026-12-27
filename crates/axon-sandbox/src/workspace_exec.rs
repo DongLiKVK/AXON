@@ -147,6 +147,7 @@ pub struct WorkspaceProbeJson {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceExecError {
     Validation(String),
+    AclLimitExceeded { max_entries: usize, message: String },
     Sandbox(String),
 }
 
@@ -154,6 +155,7 @@ impl std::fmt::Display for WorkspaceExecError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Validation(msg) => write!(f, "validation error: {msg}"),
+            Self::AclLimitExceeded { message, .. } => write!(f, "validation error: {message}"),
             Self::Sandbox(msg) => write!(f, "sandbox error: {msg}"),
         }
     }
@@ -162,10 +164,21 @@ impl std::fmt::Display for WorkspaceExecError {
 impl std::error::Error for WorkspaceExecError {}
 
 impl WorkspaceExecError {
+    /// Machine-readable error code exposed in HTTP/CLI JSON responses.
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::Validation(_) => "validation_error",
+            Self::AclLimitExceeded { .. } => "workspace_too_large_for_acl",
+            Self::Sandbox(_) => "sandbox_error",
+        }
+    }
+
     /// HTTP status tuple for `axon-pool` `/api/sandbox/exec`.
     pub fn http_status(&self) -> (u16, &'static str, &'static str) {
         match self {
-            Self::Validation(_) => (400, "Bad Request", "validation_error"),
+            Self::Validation(_) | Self::AclLimitExceeded { .. } => {
+                (400, "Bad Request", "validation_error")
+            }
             Self::Sandbox(_) => (500, "Internal Server Error", "sandbox_error"),
         }
     }
@@ -173,7 +186,7 @@ impl WorkspaceExecError {
     /// CLI exit code for `axon sandbox-exec`.
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::Validation(_) => 2,
+            Self::Validation(_) | Self::AclLimitExceeded { .. } => 2,
             Self::Sandbox(_) => 4,
         }
     }
@@ -272,9 +285,12 @@ fn reject_escaping_reparse_points(
                 .map_err(|e| WorkspaceExecError::Validation(format!("read dir entry: {e}")))?;
             count = count.saturating_add(1);
             if count > max_entries {
-                return Err(WorkspaceExecError::Validation(format!(
-                    "workspace exceeds {max_entries} entries; refuse broad ACL grant"
-                )));
+                return Err(WorkspaceExecError::AclLimitExceeded {
+                    max_entries,
+                    message: format!(
+                        "workspace exceeds {max_entries} entries; refuse broad ACL grant (narrow workspace_root or move heavy build caches like target/ or node_modules/ out)"
+                    ),
+                });
             }
             let path = entry.path();
             let md = fs::symlink_metadata(&path)
@@ -305,6 +321,13 @@ fn reject_escaping_reparse_points(
 
 /// Validates and canonicalizes `workspace_root` prior to temporary LPAC ACL grant.
 pub fn validate_workspace_root(raw: &Path) -> Result<PathBuf, WorkspaceExecError> {
+    validate_workspace_root_with_limit(raw, DEFAULT_ACL_PRECHECK_MAX_ENTRIES)
+}
+
+pub(crate) fn validate_workspace_root_with_limit(
+    raw: &Path,
+    max_entries: usize,
+) -> Result<PathBuf, WorkspaceExecError> {
     let text = raw.to_string_lossy();
     if text.trim().is_empty() || text.contains('\0') {
         return Err(WorkspaceExecError::Validation(
@@ -342,7 +365,7 @@ pub fn validate_workspace_root(raw: &Path) -> Result<PathBuf, WorkspaceExecError
             "refusing to grant LPAC ACL on protected system or user-profile root".to_string(),
         ));
     }
-    reject_escaping_reparse_points(&canonical, DEFAULT_ACL_PRECHECK_MAX_ENTRIES)?;
+    reject_escaping_reparse_points(&canonical, max_entries)?;
     Ok(canonical)
 }
 
@@ -389,14 +412,33 @@ fn is_sensitive_env_key(key: &str) -> bool {
         || FORBIDDEN_SUFFIXES.iter().any(|s| upper.ends_with(s))
 }
 
+/// Returns verified, non-reparse system and standard Git toolchain directories for LPAC `PATH`.
+/// Does not modify any host ACLs; callers rely on existing OS/installer LPAC RX grants.
+fn safe_toolchain_path_dirs(system_root: &Path) -> Vec<PathBuf> {
+    let sys32 = system_root.join("System32");
+    let pwsh_dir = sys32.join("WindowsPowerShell").join("v1.0");
+    let mut dirs = vec![sys32, system_root.to_path_buf(), pwsh_dir];
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        let Some(base) = env::var_os(env_key) else {
+            continue;
+        };
+        let git_cmd = PathBuf::from(base).join("Git").join("cmd");
+        let is_regular_dir = fs::symlink_metadata(&git_cmd)
+            .is_ok_and(|md| md.is_dir() && md.file_attributes() & 0x400 == 0);
+        if is_regular_dir && !dirs.iter().any(|existing| existing == &git_cmd) {
+            dirs.push(git_cmd);
+        }
+    }
+    dirs
+}
+
 fn build_env_block(
     system_root: &Path,
     scratch: &Path,
     allowlist: &BTreeMap<String, String>,
 ) -> Result<Vec<u16>, WorkspaceExecError> {
     let sys32 = system_root.join("System32");
-    let pwsh_dir = sys32.join("WindowsPowerShell").join("v1.0");
-    let path_val = env::join_paths([&sys32, system_root, &pwsh_dir])
+    let path_val = env::join_paths(safe_toolchain_path_dirs(system_root))
         .map_err(|e| WorkspaceExecError::Sandbox(format!("join minimal PATH: {e}")))?;
 
     let mut vars = BTreeMap::<String, OsString>::new();
@@ -493,7 +535,7 @@ fn resolve_command_and_exe(
                     "program must be non-empty without NUL bytes".to_string(),
                 ));
             }
-            let exe = resolve_program_exe(program, &sys32, workspace_root)?;
+            let exe = resolve_program_exe(program, system_root, workspace_root)?;
             let mut line = quote_windows_arg(&exe.to_string_lossy());
             for arg in &spec.args {
                 if arg.contains('\0') {
@@ -514,7 +556,7 @@ fn resolve_command_and_exe(
 
 fn resolve_program_exe(
     program: &str,
-    sys32: &Path,
+    system_root: &Path,
     workspace_root: &Path,
 ) -> Result<PathBuf, WorkspaceExecError> {
     let p = Path::new(program);
@@ -538,18 +580,22 @@ fn resolve_program_exe(
         } else {
             p.to_path_buf()
         };
-        let in_sys32 = sys32.join(&with_ext);
-        let in_pwsh = sys32.join("WindowsPowerShell").join("v1.0").join(&with_ext);
+        let mut found = None;
+        for dir in safe_toolchain_path_dirs(system_root) {
+            let cand = dir.join(&with_ext);
+            if cand.is_file() {
+                found = Some(cand);
+                break;
+            }
+        }
         let in_ws = workspace_root.join(&with_ext);
-        if in_sys32.is_file() {
-            in_sys32
-        } else if in_pwsh.is_file() {
-            in_pwsh
+        if let Some(f) = found {
+            f
         } else if in_ws.is_file() {
             in_ws
         } else {
             return Err(WorkspaceExecError::Validation(format!(
-                "program '{program}' not found in System32, WindowsPowerShell, or workspace"
+                "program '{program}' not found in System32, WindowsPowerShell, Git, or workspace"
             )));
         }
     };
@@ -851,4 +897,62 @@ fn run_child_loop(
             killed_by_job,
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acl_limit_exceeded_returns_structured_code_without_leaking_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("private_repo_marker");
+        fs::create_dir(&ws).unwrap();
+        for i in 0..6 {
+            fs::write(ws.join(format!("entry_{i}.txt")), "x").unwrap();
+        }
+        let err = validate_workspace_root_with_limit(&ws, 4).unwrap_err();
+        assert_eq!(err.error_code(), "workspace_too_large_for_acl");
+        assert_eq!(err.http_status(), (400, "Bad Request", "validation_error"));
+        assert_eq!(err.exit_code(), 2);
+        let msg = err.to_string();
+        assert!(msg.contains("workspace exceeds 4 entries"), "{msg}");
+        assert!(msg.contains("refuse broad ACL grant"), "{msg}");
+        assert!(
+            !msg.contains("private_repo_marker"),
+            "error leaked workspace path: {msg}"
+        );
+    }
+
+    #[test]
+    fn git_runs_inside_lpac_when_installed_in_program_files() {
+        let git_cmd = env::var_os("ProgramFiles")
+            .map(|b| PathBuf::from(b).join("Git").join("cmd").join("git.exe"))
+            .filter(|p| p.is_file());
+        let Some(_) = git_cmd else {
+            return;
+        };
+        let host = tempfile::tempdir().unwrap();
+        let ws = host.path().join("ws");
+        fs::create_dir(&ws).unwrap();
+        let spec = WorkspaceExecSpec {
+            workspace_root: ws,
+            command: Some("git --version".to_string()),
+            program: None,
+            args: Vec::new(),
+            profile: WorkspaceExecProfile::Strict,
+            limits: WorkspaceExecLimits::default(),
+            timeout_ms: 15_000,
+            max_output_bytes: 64 * 1024,
+            env_allowlist: BTreeMap::new(),
+        };
+        let res = execute_workspace_command(&spec, None).expect("git exec in LPAC");
+        assert!(res.ok, "git failed in LPAC: {res:?}");
+        assert!(
+            res.stdout.to_ascii_lowercase().contains("git version"),
+            "unexpected git stdout: {}",
+            res.stdout
+        );
+        assert_eq!(res.cleanup_state, "clean");
+    }
 }

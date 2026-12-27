@@ -321,6 +321,7 @@ fn handle_sandbox_exec(
                     &json!({
                         "ok": false,
                         "error_kind": kind,
+                        "error_code": err.error_code(),
                         "error": err.to_string(),
                     }),
                 );
