@@ -8,6 +8,10 @@ pub mod scope_projection;
 pub use l0_command::{
     CommandGuardDecision, CommandGuardSelfCheck, check_git_args, check_shell_command,
 };
+pub use l0_redact::{
+    L0ScanResult, OutboundGateDecision, OutboundSecretPolicy, SecretConfidence, SecretMatch,
+    evaluate_outbound_text, redact_text_lossless, scan_outbound_text, should_block_outbound,
+};
 pub use scope_projection::{
     ScopePolicyProjection, ScopeViolation, compile_scope_projection, normalize_restricted_scopes,
 };
