@@ -17,7 +17,7 @@ filter = "package(axon-sandbox)"
 test-group = "sandbox-kernel"
 
 [[profile.default.overrides]]
-filter = "package(axon-bench) | package(axon-swarm) | binary(cargo_verifier) | binary(compare_and_soak_v019) | binary(v41_merge_queue_scale) | binary(e2e_cli) | binary(round3_remediation) | binary(round4_remediation) | binary(daemon_mcp_bridge) | binary(c_line_double_recovery) | binary(pipeline_v014) | binary(l0_preflight)"
+filter = "package(axon-bench) | package(axon-swarm) | binary(cargo_verifier) | binary(compare_and_soak_v019) | binary(v41_merge_queue_scale) | binary(e2e_cli) | binary(round3_remediation) | binary(round4_remediation) | binary(daemon_mcp_bridge) | binary(c_line_double_recovery) | binary(pipeline_v014) | binary(l0_preflight) | binary(ai_ergonomics_daemon) | binary(ai_ergonomics_worktree) | test(concurrent_acquires_same_repo_never_exceed_target_standby_on_disk)"
 test-group = "heavy-integration"
 
 # Run the host resource smoke probe solo so its Node/CIM probe timeout is not starved by parallel tests.
@@ -37,7 +37,7 @@ filter = "package(axon-sandbox)"
 test-group = "sandbox-kernel"
 
 [[profile.ci.overrides]]
-filter = "package(axon-bench) | package(axon-swarm) | binary(cargo_verifier) | binary(compare_and_soak_v019) | binary(v41_merge_queue_scale) | binary(e2e_cli) | binary(round3_remediation) | binary(round4_remediation) | binary(daemon_mcp_bridge) | binary(c_line_double_recovery) | binary(pipeline_v014) | binary(l0_preflight)"
+filter = "package(axon-bench) | package(axon-swarm) | binary(cargo_verifier) | binary(compare_and_soak_v019) | binary(v41_merge_queue_scale) | binary(e2e_cli) | binary(round3_remediation) | binary(round4_remediation) | binary(daemon_mcp_bridge) | binary(c_line_double_recovery) | binary(pipeline_v014) | binary(l0_preflight) | binary(ai_ergonomics_daemon) | binary(ai_ergonomics_worktree) | test(concurrent_acquires_same_repo_never_exceed_target_standby_on_disk)"
 test-group = "heavy-integration"
 
 [[profile.ci.overrides]]
