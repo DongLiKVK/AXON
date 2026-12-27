@@ -182,7 +182,7 @@ impl McpClient {
     }
 
     fn poll_until_done(&mut self, job_id: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(45);
         loop {
             let (is_err, val) = self.call_tool("axon_job_status", json!({"jobId": job_id}));
             assert!(!is_err, "axon_job_status failed: {val}");

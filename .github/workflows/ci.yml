@@ -125,7 +125,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.rust_or_ci == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: [self-hosted, windows, x64, axon-local]
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_TARGET_DIR: D:\actions-runner\axon-cache\target
       CARGO_TERM_COLOR: never

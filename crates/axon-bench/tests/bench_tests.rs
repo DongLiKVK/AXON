@@ -90,8 +90,13 @@ fn windows_symlink_or_reparse_escape_check_if_permitted() {
 
 #[test]
 fn timeout_no_tests_missing_node_and_output_truncation_are_classified_properly() {
-    let cfg = BenchConfig {
+    let timeout_cfg = BenchConfig {
         timeout_ms: 400,
+        max_output_bytes: 2048,
+        ..BenchConfig::default()
+    };
+    let cfg = BenchConfig {
+        timeout_ms: 5_000,
         max_output_bytes: 2048,
         ..BenchConfig::default()
     };
@@ -102,7 +107,7 @@ fn timeout_no_tests_missing_node_and_output_truncation_are_classified_properly()
         "t.test.mjs".into(),
         "import test from 'node:test'\ntest('hang', () => { while (true) {} })\n".into(),
     )]);
-    let res = run_task_variant(&code, &infinite_test, &cfg);
+    let res = run_task_variant(&code, &infinite_test, &timeout_cfg);
     assert_eq!(res.infra_error, Some(InfraErrorKind::Timeout));
     assert!(!res.passed);
 

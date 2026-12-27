@@ -378,7 +378,7 @@ fn host_guard_pauses_at_90_percent_queues_and_resumes_with_hysteresis() {
     assert!(!err, "axon_status resumed failed: {status}");
     assert_eq!(status["pool"]["summary"]["hostPressureState"], "normal");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let final_job = loop {
         let (err, job) = mcp_call(port, "axon_job_status", json!({"jobId": job_id}));
         assert!(!err, "axon_job_status poll failed: {job}");

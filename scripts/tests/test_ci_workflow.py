@@ -50,6 +50,7 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("needs.changes.outputs.rust_or_ci == 'true'", local_block)
         self.assertIn("github.event_name == 'push' || github.event_name == 'workflow_dispatch'", local_block)
         self.assertIn("[self-hosted, windows, x64, axon-local]", local_block)
+        self.assertIn("timeout-minutes: 45", local_block)
 
         # workspace-windows-pr must run across 3 GitHub-hosted windows-latest shards with nextest.
         m_pr = re.search(
@@ -125,6 +126,9 @@ class CiWorkflowTests(unittest.TestCase):
                 "package(axon-swarm)",
                 "binary(cargo_verifier)",
                 "binary(v41_merge_queue_scale)",
+                "binary(host_guard_daemon)",
+                "binary(v41_phase3_mission)",
+                "binary(workspace_guard_v012)",
             ):
                 self.assertIn(
                     required_token,

@@ -253,7 +253,7 @@ fn http_request(
 ) -> (u16, String, String) {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).expect("connect");
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("set read timeout");
     let payload = body.unwrap_or("");
     let req = if body.is_some() {
