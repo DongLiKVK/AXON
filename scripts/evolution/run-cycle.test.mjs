@@ -585,3 +585,153 @@ test('10. evaluateEvolutionCycle forwards allowMapStaleOnly to runL1Gate while s
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('11. planEvolutionCycle merges Soma failure lineage while omitting somaFailurePaths preserves legacy shape', () => {
+  const dir = makeTempDir()
+  try {
+    const manifestPath = writeManifest(dir)
+    const somaPath = join(dir, 'soma_failures.jsonl')
+    writeFileSync(
+      somaPath,
+      [
+        JSON.stringify({
+          failureClass: 'timeout',
+          failureSignature: 'router_timeout_burst',
+          targetModule: 'crates/axon-pool/src/router.rs',
+          model: 'gemini-flash',
+          slotId: 's1',
+          sanitizedSummary: 'router timeout burst',
+        }),
+        JSON.stringify({
+          failureClass: 'timeout',
+          failureSignature: 'router_timeout_burst',
+          targetModule: 'crates/axon-pool/src/router.rs',
+          model: 'gemini-flash',
+          slotId: 's2',
+          sanitizedSummary: 'router timeout burst',
+        }),
+        JSON.stringify({
+          failureClass: 'sandbox_denied',
+          failureSignature: 'referee_denied',
+          targetModule: 'crates/axon-pool/src/file_budget.rs',
+          model: 'gemini-flash',
+          slotId: 's3',
+          sanitizedSummary: 'blocked referee write',
+        }),
+        '{broken-line',
+      ].join('\n') + '\n',
+      'utf8'
+    )
+
+    const legacyPlan = planEvolutionCycle({
+      manifestPath,
+      baseCommit: BASE_COMMIT,
+      seed: 21,
+      dryRun: true,
+    })
+    assert.equal('somaLineageSummary' in legacyPlan, false)
+
+    const somaPlan = planEvolutionCycle({
+      manifestPath,
+      somaFailurePaths: [somaPath],
+      baseCommit: BASE_COMMIT,
+      seed: 21,
+      dryRun: true,
+    })
+    assert.equal(somaPlan.selectedTarget.path, 'crates/axon-pool/src/router.rs')
+    assert.equal(somaPlan.selectedTarget.failureCount, 2)
+    assert.deepEqual(somaPlan.excludedRefereePaths, ['crates/axon-pool/src/file_budget.rs'])
+    assert.deepEqual(somaPlan.somaLineageSummary, {
+      files: [somaPath],
+      loadedEvents: 3,
+      invalidLines: 1,
+      clusterCount: 2,
+    })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('12. CLI run-cycle.mjs plan supports repeatable and comma-separated --soma-failures flags', () => {
+  const dir = makeTempDir()
+  try {
+    const manifestPath = writeManifest(dir)
+    const somaA = join(dir, 'soma_a.jsonl')
+    const somaB = join(dir, 'soma_b.jsonl')
+
+    writeFileSync(
+      somaA,
+      [
+        JSON.stringify({
+          failureClass: 'empty_receipt',
+          failureSignature: 'router_empty_1',
+          targetModule: 'crates/axon-pool/src/router.rs',
+          model: 'm1',
+          sanitizedSummary: 'empty receipt 1',
+        }),
+        JSON.stringify({
+          failureClass: 'timeout',
+          failureSignature: 'daemon_timeout_1',
+          targetModule: 'crates/axon-pool/src/daemon.rs',
+          model: 'm1',
+          sanitizedSummary: 'daemon timeout 1',
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    writeFileSync(
+      somaB,
+      [
+        JSON.stringify({
+          failureClass: 'empty_receipt',
+          failureSignature: 'router_empty_2',
+          targetModule: 'crates/axon-pool/src/router.rs',
+          model: 'm2',
+          sanitizedSummary: 'empty receipt 2',
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    )
+
+    const repeatedRes = spawnSync(
+      process.execPath,
+      [
+        'scripts/evolution/run-cycle.mjs',
+        'plan',
+        '--manifest', manifestPath,
+        '--soma-failures', somaA,
+        '--soma-failures', somaB,
+        '--base-commit', BASE_COMMIT,
+        '--seed', '31',
+        '--dry-run',
+      ],
+      { encoding: 'utf8' }
+    )
+    assert.equal(repeatedRes.status, 0, repeatedRes.stderr)
+    const repeatedPlan = JSON.parse(repeatedRes.stdout)
+    assert.equal(repeatedPlan.selectedTarget.path, 'crates/axon-pool/src/router.rs')
+    assert.equal(repeatedPlan.selectedTarget.failureCount, 2)
+    assert.equal(repeatedPlan.somaLineageSummary.loadedEvents, 3)
+
+    const csvRes = spawnSync(
+      process.execPath,
+      [
+        'scripts/evolution/run-cycle.mjs',
+        'plan',
+        '--manifest', manifestPath,
+        '--soma-failures', `${somaA},${somaB}`,
+        '--base-commit', BASE_COMMIT,
+        '--seed', '31',
+        '--dry-run',
+      ],
+      { encoding: 'utf8' }
+    )
+    assert.equal(csvRes.status, 0, csvRes.stderr)
+    const csvPlan = JSON.parse(csvRes.stdout)
+    assert.equal(csvPlan.selectedTarget.path, 'crates/axon-pool/src/router.rs')
+    assert.equal(csvPlan.selectedTarget.failureCount, 2)
+    assert.equal(csvPlan.somaLineageSummary.loadedEvents, 3)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -15,6 +15,7 @@ import {
   sampleParent,
 } from './archive.mjs'
 import { runEvolutionFunnel } from './funnel.mjs'
+import { buildSomaEvolutionInput } from './soma-bridge.mjs'
 
 export const VALID_DATA_KINDS = Object.freeze(['real', 'simulated', 'mixed'])
 
@@ -173,11 +174,25 @@ export function buildDispatchPrompt({
   return lines.join('\n')
 }
 
+function normalizePathList(raw) {
+  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : []
+  const result = []
+  for (const item of list) {
+    if (typeof item !== 'string') continue
+    for (const part of item.split(',')) {
+      const trimmed = part.trim()
+      if (trimmed) result.push(trimmed)
+    }
+  }
+  return result
+}
+
 // 2. Plan Evolution Cycle
 
 export function planEvolutionCycle({
   dbPath = null,
   failuresJsonlPath = null,
+  somaFailurePaths = [],
   manifestPath,
   archivePath = null,
   baseCommit = DEFAULT_BASE_COMMIT,
@@ -188,10 +203,15 @@ export function planEvolutionCycle({
   dryRun = false,
 } = {}) {
   const manifest = parseJsonFile(manifestPath, 'manifest')
-  const failures = [
+  const baseFailures = [
     ...(failuresJsonlPath ? loadFailuresFromJsonl(failuresJsonlPath) : []),
     ...(dbPath ? loadFailuresFromLedgerDb(dbPath) : []),
   ]
+  const resolvedSomaPaths = normalizePathList(somaFailurePaths)
+  const somaInput = resolvedSomaPaths.length > 0
+    ? buildSomaEvolutionInput(resolvedSomaPaths, baseFailures)
+    : null
+  const failures = somaInput ? somaInput.failures : baseFailures
   const archiveNodes = archivePath && existsSync(archivePath) ? loadArchive(archivePath) : []
 
   const pack = buildMutationTargetPack({
@@ -245,6 +265,15 @@ export function planEvolutionCycle({
     totalFailuresAnalyzed: pack.totalFailuresAnalyzed,
     candidatesPreview: eligibleTargets.slice(0, 5),
     planPath: null,
+  }
+
+  if (somaInput) {
+    plan.somaLineageSummary = {
+      files: resolvedSomaPaths,
+      loadedEvents: somaInput.totalSomaEvents,
+      invalidLines: somaInput.totalInvalidLines,
+      clusterCount: somaInput.clusters.length,
+    }
   }
 
   if (!dryRun && outDir) {
@@ -385,7 +414,13 @@ function parseCliArgs(argv) {
     if (!rest[i].startsWith('--')) continue
     const key = rest[i].slice(2)
     const next = rest[i + 1]
-    flags[key] = next !== undefined && !next.startsWith('--') ? rest[++i] : true
+    const value = next !== undefined && !next.startsWith('--') ? rest[++i] : true
+    if (key === 'soma-failures') {
+      if (!Array.isArray(flags[key])) flags[key] = []
+      if (typeof value === 'string') flags[key].push(value)
+    } else {
+      flags[key] = value
+    }
   }
   return { command, flags }
 }
@@ -409,6 +444,7 @@ async function runCli(argv) {
     const result = planEvolutionCycle({
       dbPath: typeof flags.db === 'string' ? flags.db : null,
       failuresJsonlPath: typeof flags['failures-jsonl'] === 'string' ? flags['failures-jsonl'] : null,
+      somaFailurePaths: normalizePathList(flags['soma-failures']),
       manifestPath: typeof flags.manifest === 'string' ? flags.manifest : null,
       archivePath: typeof flags.archive === 'string' ? flags.archive : null,
       baseCommit: typeof flags['base-commit'] === 'string' ? flags['base-commit'] : DEFAULT_BASE_COMMIT,
