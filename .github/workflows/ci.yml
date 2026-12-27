@@ -401,6 +401,32 @@ jobs:
           '@
           Add-Type -TypeDefinition $code -Language CSharp
           [NulAclHelper]::GrantLpacAccess()
+          foreach ($traverseDir in @(
+            $env:USERPROFILE,
+            $env:LOCALAPPDATA,
+            $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs' })
+          )) {
+            if ($traverseDir -and (Test-Path -LiteralPath $traverseDir)) {
+              & icacls $traverseDir /grant '*S-1-15-2-2:(RX)' /Q | Out-Null
+            }
+          }
+          $lpacToolDirs = @(
+            (Join-Path $env:ProgramFiles 'nodejs'),
+            (Join-Path $env:ProgramFiles 'Git'),
+            (Join-Path $env:USERPROFILE '.rustup'),
+            (Join-Path $env:USERPROFILE '.cargo')
+          )
+          if ($env:RUSTUP_HOME) { $lpacToolDirs += $env:RUSTUP_HOME }
+          if ($env:CARGO_HOME) { $lpacToolDirs += $env:CARGO_HOME }
+          if ($env:LOCALAPPDATA) {
+            $lpacToolDirs += (Join-Path $env:LOCALAPPDATA 'Programs\Python')
+          }
+          Get-ChildItem -LiteralPath $env:ProgramFiles -Directory -Filter 'Python3*' -ErrorAction SilentlyContinue | ForEach-Object { $lpacToolDirs += $_.FullName }
+          foreach ($toolDir in ($lpacToolDirs | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)) {
+            & icacls $toolDir /grant '*S-1-15-2-2:(OI)(CI)(RX)' /T /C /Q | Out-Null
+            Write-Host "Granted S-1-15-2-2 (OI)(CI)(RX) on $toolDir"
+          }
+          $LASTEXITCODE = 0
 
       - name: Run full root workspace Rust tests
         shell: pwsh
