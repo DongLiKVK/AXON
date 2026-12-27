@@ -963,3 +963,33 @@ test('dispatchBlindAttempt passes axon_wait HTTP timeoutMs >= per-call waitTimeo
   assert.equal(waitTimeouts[0].argTimeoutMs, 60_000);
   assert.equal(waitTimeouts[0].httpTimeoutMs, 120_000);
 });
+
+test('dispatchBlindAttempt forwards model/slotId and unbinds slotId after transient rotation', async () => {
+  const seen = [];
+  const mcpCaller = async ({ tool, args }) => {
+    if (tool === 'axon_dispatch') {
+      seen.push({ model: args.model ?? null, slotId: args.slotId ?? null, excludeSlots: args.excludeSlots ?? [] });
+      return { jobId: `job_pin_${seen.length}` };
+    }
+    if (tool === 'axon_wait') {
+      if (args.jobIds[0] === 'job_pin_1') {
+        return { ready: [{ jobId: 'job_pin_1', status: 'failed', slotId: 'slot-a', error: 'timeout' }] };
+      }
+      return { ready: [{ jobId: 'job_pin_2', status: 'completed', slotId: 'slot-b', fullText: '{"file":"a.rs","before":"0","after":"1"}' }] };
+    }
+    throw new Error(`unexpected tool: ${tool}`);
+  };
+  const res = await dispatchBlindAttempt({
+    prompt: 'fix it',
+    model: 'gemini-4-neon-high',
+    slotId: 'slot-a',
+    maxSlotRetries: 2,
+    mcpCaller,
+  });
+  assert.equal(res.slotId, 'slot-b');
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].model, 'gemini-4-neon-high');
+  assert.equal(seen[0].slotId, 'slot-a');
+  assert.equal(seen[1].slotId, null);
+  assert.deepEqual(seen[1].excludeSlots, ['slot-a']);
+});

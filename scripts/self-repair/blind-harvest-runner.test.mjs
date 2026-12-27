@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import {
   buildHarvestRepairPrompt,
   checkProblemLeakGuard,
+  extractPublicDiagnostic,
   parseCliArgs,
   runBlindHarvestSuite,
   runBlindHarvestTask,
@@ -673,4 +674,95 @@ test('runBlindHarvestSuite clears softExcludedSlots and retries once on no avail
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('extractPublicDiagnostic focuses on first compiler/test error and redacts paths/secrets', () => {
+  const diag = extractPublicDiagnostic(
+    'running 10 tests\n',
+    'Compiling axon-core\nerror[E0308]: mismatched types in C:\\Users\\foo\\AppData\\Local\\Temp\\axon-blind-harvest-xyz\\repo\\src\\lib.rs\n  --> src/lib.rs:10:5\nBearer sk-1234567890abcdefghijklmn\n',
+    400,
+  );
+  assert.match(diag, /error\[E0308\]/);
+  assert.ok(!diag.includes('axon-blind-harvest-xyz'));
+  assert.ok(!diag.includes('sk-1234567890abcdefghijklmn'));
+});
+
+test('runBlindHarvestTask escalates across tiers on attempts 2/3, sends public diag, and withholds hidden diag', async () => {
+  const dispatched = [];
+  const mcpCaller = async ({ tool, args }) => {
+    if (tool === 'axon_dispatch') {
+      dispatched.push({
+        tier: args.maxCostTier,
+        model: args.model ?? null,
+        slotId: args.slotId ?? null,
+        prompt: args.prompt,
+      });
+      return { jobId: `job_esc_${dispatched.length}` };
+    }
+    if (tool === 'axon_wait') {
+      const id = args.jobIds[0];
+      return {
+        ready: [{
+          jobId: id,
+          status: 'completed',
+          slotId: id === 'job_esc_1' ? 'cli:free1' : (id === 'job_esc_2' ? 'gemini-api-deep' : 'relay-ctrl'),
+          model: id === 'job_esc_1' ? 'gemini-4-neon-high' : (id === 'job_esc_2' ? 'gemini-4-neon' : 'gpt-6.3-astra'),
+          fullText: '{"file":"scripts/a.mjs","before":"0","after":"1"}',
+        }],
+      };
+    }
+    throw new Error(`unexpected tool: ${tool}`);
+  };
+  let call = 0;
+  const res = await runBlindHarvestTask({
+    taskMeta: { taskId: 'esc-1', tier: 'single_file', crossCrate: false },
+    problem: {
+      taskId: 'esc-1',
+      tier: 'single_file',
+      crossCrate: false,
+      symptom: 'off by one',
+      allowFiles: ['scripts/a.mjs'],
+      format: { edits: { 'scripts/a.mjs': { before: 'a', after: 'b' } } },
+      source: 'export const x = 0;\n',
+    },
+    hidden: { commitSha: 'abcdef1234567890', parentSha: '1234567890abcdef', testFiles: ['scripts/a.test.mjs'], hiddenTestNames: ['secret_hidden_case'] },
+    maxCostTier: 'free_pool',
+    model: 'gemini-4-neon-high',
+    escalateCostTier: 'paid_mid',
+    escalateSlotId: 'gemini-api-deep',
+    escalateFallbackSlotId: 'relay-ctrl',
+    maxSemanticAttempts: 3,
+    mcpCaller,
+    sourceLoader: () => ({ 'scripts/a.mjs': 'export const x = 0;\n' }),
+    verifier: async () => {
+      call++;
+      if (call === 1) return { publicPassed: false, hiddenPassed: false, stage: 'public_node_test', detail: 'AssertionError: expected 1 got 0' };
+      if (call === 2) return { publicPassed: true, hiddenPassed: false, stage: 'hidden_node_test', detail: 'secret_hidden_case failed' };
+      return { publicPassed: true, hiddenPassed: true, stage: 'hidden_node_test' };
+    },
+  });
+
+  assert.equal(res.passed, true);
+  assert.equal(res.escalated, true);
+  assert.equal(res.paidDispatches, 2);
+  assert.equal(dispatched[0].tier, 'free_pool');
+  assert.equal(dispatched[1].tier, 'paid_mid');
+  assert.equal(dispatched[1].slotId, 'gemini-api-deep');
+  assert.match(dispatched[1].prompt, /AssertionError: expected 1 got 0/);
+  assert.equal(dispatched[2].slotId, 'relay-ctrl');
+  assert.ok(!dispatched[2].prompt.includes('secret_hidden_case'));
+
+  const parsed = parseCliArgs([
+    '--harvest-dir', 'h',
+    '--model', 'gemini-4-neon-high',
+    '--escalate-cost-tier', 'paid_mid',
+    '--escalate-slot-id', 'gemini-api-deep',
+    '--escalate-fallback-slot-id', 'relay-ctrl',
+    '--max-semantic-attempts', '3',
+  ]);
+  assert.equal(parsed.model, 'gemini-4-neon-high');
+  assert.equal(parsed.escalateCostTier, 'paid_mid');
+  assert.equal(parsed.escalateSlotId, 'gemini-api-deep');
+  assert.equal(parsed.escalateFallbackSlotId, 'relay-ctrl');
+  assert.equal(parsed.maxSemanticAttempts, 3);
 });

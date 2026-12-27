@@ -504,6 +504,8 @@ export async function dispatchBlindAttempt({
   mcpUrl = DEFAULT_MCP_URL,
   auth,
   maxCostTier = DEFAULT_MAX_COST_TIER,
+  model = null,
+  slotId = null,
   excludeSlots = [],
   excludeModels = [],
   maxSlotRetries = 3,
@@ -513,6 +515,8 @@ export async function dispatchBlindAttempt({
   maxWaitMs = DEFAULT_MAX_WAIT_MS,
   mcpCaller = callPoolMcp,
 }) {
+  let effectiveModel = typeof model === 'string' && model.trim().length > 0 ? model.trim() : null;
+  let effectiveSlotId = typeof slotId === 'string' && slotId.trim().length > 0 ? slotId.trim() : null;
   const effectiveExcludeSlots = Array.isArray(excludeSlots)
     ? excludeSlots.filter(s => typeof s === 'string' && s.trim().length > 0)
     : [];
@@ -532,6 +536,8 @@ export async function dispatchBlindAttempt({
       role: 'readonly',
       maxCostTier,
       async: true,
+      ...(effectiveModel ? { model: effectiveModel } : {}),
+      ...(effectiveSlotId ? { slotId: effectiveSlotId } : {}),
       ...(effectiveExcludeSlots.length > 0 ? { excludeSlots: [...effectiveExcludeSlots] } : {}),
       ...(effectiveExcludeModels.length > 0 ? { excludeModels: [...effectiveExcludeModels] } : {}),
       ...(workspaceKey ? { workspaceKey } : {}),
@@ -593,10 +599,12 @@ export async function dispatchBlindAttempt({
       const transient = classifyTransientSlotError(err);
       if (transient.transient) {
         const errMsg = err instanceof Error ? err.message : String(err);
-        const failedSlot = err?.slotId ?? lastRunningEntry?.slotId ?? dispatchRes?.slotId ?? extractSlotFromError(errMsg) ?? null;
+        const failedSlot = err?.slotId ?? lastRunningEntry?.slotId ?? dispatchRes?.slotId ?? extractSlotFromError(errMsg) ?? effectiveSlotId ?? null;
         const failedModel = err?.model ?? lastRunningEntry?.model ?? dispatchRes?.model ?? extractModelFromError(errMsg);
         pushUniqueString(effectiveExcludeSlots, failedSlot);
         pushUniqueString(effectiveExcludeModels, failedModel);
+        effectiveSlotId = null;
+        if (failedModel && effectiveModel === failedModel) effectiveModel = null;
         slotRotations.push({
           retry: slotRetry + 1,
           code: transient.code,
@@ -633,12 +641,15 @@ export async function dispatchBlindAttempt({
       });
 
       if (transient.transient) {
-        pushUniqueString(effectiveExcludeSlots, failedSlot);
+        const effFailedSlot = failedSlot ?? effectiveSlotId ?? null;
+        pushUniqueString(effectiveExcludeSlots, effFailedSlot);
         pushUniqueString(effectiveExcludeModels, failedModel);
+        effectiveSlotId = null;
+        if (failedModel && effectiveModel === failedModel) effectiveModel = null;
         slotRotations.push({
           retry: slotRetry + 1,
           code: transient.code,
-          slotId: failedSlot,
+          slotId: effFailedSlot,
           model: failedModel,
           detail: errMsg.slice(0, 240),
         });

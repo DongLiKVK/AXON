@@ -9,7 +9,8 @@ const DEFAULT_MAX_TASKS = 25;
 const TARGET_MIN_TASKS = 20;
 const DEFAULT_CONTEXT_LINES = 25;
 const DEFAULT_MAX_SLICE_LINES = 240;
-const DEFAULT_MAX_TOTAL_SOURCE_BYTES = 6_000;
+const DEFAULT_MAX_TOTAL_SOURCE_BYTES = 9_500;
+const MAX_PROBLEM_JSON_BYTES = 15_500;
 const TRUNCATE_MARKER = '\n// ... [truncated to fit budget]';
 const MIN_FINGERPRINT_LINE_CHARS = 20;
 const MIN_TEST_NAME_CHARS = 6;
@@ -701,6 +702,18 @@ function buildTaskFromCommit(repoPath, commit, options = {}) {
     source: visibleSource,
     ...(allowFiles.length > 1 ? { sources: budgetedSourcesMap } : {}),
   };
+
+  // Guarantee serialized problem.json always stays safely below :4771's 16,384-byte limit.
+  let curBytes = maxTotalSourceBytes;
+  while (Buffer.byteLength(JSON.stringify(problemObj), 'utf8') > MAX_PROBLEM_JSON_BYTES && curBytes > 256) {
+    const excess = Buffer.byteLength(JSON.stringify(problemObj), 'utf8') - MAX_PROBLEM_JSON_BYTES;
+    curBytes = Math.max(256, curBytes - Math.max(excess + 256, Math.floor(curBytes * 0.25)));
+    const recapped = capSourcesToByteBudget(allowFiles, sourcesMap, curBytes);
+    problemObj.source = recapped.visibleSource;
+    if (allowFiles.length > 1) {
+      problemObj.sources = recapped.sourcesMap;
+    }
+  }
 
   const leakMarkers = [
     ...hiddenTestNames,

@@ -526,6 +526,26 @@ function extractCrateFromPath(relPath) {
   return m ? m[1] : null;
 }
 
+export function extractPublicDiagnostic(stdout, stderr, maxChars = 900) {
+  const combined = `${stderr || ''}\n${stdout || ''}`
+    .replaceAll('\r\n', '\n')
+    .replace(/[A-Za-z]:\\[^\s'"]*axon-blind-harvest-[^\s'"]*/g, '<temp-repo>')
+    .replace(/\/[^\s'"]*axon-blind-harvest-[^\s'"]*/g, '<temp-repo>')
+    .trim();
+  if (!combined) return 'public check failed';
+  const lines = combined.split('\n');
+  const markerIdx = lines.findIndex(ln =>
+    /error\[E\d+\]|\berror:|AssertionError|FAILED|not ok|panicked at|SyntaxError|TypeError|ReferenceError/i.test(ln)
+  );
+  const start = markerIdx >= 0 ? Math.max(0, markerIdx - 1) : Math.max(0, lines.length - 16);
+  let excerpt = lines.slice(start, start + 24).join('\n').trim();
+  if (!excerpt) excerpt = combined.slice(-maxChars);
+  for (const pat of SECRET_PATTERNS) {
+    excerpt = excerpt.replace(new RegExp(pat.regex.source, pat.regex.flags.includes('g') ? pat.regex.flags : `${pat.regex.flags}g`), '<redacted>');
+  }
+  return excerpt.length > maxChars ? `${excerpt.slice(0, maxChars)}\n...` : excerpt;
+}
+
 function runCargoCheck(tempRepoDir, cargoArgs, timeoutMs) {
   const res = spawnSync('cargo', cargoArgs, {
     cwd: tempRepoDir,
@@ -541,7 +561,7 @@ function runCargoCheck(tempRepoDir, cargoArgs, timeoutMs) {
   return {
     passed: res.status === 0,
     exitCode: res.status ?? 1,
-    detail: ((res.stderr || '') + '\n' + (res.stdout || '')).slice(-300),
+    detail: extractPublicDiagnostic(res.stdout, res.stderr, 900),
   };
 }
 
@@ -619,7 +639,7 @@ export function verifyHarvestCandidateInTempRepo({
             hiddenPassed: false,
             stage: 'public_node_test',
             exitCode: pubRes.status ?? 1,
-            detail: ((pubRes.stderr || '') + '\n' + (pubRes.stdout || '')).slice(-300),
+            detail: extractPublicDiagnostic(pubRes.stdout, pubRes.stderr, 900),
           };
         }
       }
@@ -774,6 +794,12 @@ export async function runBlindHarvestTask({
   mcpUrl = DEFAULT_MCP_URL,
   auth = undefined,
   maxCostTier = DEFAULT_MAX_COST_TIER,
+  model = null,
+  slotId = null,
+  escalateCostTier = null,
+  escalateModel = null,
+  escalateSlotId = null,
+  escalateFallbackSlotId = null,
   excludeSlots = [],
   maxFormatRetries = DEFAULT_MAX_FORMAT_RETRIES,
   maxSemanticAttempts = DEFAULT_MAX_SEMANTIC_ATTEMPTS,
@@ -831,9 +857,45 @@ export async function runBlindHarvestTask({
   let firstHit = false;
   let lastSlotId = null;
   let lastModel = null;
+  let escalated = false;
+  let paidDispatches = 0;
+
+  const resolveAttemptRoute = (sem) => {
+    const canEscalate = Boolean(escalateCostTier || escalateModel || escalateSlotId || escalateFallbackSlotId);
+    if (sem === 1 || !canEscalate) {
+      return {
+        tier: maxCostTier,
+        model: model || null,
+        slotId: slotId || null,
+        isEscalated: false,
+        excludeSlots: [...taskExcludeSlots],
+        excludeModels: [...taskExcludeModels],
+      };
+    }
+    const targetSlot = sem >= 3 && escalateFallbackSlotId
+      ? escalateFallbackSlotId
+      : (escalateSlotId || escalateFallbackSlotId || null);
+    const tier = escalateCostTier || maxCostTier;
+    const targetModel = sem >= 3 && escalateFallbackSlotId && !escalateModel
+      ? null
+      : (escalateModel || null);
+    const filteredExcludes = targetSlot
+      ? taskExcludeSlots.filter(s => s !== targetSlot)
+      : [...taskExcludeSlots];
+    return {
+      tier,
+      model: targetModel,
+      slotId: targetSlot,
+      isEscalated: tier !== 'free_pool',
+      excludeSlots: filteredExcludes,
+      excludeModels: [],
+    };
+  };
 
   for (let sem = 1; sem <= maxSemanticAttempts; sem++) {
     semanticAttemptsUsed = sem;
+    const route = resolveAttemptRoute(sem);
+    if (route.isEscalated) escalated = true;
     const prompt = buildHarvestRepairPrompt(problem, { feedback });
 
     const promptLeakCheck = checkProblemLeakGuard(problem, hidden, prompt);
@@ -858,13 +920,16 @@ export async function runBlindHarvestTask({
 
     let dispatched;
     try {
+      if (route.tier !== 'free_pool') paidDispatches++;
       dispatched = await dispatchBlindAttempt({
         prompt,
         mcpUrl,
         auth,
-        maxCostTier,
-        excludeSlots: [...taskExcludeSlots],
-        excludeModels: [...taskExcludeModels],
+        maxCostTier: route.tier,
+        model: route.model,
+        slotId: route.slotId,
+        excludeSlots: route.excludeSlots,
+        excludeModels: route.excludeModels,
         maxSlotRetries,
         workspaceKey: resolve(repoPath),
         title: `blind-harvest-${taskId}-s${sem}`,
@@ -955,11 +1020,14 @@ export async function runBlindHarvestTask({
       }
 
       try {
+        if (route.tier !== 'free_pool') paidDispatches++;
         const repairDispatched = await dispatchBlindAttempt({
           prompt: repairPrompt,
           mcpUrl,
           auth,
-          maxCostTier,
+          maxCostTier: route.tier,
+          model: route.model,
+          slotId: null,
           excludeSlots: [...taskExcludeSlots],
           excludeModels: [...taskExcludeModels],
           maxSlotRetries,
@@ -1041,7 +1109,12 @@ export async function runBlindHarvestTask({
         verifyStage: ver?.stage ?? null,
       });
       if (dispatched.slotId) recordExcludedSlot(taskExcludeSlots, dispatched.slotId);
-      feedback = sanitizeFeedback({ status: 'public-failed' });
+      const rawPubDetail = typeof ver?.detail === 'string' && ver.detail.trim().length > 0
+        ? extractPublicDiagnostic('', ver.detail, 900)
+        : '';
+      feedback = rawPubDetail
+        ? { status: 'public-failed', detail: rawPubDetail }
+        : sanitizeFeedback({ status: 'public-failed' });
       continue;
     }
 
@@ -1091,6 +1164,8 @@ export async function runBlindHarvestTask({
     hiddenPassed,
     slotId: lastSlotId,
     model: lastModel,
+    escalated,
+    paidDispatches,
     formatRetriesUsed,
     semanticAttemptsUsed,
     slotRotations: allSlotRotations,
@@ -1107,6 +1182,12 @@ export async function runBlindHarvestSuite({
   mcpUrl = DEFAULT_MCP_URL,
   auth = undefined,
   maxCostTier = DEFAULT_MAX_COST_TIER,
+  model = null,
+  slotId = null,
+  escalateCostTier = null,
+  escalateModel = null,
+  escalateSlotId = null,
+  escalateFallbackSlotId = null,
   maxTasks = null,
   concurrency = DEFAULT_CONCURRENCY,
   excludeSlots = [],
@@ -1225,6 +1306,12 @@ export async function runBlindHarvestSuite({
         mcpUrl,
         auth,
         maxCostTier,
+        model,
+        slotId,
+        escalateCostTier,
+        escalateModel,
+        escalateSlotId,
+        escalateFallbackSlotId,
         excludeSlots: mergedExcludeSlots(),
         maxFormatRetries,
         maxSemanticAttempts,
@@ -1248,6 +1335,12 @@ export async function runBlindHarvestSuite({
           mcpUrl,
           auth,
           maxCostTier,
+          model,
+          slotId,
+          escalateCostTier,
+          escalateModel,
+          escalateSlotId,
+          escalateFallbackSlotId,
           excludeSlots: [...baseExcludeSlots],
           maxFormatRetries,
           maxSemanticAttempts,
@@ -1296,12 +1389,25 @@ export async function runBlindHarvestSuite({
   }
 
   const totalTasks = results.length;
+  const escalatedTasks = results.filter(r => r.escalated).length;
+  const totalPaidDispatches = results.reduce((sum, r) => sum + (Number(r.paidDispatches) || 0), 0);
   const report = {
     schemaVersion: 1,
     mode: dryRun ? 'dry_run_blind_harvest' : 'blind_harvest_repair',
     harvestDir: absHarvest,
     mcpUrl,
     maxCostTier,
+    escalationSummary: {
+      initialCostTier: maxCostTier,
+      initialModel: model ?? null,
+      initialSlotId: slotId ?? null,
+      escalateCostTier: escalateCostTier ?? null,
+      escalateModel: escalateModel ?? null,
+      escalateSlotId: escalateSlotId ?? null,
+      escalateFallbackSlotId: escalateFallbackSlotId ?? null,
+      escalatedTasks,
+      paidDispatches: totalPaidDispatches,
+    },
     concurrency: clampedConcurrency,
     totalTasks,
     passed,
@@ -1332,6 +1438,13 @@ export function parseCliArgs(argv) {
     hiddenDir: null,
     mcpUrl: DEFAULT_MCP_URL,
     maxCostTier: DEFAULT_MAX_COST_TIER,
+    model: null,
+    slotId: null,
+    escalateCostTier: null,
+    escalateModel: null,
+    escalateSlotId: null,
+    escalateFallbackSlotId: null,
+    maxSemanticAttempts: DEFAULT_MAX_SEMANTIC_ATTEMPTS,
     maxTasks: null,
     concurrency: DEFAULT_CONCURRENCY,
     excludeSlots: [],
@@ -1373,6 +1486,27 @@ export function parseCliArgs(argv) {
         break;
       case '--max-cost-tier':
         opts.maxCostTier = requireValue(token, i++);
+        break;
+      case '--model':
+        opts.model = requireValue(token, i++);
+        break;
+      case '--slot-id':
+        opts.slotId = requireValue(token, i++);
+        break;
+      case '--escalate-cost-tier':
+        opts.escalateCostTier = requireValue(token, i++);
+        break;
+      case '--escalate-model':
+        opts.escalateModel = requireValue(token, i++);
+        break;
+      case '--escalate-slot-id':
+        opts.escalateSlotId = requireValue(token, i++);
+        break;
+      case '--escalate-fallback-slot-id':
+        opts.escalateFallbackSlotId = requireValue(token, i++);
+        break;
+      case '--max-semantic-attempts':
+        opts.maxSemanticAttempts = parsePositiveInt(token, requireValue(token, i++));
         break;
       case '--max-tasks':
         opts.maxTasks = parsePositiveInt(token, requireValue(token, i++));
