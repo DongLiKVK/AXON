@@ -2,6 +2,7 @@ use super::*;
 
 #[path = "v41_routing.rs"]
 mod v41_routing;
+pub use v41_routing::TaskCapabilityTier;
 
 #[path = "routing_status.rs"]
 mod routing_status;
@@ -519,6 +520,36 @@ impl PoolScheduler {
         self.evaluate_v41_routing_impl(req, now_ms)
     }
 
+    /// Evaluate deterministic v4.1 slot routing with prompt-byte cap avoidance and
+    /// semantic capability-tier filtering (`light` / `standard` / `deep`).
+    pub fn evaluate_v41_routing_with_prompt_and_tier(
+        &self,
+        req: &axon_router::V41RoutingRequest,
+        prompt_bytes: usize,
+        capability_tier: Option<&str>,
+        allow_light_degrade: bool,
+        now_ms: u64,
+    ) -> axon_router::V41RoutingDecision {
+        self.evaluate_v41_routing_with_prompt_and_tier_impl(
+            req,
+            prompt_bytes,
+            capability_tier,
+            allow_light_degrade,
+            now_ms,
+        )
+    }
+
+    /// Return the inferred semantic capability tier (`"light"`, `"standard"`, or `"deep"`)
+    /// for an endpoint ID or CLI slot (`"cli:<account>"` / `"<account>"`).
+    pub fn infer_slot_capability_tier_str(&self, slot_id: &str) -> Option<&'static str> {
+        self.infer_slot_capability_tier_str_impl(slot_id)
+    }
+
+    /// Return the effective maximum UTF-8 prompt byte limit for a slot, if bounded.
+    pub fn slot_max_prompt_bytes(&self, slot_id: &str) -> Option<usize> {
+        self.slot_max_prompt_bytes_impl(slot_id)
+    }
+
     /// Record post-execution verification outcome without mutating dispatch status, cost, or latency.
     pub fn record_verification(
         &self,
@@ -529,19 +560,19 @@ impl PoolScheduler {
         ledger.record_verification(request_id, update)
     }
 
-    /// Enforce exact `slot_id` pin and `exclude_slots` filters for endpoints and CLI accounts.
+    /// Enforce exact `slot_id` pin, `exclude_slots`, prompt byte cap, and semantic capability tier.
     pub(super) fn slot_filter_skip_reason(
         &self,
         req: &DispatchRequest,
         slot_id: &str,
         account: Option<&str>,
     ) -> Option<String> {
-        if let Some(target) = req
+        let pinned_target = req
             .slot_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty());
+        if let Some(target) = pinned_target {
             let matches_id = slot_id.eq_ignore_ascii_case(target);
             let matches_acc = account.is_some_and(|a| a.eq_ignore_ascii_case(target));
             if !matches_id && !matches_acc {
@@ -551,7 +582,52 @@ impl PoolScheduler {
         let excluded = req.exclude_slots.iter().any(|s| {
             s.eq_ignore_ascii_case(slot_id) || account.is_some_and(|a| s.eq_ignore_ascii_case(a))
         });
-        excluded.then(|| "excluded_slot".into())
+        if excluded {
+            return Some("excluded_slot".into());
+        }
+        let prompt_bytes = v41_routing::dispatch_prompt_bytes(req);
+        if prompt_bytes > 0 {
+            let max_bytes = if let Some(acc_name) = account {
+                self.config
+                    .cli_accounts
+                    .iter()
+                    .find(|a| a.account.eq_ignore_ascii_case(acc_name))
+                    .map(v41_routing::effective_cli_max_prompt_bytes)
+                    .or(Some(crate::cli_driver::CLI_READONLY_MAX_PROMPT_BYTES))
+            } else {
+                self.config
+                    .endpoints
+                    .iter()
+                    .find(|e| e.id.eq_ignore_ascii_case(slot_id))
+                    .and_then(v41_routing::effective_endpoint_max_prompt_bytes)
+            };
+            if let Some(reason) = v41_routing::prompt_cap_skip_reason(prompt_bytes, max_bytes) {
+                return Some(reason);
+            }
+        }
+        if pinned_target.is_none()
+            && TaskCapabilityTier::from_dispatch_request(req) == TaskCapabilityTier::Deep
+        {
+            let slot_tier = if let Some(acc_name) = account {
+                self.config
+                    .cli_accounts
+                    .iter()
+                    .find(|a| a.account.eq_ignore_ascii_case(acc_name))
+                    .map(v41_routing::infer_cli_capability_tier)
+            } else {
+                self.config
+                    .endpoints
+                    .iter()
+                    .find(|e| e.id.eq_ignore_ascii_case(slot_id))
+                    .map(v41_routing::infer_endpoint_capability_tier)
+            };
+            if slot_tier == Some(TaskCapabilityTier::Light)
+                && self.has_eligible_non_light_slot_for_request(req, slot_id, None, wall_now_ms())
+            {
+                return Some("capability_tier_too_low:slot=light,required=deep".into());
+            }
+        }
+        None
     }
 
     /// Summarize cumulative delivery cost across all attempts of `logical_task_id`.
@@ -887,6 +963,209 @@ mod slot_pin_tests {
         assert_eq!(
             sched.skip_reason_for(&paid_ep, CostTier::FreePool, &req, &BTreeMap::new(), 1_000),
             Some("cost_tier paid_low exceeds ceiling free_pool".into())
+        );
+    }
+
+    #[test]
+    fn capability_tier_parsing_and_profile_inference() {
+        assert_eq!(TaskCapabilityTier::parse("light"), Some(TaskCapabilityTier::Light));
+        assert_eq!(TaskCapabilityTier::parse("fast"), Some(TaskCapabilityTier::Light));
+        assert_eq!(TaskCapabilityTier::parse("standard"), Some(TaskCapabilityTier::Standard));
+        assert_eq!(TaskCapabilityTier::parse("DEEP"), Some(TaskCapabilityTier::Deep));
+        assert_eq!(TaskCapabilityTier::parse("reasoning"), Some(TaskCapabilityTier::Deep));
+        assert_eq!(TaskCapabilityTier::parse("unknown"), None);
+        assert_eq!(TaskCapabilityTier::Light.as_str(), "light");
+        assert_eq!(TaskCapabilityTier::Standard.as_str(), "standard");
+        assert_eq!(TaskCapabilityTier::Deep.as_str(), "deep");
+        assert_eq!(
+            TaskCapabilityTier::from_task_risk(axon_router::TaskRisk::Standard),
+            TaskCapabilityTier::Standard
+        );
+        assert_eq!(
+            TaskCapabilityTier::from_task_risk(axon_router::TaskRisk::HighRisk),
+            TaskCapabilityTier::Deep
+        );
+        assert_eq!(
+            TaskCapabilityTier::from_task_profile(Some("writer_rust_deep")),
+            TaskCapabilityTier::Deep
+        );
+        assert_eq!(
+            TaskCapabilityTier::from_task_profile(Some("high-risk-audit")),
+            TaskCapabilityTier::Deep
+        );
+        assert_eq!(
+            TaskCapabilityTier::from_task_profile(Some("light_summary")),
+            TaskCapabilityTier::Light
+        );
+        assert_eq!(
+            TaskCapabilityTier::from_task_profile(None),
+            TaskCapabilityTier::Standard
+        );
+    }
+
+    #[test]
+    fn slot_capability_tier_inference_covers_local_tiny_and_cloud_models() {
+        use axon_router::PoolTier;
+        assert_eq!(
+            v41_routing::infer_slot_capability_tier(
+                "lan-qwen35-4b",
+                "qwen3.5-4b",
+                PoolTier::Workhorse,
+                &[],
+                true
+            ),
+            TaskCapabilityTier::Light
+        );
+        assert_eq!(
+            v41_routing::infer_slot_capability_tier(
+                "lan-gemma",
+                "gemma-3n-e4b",
+                PoolTier::Workhorse,
+                &[],
+                true
+            ),
+            TaskCapabilityTier::Light
+        );
+        assert_eq!(
+            v41_routing::infer_slot_capability_tier(
+                "local-small",
+                "qwen3-1.7b",
+                PoolTier::Workhorse,
+                &[],
+                true
+            ),
+            TaskCapabilityTier::Light
+        );
+        assert_eq!(
+            v41_routing::infer_slot_capability_tier(
+                "cloud-mini",
+                "gpt-4o-mini",
+                PoolTier::Workhorse,
+                &[],
+                false
+            ),
+            TaskCapabilityTier::Standard
+        );
+        assert_eq!(
+            v41_routing::infer_slot_capability_tier(
+                "ds",
+                "deepseek-chat",
+                PoolTier::Workhorse,
+                &[],
+                false
+            ),
+            TaskCapabilityTier::Standard
+        );
+        assert_eq!(
+            v41_routing::infer_slot_capability_tier(
+                "lan-coder",
+                "qwen2.5-coder-32b",
+                PoolTier::Workhorse,
+                &[],
+                true
+            ),
+            TaskCapabilityTier::Standard
+        );
+        assert_eq!(
+            v41_routing::infer_slot_capability_tier(
+                "lan-qwen35-4b",
+                "qwen3.5-4b",
+                PoolTier::Workhorse,
+                &["tier:deep".into()],
+                true
+            ),
+            TaskCapabilityTier::Deep
+        );
+        assert_eq!(
+            v41_routing::infer_slot_capability_tier(
+                "big-model",
+                "deepseek-chat",
+                PoolTier::Workhorse,
+                &["tier:light".into()],
+                false
+            ),
+            TaskCapabilityTier::Light
+        );
+        assert_eq!(
+            v41_routing::infer_slot_capability_tier(
+                "reasoner",
+                "deepseek-reasoner",
+                PoolTier::Reasoning,
+                &[],
+                false
+            ),
+            TaskCapabilityTier::Deep
+        );
+    }
+
+    #[test]
+    fn dispatch_prompt_bytes_matches_prompt_text_len() {
+        let mut empty = DispatchRequest::simple("", CostTier::FreePool);
+        empty.messages.clear();
+        assert_eq!(v41_routing::dispatch_prompt_bytes(&empty), 0);
+        let single = DispatchRequest::simple("hello 中文", CostTier::FreePool);
+        assert_eq!(
+            v41_routing::dispatch_prompt_bytes(&single),
+            single.prompt_text().len()
+        );
+        let multi = DispatchRequest::with_frozen_prefix("sys 前缀", "user 问题", CostTier::FreePool);
+        assert_eq!(
+            v41_routing::dispatch_prompt_bytes(&multi),
+            multi.prompt_text().len()
+        );
+    }
+
+    #[test]
+    fn slot_filter_skips_cli_over_64kb_and_light_slot_for_deep_when_standard_exists() {
+        let mut cfg = PoolConfig::default();
+        cfg.endpoints.push(EndpointConfig {
+            id: "lan-qwen35-4b".into(),
+            family: "qwen".into(),
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "qwen3.5-4b".into(),
+            cost_tier: CostTier::FreePool,
+            ..EndpointConfig::default()
+        });
+        let ledger = PoolLedger::open_in_memory().expect("ledger");
+        let only_light = PoolScheduler::with_cli_driver(cfg.clone(), ledger, CliDriver::discover(None))
+            .expect("scheduler");
+        let mut deep_req = DispatchRequest::simple("analyze", CostTier::FreePool);
+        deep_req.task_profile_key = Some("deep".into());
+        assert_eq!(
+            only_light.slot_filter_skip_reason(&deep_req, "lan-qwen35-4b", None),
+            None
+        );
+
+        cfg.endpoints.push(EndpointConfig {
+            id: "http-std".into(),
+            family: "deepseek".into(),
+            base_url: "https://example.invalid/v1".into(),
+            model: "deepseek-chat".into(),
+            cost_tier: CostTier::FreePool,
+            ..EndpointConfig::default()
+        });
+        let with_std = PoolScheduler::with_cli_driver(
+            cfg,
+            PoolLedger::open_in_memory().expect("ledger"),
+            CliDriver::discover(None),
+        )
+        .expect("scheduler");
+        assert_eq!(
+            with_std.slot_filter_skip_reason(&deep_req, "lan-qwen35-4b", None),
+            Some("capability_tier_too_low:slot=light,required=deep".into())
+        );
+
+        let large_req = DispatchRequest::simple(
+            "a".repeat(crate::cli_driver::CLI_READONLY_MAX_PROMPT_BYTES + 1),
+            CostTier::FreePool,
+        );
+        assert_eq!(
+            with_std.slot_filter_skip_reason(&large_req, "cli:slot-a", Some("slot-a")),
+            Some("prompt_bytes_exceeded:65537>65536".into())
+        );
+        assert_eq!(
+            with_std.slot_filter_skip_reason(&large_req, "http-std", None),
+            None
         );
     }
 }

@@ -32,8 +32,11 @@ pub const AXON_PROGRESS_ENV: &str = "AXON_PROGRESS_STDERR";
 /// (or inline relevant code snippets) to avoid wasting a turn on "cannot read file".
 pub const CLI_READONLY_HAS_DISK_TOOLS: bool = false;
 
-const MAX_READONLY_PROMPT_BYTES: usize = 16_384;
-const MAX_WRITER_PROMPT_BYTES: usize = 65_536;
+/// Rust-side CLI readonly prompt cap (64 KiB); external host `protocol.mjs` may enforce a tighter cap.
+pub const CLI_READONLY_MAX_PROMPT_BYTES: usize = 65_536;
+pub const CLI_WRITER_MAX_PROMPT_BYTES: usize = 65_536;
+const MAX_READONLY_PROMPT_BYTES: usize = CLI_READONLY_MAX_PROMPT_BYTES;
+const MAX_WRITER_PROMPT_BYTES: usize = CLI_WRITER_MAX_PROMPT_BYTES;
 const MAX_CHILD_STREAM_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PROGRESS_LINE_BYTES: usize = 1024;
 const MAX_PROGRESS_LINE_SCRATCH_BYTES: usize = 4096;
@@ -1188,9 +1191,10 @@ mod tests {
         assert!(validate_cli_prompt("   \n\t ", false).is_err());
         assert!(validate_cli_prompt(" /help", false).is_err());
         assert!(validate_cli_prompt("hi\x07there", false).is_err());
-        assert!(validate_cli_prompt(&"a".repeat(MAX_READONLY_PROMPT_BYTES + 1), false).is_err());
-        assert!(validate_cli_prompt(&"a".repeat(MAX_READONLY_PROMPT_BYTES + 1), true).is_ok());
-        assert!(validate_cli_prompt(&"a".repeat(MAX_WRITER_PROMPT_BYTES + 1), true).is_err());
+        assert!(validate_cli_prompt(&"a".repeat(CLI_READONLY_MAX_PROMPT_BYTES), false).is_ok());
+        assert!(validate_cli_prompt(&"a".repeat(CLI_READONLY_MAX_PROMPT_BYTES + 1), false).is_err());
+        assert!(validate_cli_prompt(&"a".repeat(CLI_WRITER_MAX_PROMPT_BYTES), true).is_ok());
+        assert!(validate_cli_prompt(&"a".repeat(CLI_WRITER_MAX_PROMPT_BYTES + 1), true).is_err());
 
         // Construct secret-like test fixtures dynamically to stay clean of static secret scanners.
         let bearer = format!("{} abc123", "Bearer");
