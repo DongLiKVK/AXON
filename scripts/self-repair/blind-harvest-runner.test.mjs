@@ -967,3 +967,61 @@ test('previousAttempts includes prior candidate patch on hidden failure without 
   assert.equal(parsed.maxPromptBytes, 60000);
   assert.equal(parsed.maxWaitMs, 360000);
 });
+
+test('runBlindHarvestTask falls back from expandedSource to problem.source on L0 secret guard rejection', async () => {
+  const seenPrompts = [];
+  const mcpCaller = async ({ tool, args }) => {
+    if (tool === 'axon_dispatch') {
+      seenPrompts.push(args.prompt);
+      if (seenPrompts.length === 1) {
+        throw new Error('outbound payload blocked by L0 secret guard (1 hit(s): ["authorization_header"])');
+      }
+      return { jobId: 'job_l0_fb_ok' };
+    }
+    if (tool === 'axon_wait') {
+      return {
+        ready: [{
+          jobId: 'job_l0_fb_ok',
+          status: 'completed',
+          slotId: 'slot-ok',
+          model: 'm1',
+          fullText: '{"file":"scripts/a.mjs","before":"return 0;","after":"return 1;"}',
+        }],
+      };
+    }
+    throw new Error(`unexpected tool: ${tool}`);
+  };
+
+  const res = await runBlindHarvestTask({
+    taskMeta: { taskId: 'l0-fb-1', tier: 'single_file', crossCrate: false },
+    problem: {
+      taskId: 'l0-fb-1',
+      tier: 'single_file',
+      crossCrate: false,
+      symptom: 'wrong return value',
+      allowFiles: ['scripts/a.mjs'],
+      source: 'export function f() { return 0; }\n',
+    },
+    hidden: {
+      commitSha: '1234567890abcdef1234567890abcdef12345678',
+      parentSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      testFiles: [],
+      hiddenTestNames: [],
+    },
+    maxCostTier: 'free_pool',
+    maxPromptBytes: 15_800,
+    mcpCaller,
+    sourceLoader: () => ({
+      'scripts/a.mjs': 'export const AUTH_LINE = "header-context-only";\nexport function f() { return 0; }\n',
+    }),
+    verifier: async () => ({ publicPassed: true, hiddenPassed: true, stage: 'hidden_node_test' }),
+  });
+
+  assert.equal(res.passed, true);
+  assert.equal(res.firstHit, true);
+  assert.equal(res.leakGuardBlocked, false);
+  assert.equal(seenPrompts.length, 2);
+  assert.ok(seenPrompts[0].includes('AUTH_LINE'));
+  assert.ok(!seenPrompts[1].includes('AUTH_LINE'));
+  assert.ok(seenPrompts[1].includes('export function f() { return 0; }'));
+});

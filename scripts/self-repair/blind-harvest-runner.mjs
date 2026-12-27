@@ -25,7 +25,8 @@ const DEFAULT_MAX_SEMANTIC_ATTEMPTS = 2;
 const DEFAULT_MAX_SLOT_RETRIES = 5;
 const SOFT_EXCLUDE_THRESHOLD = 2;
 const SOFT_EXCLUDE_CODES = new Set(['empty_output', 'no_answer', 'slot_timeout', 'lan_gpu_offline']);
-const DEFAULT_MAX_PROMPT_BYTES = 60_000;
+const DEFAULT_MAX_PROMPT_BYTES = 15_800;
+const PRE_DISPATCH_FALLBACK_RE = /outbound payload blocked by L0 secret guard|prompt exceeds \d+ UTF-8 bytes/i;
 const DEFAULT_WAIT_TIMEOUT_MS = 120_000;
 const DEFAULT_MAX_WAIT_MS = 360_000;
 const DEFAULT_TIMEOUT_MS = 180_000;
@@ -643,6 +644,19 @@ export function buildHarvestRepairPrompt(problem, {
   );
 
   const prefix = headerLines.join('\n') + '\n';
+  if (
+    Array.isArray(previousAttempts)
+    && previousAttempts.length > 0
+    && Buffer.byteLength(prefix, 'utf8') > maxPromptBytes - 1_500
+  ) {
+    return buildHarvestRepairPrompt(problem, {
+      feedback,
+      formatRepairError,
+      maxPromptBytes,
+      sourceTextOverride,
+      previousAttempts: [],
+    });
+  }
   const remainingBytes = Math.max(256, maxPromptBytes - Buffer.byteLength(prefix, 'utf8'));
   const rawSource = sourceTextOverride !== null && sourceTextOverride !== undefined
     ? String(sourceTextOverride)
@@ -1134,7 +1148,7 @@ export async function runBlindHarvestTask({
   const expandedSource = buildExpandedPreFixSource(
     problem,
     sourceFilesMap,
-    Math.max(2_400, maxPromptBytes - 8_000),
+    Math.max(2_400, maxPromptBytes - 2_000),
   );
   const runVerifier = verifier ?? ((args) => verifyHarvestCandidateInTempRepo(args));
 
@@ -1148,6 +1162,7 @@ export async function runBlindHarvestTask({
   const attempts = [];
   const previousAttempts = [];
   const allSlotRotations = [];
+  let useExpandedSource = true;
   let formatRetriesUsed = 0;
   let semanticAttemptsUsed = 0;
   let feedback = null;
@@ -1208,77 +1223,93 @@ export async function runBlindHarvestTask({
     semanticAttemptsUsed = sem;
     const route = resolveAttemptRoute(sem);
     if (route.isEscalated) escalated = true;
-    const promptRes = buildSafeRepairPrompt({
-      problem,
-      hidden,
-      expandedSource,
-      previousAttempts,
-      feedback,
-      maxPromptBytes,
-    });
-    if (!promptRes.ok) {
-      return {
-        taskId,
-        tier,
-        crossCrate,
-        outcome: 'leak_blocked',
-        leakGuardBlocked: true,
-        passed: false,
-        firstHit: false,
-        hiddenPassed: false,
-        formatRetriesUsed,
-        semanticAttemptsUsed,
-        slotRotations: allSlotRotations,
-        reason: promptRes.reason,
-        attempts,
-        elapsedMs: Date.now() - startedAt,
-      };
-    }
-    const prompt = promptRes.prompt;
 
-    let dispatched;
-    try {
-      if (route.tier !== 'free_pool') paidDispatches++;
-      dispatched = await dispatchBlindAttempt({
-        prompt,
-        mcpUrl,
-        auth,
-        maxCostTier: route.tier,
-        model: route.model,
-        slotId: route.slotId,
-        excludeSlots: route.excludeSlots,
-        excludeModels: route.excludeModels,
-        maxSlotRetries,
-        workspaceKey: resolve(repoPath),
-        title: `blind-harvest-${taskId}-s${sem}`,
-        waitTimeoutMs,
-        maxWaitMs,
-        mcpCaller,
+    let dispatched = null;
+    let dispatchFailed = false;
+    for (let preFallback = 0; preFallback < 2; preFallback++) {
+      const promptRes = buildSafeRepairPrompt({
+        problem,
+        hidden,
+        expandedSource: useExpandedSource ? expandedSource : null,
+        previousAttempts,
+        feedback,
+        maxPromptBytes,
       });
-    } catch (err) {
-      if (err?.code === 'slot_unavailable') {
-        if (Array.isArray(err.slotRotations)) allSlotRotations.push(...err.slotRotations);
-        if (Array.isArray(err.excludedSlots)) {
-          for (const s of err.excludedSlots) recordExcludedSlot(taskExcludeSlots, s);
+      if (!promptRes.ok) {
+        return {
+          taskId,
+          tier,
+          crossCrate,
+          outcome: 'leak_blocked',
+          leakGuardBlocked: true,
+          passed: false,
+          firstHit: false,
+          hiddenPassed: false,
+          formatRetriesUsed,
+          semanticAttemptsUsed,
+          slotRotations: allSlotRotations,
+          reason: promptRes.reason,
+          attempts,
+          elapsedMs: Date.now() - startedAt,
+        };
+      }
+      const prompt = promptRes.prompt;
+
+      try {
+        if (route.tier !== 'free_pool') paidDispatches++;
+        dispatched = await dispatchBlindAttempt({
+          prompt,
+          mcpUrl,
+          auth,
+          maxCostTier: route.tier,
+          model: route.model,
+          slotId: route.slotId,
+          excludeSlots: route.excludeSlots,
+          excludeModels: route.excludeModels,
+          maxSlotRetries,
+          workspaceKey: resolve(repoPath),
+          title: `blind-harvest-${taskId}-s${sem}`,
+          waitTimeoutMs,
+          maxWaitMs,
+          mcpCaller,
+        });
+        break;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (useExpandedSource && PRE_DISPATCH_FALLBACK_RE.test(errMsg)) {
+          useExpandedSource = false;
+          if (route.tier !== 'free_pool') paidDispatches--;
+          continue;
+        }
+        if (err?.code === 'slot_unavailable') {
+          if (Array.isArray(err.slotRotations)) allSlotRotations.push(...err.slotRotations);
+          if (Array.isArray(err.excludedSlots)) {
+            for (const s of err.excludedSlots) recordExcludedSlot(taskExcludeSlots, s);
+          }
+          finalOutcome = 'slot_unavailable';
+          finalReason = err.message;
+          attempts.push({
+            semanticAttempt: sem,
+            kind: 'semantic',
+            outcome: 'slot_unavailable',
+            error: err.message,
+          });
+          dispatchFailed = true;
+          break;
         }
         finalOutcome = 'slot_unavailable';
-        finalReason = err.message;
+        finalReason = errMsg;
         attempts.push({
           semanticAttempt: sem,
           kind: 'semantic',
           outcome: 'slot_unavailable',
-          error: err.message,
+          error: finalReason,
         });
+        dispatchFailed = true;
         break;
       }
-      finalOutcome = 'slot_unavailable';
-      finalReason = err instanceof Error ? err.message : String(err);
-      attempts.push({
-        semanticAttempt: sem,
-        kind: 'semantic',
-        outcome: 'slot_unavailable',
-        error: finalReason,
-      });
+    }
+    if (dispatchFailed || !dispatched) {
       break;
     }
 
@@ -1317,7 +1348,7 @@ export async function runBlindHarvestTask({
       const repairPromptRes = buildSafeRepairPrompt({
         problem,
         hidden,
-        expandedSource,
+        expandedSource: useExpandedSource ? expandedSource : null,
         previousAttempts: [],
         feedback: null,
         formatRepairError: patchRes.errorCode,
