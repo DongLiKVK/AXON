@@ -85,13 +85,14 @@ pub(super) fn apply_reconcile_diag_to_job(
 pub(super) fn retry_tool_spec() -> Value {
     json!({
         "name": "axon_retry",
-        "description": "Incrementally retry a failed writer job reusing its retained failed worktree edits, folding failure diagnostics via output_fold, and excluding the failed slot by default. Locks maxCostTier to free_pool by default.",
+        "description": "Incrementally retry a failed writer job reusing its retained failed worktree edits, folding failure diagnostics via output_fold, and excluding the failed slot by default. Set allowCompleted=true with a non-empty hint to incrementally refine a completed writer job's retained worktree (defaults excludeFailedSlot to false). Locks maxCostTier to free_pool by default.",
         "inputSchema": {
             "type": "object",
             "required": ["jobId"],
             "properties": {
                 "jobId": { "type": "string", "minLength": 1 },
                 "hint": { "type": "string" },
+                "allowCompleted": { "type": "boolean", "default": false, "description": "Allow incremental review refinement reusing a completed writer job's retained worktree (requires non-empty hint; defaults excludeFailedSlot to false unless explicitly passed)." },
                 "excludeFailedSlot": { "type": "boolean", "default": true },
                 "slotId": { "type": "string", "minLength": 1, "description": "Optional exact endpoint or CLI slot ID pin for retry/escalation; never overrides maxCostTier." },
                 "maxCostTier": { "type": "string", "enum": ["free_pool", "paid_low", "paid_mid", "paid_high"], "default": "free_pool" },
@@ -123,10 +124,19 @@ pub(super) fn retry_tool_spec() -> Value {
     })
 }
 
-fn load_failed_writer_meta(
+struct LoadedRetryJob {
+    meta: WriterRetryMeta,
+    fallback_error: String,
+    is_completed: bool,
+    retained_worktree: Option<PathBuf>,
+    previous_slot_id: Option<String>,
+}
+
+fn load_retry_writer_meta(
     state: &DaemonState,
     parent_job_id: &str,
-) -> Result<(WriterRetryMeta, String), String> {
+    allow_completed: bool,
+) -> Result<LoadedRetryJob, String> {
     let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
     let job = jobs
         .map
@@ -135,25 +145,76 @@ fn load_failed_writer_meta(
     if job.role != "writer" {
         return Err(format!("job `{parent_job_id}` is not a writer job"));
     }
-    if job.status != "failed" {
-        return Err(format!(
-            "job `{parent_job_id}` is not failed (status={})",
-            job.status
-        ));
-    }
+    let is_completed = match job.status {
+        "failed" => false,
+        "completed" if allow_completed => true,
+        _ => {
+            return Err(format!(
+                "job `{parent_job_id}` is not failed (status={})",
+                job.status
+            ));
+        }
+    };
     let meta = job
         .retry_meta
         .as_deref()
         .cloned()
         .ok_or_else(|| format!("job `{parent_job_id}` has no retry metadata"))?;
-    Ok((meta, job.error.clone().unwrap_or_default()))
+    let (retained_worktree, previous_slot_id) = if is_completed {
+        if !meta.keep_worktree {
+            return Err(format!(
+                "completed job `{parent_job_id}` has keepWorktree=false; no retained worktree available"
+            ));
+        }
+        let wt = job.worktree_path.clone().or_else(|| {
+            job.result
+                .as_ref()
+                .and_then(|r| r.pointer("/worktree/worktreePath"))
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+        });
+        let slot = job.slot_id.clone().or_else(|| {
+            job.result
+                .as_ref()
+                .and_then(|r| r.get("slotId"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+        (wt, slot)
+    } else {
+        (meta.failed_worktree_path.clone(), meta.failed_slot_id.clone())
+    };
+    Ok(LoadedRetryJob {
+        meta,
+        fallback_error: job.error.clone().unwrap_or_default(),
+        is_completed,
+        retained_worktree,
+        previous_slot_id,
+    })
+}
+
+fn build_completed_refine_prompt(original_prompt: &str, review_hint: &str) -> String {
+    let mut parts = vec![original_prompt.trim().to_string()];
+    parts.push(
+        "## Incremental Review Refinement Context\n\
+         当前 worktree 已包含上一轮通过验证的改动，请严格按主控 Review 意见做增量微调，保留既有通过逻辑。\n\
+         Your workspace has been pre-seeded with the verified edits from the previous completed attempt. \
+         Apply only the requested incremental review adjustments and preserve all existing passing logic."
+            .to_string(),
+    );
+    parts.push(format!(
+        "### Lead Review Instructions\n{}",
+        review_hint.trim()
+    ));
+    parts.join("\n\n")
 }
 
 fn apply_retry_overrides(
     args: &Value,
     meta: &mut WriterRetryMeta,
     requested_tier: CostTier,
-    exclude_failed_slot: bool,
+    exclude_previous_slot: bool,
+    previous_slot_id: Option<&str>,
 ) -> Result<(), String> {
     if let Some(vcmd) = args
         .get("verifyCommand")
@@ -191,11 +252,11 @@ fn apply_retry_overrides(
         meta.keep_failed_worktree = Some(kf);
     }
     meta.max_cost_tier = requested_tier;
-    if exclude_failed_slot
-        && let Some(ref failed_slot) = meta.failed_slot_id
-        && !meta.exclude_slots.iter().any(|s| s == failed_slot)
+    if exclude_previous_slot
+        && let Some(prev_slot) = previous_slot_id
+        && !meta.exclude_slots.iter().any(|s| s == prev_slot)
     {
-        meta.exclude_slots.push(failed_slot.clone());
+        meta.exclude_slots.push(prev_slot.to_string());
     }
     let explicit_slot = args
         .get("slotId")
@@ -206,10 +267,81 @@ fn apply_retry_overrides(
     if let Some(pin) = explicit_slot {
         meta.exclude_slots.retain(|s| !s.eq_ignore_ascii_case(&pin));
         meta.slot_id = Some(pin);
-    } else if exclude_failed_slot {
+    } else if exclude_previous_slot {
         meta.slot_id = None;
     }
     Ok(())
+}
+
+fn resolve_failed_retry_seed(
+    meta: &WriterRetryMeta,
+    parent_job_id: &str,
+    retained_worktree: Option<&PathBuf>,
+) -> Result<Result<PathBuf, Value>, String> {
+    let live_verdict = meta.reconciliation_verdict.or_else(|| {
+        meta.failed_worktree_path
+            .as_deref()
+            .and_then(crate::retry_support::read_writer_failure_diag)
+            .and_then(|d| d.reconciliation_verdict)
+    });
+    match live_verdict {
+        Some(crate::write_receipt_reconcile::WriteReceiptVerdict::Indeterminate) => {
+            return Err(format!(
+                "cannot retry job `{parent_job_id}`: external write receipt status is indeterminate (needs verification); blind retry is forbidden"
+            ));
+        }
+        Some(crate::write_receipt_reconcile::WriteReceiptVerdict::AlreadyCommitted) => {
+            return Ok(Err(json!({
+                "ok": true,
+                "skipped": true,
+                "parentJobId": parent_job_id,
+                "excludedSlots": [],
+                "status": "already_committed",
+                "reason": "write already confirmed committed in ledger; skipping duplicate retry"
+            })));
+        }
+        Some(crate::write_receipt_reconcile::WriteReceiptVerdict::ConfirmedNotApplied) | None => {}
+    }
+    let now_ms = wall_now_ms();
+    if let Some(exp) = meta.failed_worktree_expires_ms
+        && exp <= now_ms
+    {
+        return Err(format!(
+            "retained failed worktree for `{parent_job_id}` has expired"
+        ));
+    }
+    let seed = retained_worktree
+        .cloned()
+        .filter(|p| p.is_dir())
+        .ok_or_else(|| format!("no retained failed worktree available for `{parent_job_id}`"))?;
+    Ok(Ok(seed))
+}
+
+fn build_failed_retry_prompt_and_error(
+    state: &DaemonState,
+    meta: &WriterRetryMeta,
+    fallback_error: &str,
+    hint: Option<&str>,
+) -> (String, String) {
+    let raw_failure = meta
+        .verify_output
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback_error);
+    let should_fold = state
+        .policy_profile
+        .snapshot()
+        .profile
+        .should_fold_output(raw_failure);
+    let folded = if !should_fold {
+        raw_failure.to_string()
+    } else if let Some(ref folder) = state.hooks.output_folder {
+        folder(raw_failure, meta.verify_command.as_deref())
+    } else {
+        fold_failure_output_fallback(raw_failure, meta.verify_command.as_deref())
+    };
+    let prompt = build_retry_prompt(&meta.prompt, &folded, &[], hint);
+    (folded, prompt)
 }
 
 pub(super) fn tool_retry(args: &Value, state: &Arc<DaemonState>) -> Result<Value, String> {
@@ -223,10 +355,11 @@ pub(super) fn tool_retry(args: &Value, state: &Arc<DaemonState>) -> Result<Value
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "axon_retry requires non-empty jobId".to_string())?
         .to_string();
-    let exclude_failed_slot = args
-        .get("excludeFailedSlot")
+    let allow_completed = args
+        .get("allowCompleted")
         .and_then(Value::as_bool)
-        .unwrap_or(true);
+        .unwrap_or(false);
+    let explicit_exclude_slot = args.get("excludeFailedSlot").and_then(Value::as_bool);
     let hint = args
         .get("hint")
         .and_then(Value::as_str)
@@ -249,69 +382,49 @@ pub(super) fn tool_retry(args: &Value, state: &Arc<DaemonState>) -> Result<Value
         ));
     }
 
-    let (mut meta, fallback_err) = load_failed_writer_meta(state, &parent_job_id)?;
-    let live_verdict = meta.reconciliation_verdict.or_else(|| {
-        meta.failed_worktree_path
-            .as_deref()
-            .and_then(crate::retry_support::read_writer_failure_diag)
-            .and_then(|d| d.reconciliation_verdict)
-    });
-    match live_verdict {
-        Some(crate::write_receipt_reconcile::WriteReceiptVerdict::Indeterminate) => {
+    let loaded = load_retry_writer_meta(state, &parent_job_id, allow_completed)?;
+    let exclude_previous_slot = explicit_exclude_slot.unwrap_or(!loaded.is_completed);
+    let mut meta = loaded.meta;
+    let seed_wt = if loaded.is_completed {
+        if hint.is_none() {
             return Err(format!(
-                "cannot retry job `{parent_job_id}`: external write receipt status is indeterminate (needs verification); blind retry is forbidden"
+                "axon_retry with allowCompleted=true on completed job `{parent_job_id}` requires non-empty `hint`"
             ));
         }
-        Some(crate::write_receipt_reconcile::WriteReceiptVerdict::AlreadyCommitted) => {
-            return Ok(json!({
-                "ok": true,
-                "skipped": true,
-                "parentJobId": parent_job_id,
-                "excludedSlots": [],
-                "status": "already_committed",
-                "reason": "write already confirmed committed in ledger; skipping duplicate retry"
-            }));
-        }
-        Some(crate::write_receipt_reconcile::WriteReceiptVerdict::ConfirmedNotApplied) | None => {}
-    }
-    let now_ms = wall_now_ms();
-    if let Some(exp) = meta.failed_worktree_expires_ms
-        && exp <= now_ms
-    {
-        return Err(format!(
-            "retained failed worktree for `{parent_job_id}` has expired"
-        ));
-    }
-    let failed_wt = meta
-        .failed_worktree_path
-        .clone()
-        .filter(|p| p.is_dir())
-        .ok_or_else(|| format!("no retained failed worktree available for `{parent_job_id}`"))?;
-
-    apply_retry_overrides(args, &mut meta, requested_tier, exclude_failed_slot)?;
-    let raw_failure = meta
-        .verify_output
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(fallback_err.as_str());
-    let should_fold = state
-        .policy_profile
-        .snapshot()
-        .profile
-        .should_fold_output(raw_failure);
-    let folded_error = if !should_fold {
-        raw_failure.to_string()
-    } else if let Some(ref folder) = state.hooks.output_folder {
-        folder(raw_failure, meta.verify_command.as_deref())
+        loaded
+            .retained_worktree
+            .clone()
+            .filter(|p| p.is_dir())
+            .ok_or_else(|| {
+                format!("no retained completed worktree available for `{parent_job_id}`")
+            })?
     } else {
-        fold_failure_output_fallback(raw_failure, meta.verify_command.as_deref())
+        match resolve_failed_retry_seed(&meta, &parent_job_id, loaded.retained_worktree.as_ref())? {
+            Ok(seed) => seed,
+            Err(skipped) => return Ok(skipped),
+        }
+    };
+
+    apply_retry_overrides(
+        args,
+        &mut meta,
+        requested_tier,
+        exclude_previous_slot,
+        loaded.previous_slot_id.as_deref(),
+    )?;
+    let (folded_error, retry_prompt) = if loaded.is_completed {
+        (
+            String::new(),
+            build_completed_refine_prompt(&meta.prompt, hint.as_deref().unwrap_or_default()),
+        )
+    } else {
+        build_failed_retry_prompt_and_error(state, &meta, &loaded.fallback_error, hint.as_deref())
     };
     let excluded_slots = meta.exclude_slots.clone();
-    let retry_prompt = build_retry_prompt(&meta.prompt, &folded_error, &[], hint.as_deref());
     let mut resp = dispatch_writer_from_retry(
         state,
         meta,
-        failed_wt,
+        seed_wt,
         retry_prompt,
         folded_error,
         hint,
@@ -478,5 +591,146 @@ mod tests {
         assert_eq!(skipped["ok"], true);
         assert_eq!(skipped["skipped"], true);
         assert_eq!(skipped["status"], "already_committed");
+    }
+
+    fn insert_completed_job(
+        state: &DaemonState,
+        job_id: &str,
+        keep_worktree: bool,
+        wt_path: Option<PathBuf>,
+        slot_id: Option<&str>,
+    ) {
+        let now = wall_now_ms();
+        let mut meta = make_failed_meta(wt_path.clone().unwrap_or_default(), None);
+        meta.keep_worktree = keep_worktree;
+        let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.insert(DaemonJob {
+            job_id: job_id.into(),
+            role: "writer",
+            title: job_id.into(),
+            status: "completed",
+            stage: "completed".into(),
+            slot_id: slot_id.map(str::to_string),
+            slot_display_name: None,
+            family: None,
+            model: None,
+            cost_tier: Some("free_pool".into()),
+            backend_kind: None,
+            result: Some(json!({"slotId": slot_id})),
+            error: None,
+            workspace_root: wt_path.clone(),
+            owned_files: vec!["a.rs".into()],
+            worktree_path: wt_path,
+            enqueued_at_ms: now,
+            started_at_ms: Some(now),
+            queue_wait_ms: 0,
+            finished_at_ms: Some(now),
+            stage_changed_at_ms: now,
+            last_activity_at_ms: now,
+            tool_calls: 0,
+            last_tool_name: None,
+            stream_bytes: 0,
+            heartbeat_count: 0,
+            last_event: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel_requested_at_ms: None,
+            retry_meta: Some(Box::new(meta)),
+            blocking_state: None,
+            blocking_reason: None,
+            archived: false,
+            swarm_id: None,
+            parent_job_id: None,
+            prefill_elapsed_ms: None,
+            estimated_context_tokens: None,
+            warnings: Vec::new(),
+        });
+    }
+
+    #[test]
+    fn allow_completed_false_rejects_completed_job() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_test_state(&tmp);
+        let wt = tmp.path().join("kept-wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        insert_completed_job(&state, "job-done", true, Some(wt), Some("slot-ok"));
+
+        let err_default = tool_retry(&json!({"jobId": "job-done", "hint": "tweak"}), &state)
+            .unwrap_err();
+        assert!(err_default.contains("is not failed (status=completed)"));
+
+        let err_false = tool_retry(
+            &json!({"jobId": "job-done", "allowCompleted": false, "hint": "tweak"}),
+            &state,
+        )
+        .unwrap_err();
+        assert!(err_false.contains("is not failed (status=completed)"));
+    }
+
+    #[test]
+    fn allow_completed_true_requires_hint_and_existing_worktree() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_test_state(&tmp);
+        let wt = tmp.path().join("kept-wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        insert_completed_job(&state, "job-ok", true, Some(wt), Some("slot-ok"));
+        insert_completed_job(&state, "job-no-keep", false, None, Some("slot-ok"));
+        insert_completed_job(
+            &state,
+            "job-missing-wt",
+            true,
+            Some(tmp.path().join("gone")),
+            Some("slot-ok"),
+        );
+
+        let missing_hint = tool_retry(
+            &json!({"jobId": "job-ok", "allowCompleted": true}),
+            &state,
+        )
+        .unwrap_err();
+        assert!(missing_hint.contains("requires non-empty `hint`"));
+
+        let blank_hint = tool_retry(
+            &json!({"jobId": "job-ok", "allowCompleted": true, "hint": "   "}),
+            &state,
+        )
+        .unwrap_err();
+        assert!(blank_hint.contains("requires non-empty `hint`"));
+
+        let no_keep = tool_retry(
+            &json!({"jobId": "job-no-keep", "allowCompleted": true, "hint": "fix"}),
+            &state,
+        )
+        .unwrap_err();
+        assert!(no_keep.contains("keepWorktree=false"));
+
+        let gone = tool_retry(
+            &json!({"jobId": "job-missing-wt", "allowCompleted": true, "hint": "fix"}),
+            &state,
+        )
+        .unwrap_err();
+        assert!(gone.contains("no retained completed worktree"));
+    }
+
+    #[test]
+    fn completed_refine_prompt_contains_review_guidance_and_schema_exposes_allow_completed() {
+        let spec = retry_tool_spec();
+        assert_eq!(
+            spec["inputSchema"]["properties"]["allowCompleted"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            spec["inputSchema"]["properties"]["allowCompleted"]["default"],
+            false
+        );
+        assert_eq!(
+            spec["inputSchema"]["properties"]["maxCostTier"]["default"],
+            "free_pool"
+        );
+
+        let prompt = build_completed_refine_prompt("base task", "tighten error check");
+        assert!(prompt.contains("base task"));
+        assert!(prompt.contains("当前 worktree 已包含上一轮通过验证的改动"));
+        assert!(prompt.contains("请严格按主控 Review 意见做增量微调，保留既有通过逻辑"));
+        assert!(prompt.contains("tighten error check"));
     }
 }
