@@ -121,7 +121,7 @@
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
       "file_count": 84,
-      "prod_lines": 43798,
+      "prod_lines": 43804,
       "protected_tests": [
         "crates/axon-pool/tests/adaptive_admission_v3.rs",
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
@@ -3929,7 +3929,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 830,
+      "budget_headroom": 824,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3943,7 +3943,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/policy_profile.rs",
-      "prod_lines": 370,
+      "prod_lines": 376,
       "protected_tests": [
         "crates/axon-pool/tests/policy_profile_api_s2.rs"
       ],

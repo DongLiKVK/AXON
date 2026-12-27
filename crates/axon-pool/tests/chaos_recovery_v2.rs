@@ -19,8 +19,8 @@ use axon_pool::http::post_openai_chat_with_stream;
 use axon_pool::staging::{commit_wave_to_staging, init_staging_ref, ref_exists};
 use axon_pool::{
     IsolatedWorktree, MergeLandingOutcome, MergeLandingRequest, PoolError, PoolLedger,
-    RepoMergeQueueRegistry, WaveLeaseAcquisition, default_protected_branches,
-    land_staging_mission, sweep_abandoned_writer_worktrees,
+    RepoMergeQueueRegistry, WaveLeaseAcquisition, default_protected_branches, land_staging_mission,
+    sweep_abandoned_writer_worktrees,
 };
 use axon_provider::ChatMessage;
 use axon_store::{CrashHook, CrashStage, ManagedJobRecord, ManagedJobStatus, SqliteStore};
@@ -267,7 +267,10 @@ fn chaos_sqlite_write_tx_fault_rollback() {
             ro.acquire_wave_leases_atomic(&repo_root, &["x.rs".into()], "m-ro", 0, "ep-1", 1_400)
                 .is_err()
         );
-        assert!(ro.enqueue_task("run-crash", "t-ro", 0, 1, None, 1_400).is_err());
+        assert!(
+            ro.enqueue_task("run-crash", "t-ro", 0, 1, None, 1_400)
+                .is_err()
+        );
         assert!(
             ro.register_managed_job(&ManagedJobRecord {
                 run_id: "run-ro".into(),
@@ -288,7 +291,8 @@ fn chaos_sqlite_write_tx_fault_rollback() {
     let lock_path = db_path.clone();
     let blocker = thread::spawn(move || {
         let conn = Connection::open(&lock_path).expect("open lock conn");
-        conn.execute_batch("BEGIN EXCLUSIVE;").expect("begin exclusive");
+        conn.execute_batch("BEGIN EXCLUSIVE;")
+            .expect("begin exclusive");
         thread::sleep(Duration::from_millis(150));
         conn.execute_batch("ROLLBACK;").expect("rollback");
     });
@@ -316,7 +320,14 @@ fn chaos_corrupted_worktree_lock_and_dangling_metadata() {
     let wt_stage_str = wt_stage.to_string_lossy().into_owned();
     git_cmd(
         &repo_root,
-        &["worktree", "add", "--detach", "--quiet", &wt_stage_str, &base_head],
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            "--quiet",
+            &wt_stage_str,
+            &base_head,
+        ],
     );
     fs::write(wt_stage.join("a.txt"), "staged-change\n").expect("edit staged a.txt");
     commit_wave_to_staging(
@@ -328,7 +339,10 @@ fn chaos_corrupted_worktree_lock_and_dangling_metadata() {
         "wave with locked main index",
     )
     .expect("commit staging wave");
-    git_cmd(&repo_root, &["worktree", "remove", "--force", &wt_stage_str]);
+    git_cmd(
+        &repo_root,
+        &["worktree", "remove", "--force", &wt_stage_str],
+    );
 
     let main_index_lock = repo_root.join(".git").join("index.lock");
     fs::write(&main_index_lock, b"stale-lock").expect("write stale main index.lock");
@@ -361,9 +375,18 @@ fn chaos_corrupted_worktree_lock_and_dangling_metadata() {
         Ok(other) => panic!("expected safe fallback or error under index.lock, got {other:?}"),
     }
     let head_after_lock = git_cmd(&repo_root, &["rev-parse", "--verify", "HEAD^{commit}"]);
-    assert_eq!(head_after_lock, base_head, "main HEAD must not move under stale lock");
-    assert_eq!(fs::read_to_string(repo_root.join("a.txt")).unwrap(), "base-a\n");
-    assert_eq!(fs::read_to_string(repo_root.join("keep.txt")).unwrap(), "keep-me\n");
+    assert_eq!(
+        head_after_lock, base_head,
+        "main HEAD must not move under stale lock"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_root.join("a.txt")).unwrap(),
+        "base-a\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_root.join("keep.txt")).unwrap(),
+        "keep-me\n"
+    );
     fs::remove_file(&main_index_lock).expect("remove stale main index.lock");
 
     // 2b. Stale lock inside linked worktree gitdir + dangling .git/worktrees metadata + dead-owner sweep.
@@ -387,8 +410,11 @@ fn chaos_corrupted_worktree_lock_and_dangling_metadata() {
     let mut stamp: serde_json::Value =
         serde_json::from_slice(&fs::read(&stamp_path).expect("read stamp")).expect("parse stamp");
     stamp["ownerPid"] = serde_json::json!(guaranteed_dead_pid());
-    fs::write(&stamp_path, serde_json::to_vec(&stamp).expect("encode stamp"))
-        .expect("rewrite stamp");
+    fs::write(
+        &stamp_path,
+        serde_json::to_vec(&stamp).expect("encode stamp"),
+    )
+    .expect("rewrite stamp");
 
     // Inject stale index.lock into linked worktree gitdir.
     let wt_gitdir_raw = git_cmd(&wt_path, &["rev-parse", "--git-dir"]);
@@ -400,7 +426,10 @@ fn chaos_corrupted_worktree_lock_and_dangling_metadata() {
     fs::write(wt_gitdir.join("index.lock"), b"stale-wt-lock").expect("write wt index.lock");
 
     // Inject corrupted/dangling .git/worktrees/dangling-ghost metadata.
-    let dangling_dir = repo_root.join(".git").join("worktrees").join("dangling-ghost");
+    let dangling_dir = repo_root
+        .join(".git")
+        .join("worktrees")
+        .join("dangling-ghost");
     fs::create_dir_all(&dangling_dir).expect("create dangling meta dir");
     fs::write(
         dangling_dir.join("gitdir"),
@@ -409,11 +438,18 @@ fn chaos_corrupted_worktree_lock_and_dangling_metadata() {
     .expect("write dangling gitdir");
 
     let mut store = SqliteStore::open_in_memory().expect("open store");
-    let outcomes = sweep_abandoned_writer_worktrees(&mut store, &wt_base, std::process::id(), 3_000)
-        .expect("sweep abandoned");
+    let outcomes =
+        sweep_abandoned_writer_worktrees(&mut store, &wt_base, std::process::id(), 3_000)
+            .expect("sweep abandoned");
     assert_eq!(outcomes.len(), 1);
-    assert!(outcomes[0].worktree_removed, "abandoned locked worktree must be removed");
-    assert!(!wt_path.exists(), "abandoned worktree directory must be gone");
+    assert!(
+        outcomes[0].worktree_removed,
+        "abandoned locked worktree must be removed"
+    );
+    assert!(
+        !wt_path.exists(),
+        "abandoned worktree directory must be gone"
+    );
 
     // A fresh isolated worktree can still be created and main remains untouched.
     let fresh = IsolatedWorktree::create_for_owned(&repo_root, &wt_base, &["a.txt".to_string()])
@@ -423,8 +459,14 @@ fn chaos_corrupted_worktree_lock_and_dangling_metadata() {
 
     let head_final = git_cmd(&repo_root, &["rev-parse", "--verify", "HEAD^{commit}"]);
     assert_eq!(head_final, base_head);
-    assert_eq!(fs::read_to_string(repo_root.join("a.txt")).unwrap(), "base-a\n");
-    assert_eq!(fs::read_to_string(repo_root.join("keep.txt")).unwrap(), "keep-me\n");
+    assert_eq!(
+        fs::read_to_string(repo_root.join("a.txt")).unwrap(),
+        "base-a\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_root.join("keep.txt")).unwrap(),
+        "keep-me\n"
+    );
 }
 
 #[test]

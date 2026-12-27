@@ -4,7 +4,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
-use axon_store::{MissionCheckpointRow, QueueStatus, SqliteStore, StoreError, WaveLeaseAcquisition};
+use axon_store::{
+    MissionCheckpointRow, QueueStatus, SqliteStore, StoreError, WaveLeaseAcquisition,
+};
 
 const NUM_FILES: usize = 3;
 const NUM_MISSIONS: usize = 2;
@@ -629,7 +631,10 @@ fn sqlite_store_real_lease_and_recovery_cross_check() {
     let reaped_first = store.reap_stale_epoch_leases("epoch-2").expect("reap 1");
     assert_eq!(reaped_first, 2);
     let reaped_second = store.reap_stale_epoch_leases("epoch-2").expect("reap 2");
-    assert_eq!(reaped_second, 0, "reap_stale_epoch_leases must be idempotent");
+    assert_eq!(
+        reaped_second, 0,
+        "reap_stale_epoch_leases must be idempotent"
+    );
     let remaining = store
         .list_active_leases(Some(&repo_root))
         .expect("remaining");
@@ -746,5 +751,10 @@ fn repro_release_wave_leases_lacks_daemon_epoch_fence() {
 
     // Current daemon epoch-2 release removes its own lease cleanly.
     assert_eq!(store.release_wave_leases("m1", 0, "epoch-2").unwrap(), 1);
-    assert!(store.list_active_leases(Some(&repo_root)).unwrap().is_empty());
+    assert!(
+        store
+            .list_active_leases(Some(&repo_root))
+            .unwrap()
+            .is_empty()
+    );
 }

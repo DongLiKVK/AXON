@@ -99,7 +99,10 @@ fn budget_unknown_reconciled_decrements_pending_count_and_exits_reconciliation()
         .expect("mark unknown")
         .state;
     assert_eq!(s_unk.tasks["task-s1"].unknown_pending_reservations, 1);
-    assert_eq!(s_unk.tasks["task-s1"].phase, TaskPhase::ReconciliationPending);
+    assert_eq!(
+        s_unk.tasks["task-s1"].phase,
+        TaskPhase::ReconciliationPending
+    );
 
     let s_rec = s_unk
         .transition(

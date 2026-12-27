@@ -257,7 +257,13 @@ fn policy_profile_hotload_multistep_rollback_auth_and_methods() {
     assert_eq!(u3, 401);
 
     // Unsupported HTTP methods return 405.
-    let (m1, _, _) = http_req(daemon.port(), "DELETE", "/api/policy-profile", Some(tok), None);
+    let (m1, _, _) = http_req(
+        daemon.port(),
+        "DELETE",
+        "/api/policy-profile",
+        Some(tok),
+        None,
+    );
     assert_eq!(m1, 405);
     let (m2, _, _) = http_req(
         daemon.port(),

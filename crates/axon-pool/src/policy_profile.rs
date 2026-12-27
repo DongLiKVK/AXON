@@ -98,7 +98,13 @@ impl PolicyProfile {
             1.05,
             3.0,
         );
-        check_u64_range(&mut errors, "hedgeDelayMs", self.hedge_delay_ms, 6_000, 24_000);
+        check_u64_range(
+            &mut errors,
+            "hedgeDelayMs",
+            self.hedge_delay_ms,
+            6_000,
+            24_000,
+        );
         check_u64_range(
             &mut errors,
             "cooldownBaseMs",
