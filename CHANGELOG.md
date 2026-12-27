@@ -3,6 +3,34 @@
 All notable changes to **AXON Rust (`axon-rs`)** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-27
+
+Minor patch release shipping the resilience four-piece set, formal staging/lease verification, hot-reloadable scheduling policy profiles wired into live hot paths, self-repair mutation/blind-harvest tooling, and hardened Windows LPAC toolchain support.
+
+### Added
+- **Resilience Four-Piece Set (`axon-pool`, `axon-cli`, `axon-sandbox`, `axon-context`, `axon-bench`)**:
+  - `Light` / `Balanced` / `Full` `ResourceProfile` presets with `/api/resource-profile` live switching.
+  - Managed process tracking and standalone `axon emergency-stop` CLI with timestamp-fingerprinted termination.
+  - External write-receipt reconciliation with `Indeterminate` fail-closed retry blocking and `axon-context` revocation tombstones.
+  - `axon-bench` anti-leakage guard and misleading-experience reverse scoring in evolution archive/funnel scripts.
+- **Policy Profile Hot-Reload & Evolution Closed Loop (`axon-pool`, `scripts/evolution`)**:
+  - Authenticated `GET`/`PUT /api/policy-profile` and `POST /api/policy-profile/rollback` with canonical SHA-256 verification and atomic rollback.
+  - All 11 `PolicyProfile` parameters wired into live scheduler, cooldown, hedge, context, and `read_delta` hot paths (preserving explicit `pool.toml` `hedge = 0` precedence).
+  - `scripts/evolution/policy-evo.mjs` daemon apply/rollback client verified against live `:4771`.
+- **Formal Staging/Lease Verification & Self-Repair Factory**:
+  - `StagingLeaseModel.lean` (machine-checked Lean 4), Kani proofs, and `lease_staging_model_check` BFS model checking (`1,128` states / `7,875` edges), catching and fixing missing `daemon_epoch` fencing on `wave_file_leases`.
+  - Full-scope mutation rescan (`12/12` killed, `0%` escape rate) and git-history bug harvester + blind-repair runner (`scripts/self-repair/`) with zero-leak public diagnostic redaction, anchor-centered `15.8KB` pre-fix context, L0/size fallback, retry patch history, and multi-slot escalation.
+- **Multi-Vendor Billing Reconcilers & Dashboard Hub**:
+  - Day 1/Day 2 billing reconcilers, vendor ablation plans, cold-start onboarding regression tests, and three-domain dashboard hub (`140/170` ratified Stage 2 score).
+
+### Fixed
+- **Windows LPAC Sandbox Hardening (`axon-sandbox`, `axon-pool`, `axon-cli`)**:
+  - Added `WorkspaceExecError::AclLimitExceeded` returning structured `error_code = workspace_too_large_for_acl` (HTTP `400`, exit `2`, path-free message).
+  - Exposed verified host Git/Node/Python/Rust toolchains in LPAC `PATH` and trusted `NODE_OPTIONS` for `npm` execution.
+- **Reliability & CI**:
+  - Failed closed on truncated SSE EOF and aligned replay unbilled-release handling.
+  - Routed PR Windows CI checks to 3-shard `nextest` with capped threads and bounded heavy LPAC suites.
+
 ## [0.2.1] - 2026-12-27
 
 Patch release adding dual-architecture macOS release packaging, hardened cross-platform cold-start installers, per-call usage transparency APIs for the Soma client bridge, and scheduler/CI reliability fixes.

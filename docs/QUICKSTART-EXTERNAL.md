@@ -26,7 +26,7 @@ irm https://raw.githubusercontent.com/DongLiKVK/AXON/main/scripts/install.ps1 | 
 ```powershell
 # 离线本地包验证（不改系统 PATH，解压到指定目录）
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 `
-  -LocalArchive .\axon-v0.2.1-windows-x86_64.zip `
+  -LocalArchive .\axon-v0.2.2-windows-x86_64.zip `
   -InstallDir "$HOME\.axon-rs\bin" `
   -NoPathUpdate
 ```
@@ -43,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/DongLiKVK/AXON/main/scripts/install
 ```sh
 # 锁定版本并写入 PATH（macOS 默认 ~/.zshrc，Linux 默认 ~/.bashrc 或 ~/.profile）
 curl -fsSL https://raw.githubusercontent.com/DongLiKVK/AXON/main/scripts/install.sh | \
-  sh -s -- --version v0.2.1 --modify-path
+  sh -s -- --version v0.2.2 --modify-path
 
 # 指定安装目录且不修改 shell profile
 curl -fsSL https://raw.githubusercontent.com/DongLiKVK/AXON/main/scripts/install.sh | \
@@ -55,19 +55,19 @@ curl -fsSL https://raw.githubusercontent.com/DongLiKVK/AXON/main/scripts/install
 ```sh
 # macOS Apple Silicon (v0.2.1+ 双架构发布包)
 sh ./scripts/install.sh \
-  --local-archive ./axon-v0.2.1-macos-aarch64.tar.gz \
+  --local-archive ./axon-v0.2.2-macos-aarch64.tar.gz \
   --checksums ./SHA256SUMS.txt \
   --no-path-update
 
 # macOS Intel (v0.2.1+ 双架构发布包)
 sh ./scripts/install.sh \
-  --local-archive ./axon-v0.2.1-macos-x86_64.tar.gz \
+  --local-archive ./axon-v0.2.2-macos-x86_64.tar.gz \
   --checksums ./SHA256SUMS.txt \
   --no-path-update
 
 # Linux x86_64
 sh ./scripts/install.sh \
-  --local-archive ./axon-v0.2.1-linux-x86_64.tar.gz \
+  --local-archive ./axon-v0.2.2-linux-x86_64.tar.gz \
   --checksums ./SHA256SUMS.txt \
   --no-path-update
 ```
