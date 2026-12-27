@@ -6,8 +6,10 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -51,6 +53,9 @@ const FORBIDDEN_TICKET_FILES = Object.freeze([
 
 const DEFAULT_MAX_MUTANTS = 32;
 const DEFAULT_TIMEOUT_MS = 180_000;
+const DEFAULT_ALL_TIMEOUT_MS = 600_000;
+const MAX_LINE_DRIFT = 30;
+const SKIPPED_OVERLAY_SEGMENTS = new Set(['.git', 'target', '.local', 'node_modules']);
 
 const BOUNDARY_FLIP_MAP = Object.freeze({
   '<': '<=',
@@ -698,6 +703,50 @@ export function generateEscapeTicket(mutant, outcome) {
   };
 }
 
+function shouldSkipOverlayPath(relPath) {
+  const norm = normalizeRelPath(relPath);
+  if (!norm) return true;
+  return norm.split('/').some(seg => SKIPPED_OVERLAY_SEGMENTS.has(seg));
+}
+
+function overlayWorkingTreeChanges(repoPath, copyDir) {
+  const statusRes = spawnSync(
+    'git',
+    ['status', '--porcelain=v1', '-z', '--untracked-files=all'],
+    { cwd: repoPath, timeout: 60_000, maxBuffer: 16 << 20 },
+  );
+  if (statusRes.status !== 0 || !statusRes.stdout) {
+    return;
+  }
+  const entries = statusRes.stdout.toString('utf8').split('\0').filter(Boolean);
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.length < 4) continue;
+    const x = entry[0];
+    const y = entry[1];
+    const relPath = normalizeRelPath(entry.slice(3));
+    const isRenameOrCopy = x === 'R' || x === 'C' || y === 'R' || y === 'C';
+    const isRename = x === 'R' || y === 'R';
+    let oldPath = null;
+    if (isRenameOrCopy && i + 1 < entries.length) {
+      oldPath = normalizeRelPath(entries[++i]);
+    }
+    if (isRename && oldPath && !shouldSkipOverlayPath(oldPath)) {
+      rmSync(join(copyDir, oldPath), { recursive: true, force: true });
+    }
+    if (shouldSkipOverlayPath(relPath)) continue;
+    const src = join(repoPath, relPath);
+    const dst = join(copyDir, relPath);
+    const isDeleted = x === 'D' || y === 'D';
+    if (isDeleted || !existsSync(src)) {
+      rmSync(dst, { recursive: true, force: true });
+      continue;
+    }
+    mkdirSync(dirname(dst), { recursive: true });
+    cpSync(src, dst, { force: true });
+  }
+}
+
 function createIsolatedCopy(repoPath, workBaseDir) {
   mkdirSync(workBaseDir, { recursive: true });
   const copyDir = mkdtempSync(join(realpathSync(workBaseDir), 'axon-mut-'));
@@ -715,6 +764,7 @@ function createIsolatedCopy(repoPath, workBaseDir) {
         { input: archive.stdout, timeout: 60_000 },
       );
       if (unpack.status === 0) {
+        overlayWorkingTreeChanges(repoPath, copyDir);
         return copyDir;
       }
     }
@@ -728,6 +778,225 @@ function createIsolatedCopy(repoPath, workBaseDir) {
     },
   });
   return copyDir;
+}
+
+export function normalizeEquivalentMutants(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : (Array.isArray(raw?.equivalentMutants) ? raw.equivalentMutants : []);
+  return list
+    .filter(item => item && typeof item === 'object')
+    .map(item => ({
+      mutantId: item.mutantId ? String(item.mutantId) : null,
+      file: normalizeRelPath(item.file ?? item.targetFile ?? ''),
+      line: Number.isFinite(Number(item.line)) ? Number(item.line) : null,
+      operator: item.operator ? String(item.operator) : null,
+      reason: sanitizeTicketText(item.reason ?? ''),
+    }));
+}
+
+function findEquivalentAnnotation(mutant, equivalentList) {
+  if (!equivalentList.length) return null;
+  const relFile = normalizeRelPath(mutant.file);
+  for (const eq of equivalentList) {
+    if (eq.mutantId && eq.mutantId === mutant.mutantId) return eq;
+    if (
+      eq.file
+      && eq.file === relFile
+      && eq.line === mutant.line
+      && (!eq.operator || eq.operator === mutant.operator)
+    ) {
+      return eq;
+    }
+  }
+  return null;
+}
+
+function extractTicketsFromJson(parsed) {
+  if (Array.isArray(parsed)) return parsed;
+  if (parsed && typeof parsed === 'object') {
+    if (Array.isArray(parsed.escapeTickets)) return parsed.escapeTickets;
+    if (Array.isArray(parsed.results)) return parsed.results;
+    if (parsed.targetFile || parsed.file || parsed.mutantId) return [parsed];
+  }
+  throw new Error('Unsupported tickets JSON format');
+}
+
+export function loadTicketsFromPath(ticketsPath) {
+  const absPath = resolve(ticketsPath);
+  const st = statSync(absPath);
+  if (st.isDirectory()) {
+    const tickets = [];
+    const files = readdirSync(absPath)
+      .filter(name => name.endsWith('.json'))
+      .sort((a, b) => a.localeCompare(b));
+    for (const name of files) {
+      const parsed = JSON.parse(readFileSync(join(absPath, name), 'utf8'));
+      tickets.push(...extractTicketsFromJson(parsed));
+    }
+    return tickets;
+  }
+  const parsed = JSON.parse(readFileSync(absPath, 'utf8'));
+  return extractTicketsFromJson(parsed);
+}
+
+function matchCandidateForTicket(candidates, ticket) {
+  const ticketMutantId = ticket.mutantId
+    ?? (typeof ticket.ticketId === 'string' && ticket.ticketId.startsWith('esc-')
+      ? ticket.ticketId.slice(4)
+      : null);
+  const operator = ticket.operator ?? null;
+  const targetLine = Number.isFinite(Number(ticket.line)) ? Number(ticket.line) : null;
+  const before = ticket.mutantDiff?.before ?? ticket.before ?? null;
+  const after = ticket.mutantDiff?.after ?? ticket.after ?? null;
+
+  if (ticketMutantId) {
+    const byId = candidates.find(c => c.mutantId === ticketMutantId);
+    if (byId) return byId;
+  }
+
+  if (operator && before !== null && after !== null && targetLine !== null) {
+    const exact = candidates.find(
+      c => c.operator === operator
+        && c.before === before
+        && c.after === after
+        && c.line === targetLine,
+    );
+    if (exact) return exact;
+  }
+
+  if (operator && before !== null && after !== null) {
+    const drifted = candidates
+      .filter(c => c.operator === operator && c.before === before && c.after === after)
+      .map(c => ({ c, dist: targetLine === null ? 0 : Math.abs(c.line - targetLine) }))
+      .filter(x => targetLine === null || x.dist <= MAX_LINE_DRIFT)
+      .sort((a, b) => a.dist - b.dist || a.c.line - b.c.line);
+    if (drifted.length > 0) return drifted[0].c;
+  }
+
+  if (operator && targetLine !== null) {
+    const byOpLine = candidates.find(c => c.operator === operator && c.line === targetLine);
+    if (byOpLine) return byOpLine;
+
+    const driftedOp = candidates
+      .filter(c => c.operator === operator)
+      .map(c => ({ c, dist: Math.abs(c.line - targetLine) }))
+      .filter(x => x.dist <= MAX_LINE_DRIFT)
+      .sort((a, b) => a.dist - b.dist || a.c.line - b.c.line);
+    if (driftedOp.length > 0) return driftedOp[0].c;
+  }
+
+  return null;
+}
+
+export function planMutationsFromTickets({
+  repoPath = '.',
+  manifestPath = 'scripts/module_manifest.json',
+  ticketsPath,
+  crates = TARGET_CRATES,
+  verifyScope = 'crate',
+  maxMutants = null,
+} = {}) {
+  if (!ticketsPath) {
+    throw new Error('ticketsPath is required');
+  }
+  const absRepo = resolve(repoPath);
+  const absManifest = resolve(manifestPath);
+  const crateFilter = new Set(crates);
+  const { crateMap, moduleMap } = loadCrateVerifyMap(absManifest, { crates, verifyScope });
+  const rawTickets = loadTicketsFromPath(ticketsPath);
+
+  const discoveredByFile = new Map();
+  const selected = [];
+  const seenIds = new Set();
+  const unmatchedTickets = [];
+
+  for (const ticket of rawTickets) {
+    if (maxMutants !== null && selected.length >= maxMutants) break;
+    const relPath = normalizeRelPath(ticket?.targetFile ?? ticket?.file ?? '');
+    const crateName = ticket?.crate ?? moduleMap[relPath]?.crate ?? '';
+    if (!relPath || !crateName) {
+      unmatchedTickets.push({
+        ticketId: ticket?.ticketId ?? ticket?.mutantId ?? null,
+        targetFile: relPath,
+        reason: 'missing targetFile or crate',
+      });
+      continue;
+    }
+    if (crateFilter.size > 0 && !crateFilter.has(crateName)) {
+      continue;
+    }
+    const absFile = join(absRepo, relPath);
+    if (!existsSync(absFile)) {
+      unmatchedTickets.push({
+        ticketId: ticket?.ticketId ?? ticket?.mutantId ?? null,
+        targetFile: relPath,
+        line: ticket?.line ?? null,
+        operator: ticket?.operator ?? null,
+        reason: 'target file does not exist',
+      });
+      continue;
+    }
+
+    if (!discoveredByFile.has(relPath)) {
+      const mod = moduleMap[relPath];
+      const verifyCmd = verifyScope === 'all'
+        ? `cargo test --locked --offline -p ${crateName}`
+        : (mod?.fastVerifyCmd ?? crateMap[crateName]?.fastVerifyCmd ?? `cargo test --locked --offline -p ${crateName} --lib`);
+      const protectedTests = mod?.protectedTests ?? crateMap[crateName]?.protectedTests ?? [];
+      const sourceText = readFileSync(absFile, 'utf8');
+      discoveredByFile.set(
+        relPath,
+        discoverMutationsForSource(relPath, crateName, sourceText, verifyCmd, protectedTests),
+      );
+    }
+
+    const candidates = discoveredByFile.get(relPath);
+    const match = matchCandidateForTicket(candidates, ticket);
+    if (!match) {
+      unmatchedTickets.push({
+        ticketId: ticket?.ticketId ?? ticket?.mutantId ?? null,
+        targetFile: relPath,
+        line: ticket?.line ?? null,
+        operator: ticket?.operator ?? null,
+        reason: 'no matching mutation anchor found',
+      });
+      continue;
+    }
+    if (!seenIds.has(match.mutantId)) {
+      seenIds.add(match.mutantId);
+      selected.push(match);
+    }
+  }
+
+  const byCrate = {};
+  const byOperator = {};
+  for (const crate of crates) byCrate[crate] = 0;
+  for (const op of OPERATORS) byOperator[op] = 0;
+  for (const m of selected) {
+    byCrate[m.crate] = (byCrate[m.crate] ?? 0) + 1;
+    byOperator[m.operator] = (byOperator[m.operator] ?? 0) + 1;
+  }
+
+  return {
+    schemaVersion: 1,
+    generator: 'mutate-check.mjs',
+    crates: [...crates],
+    verifyScope,
+    sourceTicketsPath: sanitizeTicketText(ticketsPath),
+    ticketCount: rawTickets.length,
+    totalScannedFiles: discoveredByFile.size,
+    totalCandidatesFound: [...discoveredByFile.values()].reduce((acc, arr) => acc + arr.length, 0),
+    selectedCount: selected.length,
+    coveredFiles: [...new Set(selected.map(m => m.file))].sort(),
+    byCrate,
+    byOperator,
+    crateVerifyCommands: Object.fromEntries(
+      Object.entries(crateMap).map(([k, v]) => [k, v.fastVerifyCmd]),
+    ),
+    mutants: selected,
+    unmatchedTickets,
+  };
 }
 
 function defaultVerifyRunner({ cwd, verifyCmd, timeoutMs, cargoTargetDir }) {
@@ -760,13 +1029,17 @@ export function runMutationSuite(plan, {
   repoPath = '.',
   workDir = null,
   outDir = null,
-  timeoutMs = DEFAULT_TIMEOUT_MS,
+  timeoutMs = null,
   runner = null,
+  equivalentMutants = [],
 } = {}) {
   const absRepo = resolve(repoPath);
   const scratchBase = workDir ? resolve(workDir) : tmpdir();
   const useCustomRunner = typeof runner === 'function';
   const execRunner = useCustomRunner ? runner : defaultVerifyRunner;
+  const effectiveTimeoutMs = timeoutMs
+    ?? (plan.verifyScope === 'all' ? DEFAULT_ALL_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
+  const equivalentList = normalizeEquivalentMutants(equivalentMutants);
   const sharedTargetDir = !useCustomRunner
     ? (process.env.CARGO_TARGET_DIR ? resolve(process.env.CARGO_TARGET_DIR) : join(absRepo, 'target'))
     : null;
@@ -780,66 +1053,101 @@ export function runMutationSuite(plan, {
   };
   const results = [];
   const escapeTickets = [];
+  const mutatedCrates = new Set();
   const startedAt = Date.now();
+  let copyDir = null;
 
-  for (const mutant of plan.mutants) {
-    let copyDir = null;
-    const t0 = Date.now();
-    try {
+  try {
+    if (plan.mutants.length > 0) {
       copyDir = createIsolatedCopy(absRepo, scratchBase);
+    }
+
+    for (const mutant of plan.mutants) {
+      const t0 = Date.now();
       const targetPath = join(copyDir, mutant.file);
       const originalContent = readFileSync(targetPath, 'utf8');
-      const mutatedContent = applyMutation(originalContent, mutant);
-      writeFileSync(targetPath, mutatedContent, 'utf8');
-
-      let execResult;
+      let wroteMutation = false;
       try {
-        execResult = execRunner({
-          cwd: copyDir,
-          mutant,
+        const mutatedContent = applyMutation(originalContent, mutant);
+        writeFileSync(targetPath, mutatedContent, 'utf8');
+        wroteMutation = true;
+        if (mutant.crate) {
+          mutatedCrates.add(mutant.crate);
+        }
+
+        let execResult;
+        try {
+          execResult = execRunner({
+            cwd: copyDir,
+            mutant,
+            verifyCmd: mutant.verifyCmd,
+            timeoutMs: effectiveTimeoutMs,
+            cargoTargetDir: sharedTargetDir,
+          });
+        } catch (err) {
+          execResult = {
+            exitCode: 1,
+            stdout: '',
+            stderr: err instanceof Error ? err.message : String(err),
+            timedOut: false,
+          };
+        }
+
+        const classified = classifyMutationOutcome(execResult);
+        counts[classified.status] = (counts[classified.status] ?? 0) + 1;
+        const eq = findEquivalentAnnotation(mutant, equivalentList);
+
+        const record = {
+          mutantId: mutant.mutantId,
+          crate: mutant.crate,
+          file: mutant.file,
+          line: mutant.line,
+          operator: mutant.operator,
           verifyCmd: mutant.verifyCmd,
-          timeoutMs,
-          cargoTargetDir: sharedTargetDir,
-        });
-      } catch (err) {
-        execResult = {
-          exitCode: 1,
-          stdout: '',
-          stderr: err instanceof Error ? err.message : String(err),
-          timedOut: false,
+          status: classified.status,
+          testsPassed: classified.testsPassed,
+          testsFailed: classified.testsFailed,
+          zeroTestsRan: classified.zeroTestsRan,
+          elapsedMs: Date.now() - t0,
+          outputExcerpt: sanitizeTicketText(`${execResult?.stderr ?? ''}\n${execResult?.stdout ?? ''}`.trim().slice(-600)),
+          ...(eq ? { equivalent: true, equivalentReason: eq.reason } : {}),
         };
-      }
+        results.push(record);
 
-      const classified = classifyMutationOutcome(execResult);
-      counts[classified.status] = (counts[classified.status] ?? 0) + 1;
-
-      const record = {
-        mutantId: mutant.mutantId,
-        crate: mutant.crate,
-        file: mutant.file,
-        line: mutant.line,
-        operator: mutant.operator,
-        verifyCmd: mutant.verifyCmd,
-        status: classified.status,
-        testsPassed: classified.testsPassed,
-        testsFailed: classified.testsFailed,
-        zeroTestsRan: classified.zeroTestsRan,
-        elapsedMs: Date.now() - t0,
-        outputExcerpt: sanitizeTicketText(`${execResult?.stderr ?? ''}\n${execResult?.stdout ?? ''}`.trim().slice(-600)),
-      };
-      results.push(record);
-
-      if (classified.status === 'escaped') {
-        escapeTickets.push(generateEscapeTicket(mutant, classified));
+        if (classified.status === 'escaped') {
+          escapeTickets.push(generateEscapeTicket(mutant, classified));
+        }
+      } finally {
+        if (wroteMutation) {
+          writeFileSync(targetPath, originalContent, 'utf8');
+        }
       }
-    } finally {
-      if (copyDir && existsSync(copyDir)) {
-        rmSync(copyDir, { recursive: true, force: true });
+    }
+  } finally {
+    if (!useCustomRunner && mutatedCrates.size > 0 && sharedTargetDir) {
+      // Remove mutated workspace crate artifacts so subsequent repo builds never link stale mutant rlibs.
+      const cleanArgs = ['clean'];
+      for (const crate of mutatedCrates) {
+        cleanArgs.push('-p', crate);
       }
+      spawnSync('cargo', cleanArgs, {
+        cwd: copyDir && existsSync(copyDir) ? copyDir : absRepo,
+        timeout: 60_000,
+        env: {
+          ...process.env,
+          CARGO_NET_OFFLINE: 'true',
+          CARGO_TARGET_DIR: sharedTargetDir,
+        },
+      });
+    }
+    if (copyDir && existsSync(copyDir)) {
+      rmSync(copyDir, { recursive: true, force: true });
     }
   }
 
   const evaluated = counts.killed + counts.escaped;
+  const escapeRate = evaluated > 0 ? Number((counts.escaped / evaluated).toFixed(4)) : 0;
+  const killRate = evaluated > 0 ? Number((counts.killed / evaluated).toFixed(4)) : 0;
   const report = {
     schemaVersion: 1,
     generator: 'mutate-check.mjs',
@@ -848,8 +1156,11 @@ export function runMutationSuite(plan, {
     verifyScope: plan.verifyScope,
     counts,
     evaluated,
-    escapeRate: evaluated > 0 ? Number((counts.escaped / evaluated).toFixed(4)) : 0,
-    killRate: evaluated > 0 ? Number((counts.killed / evaluated).toFixed(4)) : 0,
+    escapeRate,
+    killRate,
+    libKillRate: plan.verifyScope === 'crate' ? killRate : null,
+    allKillRate: plan.verifyScope === 'all' ? killRate : null,
+    equivalentMutants: equivalentList,
     elapsedMs: Date.now() - startedAt,
     escapeTicketCount: escapeTickets.length,
     results,
@@ -881,6 +1192,8 @@ export function runMutationSuite(plan, {
 }
 
 export function parseCliArgs(argv) {
+  let timeoutExplicit = false;
+  let maxMutantsExplicit = false;
   const opts = {
     repoPath: '.',
     manifestPath: 'scripts/module_manifest.json',
@@ -889,6 +1202,8 @@ export function parseCliArgs(argv) {
     timeoutMs: DEFAULT_TIMEOUT_MS,
     workDir: null,
     outDir: null,
+    ticketsPath: null,
+    equivalentMutantsPath: null,
     verifyScope: 'crate',
     mode: 'plan',
     json: false,
@@ -926,15 +1241,23 @@ export function parseCliArgs(argv) {
       }
       case '--max-mutants':
         opts.maxMutants = parsePosInt(token, requireValue(token, i++));
+        maxMutantsExplicit = true;
         break;
       case '--timeout-ms':
         opts.timeoutMs = parsePosInt(token, requireValue(token, i++));
+        timeoutExplicit = true;
         break;
       case '--work-dir':
         opts.workDir = requireValue(token, i++);
         break;
       case '--out-dir':
         opts.outDir = requireValue(token, i++);
+        break;
+      case '--tickets':
+        opts.ticketsPath = requireValue(token, i++);
+        break;
+      case '--equivalent-mutants':
+        opts.equivalentMutantsPath = requireValue(token, i++);
         break;
       case '--verify-scope': {
         const scope = requireValue(token, i++);
@@ -959,19 +1282,39 @@ export function parseCliArgs(argv) {
     }
   }
 
+  if (!timeoutExplicit && opts.verifyScope === 'all') {
+    opts.timeoutMs = DEFAULT_ALL_TIMEOUT_MS;
+  }
+  if (!maxMutantsExplicit && opts.ticketsPath) {
+    opts.maxMutants = null;
+  }
+
   return opts;
 }
 
 function main(argv) {
   try {
     const opts = parseCliArgs(argv);
-    const plan = planMutations({
-      repoPath: opts.repoPath,
-      manifestPath: opts.manifestPath,
-      crates: opts.crates,
-      maxMutants: opts.maxMutants,
-      verifyScope: opts.verifyScope,
-    });
+    const plan = opts.ticketsPath
+      ? planMutationsFromTickets({
+          repoPath: opts.repoPath,
+          manifestPath: opts.manifestPath,
+          ticketsPath: opts.ticketsPath,
+          crates: opts.crates,
+          verifyScope: opts.verifyScope,
+          maxMutants: opts.maxMutants,
+        })
+      : planMutations({
+          repoPath: opts.repoPath,
+          manifestPath: opts.manifestPath,
+          crates: opts.crates,
+          maxMutants: opts.maxMutants,
+          verifyScope: opts.verifyScope,
+        });
+
+    const equivalentMutants = opts.equivalentMutantsPath
+      ? JSON.parse(readFileSync(resolve(opts.equivalentMutantsPath), 'utf8'))
+      : [];
 
     if (opts.mode === 'plan') {
       if (opts.outDir) {
@@ -999,6 +1342,7 @@ function main(argv) {
       workDir: opts.workDir,
       outDir: opts.outDir,
       timeoutMs: opts.timeoutMs,
+      equivalentMutants,
     });
     if (opts.json) {
       process.stdout.write(JSON.stringify(report, null, 2) + '\n');
