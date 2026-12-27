@@ -298,7 +298,17 @@ export function classifyTransientSlotError(errorOrMessage) {
   }
 
   const lower = detail.toLowerCase();
-  if (lower.includes('lan_gpu_offline') || lower.includes('no online lan gpu')) {
+  if (
+    lower.includes('no eligible endpoint available')
+    || lower.includes('all eligible endpoints and cli accounts are busy')
+    || lower.includes('all slots are busy')
+  ) {
+    return { transient: true, code: 'pool_busy', detail };
+  }
+  if (
+    lower.includes('lan_gpu_offline')
+    || lower.includes('no online lan gpu')
+  ) {
     return { transient: true, code: 'lan_gpu_offline', detail };
   }
   if (
@@ -521,6 +531,7 @@ export async function dispatchBlindAttempt({
   excludeSlots = [],
   excludeModels = [],
   maxSlotRetries = 3,
+  retryBackoffMs = 2_500,
   workspaceKey = undefined,
   title = undefined,
   waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS,
@@ -616,6 +627,8 @@ export async function dispatchBlindAttempt({
         if (transient.code === 'model_incompatible') {
           effectiveModel = null;
           effectiveSlotId = null;
+        } else if (transient.code === 'pool_busy') {
+          if (slotRetry >= 2) effectiveSlotId = null;
         } else {
           pushUniqueString(effectiveExcludeSlots, failedSlot);
           pushUniqueString(effectiveExcludeModels, failedModel);
@@ -630,6 +643,9 @@ export async function dispatchBlindAttempt({
           detail: transient.detail.slice(0, 240),
         });
         if (slotRetry < slotRetryCap) {
+          if (transient.code === 'pool_busy' && retryBackoffMs > 0) {
+            await new Promise(resolve => setTimeout(resolve, retryBackoffMs));
+          }
           continue;
         }
         throw buildSlotExhaustedError(transient, effectiveExcludeSlots, effectiveExcludeModels, slotRotations);
@@ -662,6 +678,8 @@ export async function dispatchBlindAttempt({
         if (transient.code === 'model_incompatible') {
           effectiveModel = null;
           effectiveSlotId = null;
+        } else if (transient.code === 'pool_busy') {
+          if (slotRetry >= 2) effectiveSlotId = null;
         } else {
           pushUniqueString(effectiveExcludeSlots, effFailedSlot);
           pushUniqueString(effectiveExcludeModels, failedModel);
@@ -676,6 +694,9 @@ export async function dispatchBlindAttempt({
           detail: errMsg.slice(0, 240),
         });
         if (slotRetry < slotRetryCap) {
+          if (transient.code === 'pool_busy' && retryBackoffMs > 0) {
+            await new Promise(resolve => setTimeout(resolve, retryBackoffMs));
+          }
           continue;
         }
         throw buildSlotExhaustedError(transient, effectiveExcludeSlots, effectiveExcludeModels, slotRotations);

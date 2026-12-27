@@ -25,9 +25,13 @@ const DEFAULT_MAX_SEMANTIC_ATTEMPTS = 2;
 const DEFAULT_MAX_SLOT_RETRIES = 5;
 const SOFT_EXCLUDE_THRESHOLD = 2;
 const SOFT_EXCLUDE_CODES = new Set(['empty_output', 'no_answer', 'slot_timeout', 'lan_gpu_offline']);
-const DEFAULT_MAX_PROMPT_BYTES = 15_800;
+const DEFAULT_MAX_PROMPT_BYTES = 60_000;
+const DEFAULT_WAIT_TIMEOUT_MS = 120_000;
+const DEFAULT_MAX_WAIT_MS = 360_000;
 const DEFAULT_TIMEOUT_MS = 180_000;
 const MIN_TEST_NAME_CHARS = 6;
+const MAX_HISTORY_ENTRIES = 2;
+const MAX_HISTORY_SNIPPET_CHARS = 1_200;
 
 const SECRET_PATTERNS = Object.freeze([
   { name: 'openai_style_key', regex: /\bsk-[A-Za-z0-9]{16,}\b/ },
@@ -397,10 +401,184 @@ export function validateCandidatePatch(rawReply, problem, sourceFilesMap) {
   };
 }
 
+function stripTrailingCfgTestBlock(content, problemSource) {
+  const lines = String(content ?? '').replaceAll('\r\n', '\n').split('\n');
+  let cfgTestIdx = -1;
+  for (let i = 5; i < lines.length; i++) {
+    if (/^\s*#\[cfg\(test\)\]/.test(lines[i])) {
+      cfgTestIdx = i;
+      break;
+    }
+  }
+  if (cfgTestIdx < 0) return lines.join('\n');
+
+  const probText = String(problemSource ?? '');
+  if (probText.length > 0) {
+    const afterLines = lines.slice(cfgTestIdx);
+    const hasAfterLine = afterLines.some(ln => {
+      const t = ln.trim();
+      return t.length >= 12 && probText.includes(t);
+    });
+    if (hasAfterLine) return lines.join('\n');
+  }
+
+  return lines.slice(0, cfgTestIdx).join('\n').trimEnd();
+}
+
+function extractAnchorExcerpt(fullContent, problemExcerpt, maxBytes) {
+  const allLines = String(fullContent ?? '').replaceAll('\r\n', '\n').split('\n');
+  const excerptLines = String(problemExcerpt ?? '')
+    .replaceAll('\r\n', '\n')
+    .split('\n')
+    .map(l => l.trim())
+    .filter(l => l.length >= 8 && !l.startsWith('// === FILE:') && !l.startsWith('// ...'));
+
+  const anchorSet = new Set();
+  if (excerptLines.length > 0) {
+    const needleSet = new Set(excerptLines);
+    for (let i = 0; i < allLines.length; i++) {
+      if (needleSet.has(allLines[i].trim())) {
+        anchorSet.add(i);
+      }
+    }
+  }
+
+  if (anchorSet.size === 0) {
+    return truncateUtf8ToBytes(allLines.join('\n'), maxBytes);
+  }
+
+  const buildFor = (headerCount, radius) => {
+    const ranges = [];
+    if (headerCount > 0 && allLines.length > 0) {
+      ranges.push([0, Math.min(allLines.length - 1, headerCount - 1)]);
+    }
+    for (const idx of anchorSet) {
+      ranges.push([Math.max(0, idx - radius), Math.min(allLines.length - 1, idx + radius)]);
+    }
+    ranges.sort((a, b) => a[0] - b[0]);
+    const merged = [ranges[0]];
+    for (let i = 1; i < ranges.length; i++) {
+      const prev = merged[merged.length - 1];
+      const cur = ranges[i];
+      if (cur[0] <= prev[1] + 3) {
+        prev[1] = Math.max(prev[1], cur[1]);
+      } else {
+        merged.push(cur);
+      }
+    }
+    return merged.map(([s, e]) => allLines.slice(s, e + 1).join('\n')).join('\n// ...\n');
+  };
+
+  for (const [hdr, rad] of [[40, 120], [40, 60], [25, 30], [15, 15], [10, 6], [5, 2], [0, 1]]) {
+    const candidate = buildFor(hdr, rad);
+    if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) {
+      return candidate;
+    }
+  }
+  return truncateUtf8ToBytes(buildFor(0, 1), maxBytes);
+}
+
+export function buildExpandedPreFixSource(problem, sourceFilesMap, maxSourceBytes = 50_000) {
+  const allowFiles = Array.isArray(problem?.allowFiles) ? problem.allowFiles.map(normalizeRelPath) : [];
+  if (allowFiles.length === 0 || !isPlainObject(sourceFilesMap)) {
+    return String(problem?.source ?? '');
+  }
+
+  const prepared = {};
+  for (const file of allowFiles) {
+    const raw = sourceFilesMap[file];
+    if (typeof raw !== 'string' || raw.length === 0) continue;
+    const perProblemExcerpt = isPlainObject(problem?.sources) && typeof problem.sources[file] === 'string'
+      ? problem.sources[file]
+      : (allowFiles.length === 1 ? String(problem?.source ?? '') : String(problem?.source ?? ''));
+    const normalized = raw.replaceAll('\r\n', '\n');
+    prepared[file] = file.endsWith('.rs')
+      ? stripTrailingCfgTestBlock(normalized, perProblemExcerpt)
+      : normalized;
+  }
+
+  const availableFiles = allowFiles.filter(f => typeof prepared[f] === 'string');
+  if (availableFiles.length === 0) {
+    return String(problem?.source ?? '');
+  }
+
+  const formatMap = (map) => (availableFiles.length === 1
+    ? map[availableFiles[0]]
+    : availableFiles.map(f => `// === FILE: ${f} ===\n${map[f]}`).join('\n\n'));
+
+  const fullFormatted = formatMap(prepared);
+  if (Buffer.byteLength(fullFormatted, 'utf8') <= maxSourceBytes) {
+    return fullFormatted;
+  }
+
+  const overhead = availableFiles.length === 1
+    ? 0
+    : Buffer.byteLength(
+      availableFiles.map(f => `// === FILE: ${f} ===\n`).join('\n\n'),
+      'utf8',
+    );
+  const availBytes = Math.max(2_400, maxSourceBytes - overhead);
+  const totalRawBytes = availableFiles.reduce(
+    (sum, f) => sum + Buffer.byteLength(prepared[f], 'utf8'),
+    0,
+  );
+  const sliced = {};
+  for (const f of availableFiles) {
+    const rawBytes = Buffer.byteLength(prepared[f], 'utf8');
+    const share = totalRawBytes > 0
+      ? Math.floor((availBytes * rawBytes) / totalRawBytes)
+      : Math.floor(availBytes / availableFiles.length);
+    const budget = Math.max(2_400, share);
+    const problemExcerpt = isPlainObject(problem?.sources) && typeof problem.sources[f] === 'string'
+      ? problem.sources[f]
+      : String(problem?.source ?? '');
+    sliced[f] = rawBytes <= budget
+      ? prepared[f]
+      : extractAnchorExcerpt(prepared[f], problemExcerpt, budget);
+  }
+
+  const result = formatMap(sliced);
+  return Buffer.byteLength(result, 'utf8') <= maxSourceBytes
+    ? result
+    : truncateUtf8ToBytes(result, maxSourceBytes);
+}
+
+function capSnippet(text, maxChars = MAX_HISTORY_SNIPPET_CHARS) {
+  const s = String(text ?? '');
+  if (s.length <= maxChars) return s;
+  return `${s.slice(0, maxChars)}\n... [truncated]`;
+}
+
+function formatPreviousAttemptsBlock(previousAttempts) {
+  if (!Array.isArray(previousAttempts) || previousAttempts.length === 0) return [];
+  const recent = previousAttempts.slice(-MAX_HISTORY_ENTRIES);
+  const lines = ['', 'Previous candidate attempts (do NOT repeat failed patches):'];
+  for (const entry of recent) {
+    const outcome = String(entry?.outcome ?? 'rejected');
+    lines.push(`- Attempt ${String(entry?.attempt ?? '?')} outcome: ${outcome}`);
+    if (outcome === 'hidden_test_failed') {
+      lines.push('  Your previous candidate patch passed public checks but FAILED hidden verification (hidden evaluation details withheld). Do NOT repeat this patch; inspect edge cases, missing branches, error paths, callers, or multi-file consistency and return a different, more complete fix.');
+    } else if (typeof entry?.detail === 'string' && entry.detail.trim().length > 0) {
+      lines.push(`  Detail: ${capSnippet(entry.detail.trim(), 900)}`);
+    }
+    if (Array.isArray(entry?.edits) && entry.edits.length > 0) {
+      const compactEdits = entry.edits.map(e => ({
+        file: e.file,
+        before: capSnippet(e.before, MAX_HISTORY_SNIPPET_CHARS),
+        after: capSnippet(e.after, MAX_HISTORY_SNIPPET_CHARS),
+      }));
+      lines.push(`  Patch tried: ${JSON.stringify(compactEdits)}`);
+    }
+  }
+  return lines;
+}
+
 export function buildHarvestRepairPrompt(problem, {
   feedback = null,
   formatRepairError = null,
   maxPromptBytes = DEFAULT_MAX_PROMPT_BYTES,
+  sourceTextOverride = null,
+  previousAttempts = [],
 } = {}) {
   const allowFiles = Array.isArray(problem?.allowFiles) ? problem.allowFiles.map(normalizeRelPath) : [];
   const isSingle = allowFiles.length <= 1;
@@ -441,14 +619,19 @@ export function buildHarvestRepairPrompt(problem, {
       `Previous reply could not be parsed (${String(formatRepairError)}).`,
       'Return ONLY the corrected raw JSON object matching the schema below with no extra text.',
     );
-  } else if (feedback && typeof feedback === 'object') {
-    headerLines.push(
-      '',
-      'Previous attempt feedback:',
-      `status: ${String(feedback.status ?? 'rejected')}`,
-      ...(feedback.detail ? [`detail: ${String(feedback.detail)}`] : []),
-      'Correct the issue and return ONLY the raw JSON object.',
-    );
+  } else {
+    const historyLines = formatPreviousAttemptsBlock(previousAttempts);
+    if (historyLines.length > 0) {
+      headerLines.push(...historyLines);
+    } else if (feedback && typeof feedback === 'object') {
+      headerLines.push(
+        '',
+        'Previous attempt feedback:',
+        `status: ${String(feedback.status ?? 'rejected')}`,
+        ...(feedback.detail ? [`detail: ${String(feedback.detail)}`] : []),
+        'Correct the issue and return ONLY the raw JSON object.',
+      );
+    }
   }
 
   headerLines.push(
@@ -461,8 +644,54 @@ export function buildHarvestRepairPrompt(problem, {
 
   const prefix = headerLines.join('\n') + '\n';
   const remainingBytes = Math.max(256, maxPromptBytes - Buffer.byteLength(prefix, 'utf8'));
-  const sourceText = truncateUtf8ToBytes(String(problem?.source ?? ''), remainingBytes);
+  const rawSource = sourceTextOverride !== null && sourceTextOverride !== undefined
+    ? String(sourceTextOverride)
+    : String(problem?.source ?? '');
+  const sourceText = truncateUtf8ToBytes(rawSource, remainingBytes);
   return prefix + sourceText;
+}
+
+function buildSafeRepairPrompt({
+  problem,
+  hidden,
+  expandedSource,
+  previousAttempts,
+  feedback,
+  formatRepairError = null,
+  maxPromptBytes = DEFAULT_MAX_PROMPT_BYTES,
+}) {
+  const candidates = formatRepairError
+    ? [
+      { sourceTextOverride: expandedSource, previousAttempts: [] },
+      { sourceTextOverride: null, previousAttempts: [] },
+    ]
+    : [
+      { sourceTextOverride: expandedSource, previousAttempts },
+      { sourceTextOverride: expandedSource, previousAttempts: [] },
+      { sourceTextOverride: null, previousAttempts },
+      {
+        sourceTextOverride: null,
+        previousAttempts: [],
+        feedback: feedback ? sanitizeFeedback({ status: feedback.status ?? 'rejected' }) : null,
+      },
+    ];
+
+  let lastReason = 'leak_blocked:prompt_rejected';
+  for (const cand of candidates) {
+    const prompt = buildHarvestRepairPrompt(problem, {
+      feedback: cand.feedback !== undefined ? cand.feedback : feedback,
+      formatRepairError,
+      maxPromptBytes,
+      sourceTextOverride: cand.sourceTextOverride,
+      previousAttempts: cand.previousAttempts,
+    });
+    const check = checkProblemLeakGuard(problem, hidden, prompt);
+    if (check.ok) {
+      return { ok: true, prompt };
+    }
+    lastReason = check.reason;
+  }
+  return { ok: false, reason: lastReason };
 }
 
 function defaultLoadSourceFiles(problem, hidden, repoPath) {
@@ -861,13 +1090,15 @@ export async function runBlindHarvestTask({
   escalateModel = null,
   escalateSlotId = null,
   escalateFallbackSlotId = null,
+  escalateSlots = [],
   excludeSlots = [],
   maxFormatRetries = DEFAULT_MAX_FORMAT_RETRIES,
   maxSemanticAttempts = DEFAULT_MAX_SEMANTIC_ATTEMPTS,
   maxSlotRetries = DEFAULT_MAX_SLOT_RETRIES,
+  maxPromptBytes = DEFAULT_MAX_PROMPT_BYTES,
   timeoutMs = DEFAULT_TIMEOUT_MS,
-  waitTimeoutMs = 60_000,
-  maxWaitMs = 240_000,
+  waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS,
+  maxWaitMs = DEFAULT_MAX_WAIT_MS,
   mcpCaller = callPoolMcp,
   sourceLoader = null,
   verifier = null,
@@ -900,13 +1131,22 @@ export async function runBlindHarvestTask({
 
   const loadSources = sourceLoader ?? ((p, h, r) => defaultLoadSourceFiles(p, h, r));
   const sourceFilesMap = loadSources(problem, hidden, repoPath);
+  const expandedSource = buildExpandedPreFixSource(
+    problem,
+    sourceFilesMap,
+    Math.max(2_400, maxPromptBytes - 8_000),
+  );
   const runVerifier = verifier ?? ((args) => verifyHarvestCandidateInTempRepo(args));
 
   const taskExcludeSlots = Array.isArray(excludeSlots)
     ? excludeSlots.filter(s => typeof s === 'string' && s.trim().length > 0)
     : [];
   const taskExcludeModels = [];
+  const normalizedEscalateSlots = Array.isArray(escalateSlots)
+    ? escalateSlots.filter(s => typeof s === 'string' && s.trim().length > 0).map(s => s.trim())
+    : [];
   const attempts = [];
+  const previousAttempts = [];
   const allSlotRotations = [];
   let formatRetriesUsed = 0;
   let semanticAttemptsUsed = 0;
@@ -922,7 +1162,13 @@ export async function runBlindHarvestTask({
   let paidDispatches = 0;
 
   const resolveAttemptRoute = (sem) => {
-    const canEscalate = Boolean(escalateCostTier || escalateModel || escalateSlotId || escalateFallbackSlotId);
+    const canEscalate = Boolean(
+      escalateCostTier
+      || escalateModel
+      || escalateSlotId
+      || escalateFallbackSlotId
+      || normalizedEscalateSlots.length > 0,
+    );
     if (sem === 1 || !canEscalate) {
       return {
         tier: maxCostTier,
@@ -933,13 +1179,18 @@ export async function runBlindHarvestTask({
         excludeModels: [...taskExcludeModels],
       };
     }
-    const targetSlot = sem >= 3 && escalateFallbackSlotId
-      ? escalateFallbackSlotId
-      : (escalateSlotId || escalateFallbackSlotId || null);
+    let targetSlot = null;
+    if (normalizedEscalateSlots.length > 0) {
+      targetSlot = normalizedEscalateSlots[Math.min(sem - 2, normalizedEscalateSlots.length - 1)];
+    } else {
+      targetSlot = sem >= 3 && escalateFallbackSlotId
+        ? escalateFallbackSlotId
+        : (escalateSlotId || escalateFallbackSlotId || null);
+    }
     const tier = escalateCostTier || maxCostTier;
-    const targetModel = sem >= 3 && escalateFallbackSlotId && !escalateModel
-      ? null
-      : (escalateModel || null);
+    const targetModel = normalizedEscalateSlots.length > 0
+      ? (escalateModel || null)
+      : (sem >= 3 && escalateFallbackSlotId && !escalateModel ? null : (escalateModel || null));
     const filteredExcludes = targetSlot
       ? taskExcludeSlots.filter(s => s !== targetSlot)
       : [...taskExcludeSlots];
@@ -957,10 +1208,15 @@ export async function runBlindHarvestTask({
     semanticAttemptsUsed = sem;
     const route = resolveAttemptRoute(sem);
     if (route.isEscalated) escalated = true;
-    const prompt = buildHarvestRepairPrompt(problem, { feedback });
-
-    const promptLeakCheck = checkProblemLeakGuard(problem, hidden, prompt);
-    if (!promptLeakCheck.ok) {
+    const promptRes = buildSafeRepairPrompt({
+      problem,
+      hidden,
+      expandedSource,
+      previousAttempts,
+      feedback,
+      maxPromptBytes,
+    });
+    if (!promptRes.ok) {
       return {
         taskId,
         tier,
@@ -973,11 +1229,12 @@ export async function runBlindHarvestTask({
         formatRetriesUsed,
         semanticAttemptsUsed,
         slotRotations: allSlotRotations,
-        reason: promptLeakCheck.reason,
+        reason: promptRes.reason,
         attempts,
         elapsedMs: Date.now() - startedAt,
       };
     }
+    const prompt = promptRes.prompt;
 
     let dispatched;
     try {
@@ -1057,11 +1314,16 @@ export async function runBlindHarvestTask({
       }
 
       formatRetriesUsed++;
-      const repairPrompt = buildHarvestRepairPrompt(problem, {
+      const repairPromptRes = buildSafeRepairPrompt({
+        problem,
+        hidden,
+        expandedSource,
+        previousAttempts: [],
+        feedback: null,
         formatRepairError: patchRes.errorCode,
+        maxPromptBytes,
       });
-      const repairLeakCheck = checkProblemLeakGuard(problem, hidden, repairPrompt);
-      if (!repairLeakCheck.ok) {
+      if (!repairPromptRes.ok) {
         return {
           taskId,
           tier,
@@ -1074,11 +1336,12 @@ export async function runBlindHarvestTask({
           formatRetriesUsed,
           semanticAttemptsUsed,
           slotRotations: allSlotRotations,
-          reason: repairLeakCheck.reason,
+          reason: repairPromptRes.reason,
           attempts,
           elapsedMs: Date.now() - startedAt,
         };
       }
+      const repairPrompt = repairPromptRes.prompt;
 
       try {
         if (route.tier !== 'free_pool') paidDispatches++;
@@ -1144,6 +1407,12 @@ export async function runBlindHarvestTask({
           ? `previous reply failed JSON format check (${patchRes.errorCode}); return only raw JSON matching format`
           : `previous patch rejected (${patchRes.bucket}); ensure file is allowed and before matches uniquely`,
       };
+      previousAttempts.push({
+        attempt: sem,
+        outcome: patchRes.bucket,
+        edits: [],
+        detail: patchRes.detail,
+      });
       continue;
     }
 
@@ -1182,6 +1451,12 @@ export async function runBlindHarvestTask({
       } else {
         feedback = sanitizeFeedback({ status: 'public-failed' });
       }
+      previousAttempts.push({
+        attempt: sem,
+        outcome: 'public_test_failed',
+        edits: patchRes.edits,
+        detail: feedback.detail ?? null,
+      });
       continue;
     }
 
@@ -1200,6 +1475,12 @@ export async function runBlindHarvestTask({
       if (dispatched.slotId) recordExcludedSlot(taskExcludeSlots, dispatched.slotId);
       // Strictly withhold all hidden failure details from subsequent model attempts.
       feedback = sanitizeFeedback({ status: 'hidden-failed' });
+      previousAttempts.push({
+        attempt: sem,
+        outcome: 'hidden_test_failed',
+        edits: patchRes.edits,
+        detail: null,
+      });
       continue;
     }
 
@@ -1255,15 +1536,17 @@ export async function runBlindHarvestSuite({
   escalateModel = null,
   escalateSlotId = null,
   escalateFallbackSlotId = null,
+  escalateSlots = [],
   maxTasks = null,
   concurrency = DEFAULT_CONCURRENCY,
   excludeSlots = [],
   maxFormatRetries = DEFAULT_MAX_FORMAT_RETRIES,
   maxSemanticAttempts = DEFAULT_MAX_SEMANTIC_ATTEMPTS,
   maxSlotRetries = DEFAULT_MAX_SLOT_RETRIES,
+  maxPromptBytes = DEFAULT_MAX_PROMPT_BYTES,
   timeoutMs = DEFAULT_TIMEOUT_MS,
-  waitTimeoutMs = 60_000,
-  maxWaitMs = 240_000,
+  waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS,
+  maxWaitMs = DEFAULT_MAX_WAIT_MS,
   dryRun = false,
   outFile = null,
   mcpCaller = callPoolMcp,
@@ -1379,10 +1662,12 @@ export async function runBlindHarvestSuite({
         escalateModel,
         escalateSlotId,
         escalateFallbackSlotId,
+        escalateSlots,
         excludeSlots: mergedExcludeSlots(),
         maxFormatRetries,
         maxSemanticAttempts,
         maxSlotRetries,
+        maxPromptBytes,
         timeoutMs,
         waitTimeoutMs,
         maxWaitMs,
@@ -1408,10 +1693,12 @@ export async function runBlindHarvestSuite({
           escalateModel,
           escalateSlotId,
           escalateFallbackSlotId,
+          escalateSlots,
           excludeSlots: [...baseExcludeSlots],
           maxFormatRetries,
           maxSemanticAttempts,
           maxSlotRetries,
+          maxPromptBytes,
           timeoutMs,
           waitTimeoutMs,
           maxWaitMs,
@@ -1472,6 +1759,7 @@ export async function runBlindHarvestSuite({
       escalateModel: escalateModel ?? null,
       escalateSlotId: escalateSlotId ?? null,
       escalateFallbackSlotId: escalateFallbackSlotId ?? null,
+      escalateSlots: Array.isArray(escalateSlots) ? [...escalateSlots] : [],
       escalatedTasks,
       paidDispatches: totalPaidDispatches,
     },
@@ -1511,7 +1799,10 @@ export function parseCliArgs(argv) {
     escalateModel: null,
     escalateSlotId: null,
     escalateFallbackSlotId: null,
+    escalateSlots: [],
     maxSemanticAttempts: DEFAULT_MAX_SEMANTIC_ATTEMPTS,
+    maxPromptBytes: DEFAULT_MAX_PROMPT_BYTES,
+    maxWaitMs: DEFAULT_MAX_WAIT_MS,
     maxTasks: null,
     concurrency: DEFAULT_CONCURRENCY,
     excludeSlots: [],
@@ -1571,6 +1862,15 @@ export function parseCliArgs(argv) {
         break;
       case '--escalate-fallback-slot-id':
         opts.escalateFallbackSlotId = requireValue(token, i++);
+        break;
+      case '--escalate-slots':
+        opts.escalateSlots = requireValue(token, i++).split(',').map(s => s.trim()).filter(Boolean);
+        break;
+      case '--max-prompt-bytes':
+        opts.maxPromptBytes = parsePositiveInt(token, requireValue(token, i++));
+        break;
+      case '--max-wait-ms':
+        opts.maxWaitMs = parsePositiveInt(token, requireValue(token, i++));
         break;
       case '--max-semantic-attempts':
         opts.maxSemanticAttempts = parsePositiveInt(token, requireValue(token, i++));

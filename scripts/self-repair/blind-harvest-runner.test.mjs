@@ -11,6 +11,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
+  buildExpandedPreFixSource,
   buildHarvestRepairPrompt,
   checkProblemLeakGuard,
   extractPublicDiagnostic,
@@ -837,4 +838,132 @@ test('redactHiddenMarkersFromDiagnostic scrubs hidden test names/SHAs/paths so p
   assert.equal(dispatchedPrompts.length, 2);
   assert.ok(!dispatchedPrompts[1].includes('selectAttemptPlan routes pool-mcp'));
   assert.match(dispatchedPrompts[1], /AssertionError: expected 2 got 1/);
+});
+
+test('buildExpandedPreFixSource strips #[cfg(test)] and expands anchor windows when oversized', () => {
+  const rsProd = [
+    'use std::collections::HashMap;',
+    'pub struct State { pub count: usize }',
+    'impl State {',
+    '    pub fn new() -> Self { Self { count: 0 } }',
+    '    pub fn inc(&mut self) { self.count += 1; }',
+    '    pub fn helper_anchor_target(&self) -> usize { self.count }',
+    '}',
+  ].join('\n');
+  const rsFull = `${rsProd}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() { assert_eq!(1, 1); }\n}\n`;
+  const problem = {
+    taskId: 'exp-1',
+    allowFiles: ['crates/demo/src/lib.rs'],
+    source: '    pub fn helper_anchor_target(&self) -> usize { self.count }',
+  };
+
+  const expanded = buildExpandedPreFixSource(problem, { 'crates/demo/src/lib.rs': rsFull }, 10_000);
+  assert.ok(expanded.includes('pub fn inc(&mut self)'));
+  assert.ok(!expanded.includes('#[cfg(test)]'));
+  assert.ok(!expanded.includes('fn it_works'));
+
+  // Oversized file keeps header + anchor neighborhood within budget.
+  const longLines = [];
+  for (let i = 0; i < 400; i++) {
+    longLines.push(`pub fn filler_fn_${i}() -> usize { ${i} } // padding comment text`);
+  }
+  longLines[250] = 'pub fn target_buggy_fn(x: usize) -> usize { x }';
+  const oversized = longLines.join('\n');
+  const sliced = buildExpandedPreFixSource(
+    { taskId: 'exp-2', allowFiles: ['crates/demo/src/big.rs'], source: 'pub fn target_buggy_fn(x: usize) -> usize { x }' },
+    { 'crates/demo/src/big.rs': oversized },
+    3_500,
+  );
+  assert.ok(Buffer.byteLength(sliced, 'utf8') <= 3_500);
+  assert.ok(sliced.includes('filler_fn_0'));
+  assert.ok(sliced.includes('target_buggy_fn'));
+});
+
+test('previousAttempts includes prior candidate patch on hidden failure without leaking hidden details', async () => {
+  const hidden = {
+    commitSha: 'aaaa111122223333444455556666777788889999',
+    parentSha: 'bbbb111122223333444455556666777788889999',
+    testFiles: ['scripts/h.test.mjs'],
+    hiddenTestNames: ['super_secret_hidden_edge'],
+  };
+  const seenPrompts = [];
+  const seenRoutes = [];
+  let seq = 0;
+  const mcpCaller = async ({ tool, args }) => {
+    if (tool === 'axon_dispatch') {
+      seenPrompts.push(args.prompt);
+      seenRoutes.push({ tier: args.maxCostTier, slotId: args.slotId ?? null });
+      return { jobId: `job_hist_${++seq}` };
+    }
+    if (tool === 'axon_wait') {
+      const idx = Number(args.jobIds[0].split('_').at(-1));
+      const afterVal = idx === 1 ? 'x + 1' : (idx === 2 ? 'x + 2' : (idx === 3 ? 'x + 3' : 'Math.max(0, x)'));
+      return {
+        ready: [{
+          jobId: args.jobIds[0],
+          status: 'completed',
+          slotId: args.slotId ?? `slot-${idx}`,
+          model: 'm-test',
+          fullText: JSON.stringify({ file: 'scripts/a.mjs', before: 'return x;', after: `return ${afterVal};` }),
+        }],
+      };
+    }
+    throw new Error(`unexpected tool: ${tool}`);
+  };
+
+  let vCall = 0;
+  const res = await runBlindHarvestTask({
+    taskMeta: { taskId: 'hist-esc-1', tier: 'single_file', crossCrate: false },
+    problem: {
+      taskId: 'hist-esc-1',
+      tier: 'single_file',
+      crossCrate: false,
+      symptom: 'negative inputs fail',
+      allowFiles: ['scripts/a.mjs'],
+      source: 'export function f(x) { return x; }\n',
+    },
+    hidden,
+    maxCostTier: 'free_pool',
+    slotId: 'free-slot',
+    escalateCostTier: 'paid_mid',
+    escalateSlots: ['esc-slot-a', 'esc-slot-b', 'esc-slot-c'],
+    maxSemanticAttempts: 4,
+    mcpCaller,
+    sourceLoader: () => ({ 'scripts/a.mjs': 'export function f(x) { return x; }\n' }),
+    verifier: async () => {
+      vCall++;
+      if (vCall < 4) {
+        return {
+          publicPassed: true,
+          hiddenPassed: false,
+          stage: 'hidden_node_test',
+          detail: 'super_secret_hidden_edge FAILED expected 0 got -5',
+        };
+      }
+      return { publicPassed: true, hiddenPassed: true, stage: 'hidden_node_test' };
+    },
+  });
+
+  assert.equal(res.passed, true);
+  assert.equal(res.leakGuardBlocked, false);
+  assert.deepEqual(seenRoutes, [
+    { tier: 'free_pool', slotId: 'free-slot' },
+    { tier: 'paid_mid', slotId: 'esc-slot-a' },
+    { tier: 'paid_mid', slotId: 'esc-slot-b' },
+    { tier: 'paid_mid', slotId: 'esc-slot-c' },
+  ]);
+  assert.match(seenPrompts[1], /FAILED hidden verification \(hidden evaluation details withheld\)/);
+  assert.match(seenPrompts[1], /return x \+ 1;/);
+  assert.ok(!seenPrompts[1].includes('super_secret_hidden_edge'));
+  assert.ok(!seenPrompts[1].includes('expected 0 got -5'));
+
+  const parsed = parseCliArgs([
+    '--harvest-dir', 'h',
+    '--escalate-slots', 's1,s2,s3',
+    '--max-prompt-bytes', '60000',
+    '--max-wait-ms', '360000',
+  ]);
+  assert.deepEqual(parsed.escalateSlots, ['s1', 's2', 's3']);
+  assert.equal(parsed.maxPromptBytes, 60000);
+  assert.equal(parsed.maxWaitMs, 360000);
 });

@@ -1058,3 +1058,50 @@ test('dispatchBlindAttempt rotates on NO_ANSWER and clears model without excludi
   assert.equal(seen[2].model, null);
   assert.deepEqual(seen[2].excludeSlots, ['cli:md']);
 });
+
+test('classifyTransientSlotError detects pool_busy and retries without excluding slot', async () => {
+  assert.equal(
+    classifyTransientSlotError('no eligible endpoint available: all eligible endpoints and CLI accounts are busy').code,
+    'pool_busy',
+  );
+  assert.equal(classifyTransientSlotError('all slots are busy right now').code, 'pool_busy');
+
+  const seen = [];
+  const mcpCaller = async ({ tool, args }) => {
+    if (tool === 'axon_dispatch') {
+      seen.push({
+        slotId: args.slotId ?? null,
+        excludeSlots: args.excludeSlots ? [...args.excludeSlots] : [],
+      });
+      if (seen.length <= 2) {
+        throw new Error('no eligible endpoint available: all eligible endpoints and CLI accounts are busy');
+      }
+      return { jobId: 'job_busy_ok' };
+    }
+    if (tool === 'axon_wait') {
+      return {
+        ready: [{
+          jobId: 'job_busy_ok',
+          status: 'completed',
+          slotId: 'slot-target',
+          fullText: '{"file":"a.rs","before":"0","after":"1"}',
+        }],
+      };
+    }
+    throw new Error(`unexpected tool: ${tool}`);
+  };
+
+  const res = await dispatchBlindAttempt({
+    prompt: 'fix it',
+    slotId: 'slot-target',
+    maxSlotRetries: 3,
+    retryBackoffMs: 0,
+    mcpCaller,
+  });
+
+  assert.equal(res.slotId, 'slot-target');
+  assert.equal(seen.length, 3);
+  assert.deepEqual(seen[0], { slotId: 'slot-target', excludeSlots: [] });
+  assert.deepEqual(seen[1], { slotId: 'slot-target', excludeSlots: [] });
+  assert.deepEqual(seen[2], { slotId: 'slot-target', excludeSlots: [] });
+});
