@@ -1,12 +1,14 @@
 //! Compact/verbose `axon_status` reporting and transparent `axon_apply_worktree`
 //! post-apply verification helpers for the daemon MCP server.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::config::CostTier;
+use crate::ledger::DispatchLogEntry;
 use crate::scheduler::{PoolStatusReport, wall_now_ms};
 
 use super::super::DaemonState;
@@ -27,6 +29,7 @@ pub(super) fn daemon_status_output_schema() -> Value {
                         "type": "object",
                         "properties": {
                             "readyForDispatch": { "type": "boolean" },
+                            "writerEnabled": { "type": "boolean" },
                             "freeReadonlyIdle": { "type": "integer" },
                             "freeWriterIdle": { "type": "integer" },
                             "eligibleHttpWriterSlots": { "type": "integer" },
@@ -128,73 +131,7 @@ pub(super) fn apply_worktree_tool_spec() -> Value {
     })
 }
 
-fn build_compact_status_sections(
-    state: &DaemonState,
-    pool: &PoolStatusReport,
-    now_ms: u64,
-) -> (Value, Value, Value) {
-    let mut ready_writer = Vec::new();
-    let mut ready_readonly = Vec::new();
-    let mut ready_paid = Vec::new();
-    let mut degraded = Vec::new();
-
-    for ep in &pool.endpoints {
-        let ep_ready = ep.eligible_under_policy
-            && ep.cooldown_until_ms <= now_ms
-            && ep.circuit_state != "open"
-            && ep.in_flight < ep.max_concurrency;
-        if ep_ready {
-            if ep.cost_tier == CostTier::FreePool {
-                ready_readonly.push(ep.id.clone());
-                if ep.writer_capable {
-                    ready_writer.push(ep.id.clone());
-                }
-            } else {
-                ready_paid.push(ep.id.clone());
-            }
-        }
-        if ep.cooldown_until_ms > now_ms || ep.circuit_state != "closed" {
-            let slot_state = if ep.cooldown_until_ms > now_ms {
-                "cooldown"
-            } else {
-                ep.circuit_state
-            };
-            let rem_sec = ep
-                .cooldown_until_ms
-                .saturating_sub(now_ms)
-                .saturating_add(999)
-                / 1000;
-            degraded.push(json!({
-                "slotId": ep.id,
-                "state": slot_state,
-                "cooldownRemainingSec": rem_sec,
-            }));
-        }
-    }
-
-    for acc in &pool.cli_accounts {
-        let slot_id = format!("cli:{}", acc.account);
-        if acc.enabled
-            && matches!(acc.driver_state, "ready" | "conserve" | "unprobed")
-            && acc.in_flight < acc.max_concurrency
-        {
-            ready_readonly.push(slot_id.clone());
-            if acc.writer_capable {
-                ready_writer.push(slot_id.clone());
-            }
-        }
-        if matches!(
-            acc.driver_state,
-            "cooldown" | "unavailable" | "blocked_human" | "hold"
-        ) {
-            degraded.push(json!({
-                "slotId": slot_id,
-                "state": acc.driver_state,
-                "cooldownRemainingSec": 0,
-            }));
-        }
-    }
-
+fn collect_compact_active_jobs(state: &DaemonState, now_ms: u64) -> Value {
     let raw_active: Vec<(String, &'static str, &'static str, Option<String>, u64)> = {
         let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
         jobs.map
@@ -226,6 +163,109 @@ fn build_compact_status_sections(
         }
         active_jobs.push(entry);
     }
+    json!(active_jobs)
+}
+
+fn build_compact_status_sections(
+    state: &DaemonState,
+    pool: &PoolStatusReport,
+    now_ms: u64,
+) -> (Value, Value, Value) {
+    let sched = state.scheduler();
+    let cfg = sched.config();
+    let ep_cfg_map: HashMap<&str, _> = cfg.endpoints.iter().map(|e| (e.id.as_str(), e)).collect();
+    let cli_cfg_map: HashMap<&str, _> = cfg
+        .cli_accounts
+        .iter()
+        .map(|a| (a.account.as_str(), a))
+        .collect();
+
+    let mut ready_writer = Vec::new();
+    let mut ready_readonly = Vec::new();
+    let mut ready_paid = Vec::new();
+    let mut ready_meta: BTreeMap<String, Value> = BTreeMap::new();
+    let mut degraded = Vec::new();
+
+    for ep in &pool.endpoints {
+        let ep_ready = ep.eligible_under_policy
+            && ep.cooldown_until_ms <= now_ms
+            && ep.circuit_state != "open"
+            && ep.in_flight < ep.max_concurrency;
+        if ep_ready {
+            if ep.cost_tier == CostTier::FreePool {
+                ready_readonly.push(ep.id.clone());
+                if ep.writer_capable {
+                    ready_writer.push(ep.id.clone());
+                }
+            } else {
+                ready_paid.push(ep.id.clone());
+            }
+            let (supports_tools, cap_tier) = ep_cfg_map
+                .get(ep.id.as_str())
+                .map(|c| (c.supports_tools, c.effective_pool_tier().as_str()))
+                .unwrap_or((ep.writer_capable, "workhorse"));
+            ready_meta.insert(
+                ep.id.clone(),
+                json!({
+                    "model": ep.model,
+                    "supportsTools": supports_tools,
+                    "capabilityTier": cap_tier,
+                }),
+            );
+        }
+        if ep.cooldown_until_ms > now_ms || ep.circuit_state != "closed" {
+            let slot_state = if ep.cooldown_until_ms > now_ms {
+                "cooldown"
+            } else {
+                ep.circuit_state
+            };
+            let rem_sec = ep
+                .cooldown_until_ms
+                .saturating_sub(now_ms)
+                .saturating_add(999)
+                / 1000;
+            degraded.push(json!({
+                "slotId": ep.id,
+                "state": slot_state,
+                "cooldownRemainingSec": rem_sec,
+            }));
+        }
+    }
+
+    for acc in &pool.cli_accounts {
+        let slot_id = format!("cli:{}", acc.account);
+        if acc.enabled
+            && matches!(acc.driver_state, "ready" | "conserve" | "unprobed")
+            && acc.in_flight < acc.max_concurrency
+        {
+            ready_readonly.push(slot_id.clone());
+            if acc.writer_capable {
+                ready_writer.push(slot_id.clone());
+            }
+            let cap_tier = cli_cfg_map
+                .get(acc.account.as_str())
+                .map(|c| c.effective_pool_tier().as_str())
+                .unwrap_or("workhorse");
+            ready_meta.insert(
+                slot_id.clone(),
+                json!({
+                    "model": acc.model,
+                    "supportsTools": acc.writer_capable,
+                    "capabilityTier": cap_tier,
+                }),
+            );
+        }
+        if matches!(
+            acc.driver_state,
+            "cooldown" | "unavailable" | "blocked_human" | "hold"
+        ) {
+            degraded.push(json!({
+                "slotId": slot_id,
+                "state": acc.driver_state,
+                "cooldownRemainingSec": 0,
+            }));
+        }
+    }
 
     let mut ready_slots = json!({
         "writer": ready_writer,
@@ -234,7 +274,141 @@ fn build_compact_status_sections(
     if !ready_paid.is_empty() {
         ready_slots["paid"] = json!(ready_paid);
     }
-    (ready_slots, json!(degraded), json!(active_jobs))
+    if !ready_meta.is_empty() {
+        let meta_map: Map<String, Value> = ready_meta.into_iter().collect();
+        ready_slots["meta"] = Value::Object(meta_map);
+    }
+    (
+        ready_slots,
+        json!(degraded),
+        collect_compact_active_jobs(state, now_ms),
+    )
+}
+
+fn summarize_role_rows(rows: &[&DispatchLogEntry]) -> Value {
+    let samples = rows.len();
+    if samples == 0 {
+        return json!({
+            "samples": 0,
+            "successRate": 0.0,
+            "timeoutRate": 0.0,
+            "p50Ms": 0,
+            "p95Ms": 0,
+        });
+    }
+    let mut successes = 0usize;
+    let mut timeouts = 0usize;
+    let mut latencies = Vec::with_capacity(samples);
+    for row in rows {
+        if row.status == "completed"
+            && !row.empty_output
+            && !matches!(
+                row.verification_outcome.as_str(),
+                "verify_failed" | "reward_tamper" | "rollback_failed"
+            )
+        {
+            successes += 1;
+        }
+        if row.status == "timeout"
+            || row.error_code.as_deref() == Some("timeout")
+            || row.failure_reason.as_deref() == Some("timeout")
+        {
+            timeouts += 1;
+        }
+        latencies.push(row.latency_ms);
+    }
+    latencies.sort_unstable();
+    let pct = |p: usize| latencies[(samples * p).div_ceil(100).saturating_sub(1).min(samples - 1)];
+    let rate = |c: usize| ((c as f64 / samples as f64) * 1000.0).round() / 1000.0;
+    json!({
+        "samples": samples,
+        "successRate": rate(successes),
+        "timeoutRate": rate(timeouts),
+        "p50Ms": pct(50),
+        "p95Ms": pct(95),
+    })
+}
+
+fn aggregate_slot_role_profiles(
+    rows: &[DispatchLogEntry],
+    now_ms: u64,
+    window_ms: u64,
+    max_rows: usize,
+) -> Vec<Value> {
+    let cutoff = now_ms.saturating_sub(window_ms);
+    let mut recent: Vec<&DispatchLogEntry> = rows
+        .iter()
+        .filter(|r| r.status != "running" && r.finished_at_ms.unwrap_or(r.created_at_ms) >= cutoff)
+        .collect();
+    recent.sort_by_key(|r| std::cmp::Reverse(r.finished_at_ms.unwrap_or(r.created_at_ms)));
+    recent.truncate(max_rows);
+
+    let mut by_slot: BTreeMap<String, Vec<&DispatchLogEntry>> = BTreeMap::new();
+    for row in recent {
+        by_slot.entry(row.slot_id.clone()).or_default().push(row);
+    }
+
+    let mut out: Vec<(usize, String, Value)> = Vec::with_capacity(by_slot.len());
+    for (slot_id, slot_rows) in by_slot {
+        let mut writer_rows = Vec::new();
+        let mut readonly_rows = Vec::new();
+        let mut task_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for &row in &slot_rows {
+            let key = row
+                .task_profile_key
+                .as_deref()
+                .filter(|k| !k.trim().is_empty())
+                .unwrap_or("unknown");
+            *task_counts.entry(key).or_insert(0) += 1;
+            let is_writer = row.backend_kind.contains("writer")
+                || row
+                    .task_profile_key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("writer"));
+            if is_writer {
+                writer_rows.push(row);
+            } else {
+                readonly_rows.push(row);
+            }
+        }
+        let dominant_profile = task_counts
+            .into_iter()
+            .max_by(|(ka, ca), (kb, cb)| ca.cmp(cb).then_with(|| kb.cmp(ka)))
+            .map(|(k, _)| k)
+            .unwrap_or("unknown");
+        let mut entry = summarize_role_rows(&slot_rows);
+        entry["slotId"] = json!(slot_id);
+        entry["taskProfile"] = json!(dominant_profile);
+        entry["writer"] = summarize_role_rows(&writer_rows);
+        entry["readonly"] = summarize_role_rows(&readonly_rows);
+        out.push((slot_rows.len(), slot_id, entry));
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    out.into_iter().map(|(_, _, v)| v).collect()
+}
+
+fn shrink_compact_status(resp: &mut Value, max_bytes: usize) {
+    while serde_json::to_vec(resp).map(|b| b.len()).unwrap_or(usize::MAX) > max_bytes {
+        let popped_profile = resp
+            .pointer_mut("/pool/slotProfiles")
+            .and_then(Value::as_array_mut)
+            .and_then(|arr| arr.pop())
+            .is_some();
+        if popped_profile {
+            continue;
+        }
+        let popped_meta = resp
+            .pointer_mut("/pool/readySlots/meta")
+            .and_then(Value::as_object_mut)
+            .and_then(|map| {
+                let last_key = map.keys().next_back().cloned()?;
+                map.remove(&last_key)
+            })
+            .is_some();
+        if !popped_meta {
+            break;
+        }
+    }
 }
 
 pub(super) fn tool_status(args: &Value, state: &DaemonState) -> Result<Value, String> {
@@ -256,6 +430,7 @@ pub(super) fn tool_status(args: &Value, state: &DaemonState) -> Result<Value, St
     let ready = free_read > 0 || free_write > 0;
     let summary = json!({
         "readyForDispatch": ready,
+        "writerEnabled": state.writer_enabled,
         "freeReadonlyIdle": free_read,
         "freeWriterIdle": free_write,
         "eligibleHttpWriterSlots": pool.eligible_http_writer_slots,
@@ -285,7 +460,7 @@ pub(super) fn tool_status(args: &Value, state: &DaemonState) -> Result<Value, St
         "degradedSlots": degraded_slots,
         "activeJobs": active_jobs,
     });
-    let raw_profiles = sched
+    let mut slot_profiles = sched
         .ledger
         .lock()
         .ok()
@@ -294,7 +469,7 @@ pub(super) fn tool_status(args: &Value, state: &DaemonState) -> Result<Value, St
                 .ok()
         })
         .map(|rows| {
-            crate::slot_profile::aggregate_slot_profiles(
+            aggregate_slot_role_profiles(
                 &rows,
                 now_ms,
                 crate::slot_profile::DEFAULT_PROFILE_WINDOW_MS,
@@ -303,25 +478,18 @@ pub(super) fn tool_status(args: &Value, state: &DaemonState) -> Result<Value, St
         })
         .unwrap_or_default();
     if verbose {
-        pool_obj["slotProfiles"] = json!(raw_profiles);
-    } else {
-        let base_bytes = serde_json::to_vec(&json!({ "ok": true, "pool": &pool_obj }))
-            .map(|b| b.len())
-            .unwrap_or(0);
-        let budget = 3072usize.saturating_sub(base_bytes.saturating_add(48));
-        pool_obj["slotProfiles"] = json!(crate::slot_profile::truncate_profiles_to_budget(
-            raw_profiles,
-            crate::slot_profile::DEFAULT_COMPACT_MAX_PROFILES,
-            budget,
-        ));
-    }
-    if verbose {
+        pool_obj["slotProfiles"] = Value::Array(slot_profiles);
         pool_obj["hostGuard"] = json!(pool.host_guard);
         pool_obj["endpoints"] = json!(pool.endpoints);
         pool_obj["cliAccounts"] = json!(pool.cli_accounts);
         pool_obj["ledger"] = json!(pool.ledger);
+        return Ok(json!({ "ok": true, "pool": pool_obj }));
     }
-    Ok(json!({ "ok": true, "pool": pool_obj }))
+    slot_profiles.truncate(crate::slot_profile::DEFAULT_COMPACT_MAX_PROFILES);
+    pool_obj["slotProfiles"] = Value::Array(slot_profiles);
+    let mut resp = json!({ "ok": true, "pool": pool_obj });
+    shrink_compact_status(&mut resp, 3072);
+    Ok(resp)
 }
 
 pub(super) fn collect_apply_verify_commands(args: &Value) -> Result<(Vec<String>, u64), String> {

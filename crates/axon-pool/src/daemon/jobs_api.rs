@@ -1,7 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::io::Read;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
@@ -350,7 +352,7 @@ pub(super) fn handle_job_output(
     }
 }
 
-fn run_git_readonly(wt_dir: &str, args: &[&str]) -> Result<String, String> {
+pub(super) fn run_git_readonly(wt_dir: &str, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(wt_dir).args(args);
     cmd.stdin(Stdio::null());
@@ -372,13 +374,54 @@ fn run_git_readonly(wt_dir: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn resolve_job_worktree_git_path(
+const MAX_UNTRACKED_DIFF_BYTES: u64 = 256 * 1024;
+
+pub(super) struct JobWorktreeDiff {
+    pub(super) stat: String,
+    pub(super) raw_diff: String,
+    pub(super) changed_files: Vec<String>,
+    pub(super) untracked_files: Vec<String>,
+}
+
+pub(super) struct SingleCancelOutcome {
+    pub(super) job_id: String,
+    pub(super) cancelled: bool,
+    pub(super) already_terminal: bool,
+    pub(super) already_cancelling: bool,
+    pub(super) status: &'static str,
+    pub(super) retired_swarms: Vec<String>,
+    pub(super) cascade_cancelled_job_ids: Vec<String>,
+}
+
+fn ensure_no_symlink_components(root: &Path, rel: &str) -> Result<(), String> {
+    let mut cur = root.to_path_buf();
+    for seg in rel.split('/').filter(|s| !s.is_empty()) {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if crate::staging::is_symlink_or_reparse(&meta) => {
+                return Err(format!("path `{rel}` traverses a symlink or reparse point"));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(format!("cannot inspect path `{rel}`: {err}")),
+        }
+    }
+    Ok(())
+}
+
+fn resolve_job_worktree_dir(
     job_id: &str,
     state: &DaemonState,
-) -> Result<String, (u16, &'static str, Value)> {
+) -> Result<PathBuf, (u16, &'static str, Value)> {
     let wt_path = {
         let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        jobs.map.get(job_id).and_then(|j| j.worktree_path.clone())
+        jobs.map.get(job_id).and_then(|j| {
+            j.worktree_path.clone().or_else(|| {
+                j.retry_meta
+                    .as_ref()
+                    .and_then(|m| m.failed_worktree_path.clone())
+            })
+        })
     };
     let Some(wt_path) = wt_path else {
         return Err((
@@ -392,6 +435,15 @@ fn resolve_job_worktree_git_path(
             404,
             "Not Found",
             json!({"ok": false, "error": "worktree directory no longer exists"}),
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&wt_path)
+        && crate::staging::is_symlink_or_reparse(&meta)
+    {
+        return Err((
+            403,
+            "Forbidden",
+            json!({"ok": false, "error": "worktree path is a symlink or reparse point"}),
         ));
     }
     let Ok(canon_wt) = wt_path.canonicalize() else {
@@ -408,19 +460,108 @@ fn resolve_job_worktree_git_path(
             json!({"ok": false, "error": "cannot resolve daemon worktree root"}),
         ));
     };
-    if !canon_wt.starts_with(&canon_base) {
+    if !canon_wt.starts_with(&canon_base) || canon_wt == canon_base {
         return Err((
             403,
             "Forbidden",
             json!({"ok": false, "error": "worktree path escapes daemon worktree root"}),
         ));
     }
-    dos_git_path(&canon_wt).map_err(|e| {
+    Ok(canon_wt)
+}
+
+fn append_untracked_file_diff(buf: &mut String, canon_wt: &Path, rel: &str) {
+    if ensure_no_symlink_components(canon_wt, rel).is_err() {
+        return;
+    }
+    let full = canon_wt.join(rel);
+    let Ok(meta) = fs::symlink_metadata(&full) else {
+        return;
+    };
+    if crate::staging::is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return;
+    }
+    let Ok(file) = fs::File::open(&full) else {
+        return;
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_UNTRACKED_DIFF_BYTES)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return;
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return;
+    };
+    if !buf.is_empty() && !buf.ends_with('\n') {
+        buf.push('\n');
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let count = lines.len();
+    buf.push_str(&format!(
+        "diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{count} @@\n"
+    ));
+    for line in lines {
+        buf.push('+');
+        buf.push_str(line);
+        buf.push('\n');
+    }
+}
+
+pub(super) fn read_job_worktree_diff(
+    job_id: &str,
+    file_filter: Option<&str>,
+    include_untracked_diff: bool,
+    state: &DaemonState,
+) -> Result<JobWorktreeDiff, (u16, &'static str, Value)> {
+    let canon_wt = resolve_job_worktree_dir(job_id, state)?;
+    let wt_git = dos_git_path(&canon_wt).map_err(|e| {
         (
             500,
             "Internal Server Error",
             json!({"ok": false, "error": e.to_string()}),
         )
+    })?;
+    let git_err = |e: String| {
+        (
+            500,
+            "Internal Server Error",
+            json!({"ok": false, "error": e}),
+        )
+    };
+
+    let stat = run_git_readonly(&wt_git, &["diff", "--no-ext-diff", "--stat"]).map_err(git_err)?;
+    let mut raw_diff = match file_filter {
+        Some(rel) => run_git_readonly(&wt_git, &["diff", "--no-ext-diff", "--", rel]),
+        None => run_git_readonly(&wt_git, &["diff", "--no-ext-diff"]),
+    }
+    .map_err(git_err)?;
+    let raw_changed = run_git_readonly(&wt_git, &["diff", "--name-only"]).map_err(git_err)?;
+    let raw_untracked =
+        run_git_readonly(&wt_git, &["ls-files", "--others", "--exclude-standard"])
+            .map_err(git_err)?;
+
+    let changed_files = parse_git_file_lines(&raw_changed);
+    let untracked_files = parse_git_file_lines(&raw_untracked);
+    if include_untracked_diff {
+        let filter_vec = file_filter.map(|f| vec![f.to_string()]);
+        for rel in &untracked_files {
+            if let Some(ref f) = filter_vec
+                && !crate::worktree::is_owned_match(rel, f)
+            {
+                continue;
+            }
+            append_untracked_file_diff(&mut raw_diff, &canon_wt, rel);
+        }
+    }
+
+    Ok(JobWorktreeDiff {
+        stat,
+        raw_diff,
+        changed_files,
+        untracked_files,
     })
 }
 
@@ -445,53 +586,119 @@ fn parse_git_file_lines(raw: &str) -> Vec<String> {
 }
 
 pub(super) fn handle_job_diff(job_id: &str, state: &DaemonState) -> (u16, &'static str, Value) {
-    let wt_git = match resolve_job_worktree_git_path(job_id, state) {
-        Ok(p) => p,
+    let result = match read_job_worktree_diff(job_id, None, false, state) {
+        Ok(r) => r,
         Err(err) => return err,
     };
-    let git_err = |e: String| {
-        (
-            500,
-            "Internal Server Error",
-            json!({"ok": false, "error": e}),
-        )
-    };
-
-    let stat = match run_git_readonly(&wt_git, &["diff", "--no-ext-diff", "--stat"]) {
-        Ok(s) => s,
-        Err(e) => return git_err(e),
-    };
-    let raw_diff = match run_git_readonly(&wt_git, &["diff", "--no-ext-diff"]) {
-        Ok(s) => s,
-        Err(e) => return git_err(e),
-    };
-    let raw_changed = match run_git_readonly(&wt_git, &["diff", "--name-only"]) {
-        Ok(s) => s,
-        Err(e) => return git_err(e),
-    };
-    let raw_untracked =
-        match run_git_readonly(&wt_git, &["ls-files", "--others", "--exclude-standard"]) {
-            Ok(s) => s,
-            Err(e) => return git_err(e),
-        };
-
-    let (diff, truncated) = truncate_diff_utf8(raw_diff);
-    let changed_files = parse_git_file_lines(&raw_changed);
-    let untracked_files = parse_git_file_lines(&raw_untracked);
-
+    let (diff, truncated) = truncate_diff_utf8(result.raw_diff);
     (
         200,
         "OK",
         json!({
             "ok": true,
             "jobId": job_id,
-            "stat": stat,
+            "stat": result.stat,
             "diff": diff,
             "truncated": truncated,
-            "changedFiles": changed_files,
-            "untrackedFiles": untracked_files,
+            "changedFiles": result.changed_files,
+            "untrackedFiles": result.untracked_files,
         }),
     )
+}
+
+pub(super) fn cancel_job_internal(
+    job_id: &str,
+    state: &DaemonState,
+) -> Result<SingleCancelOutcome, (u16, &'static str, Value)> {
+    let now = wall_now_ms();
+    enum CancelTransition {
+        Queued,
+        Running { already_cancelling: bool },
+        AlreadyTerminal(&'static str),
+    }
+    let (transition, active_swarm_children) = {
+        let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(job) = jobs.map.get_mut(job_id) else {
+            return Err((
+                404,
+                "Not Found",
+                json!({"ok": false, "error": format!("unknown jobId `{job_id}`")}),
+            ));
+        };
+        let tr = match job.status {
+            "queued" => {
+                job.cancel_flag.store(true, Ordering::Release);
+                job.blocking_state = Some(ServerBlockingState::Stopped);
+                job.blocking_reason = Some("cancelled by user".into());
+                CancelTransition::Queued
+            }
+            "running" => {
+                let already_cancelling = job.cancel_requested_at_ms.is_some();
+                job.cancel_flag.store(true, Ordering::Release);
+                job.cancel_requested_at_ms = Some(now);
+                job.stage = "cancelling".to_string();
+                job.stage_changed_at_ms = now;
+                job.last_activity_at_ms = now;
+                job.blocking_state = Some(ServerBlockingState::Stopped);
+                job.blocking_reason = Some("cancelled by user".into());
+                job.last_event = Some("已请求终止，等待子进程退出".into());
+                state.job_events.notify_all();
+                CancelTransition::Running { already_cancelling }
+            }
+            terminal => CancelTransition::AlreadyTerminal(terminal),
+        };
+        let children: Vec<(String, String)> = jobs
+            .map
+            .values()
+            .filter(|c| c.job_id != job_id && matches!(c.status, "queued" | "running"))
+            .filter_map(|c| Some((c.job_id.clone(), c.swarm_id.clone()?)))
+            .collect();
+        (tr, children)
+    };
+
+    let retired = cascade_retire_parent_swarms(state, job_id, "parent_cancelled", now);
+    let retired_set: BTreeSet<&str> = retired.iter().map(String::as_str).collect();
+    let mut cascade_cancelled_job_ids: Vec<String> = active_swarm_children
+        .into_iter()
+        .filter_map(|(cid, sid)| retired_set.contains(sid.as_str()).then_some(cid))
+        .collect();
+    cascade_cancelled_job_ids.sort();
+    cascade_cancelled_job_ids.dedup();
+
+    match transition {
+        CancelTransition::AlreadyTerminal(terminal) => Ok(SingleCancelOutcome {
+            job_id: job_id.to_string(),
+            cancelled: false,
+            already_terminal: true,
+            already_cancelling: false,
+            status: terminal,
+            retired_swarms: retired,
+            cascade_cancelled_job_ids,
+        }),
+        CancelTransition::Queued => {
+            remove_from_queue(state, job_id);
+            finish_cancelled(state, job_id);
+            state.scheduler().notify_all_waiters();
+            Ok(SingleCancelOutcome {
+                job_id: job_id.to_string(),
+                cancelled: true,
+                already_terminal: false,
+                already_cancelling: false,
+                status: "cancelled",
+                retired_swarms: retired,
+                cascade_cancelled_job_ids,
+            })
+        }
+        CancelTransition::Running { already_cancelling } => Ok(SingleCancelOutcome {
+            job_id: job_id.to_string(),
+            cancelled: true,
+            already_terminal: false,
+            already_cancelling,
+            status: "cancelling",
+            retired_swarms: retired,
+            cascade_cancelled_job_ids,
+        }),
+    }
 }
 
 pub(super) fn handle_job_cancel(
@@ -502,87 +709,112 @@ pub(super) fn handle_job_cancel(
     if let Err(err) = check_ui_or_control_auth(headers, state) {
         return err;
     }
-
-    let now = wall_now_ms();
-    enum CancelTransition {
-        Queued,
-        Running,
-        AlreadyTerminal(&'static str),
-    }
-    let transition = {
-        let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(job) = jobs.map.get_mut(job_id) else {
-            return (
-                404,
-                "Not Found",
-                json!({"ok": false, "error": format!("unknown jobId `{job_id}`")}),
-            );
-        };
-        match job.status {
-            "queued" => {
-                job.cancel_flag.store(true, Ordering::Release);
-                job.blocking_state = Some(ServerBlockingState::Stopped);
-                job.blocking_reason = Some("cancelled by user".into());
-                CancelTransition::Queued
-            }
-            "running" => {
-                job.cancel_flag.store(true, Ordering::Release);
-                job.cancel_requested_at_ms = Some(now);
-                job.stage = "cancelling".to_string();
-                job.stage_changed_at_ms = now;
-                job.last_activity_at_ms = now;
-                job.blocking_state = Some(ServerBlockingState::Stopped);
-                job.blocking_reason = Some("cancelled by user".into());
-                job.last_event = Some("已请求终止，等待子进程退出".into());
-                state.job_events.notify_all();
-                CancelTransition::Running
-            }
-            terminal => CancelTransition::AlreadyTerminal(terminal),
-        }
-    };
-
-    let retired = cascade_retire_parent_swarms(state, job_id, "parent_cancelled", now);
-    match transition {
-        CancelTransition::AlreadyTerminal(terminal) => (
+    match cancel_job_internal(job_id, state) {
+        Ok(outcome) if outcome.already_terminal => (
             200,
             "OK",
             json!({
                 "ok": true,
-                "jobId": job_id,
+                "jobId": outcome.job_id,
                 "cancelled": false,
                 "alreadyTerminal": true,
-                "status": terminal,
-                "retiredSwarms": retired,
+                "status": outcome.status,
+                "retiredSwarms": outcome.retired_swarms,
             }),
         ),
-        CancelTransition::Queued => {
-            remove_from_queue(state, job_id);
-            finish_cancelled(state, job_id);
-            state.scheduler().notify_all_waiters();
-            (
-                200,
-                "OK",
-                json!({
-                    "ok": true,
-                    "jobId": job_id,
-                    "cancelled": true,
-                    "status": "cancelled",
-                    "retiredSwarms": retired,
-                }),
-            )
-        }
-        CancelTransition::Running => (
+        Ok(outcome) => (
             200,
             "OK",
             json!({
                 "ok": true,
-                "jobId": job_id,
-                "cancelled": true,
-                "status": "cancelling",
-                "retiredSwarms": retired,
+                "jobId": outcome.job_id,
+                "cancelled": outcome.cancelled,
+                "status": outcome.status,
+                "retiredSwarms": outcome.retired_swarms,
             }),
         ),
+        Err(err) => err,
     }
+}
+
+pub(super) fn cancel_swarm_internal(swarm_id: &str, state: &DaemonState) -> Result<Value, String> {
+    let (matched_ids, parent_keys) = {
+        let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ids = Vec::new();
+        let mut parents = BTreeSet::new();
+        for job in jobs.map.values() {
+            if job.swarm_id.as_deref() == Some(swarm_id) {
+                ids.push(job.job_id.clone());
+                let p = job.parent_job_id.as_deref().unwrap_or(job.job_id.as_str());
+                parents.insert(p.to_string());
+            }
+        }
+        ids.sort();
+        (ids, parents)
+    };
+    if matched_ids.is_empty() {
+        if state.swarms.is_retired(swarm_id) {
+            return Ok(json!({
+                "ok": true,
+                "swarmId": swarm_id,
+                "cancelled": false,
+                "alreadyTerminal": true,
+                "cancelledJobIds": [],
+                "alreadyTerminalJobIds": [],
+                "retiredSwarms": [swarm_id],
+                "status": "already_terminal",
+            }));
+        }
+        return Err(format!("unknown swarmId `{swarm_id}`"));
+    }
+
+    let mut cancelled_set = BTreeSet::new();
+    let mut terminal_set = BTreeSet::new();
+    let mut retired_set = BTreeSet::new();
+    for jid in matched_ids {
+        match cancel_job_internal(&jid, state) {
+            Ok(outcome) => {
+                if outcome.cancelled && !outcome.already_cancelling {
+                    cancelled_set.insert(outcome.job_id);
+                } else if outcome.already_terminal {
+                    terminal_set.insert(outcome.job_id);
+                }
+                cancelled_set.extend(outcome.cascade_cancelled_job_ids);
+                retired_set.extend(outcome.retired_swarms);
+            }
+            Err((_, _, err_json)) => {
+                let msg = err_json
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cancel failed");
+                return Err(msg.to_string());
+            }
+        }
+    }
+    let now = wall_now_ms();
+    for parent_key in parent_keys {
+        retired_set.extend(cascade_retire_parent_swarms(
+            state,
+            &parent_key,
+            "swarm_cancelled",
+            now,
+        ));
+    }
+    terminal_set.retain(|id| !cancelled_set.contains(id));
+    let cancelled_job_ids: Vec<String> = cancelled_set.into_iter().collect();
+    let already_terminal_job_ids: Vec<String> = terminal_set.into_iter().collect();
+    let retired_swarms: Vec<String> = retired_set.into_iter().collect();
+    let cancelled = !cancelled_job_ids.is_empty();
+    Ok(json!({
+        "ok": true,
+        "swarmId": swarm_id,
+        "cancelled": cancelled,
+        "alreadyTerminal": !cancelled,
+        "cancelledJobIds": cancelled_job_ids,
+        "alreadyTerminalJobIds": already_terminal_job_ids,
+        "retiredSwarms": retired_swarms,
+        "status": if cancelled { "cancelled" } else { "already_terminal" },
+    }))
 }
 
 pub(super) fn handle_job_archive(

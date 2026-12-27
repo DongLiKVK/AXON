@@ -9,8 +9,19 @@ use super::dispatch::tool_dispatch_arc;
 use super::jobs_api::{JobSnapshot, slice_utf16, snapshot_job_for_json, wait_for_jobs};
 use super::{DAEMON_MCP_INSTRUCTIONS, DaemonState};
 
+#[path = "mcp_job_ops.rs"]
+mod job_ops;
 #[path = "mcp_status_verify.rs"]
 mod status_verify;
+
+const MCP_JOB_OPS_INSTRUCTIONS: &str = " Inspect retained writer diffs with `axon_read_diff` \
+(optional `file`, UTF-16 `offset`/`limit`), cancel queued/running jobs or swarms idempotently \
+with `axon_cancel` (`jobId` or `swarmId`), and clean up abandoned retained worktrees with \
+`axon_discard_worktree`.";
+
+fn effective_mcp_instructions() -> String {
+    format!("{DAEMON_MCP_INSTRUCTIONS}{MCP_JOB_OPS_INSTRUCTIONS}")
+}
 
 pub(super) fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Option<Value> {
     let req: Value = match serde_json::from_slice(body) {
@@ -36,7 +47,7 @@ pub(super) fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Optio
                 "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-11-25"),
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "axon-pool-daemon", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": DAEMON_MCP_INSTRUCTIONS
+                "instructions": effective_mcp_instructions()
             }
         }),
         "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
@@ -66,6 +77,9 @@ pub(super) fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Optio
                     "axon_job_status" => tool_job_status(args, state),
                     "axon_wait" => tool_wait(args, state),
                     "axon_read_output" => tool_read_output(args, state),
+                    "axon_read_diff" => job_ops::tool_read_diff(args, state),
+                    "axon_cancel" => job_ops::tool_cancel(args, state),
+                    "axon_discard_worktree" => job_ops::tool_discard_worktree(args, state),
                     "axon_apply_worktree" => tool_apply_worktree(args, state),
                     "axon_retry" => super::retry::tool_retry(args, state),
                     "axon_apply_batch" => status_verify::tool_apply_batch(args, state),
@@ -291,6 +305,9 @@ fn daemon_tools_list() -> Vec<Value> {
                 "openWorldHint": false
             }
         }),
+        job_ops::read_diff_tool_spec(),
+        job_ops::cancel_tool_spec(),
+        job_ops::discard_worktree_tool_spec(),
         status_verify::apply_worktree_tool_spec(),
         super::retry::retry_tool_spec(),
         status_verify::apply_batch_tool_spec(),
@@ -470,4 +487,73 @@ fn tool_read_output(args: &Value, state: &DaemonState) -> Result<Value, String> 
 }
 fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_tools_list_includes_control_closure_tools_with_schemas() {
+        let tools = daemon_tools_list();
+        for expected in ["axon_read_diff", "axon_cancel", "axon_discard_worktree"] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == expected)
+                .unwrap_or_else(|| panic!("missing tool `{expected}`"));
+            assert!(!tool["description"].as_str().unwrap_or("").is_empty());
+            assert_eq!(tool["inputSchema"]["type"], "object");
+            assert_eq!(tool["outputSchema"]["type"], "object");
+            assert!(
+                !tool["outputSchema"]["required"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(tool["outputSchema"].get("additionalProperties").is_none());
+            assert!(tool["annotations"].is_object());
+        }
+    }
+
+    #[test]
+    fn mcp_instructions_and_status_schema_document_new_controls() {
+        let instructions = effective_mcp_instructions();
+        for kw in [
+            "axon_status",
+            "axon_read_diff",
+            "axon_cancel",
+            "axon_discard_worktree",
+        ] {
+            assert!(instructions.contains(kw), "missing `{kw}` in instructions");
+        }
+        let schema = status_verify::daemon_status_output_schema();
+        assert_eq!(
+            schema["properties"]["pool"]["properties"]["summary"]["properties"]["writerEnabled"]
+                ["type"],
+            "boolean"
+        );
+    }
+
+    #[test]
+    fn mcp_job_ops_rejects_invalid_cancel_and_diff_filter_args() {
+        assert!(job_ops::parse_cancel_target(&json!({})).is_err());
+        assert!(
+            job_ops::parse_cancel_target(&json!({"jobId": "j1", "swarmId": "s1"})).is_err()
+        );
+        assert!(matches!(
+            job_ops::parse_cancel_target(&json!({"jobId": "j1"})),
+            Ok(job_ops::CancelTarget::Job("j1"))
+        ));
+        assert!(matches!(
+            job_ops::parse_cancel_target(&json!({"swarmId": "s1"})),
+            Ok(job_ops::CancelTarget::Swarm("s1"))
+        ));
+
+        assert!(job_ops::parse_diff_file_filter(&json!({"file": "../etc/passwd"})).is_err());
+        assert!(job_ops::parse_diff_file_filter(&json!({"file": "/abs/path.rs"})).is_err());
+        assert_eq!(
+            job_ops::parse_diff_file_filter(&json!({"file": "src/lib.rs"})).unwrap(),
+            Some("src/lib.rs".into())
+        );
+    }
 }
