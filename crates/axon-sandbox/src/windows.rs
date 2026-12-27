@@ -5,7 +5,6 @@ use std::{
     mem::size_of,
     os::windows::{
         ffi::OsStrExt,
-        fs::MetadataExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::ExitStatusExt,
     },
@@ -15,48 +14,10 @@ use std::{
     time::Instant,
 };
 
-/// Default upper bound on directory entries traversed before invoking recursive ACL updates.
-pub const DEFAULT_ACL_PRECHECK_MAX_ENTRIES: usize = 20_000;
-
-/// Bounded precheck and timing metrics captured for one Windows LPAC ACL grant call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AclGrantMetrics {
-    pub scanned_entries: usize,
-    pub acl_grant_ms: u64,
-    pub writable: bool,
-}
-
-/// Iterative, reparse-point-safe entry count check that fails fast without leaking paths.
-pub(crate) fn check_acl_target_size(dir: &Path, max_entries: usize) -> io::Result<usize> {
-    let root_meta = std::fs::symlink_metadata(dir)?;
-    if !root_meta.is_dir() || root_meta.file_attributes() & 0x400 != 0 {
-        return Err(io::Error::other(
-            "sandbox ACL precheck requires a regular directory target",
-        ));
-    }
-    let mut stack = vec![dir.to_path_buf()];
-    let mut count = 0usize;
-    while let Some(current) = stack.pop() {
-        for entry in std::fs::read_dir(&current)? {
-            let entry = entry?;
-            count = count.saturating_add(1);
-            if count > max_entries {
-                return Err(io::Error::other(format!(
-                    "sandbox ACL precheck rejected directory exceeding {max_entries} entries; narrow grant boundary to minimal worktree or allowlisted subtree"
-                )));
-            }
-            let ft = entry.file_type()?;
-            if ft.is_dir() && !ft.is_symlink() {
-                let path = entry.path();
-                let md = std::fs::symlink_metadata(&path)?;
-                if md.file_attributes() & 0x400 == 0 {
-                    stack.push(path);
-                }
-            }
-        }
-    }
-    Ok(count)
-}
+#[cfg(test)]
+pub(crate) use crate::windows_acl::check_acl_target_size;
+pub(crate) use crate::windows_acl::precheck_acl_target;
+pub use crate::windows_acl::{AclGrantMetrics, DEFAULT_ACL_PRECHECK_MAX_ENTRIES};
 use windows_sys::Win32::{
     Foundation::*,
     Security::{
@@ -256,7 +217,7 @@ impl Identity {
         writable: bool,
         max_entries: usize,
     ) -> io::Result<AclGrantMetrics> {
-        let scanned_entries = check_acl_target_size(dir, max_entries)?;
+        let precheck = precheck_acl_target(dir, max_entries)?;
         let path = wide(dir.as_os_str())?;
         let mut old = null_mut();
         let mut sd = null_mut();
@@ -335,7 +296,8 @@ impl Identity {
             acl_grant_ms = acl_t0.elapsed().as_millis() as u64;
         }
         Ok(AclGrantMetrics {
-            scanned_entries,
+            scanned_entries: precheck.scanned_entries,
+            skipped_noise_dirs: precheck.skipped_noise_dirs,
             acl_grant_ms,
             writable,
         })

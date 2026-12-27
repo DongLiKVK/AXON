@@ -17,14 +17,17 @@ pub use probe::{
 pub use workspace_exec::{
     WorkspaceExecError, WorkspaceExecLimits, WorkspaceExecProfile, WorkspaceExecResult,
     WorkspaceExecSpec, WorkspaceProbeJson, execute_workspace_command, validate_workspace_root,
-    workspace_probe_cached, workspace_probe_fresh,
+    validate_workspace_root_with_limit, workspace_probe_cached, workspace_probe_fresh,
 };
 
 mod windows;
 mod windows_acl;
 pub use windows::{
-    AclGrantMetrics, Child, DEFAULT_ACL_PRECHECK_MAX_ENTRIES, Usage, bind_fleet, bind_swarm,
-    fleet_usage, single_link, stop_fleet, stop_swarm, swarm_usage,
+    Child, Usage, bind_fleet, bind_swarm, fleet_usage, single_link, stop_fleet, stop_swarm,
+    swarm_usage,
+};
+pub use windows_acl::{
+    AclGrantMetrics, AclPrecheckReport, DEFAULT_ACL_PRECHECK_MAX_ENTRIES, precheck_acl_target,
 };
 
 use std::{

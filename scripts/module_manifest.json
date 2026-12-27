@@ -205,11 +205,12 @@
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib",
       "file_count": 8,
-      "prod_lines": 3790,
+      "prod_lines": 3884,
       "protected_tests": [
         "crates/axon-sandbox/tests/cargo_native.rs",
         "crates/axon-sandbox/tests/emergency_stop_v022.rs",
         "crates/axon-sandbox/tests/lpac_contract_boundaries.rs",
+        "crates/axon-sandbox/tests/lpac_large_repo_acl.rs",
         "crates/axon-sandbox/tests/native_probe_v3.rs",
         "crates/axon-sandbox/tests/swarm_job.rs",
         "crates/axon-sandbox/tests/workspace_exec_kernel_redteam.rs"
@@ -4810,13 +4811,13 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 775,
+      "budget_headroom": 772,
       "crate": "axon-sandbox",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib",
       "invariants": [],
       "path": "crates/axon-sandbox/src/lib.rs",
-      "prod_lines": 425,
+      "prod_lines": 428,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Process isolation for Windows test snapshots. No host path is granted new permissions."
@@ -4854,7 +4855,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 64,
+      "budget_headroom": 102,
       "crate": "axon-sandbox",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib windows",
@@ -4862,11 +4863,12 @@
         "test_guard"
       ],
       "path": "crates/axon-sandbox/src/windows.rs",
-      "prod_lines": 1136,
+      "prod_lines": 1098,
       "protected_tests": [
         "crates/axon-sandbox/tests/cargo_native.rs",
         "crates/axon-sandbox/tests/emergency_stop_v022.rs",
         "crates/axon-sandbox/tests/lpac_contract_boundaries.rs",
+        "crates/axon-sandbox/tests/lpac_large_repo_acl.rs",
         "crates/axon-sandbox/tests/native_probe_v3.rs",
         "crates/axon-sandbox/tests/swarm_job.rs",
         "crates/axon-sandbox/tests/workspace_exec_kernel_redteam.rs"
@@ -4876,20 +4878,20 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 982,
+      "budget_headroom": 822,
       "crate": "axon-sandbox",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib windows_acl",
       "invariants": [],
       "path": "crates/axon-sandbox/src/windows_acl.rs",
-      "prod_lines": 218,
+      "prod_lines": 378,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Scoped Windows ACL capture, revocation, and explicit SID-absence verification for LPAC."
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 172,
+      "budget_headroom": 203,
       "crate": "axon-sandbox",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib workspace_exec",
@@ -4897,7 +4899,7 @@
         "test_guard"
       ],
       "path": "crates/axon-sandbox/src/workspace_exec.rs",
-      "prod_lines": 1028,
+      "prod_lines": 997,
       "protected_tests": [
         "crates/axon-sandbox/tests/workspace_exec_kernel_redteam.rs"
       ],

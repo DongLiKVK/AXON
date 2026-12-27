@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::Limits;
 use crate::probe::{SandboxCleanupState, probe_native_sandbox_cached, probe_native_sandbox_fresh};
 use crate::windows::{self, DEFAULT_ACL_PRECHECK_MAX_ENTRIES, SavedIntegrityLabel};
+use crate::windows_acl::{AclPrecheckError, precheck_acl_target_checked, strip_extended_prefix};
 
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 const MIN_TIMEOUT_MS: u64 = 100;
@@ -226,17 +227,6 @@ pub fn workspace_probe_cached() -> WorkspaceProbeJson {
     probe_to_json(probe_native_sandbox_cached())
 }
 
-fn strip_extended_prefix(path: PathBuf) -> PathBuf {
-    let text = path.to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\")
-        && rest.len() >= 2
-        && rest.as_bytes()[1] == b':'
-    {
-        return PathBuf::from(rest);
-    }
-    path
-}
-
 fn is_forbidden_root(canonical: &Path) -> bool {
     // Reject bare drive roots like `C:\`.
     if canonical.parent().is_none() {
@@ -275,48 +265,27 @@ fn reject_escaping_reparse_points(
     root: &Path,
     max_entries: usize,
 ) -> Result<(), WorkspaceExecError> {
-    let mut stack = vec![root.to_path_buf()];
-    let mut count = 0usize;
-    while let Some(dir) = stack.pop() {
-        let entries = fs::read_dir(&dir)
-            .map_err(|e| WorkspaceExecError::Validation(format!("read workspace dir: {e}")))?;
-        for entry in entries {
-            let entry = entry
-                .map_err(|e| WorkspaceExecError::Validation(format!("read dir entry: {e}")))?;
-            count = count.saturating_add(1);
-            if count > max_entries {
-                return Err(WorkspaceExecError::AclLimitExceeded {
-                    max_entries,
-                    message: format!(
-                        "workspace exceeds {max_entries} entries; refuse broad ACL grant (narrow workspace_root or move heavy build caches like target/ or node_modules/ out)"
-                    ),
-                });
-            }
-            let path = entry.path();
-            let md = fs::symlink_metadata(&path)
-                .map_err(|e| WorkspaceExecError::Validation(format!("stat entry: {e}")))?;
-            if md.file_attributes() & 0x400 != 0 {
-                // Reject any reparse point/junction escaping outside workspace_root before
-                // SetNamedSecurityInfoW propagates ACLs.
-                let target = fs::canonicalize(&path).map(strip_extended_prefix);
-                let escapes = match target {
-                    Ok(resolved) => !resolved.starts_with(root),
-                    Err(_) => true,
-                };
-                if escapes {
-                    return Err(WorkspaceExecError::Validation(
-                        "workspace contains reparse point/junction escaping workspace root; refusing ACL grant"
-                            .to_string(),
-                    ));
-                }
-                continue;
-            }
-            if md.is_dir() {
-                stack.push(path);
-            }
+    match precheck_acl_target_checked(root, max_entries) {
+        Ok(_) => Ok(()),
+        Err(AclPrecheckError::LimitExceeded { max_entries }) => {
+            Err(WorkspaceExecError::AclLimitExceeded {
+                max_entries,
+                message: format!(
+                    "workspace exceeds {max_entries} entries; refuse broad ACL grant (narrow workspace_root or move heavy build caches like target/ or node_modules/ out)"
+                ),
+            })
         }
+        Err(AclPrecheckError::EscapingReparsePoint) => Err(WorkspaceExecError::Validation(
+            "workspace contains reparse point/junction escaping workspace root; refusing ACL grant"
+                .to_string(),
+        )),
+        Err(AclPrecheckError::NotRegularDir) => Err(WorkspaceExecError::Validation(
+            "workspace_root must be an existing directory".to_string(),
+        )),
+        Err(AclPrecheckError::Io { context, source }) => Err(WorkspaceExecError::Validation(
+            format!("{context}: {source}"),
+        )),
     }
-    Ok(())
 }
 
 /// Validates and canonicalizes `workspace_root` prior to temporary LPAC ACL grant.
@@ -324,7 +293,7 @@ pub fn validate_workspace_root(raw: &Path) -> Result<PathBuf, WorkspaceExecError
     validate_workspace_root_with_limit(raw, DEFAULT_ACL_PRECHECK_MAX_ENTRIES)
 }
 
-pub(crate) fn validate_workspace_root_with_limit(
+pub fn validate_workspace_root_with_limit(
     raw: &Path,
     max_entries: usize,
 ) -> Result<PathBuf, WorkspaceExecError> {
