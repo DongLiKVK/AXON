@@ -6,6 +6,7 @@
 //!   an independent 16 KiB cap for readonly `task` (`const maxBytes = action === 'write' ? 65536 : 16384;`).
 //! - `C:\Users\Administrator\.dsh\skills\gemini-dispatch\dispatch.mjs` line 241 caps total stdin
 //!   at 100,000 bytes, which accommodates a 64 KiB JSON-encoded prompt once `protocol.mjs` is updated.
+//!
 //! The Rust-side `cli_driver` constant `CLI_READONLY_MAX_PROMPT_BYTES` is now aligned to `65_536`.
 
 use std::sync::atomic::AtomicBool;

@@ -244,6 +244,8 @@ fn dispatch_readonly(
     Ok(resp)
 }
 
+type ReadonlyOnceOutcome = Option<(u64, Result<DispatchReceipt, PoolError>)>;
+
 fn run_readonly_once(
     state: &Arc<DaemonState>,
     req: &DispatchRequest,
@@ -251,7 +253,7 @@ fn run_readonly_once(
     enqueued_at_ms: u64,
     cancel: &AtomicBool,
     admission_tx: &Option<AdmissionSender>,
-) -> Result<Option<(u64, Result<DispatchReceipt, PoolError>)>, String> {
+) -> Result<ReadonlyOnceOutcome, String> {
     let sched = state.scheduler();
     let job_id = req.request_id.as_str();
     let ctx = QueueAdmissionCtx {

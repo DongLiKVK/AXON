@@ -147,6 +147,7 @@ fn build_explorer_error(
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn prepare_explorer_messages(
     prompt: &str,
     workspace_root: &Path,
@@ -305,6 +306,7 @@ fn run_single_explorer_turn(
     Ok(step)
 }
 
+#[allow(clippy::result_large_err)]
 fn process_explorer_tool_calls(
     tool_calls: &[ToolCall],
     canon_root: &Path,

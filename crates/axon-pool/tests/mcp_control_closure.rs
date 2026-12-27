@@ -288,6 +288,7 @@ fn create_dir_link(link: &Path, target: &Path) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn seed_ledger_row(
     ledger: &PoolLedger,
     req_id: &str,

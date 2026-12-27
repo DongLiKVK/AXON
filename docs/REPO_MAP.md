@@ -13,7 +13,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-context` | `crates` | 12 | 4144 | bench | `-p axon-context --lib` |
 | `axon-core` | `crates` | 11 | 4868 | - | `-p axon-core --lib` |
 | `axon-monty` | `crates` | 3 | 839 | security | `-p axon-monty --lib` |
-| `axon-pool` | `crates` | 92 | 48909 | core, provider, router, security, store | `-p axon-pool --lib` |
+| `axon-pool` | `crates` | 92 | 48911 | core, provider, router, security, store | `-p axon-pool --lib` |
 | `axon-provider` | `crates` | 7 | 2041 | - | `-p axon-provider --lib` |
 | `axon-router` | `crates` | 6 | 2787 | - | `-p axon-router --lib` |
 | `axon-sandbox` | `crates` | 8 | 3884 | - | `-p axon-sandbox --lib` |
@@ -30,7 +30,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `crates/axon-router/src/online.rs` | 1180 | `pure_core` | test_guard |
 | `crates/axon-pool/src/daemon/dispatch_race.rs` | 1164 | `io_shell` | - |
 | `crates/axon-pool/src/http.rs` | 1126 | `io_shell` | test_guard |
-| `crates/axon-pool/src/daemon/dispatch.rs` | 1116 | `io_shell` | test_guard |
+| `crates/axon-pool/src/daemon/dispatch.rs` | 1118 | `io_shell` | test_guard |
 | `crates/axon-cli/src/setup.rs` | 1104 | `io_shell` | test_guard |
 | `crates/axon-sandbox/src/windows.rs` | 1098 | `io_shell` | test_guard |
 | `crates/axon-pool/src/dashboard.rs` | 1084 | `pure_core` | test_guard |
@@ -49,7 +49,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `crates/axon-bench/src/runner.rs` | 925 | `io_shell` | - |
 | `crates/axon-pool/src/merge_queue.rs` | 914 | `io_shell` | lean4 |
 | `crates/axon-pool/src/scheduler.rs` | 884 | `io_shell` | test_guard |
-| `crates/axon-pool/src/scheduler/v41_routing.rs` | 875 | `pure_core` | - |
+| `crates/axon-pool/src/scheduler/v41_routing.rs` | 873 | `pure_core` | - |
 | `crates/axon-pool/src/scheduler/routing.rs` | 866 | `pure_core` | test_guard |
 | `crates/axon-pool/src/file_budget.rs` | 863 | `io_shell` | referee_protected, test_guard |
 | `crates/axon-swarm/src/worktree.rs` | 857 | `io_shell` | test_guard |

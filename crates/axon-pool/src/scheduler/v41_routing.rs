@@ -617,9 +617,7 @@ impl PoolScheduler {
                 .find(|e| e.id.eq_ignore_ascii_case(slot_id))
                 .map(infer_endpoint_capability_tier)
         };
-        let Some(actual) = slot_tier else {
-            return None;
-        };
+        let actual = slot_tier?;
         let now_ms = wall_now_ms();
         if req.min_capability == Some(TaskCapabilityTier::Deep)
             && actual < TaskCapabilityTier::Deep
