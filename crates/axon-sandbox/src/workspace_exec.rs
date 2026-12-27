@@ -406,6 +406,7 @@ fn is_sensitive_env_key(key: &str) -> bool {
         "APPDATA",
         "LOCALAPPDATA",
         "COMSPEC",
+        "NODE_OPTIONS",
     ];
     RESERVED_KEYS.contains(&upper.as_str())
         || FORBIDDEN_PREFIXES.iter().any(|p| upper.starts_with(p))
@@ -548,7 +549,8 @@ fn build_env_block(
     allowlist: &BTreeMap<String, String>,
 ) -> Result<Vec<u16>, WorkspaceExecError> {
     let sys32 = system_root.join("System32");
-    let path_val = env::join_paths(safe_toolchain_path_dirs(system_root))
+    let toolchain_dirs = safe_toolchain_path_dirs(system_root);
+    let path_val = env::join_paths(&toolchain_dirs)
         .map_err(|e| WorkspaceExecError::Sandbox(format!("join minimal PATH: {e}")))?;
 
     let mut vars = BTreeMap::<String, OsString>::new();
@@ -586,6 +588,13 @@ fn build_env_block(
         vars.insert("CARGO_HOME".into(), scratch.join("cargo").into_os_string());
         vars.insert("RUSTC_WRAPPER".into(), OsString::new());
         vars.insert("CARGO_BUILD_RUSTC_WRAPPER".into(), OsString::new());
+    }
+    // Avoid Node.js `realpathSync` calling `lstat('C:\')` inside LPAC without weakening `C:\` ACL.
+    if toolchain_dirs.iter().any(|d| d.join("node.exe").is_file()) {
+        vars.insert(
+            "NODE_OPTIONS".into(),
+            OsString::from("--preserve-symlinks --preserve-symlinks-main"),
+        );
     }
 
     let mut block = Vec::new();
@@ -1165,6 +1174,50 @@ mod tests {
         assert!(
             res.stdout.contains("test it_works ... ok"),
             "missing test pass in stdout: {}\nstderr: {}",
+            res.stdout,
+            res.stderr
+        );
+        assert_eq!(res.cleanup_state, "clean");
+    }
+
+    #[test]
+    fn npm_runs_inside_lpac_and_caller_node_options_is_blocked() {
+        assert!(is_sensitive_env_key("NODE_OPTIONS"));
+        assert!(is_sensitive_env_key("node_options"));
+        let sys_root = env::var_os("SystemRoot")
+            .or_else(|| env::var_os("SYSTEMROOT"))
+            .map(PathBuf::from)
+            .expect("SystemRoot");
+        let dirs = safe_toolchain_path_dirs(&sys_root);
+        if !dirs.iter().any(|d| d.join("npm.cmd").is_file()) {
+            return;
+        }
+        let host = tempfile::tempdir().unwrap();
+        let ws = host.path().join("ws");
+        fs::create_dir(&ws).unwrap();
+        let mut env_allowlist = BTreeMap::new();
+        // Attempted caller override must be silently stripped by is_sensitive_env_key.
+        env_allowlist.insert("NODE_OPTIONS".to_string(), "--version".to_string());
+        let spec = WorkspaceExecSpec {
+            workspace_root: ws,
+            command: Some("npm --version".to_string()),
+            program: None,
+            args: Vec::new(),
+            profile: WorkspaceExecProfile::Strict,
+            limits: WorkspaceExecLimits::default(),
+            timeout_ms: 20_000,
+            max_output_bytes: 64 * 1024,
+            env_allowlist,
+        };
+        let res = execute_workspace_command(&spec, None).expect("npm exec in LPAC");
+        assert!(res.ok, "npm failed in LPAC: {res:?}");
+        assert!(
+            res.stdout
+                .trim()
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit()),
+            "unexpected npm version stdout: {}\nstderr: {}",
             res.stdout,
             res.stderr
         );

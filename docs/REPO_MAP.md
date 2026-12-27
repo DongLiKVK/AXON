@@ -16,7 +16,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-pool` | `crates` | 84 | 44120 | core, provider, router, security, store | `-p axon-pool --lib` |
 | `axon-provider` | `crates` | 7 | 2041 | - | `-p axon-provider --lib` |
 | `axon-router` | `crates` | 6 | 2787 | - | `-p axon-router --lib` |
-| `axon-sandbox` | `crates` | 8 | 3781 | - | `-p axon-sandbox --lib` |
+| `axon-sandbox` | `crates` | 8 | 3790 | - | `-p axon-sandbox --lib` |
 | `axon-security` | `crates` | 7 | 3163 | core | `-p axon-security --lib` |
 | `axon-store` | `crates` | 19 | 8820 | core | `-p axon-store --lib` |
 | `axon-swarm` | `crates` | 17 | 7708 | bench, core, security, store | `-p axon-swarm --lib` |
@@ -35,7 +35,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `crates/axon-pool/src/dashboard.rs` | 1084 | `pure_core` | test_guard |
 | `crates/axon-swarm/src/orchestrator.rs` | 1082 | `pure_core` | test_guard |
 | `crates/axon-cli/src/hook_cmd.rs` | 1046 | `cli_entry` | - |
-| `crates/axon-sandbox/src/workspace_exec.rs` | 1019 | `io_shell` | test_guard |
+| `crates/axon-sandbox/src/workspace_exec.rs` | 1028 | `io_shell` | test_guard |
 | `crates/axon-core/src/kani_proofs.rs` | 1005 | `test_helper` | kani, referee_protected, test_guard |
 | `crates/axon-pool/src/mission_exec.rs` | 995 | `pure_core` | public_api_guard, test_guard |
 | `crates/axon-pool/src/http_writer.rs` | 976 | `io_shell` | test_guard |
