@@ -242,7 +242,9 @@ fn init_candidate(repo: &Path, inputs: &std::collections::BTreeMap<String, Vec<u
         &["add", "-f", "--all"],
         &["commit", "-m", "approved snapshot"],
     ] {
-        let out = Command::new("git").current_dir(repo).args(args).output()?;
+        let mut cmd = Command::new("git");
+        axon_store::worktree_git::hide_console_window(&mut cmd);
+        let out = cmd.current_dir(repo).args(args).output()?;
         if !out.status.success() {
             return Err(bad(format!(
                 "git {} failed: {}",

@@ -111,21 +111,23 @@ fn verify_real_axon_recovery(
     db: &Path,
     run_id: &str,
 ) -> Result<Option<String>, SoakError> {
-    let rec1 = Command::new(exe)
-        .args([
-            "recover",
-            "--db",
-            &db.display().to_string(),
-            "--run-id",
-            run_id,
-            "--reclaim-now-ms",
-            "9000000000000",
-            "--json",
-        ])
-        .env("TMP", tmp_dir)
-        .env("TEMP", tmp_dir)
-        .env("TMPDIR", tmp_dir)
-        .output()?;
+    let rec1 = axon_store::worktree_git::hide_console_window(
+        Command::new(exe)
+            .args([
+                "recover",
+                "--db",
+                &db.display().to_string(),
+                "--run-id",
+                run_id,
+                "--reclaim-now-ms",
+                "9000000000000",
+                "--json",
+            ])
+            .env("TMP", tmp_dir)
+            .env("TEMP", tmp_dir)
+            .env("TMPDIR", tmp_dir),
+    )
+    .output()?;
     let r1_json: serde_json::Value = serde_json::from_slice(&rec1.stdout).unwrap_or_default();
     let cleaned_len = r1_json["cleanedWorktrees"].as_array().map_or(0, Vec::len);
     let held = r1_json["diagnosis"]["replay"]["budgets"][0]["unknownHeld"]
@@ -136,23 +138,25 @@ fn verify_real_axon_recovery(
             "soak reclaim mismatch: cleaned={cleaned_len} unknownHeld={held} json={r1_json}"
         )));
     }
-    let rec2 = Command::new(exe)
-        .args([
-            "recover",
-            "--db",
-            &db.display().to_string(),
-            "--run-id",
-            run_id,
-            "--reconcile",
-            "res-1",
-            "--actual",
-            "10",
-            "--json",
-        ])
-        .env("TMP", tmp_dir)
-        .env("TEMP", tmp_dir)
-        .env("TMPDIR", tmp_dir)
-        .output()?;
+    let rec2 = axon_store::worktree_git::hide_console_window(
+        Command::new(exe)
+            .args([
+                "recover",
+                "--db",
+                &db.display().to_string(),
+                "--run-id",
+                run_id,
+                "--reconcile",
+                "res-1",
+                "--actual",
+                "10",
+                "--json",
+            ])
+            .env("TMP", tmp_dir)
+            .env("TEMP", tmp_dir)
+            .env("TMPDIR", tmp_dir),
+    )
+    .output()?;
     let r2_json: serde_json::Value = serde_json::from_slice(&rec2.stdout).unwrap_or_default();
     if !rec2.status.success() || r2_json["ok"] != true {
         return Ok(Some(format!(
@@ -177,27 +181,29 @@ pub(super) fn run_real_axon_crash_round(
     let run_id = format!("run_{}", &axon_core::sha256_hex(prefix.as_bytes())[..24]);
     let task_path = write_soak_task_spec(tmp_dir, round_idx)?;
     let stall = SoakStallServer::start()?;
-    let mut child = Command::new(exe)
-        .args([
-            "run",
-            "--idempotency-prefix",
-            &prefix,
-            "--task",
-            &task_path.display().to_string(),
-            "--repo",
-            &repo.display().to_string(),
-            "--db",
-            &db.display().to_string(),
-            "--provider-url",
-            &stall.url(),
-            "--json",
-        ])
-        .env("TMP", tmp_dir)
-        .env("TEMP", tmp_dir)
-        .env("TMPDIR", tmp_dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+    let mut child = axon_store::worktree_git::hide_console_window(
+        Command::new(exe)
+            .args([
+                "run",
+                "--idempotency-prefix",
+                &prefix,
+                "--task",
+                &task_path.display().to_string(),
+                "--repo",
+                &repo.display().to_string(),
+                "--db",
+                &db.display().to_string(),
+                "--provider-url",
+                &stall.url(),
+                "--json",
+            ])
+            .env("TMP", tmp_dir)
+            .env("TEMP", tmp_dir)
+            .env("TMPDIR", tmp_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .spawn()?;
     let pid = child.id();
     let mut err_msg = None;
     let hit_deadline = Instant::now() + Duration::from_secs(15);
@@ -252,12 +258,14 @@ pub(super) fn run_synthetic_crash_slot(
         "att-1",
         1_000,
     )?;
-    let mut child = Command::new("node")
-        .args(["-e", "setTimeout(() => {}, 60000)"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+    let mut child = axon_store::worktree_git::hide_console_window(
+        Command::new("node")
+            .args(["-e", "setTimeout(() => {}, 60000)"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .spawn()?;
     let pid = child.id();
     let payload = serde_json::json!({
         "repoDir": ctx.repo.display().to_string(),

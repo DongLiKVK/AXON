@@ -240,10 +240,14 @@ pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    let Ok(out) = Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .output()
-    else {
+    let Ok(out) = axon_store::worktree_git::hide_console_window(Command::new("tasklist").args([
+        "/FI",
+        &format!("PID eq {pid}"),
+        "/NH",
+        "/FO",
+        "CSV",
+    ]))
+    .output() else {
         return false;
     };
     let needle = format!("\"{pid}\"");
@@ -350,10 +354,12 @@ fn find_registered_secondary_worktree(
     ctx: &CleanupCtx<'_>,
     wt_norm: &str,
 ) -> Result<WorktreePorcelainEntry, Box<WorktreeCleanupRecord>> {
-    let list_out = match Command::new("git")
-        .args(["--no-optional-locks", "worktree", "list", "--porcelain"])
-        .current_dir(repo_dir)
-        .output()
+    let list_out = match axon_store::worktree_git::hide_console_window(
+        Command::new("git")
+            .args(["--no-optional-locks", "worktree", "list", "--porcelain"])
+            .current_dir(repo_dir),
+    )
+    .output()
     {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).to_string(),
         Ok(out) => {
@@ -471,10 +477,10 @@ fn execute_worktree_removal(
         args.push("--force");
     }
     args.push(wt_str.as_ref());
-    let rm_out = match Command::new("git")
-        .args(&args)
-        .current_dir(repo_dir)
-        .output()
+    let rm_out = match axon_store::worktree_git::hide_console_window(
+        Command::new("git").args(&args).current_dir(repo_dir),
+    )
+    .output()
     {
         Ok(o) => o,
         Err(e) => return ctx.preserve(format!("failed to invoke git worktree remove: {e}")),
@@ -557,16 +563,20 @@ pub fn safe_remove_owned_worktree(
 /// Best-effort cleanup of a temporary Git worktree.
 pub fn remove_worktree(repo_dir: &Path, wt_dir: &Path) {
     let wt = wt_dir.to_string_lossy();
-    let _ = Command::new("git")
-        .args(["worktree", "remove", "--force", wt.as_ref()])
-        .current_dir(repo_dir)
-        .output();
+    let _ = axon_store::worktree_git::hide_console_window(
+        Command::new("git")
+            .args(["worktree", "remove", "--force", wt.as_ref()])
+            .current_dir(repo_dir),
+    )
+    .output();
 }
 
 /// Best-effort pruning of stale Git worktree metadata entries.
 pub fn prune_worktrees(repo_dir: &Path) {
-    let _ = Command::new("git")
-        .args(["worktree", "prune"])
-        .current_dir(repo_dir)
-        .output();
+    let _ = axon_store::worktree_git::hide_console_window(
+        Command::new("git")
+            .args(["worktree", "prune"])
+            .current_dir(repo_dir),
+    )
+    .output();
 }

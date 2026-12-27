@@ -162,6 +162,12 @@ pub fn create_owned_worktree(
 
 /// Remove a swarm worker worktree only after verifying registered secondary path, lock state,
 /// branch ref, admin git-dir identity, and ownership stamp. Returns `Ok(true)` if removed or
+fn git_cmd() -> Command {
+    let mut cmd = Command::new("git");
+    axon_store::worktree_git::hide_console_window(&mut cmd);
+    cmd
+}
+
 /// `Ok(false)` if preserved because ownership could not be verified.
 pub fn remove_owned_worktree(
     repo_dir: &Path,
@@ -173,7 +179,7 @@ pub fn remove_owned_worktree(
     if wt_norm == repo_norm {
         return Ok(false);
     }
-    let out = Command::new("git")
+    let out = git_cmd()
         .args(["--no-optional-locks", "worktree", "list", "--porcelain"])
         .current_dir(repo_dir)
         .output()?;
@@ -220,7 +226,7 @@ pub fn remove_owned_worktree(
         .map(|(_, s)| s)
     else {
         if !owner.worktree_root.exists() {
-            let _ = Command::new("git")
+            let _ = git_cmd()
                 .args(["worktree", "prune"])
                 .current_dir(repo_dir)
                 .output();
@@ -270,14 +276,11 @@ pub fn remove_owned_worktree(
         args.push("--force");
     }
     args.push(wt.as_ref());
-    let rm_out = Command::new("git")
-        .args(&args)
-        .current_dir(repo_dir)
-        .output()?;
+    let rm_out = git_cmd().args(&args).current_dir(repo_dir).output()?;
     if !rm_out.status.success() || owner.worktree_root.exists() {
         return Ok(false);
     }
-    let _ = Command::new("git")
+    let _ = git_cmd()
         .args(["worktree", "prune"])
         .current_dir(repo_dir)
         .output();
@@ -336,7 +339,7 @@ pub(crate) fn preserve_patch(
         fs::create_dir_all(parent)?;
     }
     let range = format!("{base_commit}..{branch}");
-    let out = Command::new("git")
+    let out = git_cmd()
         .args(["diff", "--binary", &range])
         .current_dir(repo_dir)
         .output()?;
@@ -424,7 +427,7 @@ fn resolve_merge_tree_and_changes(
     if let Some(diagnostic) = precheck_conflict_cache(repo_dir, expected_sha, branch_sha) {
         return Ok(Err(diagnostic));
     }
-    let out = Command::new("git")
+    let out = git_cmd()
         .args(["merge-tree", "--write-tree", expected_sha, branch_sha])
         .current_dir(repo_dir)
         .output()?;
@@ -574,7 +577,7 @@ fn merge_branch_safely_inner(
     }
 
     let cas_out = match &initial_head {
-        HeadIdentity::Symbolic { ref_name, .. } => Command::new("git")
+        HeadIdentity::Symbolic { ref_name, .. } => git_cmd()
             .args([
                 "update-ref",
                 "-m",
@@ -585,7 +588,7 @@ fn merge_branch_safely_inner(
             ])
             .current_dir(repo_dir)
             .output()?,
-        HeadIdentity::Detached { .. } => Command::new("git")
+        HeadIdentity::Detached { .. } => git_cmd()
             .args([
                 "update-ref",
                 "--no-deref",
@@ -791,7 +794,7 @@ fn targeted_rollback_inner(
 
     // Move only the verified branch ref (or detached HEAD) via atomic CAS.
     let cas_out = match &current_ws.head {
-        HeadIdentity::Symbolic { ref_name, .. } => Command::new("git")
+        HeadIdentity::Symbolic { ref_name, .. } => git_cmd()
             .args([
                 "update-ref",
                 "-m",
@@ -802,7 +805,7 @@ fn targeted_rollback_inner(
             ])
             .current_dir(repo_dir)
             .output()?,
-        HeadIdentity::Detached { .. } => Command::new("git")
+        HeadIdentity::Detached { .. } => git_cmd()
             .args([
                 "update-ref",
                 "--no-deref",

@@ -121,6 +121,7 @@ fn build_verify_command(
         use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd");
         c.arg("/S").arg("/C").raw_arg(format!("\"{trimmed}\""));
+        axon_store::worktree_git::hide_console_window(&mut c);
         c
     };
     #[cfg(not(windows))]
@@ -659,6 +660,21 @@ error[E0308]: mismatched types
         assert_eq!(
             resolve_lld_rustflags_for_paths(clean_wt, Some(clean_target), None, false),
             None
+        );
+    }
+
+    #[test]
+    fn execute_verify_command_runs_trivial_command_cleanly() {
+        let worktree = std::env::temp_dir();
+        let cancel = AtomicBool::new(false);
+        let out =
+            execute_verify_command_with_target_dir(&worktree, "echo ok", 5_000, None, &cancel)
+                .expect("trivial verify command should succeed");
+        assert!(out.ok, "unexpected failure: {:?}", out);
+        assert!(
+            out.redacted_output.contains("ok"),
+            "expected 'ok' in output, got: {}",
+            out.redacted_output
         );
     }
 }

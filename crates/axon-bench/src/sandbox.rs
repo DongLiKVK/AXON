@@ -166,11 +166,22 @@ pub fn private_path(path: &str) -> bool {
     })
 }
 
+fn hide_console_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
 /// Read tracked UTF-8 sources. Preserve only the existence of nonignored
 /// untracked names so post-merge drift checks cannot disclose their contents.
 pub fn node_inputs(root: &Path) -> io::Result<std::collections::BTreeMap<String, String>> {
     validate_sandbox_dir(root)?;
-    let files = std::process::Command::new("git")
+    let mut cmd = std::process::Command::new("git");
+    hide_console_window(&mut cmd);
+    let files = cmd
         .current_dir(root)
         .args([
             "-c",

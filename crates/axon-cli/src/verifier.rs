@@ -227,7 +227,9 @@ fn snapshot(repo: &Path, tmp: &Path) -> io::Result<PathBuf> {
     let root = tmp.join("source");
     std::fs::create_dir(&root)?;
     let git = |args: &[&str]| -> io::Result<Vec<u8>> {
-        let output = Command::new("git")
+        let mut cmd = Command::new("git");
+        axon_store::worktree_git::hide_console_window(&mut cmd);
+        let output = cmd
             .current_dir(repo)
             .env("GIT_INDEX_FILE", tmp.join("index"))
             .args(args)
@@ -379,6 +381,7 @@ impl CargoRun {
             return false;
         }
         let mut cmd = Command::new("cargo");
+        axon_store::worktree_git::hide_console_window(&mut cmd);
         cmd.args(args)
             .current_dir(root)
             .env("CARGO_TARGET_DIR", root.join("target"))

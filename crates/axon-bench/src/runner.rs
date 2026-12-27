@@ -433,12 +433,22 @@ fn prepare_variant_dir(
     Ok(dir)
 }
 
+fn hide_console_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
 fn build_node_test_command(
     dir: &std::path::Path,
     test_files: &[String],
     config: &BenchConfig,
 ) -> Command {
     let mut cmd = Command::new(&config.node_bin);
+    hide_console_window(&mut cmd);
     #[cfg(windows)]
     cmd.arg("--test-isolation=none");
     cmd.arg("--test")

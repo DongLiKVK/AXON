@@ -508,9 +508,11 @@ async fn run_pool_probe(workers: usize, tasks: usize) -> Result<MontyPoolExperim
 
 #[cfg(windows)]
 fn pid_is_alive(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
     let filter = format!("PID eq {pid}");
     Command::new("tasklist")
         .args(["/FI", &filter, "/NH"])
+        .creation_flags(0x0800_0000)
         .output()
         .ok()
         .is_some_and(|out| {

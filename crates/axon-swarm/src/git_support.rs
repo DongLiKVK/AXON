@@ -152,10 +152,9 @@ pub struct MergeReceipt {
 
 /// Execute Git without stripping whitespace from paths or binary output.
 pub fn git_bytes(repo_dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(repo_dir)
-        .output()?;
+    let mut cmd = Command::new("git");
+    axon_store::worktree_git::hide_console_window(&mut cmd);
+    let out = cmd.args(args).current_dir(repo_dir).output()?;
     if !out.status.success() {
         return Err(GitError::GitFailed {
             args: args.join(" "),
@@ -256,7 +255,9 @@ pub fn load_merge_receipt(
 
 pub fn read_head_identity(repo_dir: &Path) -> Result<HeadIdentity, GitError> {
     let commit = head_commit(repo_dir)?;
-    let sym_out = Command::new("git")
+    let mut cmd = Command::new("git");
+    axon_store::worktree_git::hide_console_window(&mut cmd);
+    let sym_out = cmd
         .args(["symbolic-ref", "-q", "HEAD"])
         .current_dir(repo_dir)
         .output()?;

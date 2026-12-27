@@ -127,10 +127,25 @@ pub fn normalize_fs_path(path: &Path) -> String {
     normalize_path_lexical(&resolved.to_string_lossy())
 }
 
+/// Windows process creation flag that suppresses visible console windows for child processes.
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Configure a [`Command`] so Windows never flashes a visible console window when spawning it.
+pub fn hide_console_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Build a sanitized `git` command with ambient `GIT_*` vars removed and hooks/fsmonitor disabled.
 pub fn git_command(root: &Path, args: &[&str]) -> Result<Command, String> {
     let cwd = dos_git_path(root)?;
     let mut cmd = Command::new("git");
+    hide_console_window(&mut cmd);
     for (key, _) in std::env::vars_os() {
         if key
             .to_string_lossy()
@@ -399,5 +414,20 @@ mod tests {
         let owned = vec![r"\\?\c:\work\repo-other\src\lib.rs".to_string()];
         let overlaps = find_dirty_overlaps(repo, dirty, &owned);
         assert!(overlaps.is_empty(), "unexpected overlap: {overlaps:?}");
+    }
+
+    #[test]
+    fn hide_console_window_configures_git_command_without_error() {
+        #[cfg(windows)]
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+        let mut cmd = git_command(Path::new("."), &["--version"]).expect("build git command");
+        let out = hide_console_window(&mut cmd)
+            .output()
+            .expect("run git --version");
+        assert!(
+            out.status.success(),
+            "git --version failed: {:?}",
+            out.status
+        );
     }
 }

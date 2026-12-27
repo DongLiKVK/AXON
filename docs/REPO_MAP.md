@@ -8,22 +8,22 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 
 | Crate | Root | Files | ProdL | Deps | Verify |
 | --- | --- | ---: | ---: | --- | --- |
-| `axon-bench` | `crates` | 7 | 2464 | security | `-p axon-bench --lib` |
-| `axon-cli` | `crates` | 70 | 32806 | bench, context, core, pool, provider, router, security, store, swarm | `-p axon-cli --lib` |
+| `axon-bench` | `crates` | 7 | 2485 | security | `-p axon-bench --lib` |
+| `axon-cli` | `crates` | 70 | 32856 | bench, context, core, pool, provider, router, security, store, swarm | `-p axon-cli --lib` |
 | `axon-context` | `crates` | 12 | 4144 | bench | `-p axon-context --lib` |
 | `axon-core` | `crates` | 11 | 4868 | - | `-p axon-core --lib` |
-| `axon-monty` | `crates` | 3 | 839 | security | `-p axon-monty --lib` |
+| `axon-monty` | `crates` | 3 | 841 | security | `-p axon-monty --lib` |
 | `axon-pool` | `crates` | 1 | 103 | pool-daemon, pool-scheduler, pool-transport, pool-worktree, store | `-p axon-pool --lib` |
 | `axon-pool-daemon` | `crates` | 29 | 14501 | core, pool-scheduler, pool-transport, pool-worktree, provider, router, security, store | `-p axon-pool-daemon --lib` |
 | `axon-pool-scheduler` | `crates` | 23 | 14191 | core, pool-transport, pool-worktree, provider, router, security, store | `-p axon-pool-scheduler --lib` |
 | `axon-pool-transport` | `crates` | 23 | 10023 | core, provider, router, security, store | `-p axon-pool-transport --lib` |
-| `axon-pool-worktree` | `crates` | 22 | 11279 | core, pool-transport, provider, security, store | `-p axon-pool-worktree --lib` |
+| `axon-pool-worktree` | `crates` | 22 | 11281 | core, pool-transport, provider, security, store | `-p axon-pool-worktree --lib` |
 | `axon-provider` | `crates` | 7 | 2041 | - | `-p axon-provider --lib` |
 | `axon-router` | `crates` | 6 | 2787 | - | `-p axon-router --lib` |
-| `axon-sandbox` | `crates` | 8 | 3884 | - | `-p axon-sandbox --lib` |
+| `axon-sandbox` | `crates` | 8 | 3890 | - | `-p axon-sandbox --lib` |
 | `axon-security` | `crates` | 7 | 3408 | core | `-p axon-security --lib` |
-| `axon-store` | `crates` | 19 | 8820 | core | `-p axon-store --lib` |
-| `axon-swarm` | `crates` | 17 | 7708 | bench, core, security, store | `-p axon-swarm --lib` |
+| `axon-store` | `crates` | 19 | 8835 | core | `-p axon-store --lib` |
+| `axon-swarm` | `crates` | 17 | 7714 | bench, core, security, store | `-p axon-swarm --lib` |
 
 ## Hotspots & Protected Modules (45)
 | Path | ProdL | Role | Invariants |
@@ -47,17 +47,17 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `crates/axon-pool-scheduler/src/mission_exec.rs` | 995 | `pure_core` | public_api_guard, test_guard |
 | `crates/axon-pool-transport/src/config.rs` | 987 | `io_shell` | - |
 | `crates/axon-cli/src/pipeline/attempt_exec.rs` | 951 | `io_shell` | - |
+| `crates/axon-bench/src/runner.rs` | 935 | `io_shell` | - |
 | `crates/axon-pool-transport/src/ledger.rs` | 933 | `io_shell` | - |
 | `crates/axon-store/src/store.rs` | 931 | `io_shell` | lean4, protocol_model_check, test_guard |
 | `crates/axon-pool-transport/src/host_guard.rs` | 927 | `io_shell` | - |
-| `crates/axon-bench/src/runner.rs` | 925 | `io_shell` | - |
-| `crates/axon-pool-worktree/src/merge_queue.rs` | 914 | `io_shell` | lean4 |
+| `crates/axon-pool-worktree/src/merge_queue.rs` | 915 | `io_shell` | lean4 |
 | `crates/axon-pool-scheduler/src/scheduler.rs` | 899 | `io_shell` | - |
 | `crates/axon-pool-scheduler/src/scheduler/v41_routing.rs` | 873 | `pure_core` | - |
 | `crates/axon-pool-scheduler/src/scheduler/routing.rs` | 868 | `pure_core` | - |
 | `crates/axon-pool-worktree/src/file_budget.rs` | 865 | `io_shell` | referee_protected |
+| `crates/axon-swarm/src/worktree.rs` | 860 | `io_shell` | test_guard |
 | `crates/axon-pool-daemon/src/daemon/http_api.rs` | 857 | `io_shell` | - |
-| `crates/axon-swarm/src/worktree.rs` | 857 | `io_shell` | test_guard |
 | `crates/axon-store/src/scheduler/recovery.rs` | 829 | `io_shell` | test_guard |
 | `crates/axon-pool-worktree/src/http_writer_tools.rs` | 823 | `io_shell` | - |
 | `crates/axon-pool-daemon/src/daemon/mcp_status_verify.rs` | 820 | `io_shell` | - |

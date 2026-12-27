@@ -580,6 +580,7 @@ export function evaluateDshHookEvent(event) {{
     try {{
       child = spawn(AXON_EXE, ['hook', '--host', 'dsh', '--mode', HOOK_MODE], {{
         stdio: ['pipe', 'pipe', 'ignore'],
+        windowsHide: true,
       }});
     }} catch {{
       finish(fallback);

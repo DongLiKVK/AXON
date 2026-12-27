@@ -566,7 +566,8 @@ mod tests {
                 .unwrap()
                 .contains("hook --host dsh --mode fill-pool")
         );
-        assert!(bridge_dir.join("bridge.mjs").exists());
+        let bridge = fs::read_to_string(bridge_dir.join("bridge.mjs")).unwrap();
+        assert!(bridge.contains("windowsHide: true"));
         assert!(bridge_dir.join("README.md").exists());
 
         apply_with_context(&ctx, "dsh", false, None).unwrap();

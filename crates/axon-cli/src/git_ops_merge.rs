@@ -38,10 +38,12 @@ pub fn preserve_patch(
     {
         fs::create_dir_all(parent)?;
     }
-    let diff_base = match Command::new("git")
-        .args(["merge-base", base_commit, branch])
-        .current_dir(repo_dir)
-        .output()
+    let diff_base = match axon_store::worktree_git::hide_console_window(
+        Command::new("git")
+            .args(["merge-base", base_commit, branch])
+            .current_dir(repo_dir),
+    )
+    .output()
     {
         Ok(out) if out.status.success() => {
             let mb = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -54,10 +56,12 @@ pub fn preserve_patch(
         _ => base_commit.to_string(),
     };
     let range = format!("{diff_base}..{branch}");
-    let out = Command::new("git")
-        .args(["diff", "--binary", &range])
-        .current_dir(repo_dir)
-        .output()?;
+    let out = axon_store::worktree_git::hide_console_window(
+        Command::new("git")
+            .args(["diff", "--binary", &range])
+            .current_dir(repo_dir),
+    )
+    .output()?;
     if !out.status.success() {
         return Err(GitOpError::GitFailed {
             args: format!("diff --binary {range}"),
@@ -206,10 +210,12 @@ fn compute_in_memory_merge_tree(
     branch_sha: &str,
 ) -> Result<Result<MergeTreePlan, MergeOutcome>, GitOpError> {
     // Pure in-memory 3-way merge that never touches HEAD, index, or working tree.
-    let merge_tree_out = Command::new("git")
-        .args(["merge-tree", "--write-tree", expected_sha, branch_sha])
-        .current_dir(req.repo_dir)
-        .output()?;
+    let merge_tree_out = axon_store::worktree_git::hide_console_window(
+        Command::new("git")
+            .args(["merge-tree", "--write-tree", expected_sha, branch_sha])
+            .current_dir(req.repo_dir),
+    )
+    .output()?;
     if !merge_tree_out.status.success() {
         let stdout = String::from_utf8_lossy(&merge_tree_out.stdout)
             .trim()
@@ -293,29 +299,33 @@ fn cas_update_merge_ref(
 ) -> Result<Option<MergeOutcome>, GitOpError> {
     // Atomic compare-and-swap ref update guarded by Git's ref lock on the verified original target.
     let cas_out = match initial_head {
-        HeadIdentity::Symbolic { ref_name, .. } => Command::new("git")
-            .args([
-                "update-ref",
-                "-m",
-                req.commit_msg,
-                ref_name,
-                merged_commit,
-                expected_sha,
-            ])
-            .current_dir(req.repo_dir)
-            .output()?,
-        HeadIdentity::Detached { .. } => Command::new("git")
-            .args([
-                "update-ref",
-                "--no-deref",
-                "-m",
-                req.commit_msg,
-                "HEAD",
-                merged_commit,
-                expected_sha,
-            ])
-            .current_dir(req.repo_dir)
-            .output()?,
+        HeadIdentity::Symbolic { ref_name, .. } => axon_store::worktree_git::hide_console_window(
+            Command::new("git")
+                .args([
+                    "update-ref",
+                    "-m",
+                    req.commit_msg,
+                    ref_name,
+                    merged_commit,
+                    expected_sha,
+                ])
+                .current_dir(req.repo_dir),
+        )
+        .output()?,
+        HeadIdentity::Detached { .. } => axon_store::worktree_git::hide_console_window(
+            Command::new("git")
+                .args([
+                    "update-ref",
+                    "--no-deref",
+                    "-m",
+                    req.commit_msg,
+                    "HEAD",
+                    merged_commit,
+                    expected_sha,
+                ])
+                .current_dir(req.repo_dir),
+        )
+        .output()?,
     };
     if !cas_out.status.success() {
         let observed_head = head_commit(req.repo_dir)?;

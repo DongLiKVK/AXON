@@ -285,10 +285,14 @@ pub fn run_unified_compare(
 
 #[cfg(windows)]
 fn is_pid_alive(pid: u32) -> bool {
-    let Ok(out) = Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .output()
-    else {
+    let Ok(out) = axon_store::worktree_git::hide_console_window(Command::new("tasklist").args([
+        "/FI",
+        &format!("PID eq {pid}"),
+        "/NH",
+        "/FO",
+        "CSV",
+    ]))
+    .output() else {
         return false;
     };
     let needle = format!("\"{pid}\"");

@@ -279,7 +279,13 @@ fn prepare_cargo(
 ) -> io::Result<(PathBuf, bool)> {
     // Resolve the installed compiler outside the submitted repository. Never run
     // Cargo, a build script or a rustup override from the snapshot on the host.
-    let version = Command::new(executable(OsStr::new("rustc"))?)
+    let mut rustc_cmd = Command::new(executable(OsStr::new("rustc"))?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        rustc_cmd.creation_flags(0x0800_0000);
+    }
+    let version = rustc_cmd
         .args(["--print", "sysroot"])
         .current_dir(root)
         .output()?;

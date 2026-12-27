@@ -186,6 +186,7 @@ fn diagnostic(stage: &str, code: Option<i32>, stderr: &[u8]) -> String {
 
 fn git(root: &Path, stage: &str, args: &[&str]) -> Result<String> {
     let mut cmd = Command::new("git");
+    axon_store::worktree_git::hide_console_window(&mut cmd);
     for (key, _) in std::env::vars_os() {
         if key
             .to_string_lossy()

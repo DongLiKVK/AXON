@@ -829,6 +829,7 @@ fn sync_repo_map_if_applicable(
     }
     let build = |bin: &str| {
         let mut c = Command::new(bin);
+        axon_store::worktree_git::hide_console_window(&mut c);
         c.args(["-I", "-B", "-X", "utf8", HEALTH_SCRIPT_REL, "--sync-map"])
             .current_dir(merge_wt)
             .stdin(Stdio::null())

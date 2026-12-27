@@ -18,7 +18,7 @@ use clap::Subcommand;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 #[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -27,7 +27,10 @@ const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
 #[cfg(windows)]
 fn windows_daemon_creation_flags(breakaway: bool) -> u32 {
-    let base = CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    // NOTE: Never combine `DETACHED_PROCESS` with `CREATE_NO_WINDOW`; Win32 ignores
+    // `CREATE_NO_WINDOW` when `DETACHED_PROCESS` is set, causing grandchild console
+    // processes to pop up visible windows.
+    let base = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
     if breakaway {
         base | CREATE_BREAKAWAY_FROM_JOB
     } else {
@@ -485,7 +488,8 @@ mod tests {
         let with_breakaway = windows_daemon_creation_flags(true);
         let without_breakaway = windows_daemon_creation_flags(false);
         assert_ne!(with_breakaway & CREATE_NO_WINDOW, 0);
-        assert_ne!(with_breakaway & DETACHED_PROCESS, 0);
+        assert_eq!(with_breakaway & DETACHED_PROCESS, 0);
+        assert_eq!(without_breakaway & DETACHED_PROCESS, 0);
         assert_ne!(with_breakaway & CREATE_NEW_PROCESS_GROUP, 0);
         assert_ne!(with_breakaway & CREATE_BREAKAWAY_FROM_JOB, 0);
         assert_eq!(without_breakaway & CREATE_BREAKAWAY_FROM_JOB, 0);

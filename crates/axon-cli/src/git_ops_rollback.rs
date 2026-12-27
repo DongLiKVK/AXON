@@ -36,10 +36,12 @@ impl RollbackContext<'_> {
             if let Some((b, m)) = patch_range {
                 let p = self.rec_dir.join("merged.patch");
                 let range = format!("{b}..{m}");
-                if let Ok(out) = Command::new("git")
-                    .args(["diff", "--binary", &range])
-                    .current_dir(self.repo_dir)
-                    .output()
+                if let Ok(out) = axon_store::worktree_git::hide_console_window(
+                    Command::new("git")
+                        .args(["diff", "--binary", &range])
+                        .current_dir(self.repo_dir),
+                )
+                .output()
                     && out.status.success()
                     && fs::write(&p, &out.stdout).is_ok()
                 {
@@ -270,10 +272,12 @@ fn write_rollback_recovery_artifacts(
     let mut saved_patch = None;
     let p = ctx.rec_dir.join("merged.patch");
     let range = format!("{baseline_sha}..{merged_sha}");
-    let out = Command::new("git")
-        .args(["diff", "--binary", &range])
-        .current_dir(ctx.repo_dir)
-        .output()?;
+    let out = axon_store::worktree_git::hide_console_window(
+        Command::new("git")
+            .args(["diff", "--binary", &range])
+            .current_dir(ctx.repo_dir),
+    )
+    .output()?;
     if out.status.success() {
         fs::write(&p, &out.stdout)?;
         saved_patch = Some(p.display().to_string());
@@ -312,29 +316,33 @@ fn cas_update_rollback_ref(
     // Move only the verified branch ref (or detached HEAD) via atomic compare-and-swap;
     // keep the entire staging area (index) and unrelated working-tree files untouched.
     let cas_out = match &current_ws.head {
-        HeadIdentity::Symbolic { ref_name, .. } => Command::new("git")
-            .args([
-                "update-ref",
-                "-m",
-                "axon rollback",
-                ref_name,
-                baseline_sha,
-                merged_sha,
-            ])
-            .current_dir(ctx.repo_dir)
-            .output()?,
-        HeadIdentity::Detached { .. } => Command::new("git")
-            .args([
-                "update-ref",
-                "--no-deref",
-                "-m",
-                "axon rollback",
-                "HEAD",
-                baseline_sha,
-                merged_sha,
-            ])
-            .current_dir(ctx.repo_dir)
-            .output()?,
+        HeadIdentity::Symbolic { ref_name, .. } => axon_store::worktree_git::hide_console_window(
+            Command::new("git")
+                .args([
+                    "update-ref",
+                    "-m",
+                    "axon rollback",
+                    ref_name,
+                    baseline_sha,
+                    merged_sha,
+                ])
+                .current_dir(ctx.repo_dir),
+        )
+        .output()?,
+        HeadIdentity::Detached { .. } => axon_store::worktree_git::hide_console_window(
+            Command::new("git")
+                .args([
+                    "update-ref",
+                    "--no-deref",
+                    "-m",
+                    "axon rollback",
+                    "HEAD",
+                    baseline_sha,
+                    merged_sha,
+                ])
+                .current_dir(ctx.repo_dir),
+        )
+        .output()?,
     };
     if !cas_out.status.success() {
         let stderr = String::from_utf8_lossy(&cas_out.stderr).trim().to_string();

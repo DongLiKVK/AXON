@@ -218,8 +218,9 @@ impl WorktreeConflictCache {
 }
 
 fn run(repo: &Path, args: &[&str]) -> Result<Output> {
-    Command::new("git")
-        .current_dir(repo)
+    let mut cmd = Command::new("git");
+    axon_store::worktree_git::hide_console_window(&mut cmd);
+    cmd.current_dir(repo)
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -330,6 +331,7 @@ fn conflicts(repo: &Path, file: &ConflictEvidenceFile, legacy: &mut bool) -> Res
     }
     let dir = tempfile::TempDir::new()?;
     let mut cmd = Command::new("git");
+    axon_store::worktree_git::hide_console_window(&mut cmd);
     cmd.current_dir(repo).args(["merge-file", "-p"]);
     for (name, oid) in [("base", base), ("ancestor", mb), ("branch", branch)] {
         let path = dir.path().join(name);
