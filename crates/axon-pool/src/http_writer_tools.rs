@@ -350,7 +350,10 @@ pub(super) fn apply_read_delta_cache(
         return res;
     };
     let start_line = res.get("startLine").and_then(Value::as_u64).unwrap_or(1) as usize;
-    let req_end = args.get("end_line").and_then(Value::as_u64).map(|v| v as usize);
+    let req_end = args
+        .get("end_line")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
     let end_line = res.get("endLine").and_then(Value::as_u64).unwrap_or(0) as usize;
     let digest = super::sha256_hex(content.as_bytes());
     let key = (path.to_string(), start_line, req_end);

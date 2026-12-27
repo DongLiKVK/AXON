@@ -531,7 +531,11 @@ impl PoolScheduler {
         let cooldown_ms = active_profile
             .cooldown_base_ms
             .saturating_mul(1u64 << prev_failures.min(5))
-            .min(active_profile.cooldown_max_ms.max(active_profile.cooldown_base_ms));
+            .min(
+                active_profile
+                    .cooldown_max_ms
+                    .max(active_profile.cooldown_base_ms),
+            );
         let _ = ledger.record_slot_failure(
             &ep.id,
             "empty_output",

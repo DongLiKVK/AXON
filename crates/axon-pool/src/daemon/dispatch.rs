@@ -695,18 +695,26 @@ fn dispatch_writer(
         && let Some(hedge_ms) = dispatch_race::resolve_effective_hedge_ms(
             common.hedge_after_ms,
             common.requested_tier,
-            state.scheduler().config().policy.default_hedge_after_ms
-                .or_else(|| Some(state.policy_profile.snapshot().profile.hedge_delay_ms)),
+            state.active_default_hedge_ms(),
             common.race,
             writer_req.slot_id.as_deref(),
         )
     {
-        return dispatch_race::run_hedged_writer_dispatch(state, dispatch_race::HedgeLaunchCtx {
-            parent_job_id: job_id, base_req: writer_req, repo_root: cfg.repo_root,
-            keep_worktree: cfg.keep_worktree, keep_failed_worktree: cfg.keep_failed_worktree,
-            overlay_uncommitted: cfg.overlay_uncommitted, retry_meta,
-            hedge_after_ms: hedge_ms, is_async: common.is_async, context_pack_bytes,
-        });
+        return dispatch_race::run_hedged_writer_dispatch(
+            state,
+            dispatch_race::HedgeLaunchCtx {
+                parent_job_id: job_id,
+                base_req: writer_req,
+                repo_root: cfg.repo_root,
+                keep_worktree: cfg.keep_worktree,
+                keep_failed_worktree: cfg.keep_failed_worktree,
+                overlay_uncommitted: cfg.overlay_uncommitted,
+                retry_meta,
+                hedge_after_ms: hedge_ms,
+                is_async: common.is_async,
+                context_pack_bytes,
+            },
+        );
     }
     launch_single_writer(
         state,

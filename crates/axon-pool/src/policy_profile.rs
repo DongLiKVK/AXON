@@ -100,8 +100,8 @@ impl PolicyProfile {
         let mut out = base.clone();
         out.min_samples_for_tail_penalty = self.tail_p95_window_min_samples as usize;
         out.tail_recovery_probe_every_n_dispatches = self.recovery_probe_interval;
-        let scaled_threshold = (base.tail_latency_p95_threshold_ms as f64)
-            * (self.tail_p95_degrade_ratio / 1.5);
+        let scaled_threshold =
+            (base.tail_latency_p95_threshold_ms as f64) * (self.tail_p95_degrade_ratio / 1.5);
         if scaled_threshold.is_finite() {
             out.tail_latency_p95_threshold_ms =
                 scaled_threshold.round().clamp(5_000.0, 120_000.0) as u64;
@@ -130,6 +130,11 @@ impl PolicyProfile {
     /// Return `true` when diagnostic output meets the configured line threshold for folding.
     pub fn should_fold_output(&self, raw: &str) -> bool {
         raw.lines().count() >= self.output_fold_min_lines as usize
+    }
+
+    /// Resolve effective hedge delay, preserving explicit `pool.toml` overrides (including `0`).
+    pub fn effective_default_hedge_ms(&self, config_default: Option<u64>) -> Option<u64> {
+        config_default.or(Some(self.hedge_delay_ms))
     }
 
     /// Validate all parameter bounds, finiteness, and cross-field constraints.

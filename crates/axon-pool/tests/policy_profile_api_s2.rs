@@ -429,10 +429,15 @@ fn policy_profile_hotpath_mappings_and_rollback_affect_scheduler_and_cooldown() 
     let base_online = OnlineRoutingPolicy::default();
     assert_eq!(sched.effective_online_policy(), base_online);
     assert_eq!(
-        sched.active_policy_profile().effective_symbol_pack_budget(None),
+        sched
+            .active_policy_profile()
+            .effective_symbol_pack_budget(None),
         axon_pool::context_pack::DEFAULT_CONTEXT_BUDGET_BYTES
     );
-    assert_eq!(sched.active_policy_profile().reference_file_limits(), (8, 65_536));
+    assert_eq!(
+        sched.active_policy_profile().reference_file_limits(),
+        (8, 65_536)
+    );
     assert!(sched.active_policy_profile().read_delta_enabled);
 
     // 2. Hot-update all 11 parameters and assert live scheduler/cooldown/context helpers reflect them.
@@ -450,7 +455,11 @@ fn policy_profile_hotpath_mappings_and_rollback_affect_scheduler_and_cooldown() 
         read_delta_enabled: false,
     };
     store
-        .apply_update(updated.clone(), Some("cyc-1".into()), Some("hotpath-test".into()))
+        .apply_update(
+            updated.clone(),
+            Some("cyc-1".into()),
+            Some("hotpath-test".into()),
+        )
         .expect("apply update");
 
     let eff = sched.effective_online_policy();
@@ -515,5 +524,8 @@ fn policy_profile_hotpath_mappings_and_rollback_affect_scheduler_and_cooldown() 
     store.rollback().expect("rollback");
     assert_eq!(sched.effective_online_policy(), base_online);
     assert!(sched.active_policy_profile().read_delta_enabled);
-    assert_eq!(sched.active_policy_profile().reference_file_limits(), (8, 65_536));
+    assert_eq!(
+        sched.active_policy_profile().reference_file_limits(),
+        (8, 65_536)
+    );
 }

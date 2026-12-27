@@ -11,6 +11,30 @@ use crate::scheduler_writer_policy::{
     decide_http_writer_failure_with_cooldown, extract_cost_visibility, format_route_summary,
 };
 
+#[allow(clippy::too_many_arguments)]
+fn decide_http_failure(
+    failure_reason: &'static str,
+    error: &PoolError,
+    mutated_worktree: bool,
+    has_logical_task: bool,
+    failure_signature: Option<&str>,
+    prev_failures: u32,
+    route_event_tag: &str,
+    profile: &crate::policy_profile::PolicyProfile,
+) -> crate::scheduler_writer_policy::HttpWriterFailureDecision {
+    decide_http_writer_failure_with_cooldown(
+        failure_reason,
+        error,
+        mutated_worktree,
+        has_logical_task,
+        failure_signature,
+        prev_failures,
+        route_event_tag,
+        profile.cooldown_base_ms,
+        profile.cooldown_max_ms,
+    )
+}
+
 fn apply_http_receipt_reconciliation(
     ledger: &mut PoolLedger,
     ctx: &WriterDispatchContext<'_>,
@@ -435,10 +459,15 @@ impl PoolScheduler {
                 .and_then(|m| m.get(&ep.id).map(|h| h.consecutive_failures))
                 .unwrap_or(0);
             let active_profile = self.active_policy_profile();
-            let mut decision = decide_http_writer_failure_with_cooldown(
-                werr.failure_reason, &werr.error, werr.mutated_worktree,
-                ctx.effective_ltask.is_some(), werr.failure_signature.as_deref(), prev_failures,
-                route.event_tag, active_profile.cooldown_base_ms, active_profile.cooldown_max_ms,
+            let mut decision = decide_http_failure(
+                werr.failure_reason,
+                &werr.error,
+                werr.mutated_worktree,
+                ctx.effective_ltask.is_some(),
+                werr.failure_signature.as_deref(),
+                prev_failures,
+                route.event_tag,
+                &active_profile,
             );
             let reconciled = verdict_override.then(|| {
                 apply_http_receipt_reconciliation(

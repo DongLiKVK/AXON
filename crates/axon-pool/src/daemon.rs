@@ -321,6 +321,14 @@ impl DaemonState {
     fn scheduler(&self) -> Arc<PoolScheduler> {
         Arc::clone(&self.scheduler.read().unwrap_or_else(|e| e.into_inner()))
     }
+
+    fn active_default_hedge_ms(&self) -> Option<u64> {
+        let cfg = self.scheduler().config().policy.default_hedge_after_ms;
+        self.policy_profile
+            .snapshot()
+            .profile
+            .effective_default_hedge_ms(cfg)
+    }
 }
 
 #[derive(Debug, Default)]
