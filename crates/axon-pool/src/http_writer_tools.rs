@@ -105,6 +105,8 @@ pub fn build_writer_tools(has_verify: bool) -> Vec<Value> {
                 }
             }
         }),
+        super::search::search_text_tool_schema(),
+        super::search::list_files_tool_schema(),
     ];
 
     if has_verify {
@@ -268,70 +270,89 @@ pub(super) fn dispatch_tool_call(
             }
             Ok(res)
         }
+        "search_text" => Ok(super::search::handle_search_text(
+            canon_wt,
+            &args,
+            cfg.outbound_secret_policy,
+            &mut state.redaction_hits,
+            &mut state.redaction_categories,
+        )),
+        "list_files" => Ok(super::search::handle_list_files(canon_wt, &args)),
         "run_verify" => {
-            let Some(vcmd) = verify_cmd_opt else {
-                return Ok(json!({
-                    "ok": false,
-                    "error": "run_verify is not enabled for this request"
-                }));
-            };
-            let now = Instant::now();
-            if now >= deadline {
-                return Ok(json!({
-                    "ok": false,
-                    "error": "total timeout exceeded before run_verify"
-                }));
-            }
-            let rem_ms = deadline.saturating_duration_since(now).as_millis() as u64;
-            let timeout = cfg.verify_timeout_ms.min(rem_ms.max(100));
-            let out = execute_verify_command_with_target_dir(
-                canon_wt,
-                vcmd,
-                timeout,
-                cfg.cargo_target_dir.as_deref(),
-                cancel,
-            )?;
-            state.verify_runs += 1;
-            state.verify_ms = state.verify_ms.saturating_add(out.elapsed_ms);
-            state.verify_passed = out.ok;
-            state.dirty_since_last_verify = false;
-            if out.ok {
-                state.last_verify_signature = None;
-                state.last_verify_output = None;
-            } else {
-                state.last_verify_signature = Some(first_error_signature(
-                    &out.redacted_output,
-                    out.exit_code,
-                    out.timed_out,
-                ));
-                state.last_verify_output = Some(out.redacted_output.clone());
-            }
-            let mut resp = json!({
-                "ok": out.ok,
-                "exitCode": out.exit_code,
-                "timedOut": out.timed_out,
-                "elapsedMs": out.elapsed_ms,
-                "output": out.redacted_output
-            });
-            if !out.ok {
-                let focused = build_focused_verify_context(
-                    canon_wt,
-                    &out.redacted_output,
-                    cfg.outbound_secret_policy,
-                );
-                if !focused.is_empty()
-                    && let Some(obj) = resp.as_object_mut()
-                {
-                    obj.insert("focusedContext".into(), json!(focused));
-                }
-            }
-            Ok(resp)
+            handle_run_verify_tool(canon_wt, verify_cmd_opt, cfg, deadline, cancel, state)
         }
         other => Ok(json!({
             "ok": false,
             "error": format!("unknown tool `{other}`")
         })),
     }
+}
+
+fn handle_run_verify_tool(
+    canon_wt: &Path,
+    verify_cmd_opt: Option<&str>,
+    cfg: &HttpWriterConfig,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    state: &mut WriterState,
+) -> Result<Value, PoolError> {
+    let Some(vcmd) = verify_cmd_opt else {
+        return Ok(json!({
+            "ok": false,
+            "error": "run_verify is not enabled for this request"
+        }));
+    };
+    let now = Instant::now();
+    if now >= deadline {
+        return Ok(json!({
+            "ok": false,
+            "error": "total timeout exceeded before run_verify"
+        }));
+    }
+    let rem_ms = deadline.saturating_duration_since(now).as_millis() as u64;
+    let timeout = cfg.verify_timeout_ms.min(rem_ms.max(100));
+    let out = execute_verify_command_with_target_dir(
+        canon_wt,
+        vcmd,
+        timeout,
+        cfg.cargo_target_dir.as_deref(),
+        cancel,
+    )?;
+    state.verify_runs += 1;
+    state.verify_ms = state.verify_ms.saturating_add(out.elapsed_ms);
+    state.verify_passed = out.ok;
+    state.dirty_since_last_verify = false;
+    if out.ok {
+        state.last_verify_signature = None;
+        state.last_verify_output = None;
+    } else {
+        state.last_verify_signature = Some(first_error_signature(
+            &out.redacted_output,
+            out.exit_code,
+            out.timed_out,
+        ));
+        state.last_verify_output = Some(out.redacted_output.clone());
+    }
+    let mut resp = json!({
+        "ok": out.ok,
+        "exitCode": out.exit_code,
+        "timedOut": out.timed_out,
+        "elapsedMs": out.elapsed_ms,
+        "output": out.redacted_output
+    });
+    if !out.ok {
+        let focused = build_focused_verify_context(
+            canon_wt,
+            &out.redacted_output,
+            cfg.outbound_secret_policy,
+        );
+        if !focused.is_empty()
+            && let Some(obj) = resp.as_object_mut()
+        {
+            obj.insert("focusedContext".into(), json!(focused));
+        }
+    }
+    Ok(resp)
 }
 
 pub(super) fn apply_read_delta_cache(

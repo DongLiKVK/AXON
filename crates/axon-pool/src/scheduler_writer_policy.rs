@@ -21,8 +21,12 @@ use crate::scheduler::{
 pub const FAST_TIMEOUT_TRIP_THRESHOLD: u32 = 2;
 /// Base cooldown window applied immediately on the 2nd consecutive timeout.
 pub const FAST_TIMEOUT_COOLDOWN_MS: u64 = 45_000;
-/// Maximum `ownedFiles` count eligible for the HTTP writer fast lane preference.
+/// Maximum `ownedFiles` count eligible for the legacy HTTP writer fast lane preference.
 pub const SCOPED_WRITER_MAX_FILES: usize = 3;
+/// Maximum `ownedFiles` count eligible for the byte-bounded HTTP writer fast lane.
+pub const FAST_LANE_MAX_FILES: usize = 6;
+/// Maximum aggregate `ownedFiles` byte size eligible for the byte-bounded HTTP writer fast lane.
+pub const FAST_LANE_MAX_TOTAL_BYTES: usize = 64 * 1024;
 
 /// Circuit-breaker update directive produced after a writer attempt finishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +138,14 @@ pub struct ReadonlyFastLaneSortKey {
 /// Return `true` when a scoped writer task (`1..=3` owned files) should prefer HTTP writers.
 pub fn prefers_http_writer_fast_lane(owned_files_len: usize) -> bool {
     (1..=SCOPED_WRITER_MAX_FILES).contains(&owned_files_len)
+}
+
+/// Return `true` when a bounded writer task (`1..=6` files and `<= 64 KiB` total) should prefer HTTP writers.
+pub fn prefers_http_writer_fast_lane_with_bytes(
+    owned_files_len: usize,
+    total_bytes: usize,
+) -> bool {
+    (1..=FAST_LANE_MAX_FILES).contains(&owned_files_len) && total_bytes <= FAST_LANE_MAX_TOTAL_BYTES
 }
 
 /// Compute readonly lane tier: `0` fast HTTP/LAN, `1` other HTTP, `2` CLI, `3` saturated.

@@ -3,6 +3,8 @@
 //! Provides strict path confinement, `ownedFiles` scope enforcement, lazy-placeholder rejection,
 //! L0 secret scanning/redaction, and bounded verification command execution.
 
+#[path = "http_writer_search.rs"]
+pub mod search;
 #[path = "http_writer_tools.rs"]
 mod tools;
 #[path = "http_writer_verify.rs"]
@@ -35,15 +37,33 @@ use verify::first_error_signature;
 #[cfg(test)]
 use tools::{MAX_READ_LINES, contains_lazy_placeholder, handle_edit_file, handle_read_file};
 
-const MAX_INITIAL_FILE_BYTES: usize = 32 * 1024;
-const MAX_INITIAL_TOTAL_BYTES: usize = 48 * 1024;
+pub const DEFAULT_INITIAL_FILE_BYTES: usize = 48 * 1024;
+pub const DEFAULT_INITIAL_TOTAL_BYTES: usize = 96 * 1024;
+pub const HARD_MAX_INITIAL_FILE_BYTES: usize = 128 * 1024;
+pub const HARD_MAX_INITIAL_TOTAL_BYTES: usize = 256 * 1024;
 const MAX_TOOL_CALLS_PER_TURN: usize = 16;
+
+fn effective_initial_budgets(file_max: usize, total_max: usize) -> (usize, usize) {
+    let raw_file = if file_max == 0 {
+        DEFAULT_INITIAL_FILE_BYTES
+    } else {
+        file_max
+    };
+    let raw_total = if total_max == 0 {
+        DEFAULT_INITIAL_TOTAL_BYTES
+    } else {
+        total_max
+    };
+    let eff_total = raw_total.min(HARD_MAX_INITIAL_TOTAL_BYTES);
+    let eff_file = raw_file.min(HARD_MAX_INITIAL_FILE_BYTES).min(eff_total);
+    (eff_file, eff_total)
+}
 
 const FROZEN_WRITER_SYSTEM_PROMPT: &str = "\
 You are a constrained code writer operating inside an isolated Git worktree.\n\
 Follow these rules strictly:\n\
 1. Edit ONLY files listed in ownedFiles using edit_file.\n\
-2. Read lines with read_file ONLY when the needed context is not already shown in the initial snapshots or verification snippets.\n\
+2. Use read_file, search_text, or list_files ONLY when the needed context is not already shown in the initial snapshots or verification snippets.\n\
 3. Prefer edit_file(mode=\"replace\") or edit_file(mode=\"multi_replace\") for multiple atomic replacements in one file; use mode=\"write\" only for new files or existing files with <= 300 lines.\n\
 4. Never write lazy placeholders (// ..., /* ... */, # ..., or ... unchanged).\n\
 5. Never fabricate test or verification results; call run_verify when available after editing.\n\
@@ -62,6 +82,8 @@ pub struct HttpWriterConfig {
     pub reference_files: Vec<String>,
     pub reference_files_max_count: usize,
     pub reference_files_max_bytes: usize,
+    pub initial_file_max_bytes: usize,
+    pub initial_total_max_bytes: usize,
     pub read_delta_enabled: bool,
     pub reasoning_effort: Option<String>,
     pub outbound_secret_policy: OutboundSecretPolicy,
@@ -79,6 +101,8 @@ impl Default for HttpWriterConfig {
             reference_files: Vec::new(),
             reference_files_max_count: 8,
             reference_files_max_bytes: MAX_REFERENCE_TOTAL_BYTES,
+            initial_file_max_bytes: DEFAULT_INITIAL_FILE_BYTES,
+            initial_total_max_bytes: DEFAULT_INITIAL_TOTAL_BYTES,
             read_delta_enabled: true,
             reasoning_effort: None,
             outbound_secret_policy: OutboundSecretPolicy::Block,
@@ -377,11 +401,15 @@ fn prepare_writer_session<'a>(
         .redacted_text
         .unwrap_or_else(|| prompt.to_string());
 
+    let (initial_file_max_bytes, initial_total_max_bytes) =
+        effective_initial_budgets(cfg.initial_file_max_bytes, cfg.initial_total_max_bytes);
     let mut initial_user = pack_initial_user_message(
         &canon_wt,
         &normalized_owned,
         verify_cmd_opt.is_some(),
         &clean_prompt,
+        initial_file_max_bytes,
+        initial_total_max_bytes,
         cfg.outbound_secret_policy,
         &mut state.redaction_hits,
         &mut state.redaction_categories,
@@ -763,11 +791,14 @@ fn record_redaction(
     cats_acc.sort();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_initial_user_message(
     canon_wt: &Path,
     normalized_owned: &[String],
     has_verify: bool,
     clean_prompt: &str,
+    initial_file_max_bytes: usize,
+    initial_total_max_bytes: usize,
     policy: OutboundSecretPolicy,
     redaction_hits: &mut u32,
     redaction_categories: &mut Vec<String>,
@@ -834,8 +865,8 @@ fn pack_initial_user_message(
 
         let byte_len = content.len();
         let line_count = content.lines().count();
-        if byte_len > MAX_INITIAL_FILE_BYTES
-            || total_packed_bytes.saturating_add(byte_len) > MAX_INITIAL_TOTAL_BYTES
+        if byte_len > initial_file_max_bytes
+            || total_packed_bytes.saturating_add(byte_len) > initial_total_max_bytes
         {
             all_inlined = false;
             out.push_str(&format!(
@@ -982,13 +1013,15 @@ mod tests {
     #[test]
     fn build_writer_tools_toggles_run_verify() {
         let without = build_writer_tools(false);
-        assert_eq!(without.len(), 2);
+        assert_eq!(without.len(), 4);
         assert_eq!(without[0]["function"]["name"], "read_file");
         assert_eq!(without[1]["function"]["name"], "edit_file");
+        assert_eq!(without[2]["function"]["name"], "search_text");
+        assert_eq!(without[3]["function"]["name"], "list_files");
 
         let with = build_writer_tools(true);
-        assert_eq!(with.len(), 3);
-        assert_eq!(with[2]["function"]["name"], "run_verify");
+        assert_eq!(with.len(), 5);
+        assert_eq!(with[4]["function"]["name"], "run_verify");
     }
 
     #[test]
