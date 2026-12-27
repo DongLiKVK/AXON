@@ -475,9 +475,10 @@ fn read_snippet_around(
     }
     let scan = scan_outbound_text(&raw_snippet, policy);
     if scan.hits > 0 {
-        return match policy {
-            OutboundSecretPolicy::Block => None,
-            OutboundSecretPolicy::Redact => Some(scan.redacted_text.unwrap_or(raw_snippet)),
+        return if scan.is_blocked() {
+            None
+        } else {
+            Some(scan.redacted_text.unwrap_or(raw_snippet))
         };
     }
     Some(raw_snippet)

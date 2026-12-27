@@ -275,7 +275,7 @@ fn case2_free_pool_denies_dev_subagents_and_allows_exempted_types() {
     let server = MockStatusServer::start(ready_status(0, 3));
     let port = server.port.to_string();
 
-    for type_name in ["scout", "worker", "research", "self"] {
+    for type_name in ["worker", "self"] {
         let res = run_hook_json(
             &[
                 "--host",
@@ -295,6 +295,78 @@ fn case2_free_pool_denies_dev_subagents_and_allows_exempted_types() {
         );
         assert_eq!(res["decision"], "deny", "expected deny for {type_name}");
         let reason = res["reason"].as_str().unwrap();
+        assert!(reason.contains("axon-rs_pool"), "{reason}");
+        assert!(reason.contains("axon_dispatch"), "{reason}");
+        assert!(reason.contains("3/3"), "{reason}");
+    }
+
+    // W1-F1 opening grace: scout/research allow 2 calls when axon_dispatches == 0, then deny on 3rd.
+    for type_name in ["scout", "research"] {
+        let cid = format!("conv-grace-{type_name}");
+        for i in 1..=2 {
+            let allow_res = run_hook_json(
+                &[
+                    "--host",
+                    "antigravity",
+                    "--port",
+                    &port,
+                    "--timeout-ms",
+                    "5000",
+                ],
+                state.path(),
+                &[],
+                &json!({
+                    "hookEventName": "PreToolUse",
+                    "conversationId": cid,
+                    "toolCall": { "name": "invoke_subagent", "args": { "TypeName": type_name } }
+                }),
+            );
+            assert_eq!(
+                allow_res,
+                json!({ "decision": "allow" }),
+                "expected opening grace allow #{i} for {type_name}"
+            );
+            run_hook_json(
+                &[
+                    "--host",
+                    "antigravity",
+                    "--port",
+                    &port,
+                    "--timeout-ms",
+                    "5000",
+                ],
+                state.path(),
+                &[],
+                &json!({
+                    "hookEventName": "PostToolUse",
+                    "conversationId": cid,
+                    "toolCall": { "name": "invoke_subagent", "args": { "TypeName": type_name } },
+                    "toolResponse": { "isError": false }
+                }),
+            );
+        }
+        let deny_res = run_hook_json(
+            &[
+                "--host",
+                "antigravity",
+                "--port",
+                &port,
+                "--timeout-ms",
+                "5000",
+            ],
+            state.path(),
+            &[],
+            &json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": cid,
+                "toolCall": { "name": "invoke_subagent", "args": { "TypeName": type_name } }
+            }),
+        );
+        assert_eq!(
+            deny_res["decision"], "deny",
+            "expected 3rd {type_name} denied"
+        );
+        let reason = deny_res["reason"].as_str().unwrap();
         assert!(reason.contains("axon-rs_pool"), "{reason}");
         assert!(reason.contains("axon_dispatch"), "{reason}");
         assert!(reason.contains("3/3"), "{reason}");
@@ -467,7 +539,7 @@ fn case4_ratio_fair_share_and_failed_dispatch_ignored() {
         &json!({
             "hookEventName": "PreToolUse",
             "conversationId": cid,
-            "toolCall": { "name": "invoke_subagent", "args": { "TypeName": "scout" } }
+            "toolCall": { "name": "invoke_subagent", "args": { "TypeName": "worker" } }
         }),
     );
     assert_eq!(still_denied["decision"], "deny");
@@ -759,7 +831,7 @@ fn case7_end_to_end_env_port_and_codex_dsh_hosts() {
         &json!({
             "hookEventName": "PreToolUse",
             "conversationId": "conv-spawn-e2e",
-            "toolCall": { "name": "invoke_subagent", "args": { "TypeName": "scout" } }
+            "toolCall": { "name": "invoke_subagent", "args": { "TypeName": "worker" } }
         }),
     );
     assert_eq!(ag["decision"], "deny");

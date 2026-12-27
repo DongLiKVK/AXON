@@ -182,7 +182,11 @@ fn merge_overlapping_matches(mut matches: Vec<SecretMatch>) -> Vec<SecretMatch> 
             if m.end > last.end {
                 last.end = m.end;
             }
-            if m.confidence > last.confidence {
+            if m.confidence > last.confidence
+                || (m.confidence == last.confidence
+                    && last.category == "secret_assignment"
+                    && m.category != "secret_assignment")
+            {
                 last.confidence = m.confidence;
                 last.category = m.category;
             }

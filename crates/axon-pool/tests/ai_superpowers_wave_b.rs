@@ -491,6 +491,8 @@ fn try_reserve_writer_permit_ignores_pending_on_excluded_slot() {
         logical_task_id: None,
         budget: None,
         task_profile_key: None,
+        task_kind: None,
+        min_capability: None,
     };
     let now = wall_now_ms();
     // Leg B reserves a global writer permit while still creating its worktree (slot limiter = 0).

@@ -74,6 +74,7 @@ pub(super) fn handle_mcp_request(body: &[u8], state: &Arc<DaemonState>) -> Optio
                 match name {
                     "axon_status" => status_verify::tool_status(args, state),
                     "axon_dispatch" => tool_dispatch_arc(args, state),
+                    "axon_dispatch_batch" => super::dispatch::tool_dispatch_batch(args, state),
                     "axon_job_status" => tool_job_status(args, state),
                     "axon_wait" => tool_wait(args, state),
                     "axon_read_output" => tool_read_output(args, state),
@@ -133,56 +134,61 @@ fn daemon_job_snapshot_output_schema() -> Value {
 }
 
 fn dispatch_tool_spec() -> Value {
+    let input_schema = json!({
+        "type": "object",
+        "properties": {
+            "workspaceKey": { "type": "string" },
+            "prompt": { "type": "string", "minLength": 1 },
+            "role": { "type": "string", "enum": ["readonly", "writer"], "default": "readonly" },
+            "maxCostTier": { "type": "string", "enum": ["free_pool", "paid_low", "paid_mid", "paid_high"], "default": "free_pool" },
+            "async": { "type": "boolean", "default": true },
+            "taskKind": { "type": "string", "minLength": 1, "maxLength": 48, "description": "Optional semantic task kind (e.g. architect, debug, audit, review, summarize, fast) mapped to capability tier routing." },
+            "minCapability": { "type": "string", "enum": ["light", "standard", "deep"], "description": "Optional explicit minimum semantic capability tier (overrides taskKind inference; respects slotId pins)." },
+            "enableReadonlyTools": { "type": "boolean", "default": false, "description": "When role='readonly' and workspaceKey is set, run zero-worktree explorer mode exposing only read_file, search_text, and list_files (no edit_file/run_verify, tiered L0 redaction)." },
+            "outputSchema": { "type": "object", "description": "Optional JSON Schema for role='readonly' responses; empty or schema-invalid JSON automatically rotates to another slot and retries once." },
+            "ownedFiles": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 },
+            "referenceFiles": { "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "Optional read-only repo-relative files (supports optional path:start-end line slices) preloaded into context for readonly/writer dispatches without allowing edits; required when readonly CLI slots must inspect repository files (no disk tools)." },
+            "isolation": { "type": "string", "enum": ["worktree"], "default": "worktree" },
+            "keepWorktree": { "type": "boolean", "default": true },
+            "model": { "type": "string" },
+            "family": { "type": "string" },
+            "slotId": { "type": "string", "minLength": 1, "description": "Optional exact endpoint or CLI slot ID pin; never overrides maxCostTier." },
+            "maxTokens": { "type": "integer", "minimum": 1 },
+            "minOutputTokens": { "type": "integer", "minimum": 1 },
+            "allowTruncated": { "type": "boolean", "default": false },
+            "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 600000, "description": "Optional per-attempt execution timeout override in ms (50..=600000)." },
+            "excludeSlots": { "type": "array", "items": { "type": "string" } },
+            "excludeModels": { "type": "array", "items": { "type": "string" } },
+            "excludeFamilies": { "type": "array", "items": { "type": "string" } },
+            "verifyCommand": {
+                "type": "string",
+                "description": "Optional trusted shell command run by run_verify inside the isolated writer worktree (validated by L0 command guard)."
+            },
+            "maxTurns": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 32,
+                "description": "Optional maximum tool-calling turns for HTTP writers."
+            },
+            "overlayUncommitted": {
+                "type": "boolean",
+                "default": false,
+                "description": "Allow writer dispatch over uncommitted/untracked ownedFiles by snapshotting them into the isolated worktree base (blocks referee-protected paths)."
+            },
+            "keepFailedWorktree": { "type": "boolean", "description": "Retain failed writer worktree snapshot for axon_retry (defaults to auto-retaining verify_failed and max_turns_exceeded)." },
+            "contextSymbols": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "description": "Optional Rust symbol names to auto-pack in the background (definition, caller signatures, minimal tests) into the prompt." },
+            "contextBudgetBytes": { "type": "integer", "minimum": 256, "maximum": 65536, "default": 16384, "description": "Optional byte budget cap for auto-packed contextSymbols." },
+            "race": { "type": "integer", "minimum": 1, "maximum": 3, "default": 1, "description": "Free-pool-only multi-family concurrent racing count (1..=3). Hard-rejected for any paid maxCostTier." },
+            "hedgeAfterMs": { "type": "integer", "minimum": 0, "maximum": 300000, "description": "Optional tail-latency speculative hedging threshold in ms (0 disables; 50..=300000 enables early isolated hedge copy on an idle alternate slot; free_pool writers default to adaptive 90000ms)." },
+            "swarmId": { "type": "string", "minLength": 1, "description": "Optional swarm identifier linking child jobs to a parent lifecycle; retired swarms are rejected." },
+            "parentJobId": { "type": "string", "minLength": 1, "description": "Optional parent job ID whose cancellation or archival cascade-retires associated swarms." }
+        },
+        "required": ["prompt"]
+    });
     json!({
         "name": "axon_dispatch",
-        "description": "Offload multi-file investigation, independent review, or parallel analysis to free_pool (role='readonly', default async=true) to save lead quota. Note: role='readonly' slots (especially CLI readonly slots) have NO disk/file-reading tools; pass referenceFiles or contextSymbols (or inline code snippets) when referencing repository files. Use role='writer' with isolation='worktree', keepWorktree=true, disjoint ownedFiles, precise contextSymbols, and a minimal single-crate verifyCommand only when writerEnabled is true (never auto-merges). Free-pool writers enable adaptive tail-latency hedging by default (override via hedgeAfterMs, 0 disables). Never send secrets, forbid worker recursion, and never exceed free_pool without explicit user approval.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "workspaceKey": { "type": "string" },
-                "prompt": { "type": "string", "minLength": 1 },
-                "role": { "type": "string", "enum": ["readonly", "writer"], "default": "readonly" },
-                "maxCostTier": { "type": "string", "enum": ["free_pool", "paid_low", "paid_mid", "paid_high"], "default": "free_pool" },
-                "async": { "type": "boolean", "default": true },
-                "ownedFiles": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 },
-                "referenceFiles": { "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "Optional read-only repo-relative files (e.g. tests or trait definitions) preloaded into context for readonly/writer dispatches without allowing edits; required when readonly CLI slots must inspect repository files (no disk tools)." },
-                "isolation": { "type": "string", "enum": ["worktree"], "default": "worktree" },
-                "keepWorktree": { "type": "boolean", "default": true },
-                "model": { "type": "string" },
-                "family": { "type": "string" },
-                "slotId": { "type": "string", "minLength": 1, "description": "Optional exact endpoint or CLI slot ID pin; never overrides maxCostTier." },
-                "maxTokens": { "type": "integer", "minimum": 1 },
-                "minOutputTokens": { "type": "integer", "minimum": 1 },
-                "allowTruncated": { "type": "boolean", "default": false },
-                "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 600000, "description": "Optional per-attempt execution timeout override in ms (50..=600000)." },
-                "excludeSlots": { "type": "array", "items": { "type": "string" } },
-                "excludeModels": { "type": "array", "items": { "type": "string" } },
-                "excludeFamilies": { "type": "array", "items": { "type": "string" } },
-                "verifyCommand": {
-                    "type": "string",
-                    "description": "Optional trusted shell command run by run_verify inside the isolated writer worktree (validated by L0 command guard)."
-                },
-                "maxTurns": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 32,
-                    "description": "Optional maximum tool-calling turns for HTTP writers."
-                },
-                "overlayUncommitted": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Allow writer dispatch over uncommitted/untracked ownedFiles by snapshotting them into the isolated worktree base (blocks referee-protected paths)."
-                },
-                "keepFailedWorktree": { "type": "boolean", "description": "Retain failed writer worktree snapshot for axon_retry (defaults to auto-retaining verify_failed and max_turns_exceeded)." },
-                "contextSymbols": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "description": "Optional Rust symbol names to auto-pack in the background (definition, caller signatures, minimal tests) into the prompt." },
-                "contextBudgetBytes": { "type": "integer", "minimum": 256, "maximum": 65536, "default": 16384, "description": "Optional byte budget cap for auto-packed contextSymbols." },
-                "race": { "type": "integer", "minimum": 1, "maximum": 3, "default": 1, "description": "Free-pool-only multi-family concurrent racing count (1..=3). Hard-rejected for any paid maxCostTier." },
-                "hedgeAfterMs": { "type": "integer", "minimum": 0, "maximum": 300000, "description": "Optional tail-latency speculative hedging threshold in ms (0 disables; 50..=300000 enables early isolated hedge copy on an idle alternate slot; free_pool writers default to adaptive 90000ms)." },
-                "swarmId": { "type": "string", "minLength": 1, "description": "Optional swarm identifier linking child jobs to a parent lifecycle; retired swarms are rejected." },
-                "parentJobId": { "type": "string", "minLength": 1, "description": "Optional parent job ID whose cancellation or archival cascade-retires associated swarms." }
-            },
-            "required": ["prompt"]
-        },
+        "description": "Offload multi-file investigation, independent review, or parallel analysis to free_pool (role='readonly', default async=true) to save lead quota. Note: role='readonly' slots (especially CLI readonly slots) have NO disk/file-reading tools by default; pass referenceFiles (supports path:start-end line slices) or contextSymbols, OR set enableReadonlyTools=true with workspaceKey for zero-worktree readonly explorer mode (read_file + search_text + list_files only). Optional taskKind/minCapability guide capability-tier routing, and readonly outputSchema enforces JSON validation with 1x automatic slot-rotation retry. Use role='writer' with isolation='worktree', keepWorktree=true, disjoint ownedFiles, precise contextSymbols, and a minimal single-crate verifyCommand only when writerEnabled is true (never auto-merges). Free-pool writers enable adaptive tail-latency hedging by default (override via hedgeAfterMs, 0 disables). Never send secrets, forbid worker recursion, and never exceed free_pool without explicit user approval.",
+        "inputSchema": input_schema,
         "outputSchema": {
             "type": "object",
             "required": ["ok"],
@@ -209,6 +215,7 @@ fn daemon_tools_list() -> Vec<Value> {
     let mut tools = vec![
         status_verify::status_tool_spec(),
         dispatch_tool_spec(),
+        super::dispatch::dispatch_batch_tool_spec(),
         json!({
             "name": "axon_job_status",
             "description": "Poll an async pool job receipt by jobId until a terminal state. Reject empty receipts and independently verify results before accepting.",
@@ -528,8 +535,7 @@ mod tests {
         }
         let schema = status_verify::daemon_status_output_schema();
         assert_eq!(
-            schema["properties"]["pool"]["properties"]["summary"]["properties"]["writerEnabled"]
-                ["type"],
+            schema["properties"]["pool"]["properties"]["summary"]["properties"]["writerEnabled"]["type"],
             "boolean"
         );
     }
@@ -537,9 +543,7 @@ mod tests {
     #[test]
     fn mcp_job_ops_rejects_invalid_cancel_and_diff_filter_args() {
         assert!(job_ops::parse_cancel_target(&json!({})).is_err());
-        assert!(
-            job_ops::parse_cancel_target(&json!({"jobId": "j1", "swarmId": "s1"})).is_err()
-        );
+        assert!(job_ops::parse_cancel_target(&json!({"jobId": "j1", "swarmId": "s1"})).is_err());
         assert!(matches!(
             job_ops::parse_cancel_target(&json!({"jobId": "j1"})),
             Ok(job_ops::CancelTarget::Job("j1"))

@@ -401,6 +401,7 @@ impl PoolScheduler {
             routing_snapshot_sha256: route.snapshot_sha256.map(str::to_string),
             timings,
             writer_turns: Some(out.turns_used),
+            explorer_turns: None,
             verify_passed: ctx
                 .req
                 .verify_command

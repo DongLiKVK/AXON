@@ -1192,7 +1192,9 @@ mod tests {
         assert!(validate_cli_prompt(" /help", false).is_err());
         assert!(validate_cli_prompt("hi\x07there", false).is_err());
         assert!(validate_cli_prompt(&"a".repeat(CLI_READONLY_MAX_PROMPT_BYTES), false).is_ok());
-        assert!(validate_cli_prompt(&"a".repeat(CLI_READONLY_MAX_PROMPT_BYTES + 1), false).is_err());
+        assert!(
+            validate_cli_prompt(&"a".repeat(CLI_READONLY_MAX_PROMPT_BYTES + 1), false).is_err()
+        );
         assert!(validate_cli_prompt(&"a".repeat(CLI_WRITER_MAX_PROMPT_BYTES), true).is_ok());
         assert!(validate_cli_prompt(&"a".repeat(CLI_WRITER_MAX_PROMPT_BYTES + 1), true).is_err());
 

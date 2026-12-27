@@ -225,7 +225,7 @@ pub fn apply_scope_projection_to_tools(
         if proj.is_tool_allowed(name).is_err() {
             continue;
         }
-        if name == "axon_dispatch"
+        if matches!(name, "axon_dispatch" | "axon_dispatch_batch")
             && let Some(props) = tool
                 .pointer_mut("/inputSchema/properties")
                 .and_then(Value::as_object_mut)
@@ -304,6 +304,31 @@ pub fn preflight_mcp_args(
             for item in arr {
                 collect_string_list(item, "ownedFiles", &mut paths);
                 collect_string_list(item, "focusFiles", &mut paths);
+                collect_string_list(item, "referenceFiles", &mut paths);
+                if tool_name.eq_ignore_ascii_case("axon_dispatch_batch") {
+                    let item_role = item.get("role").and_then(Value::as_str).or(role);
+                    let item_tier = item
+                        .get("maxCostTier")
+                        .and_then(Value::as_str)
+                        .or(max_cost_tier);
+                    let item_verify = item
+                        .get("verifyCommand")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let mut item_paths = Vec::new();
+                    collect_string_list(item, "ownedFiles", &mut item_paths);
+                    collect_string_list(item, "focusFiles", &mut item_paths);
+                    collect_string_list(item, "referenceFiles", &mut item_paths);
+                    proj.check_tool_call(
+                        tool_name,
+                        item_role,
+                        item_tier,
+                        item_verify,
+                        &item_paths,
+                        None,
+                    )
+                    .map_err(|v| v.to_string())?;
+                }
             }
         }
     }

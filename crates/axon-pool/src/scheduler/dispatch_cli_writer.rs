@@ -404,9 +404,7 @@ impl PoolScheduler {
         let redaction_hits = scan.hits as u32;
         let redaction_cats: Vec<String> = scan.categories.iter().map(|c| c.to_string()).collect();
         let redaction_cats_csv = (!redaction_cats.is_empty()).then(|| redaction_cats.join(","));
-        if redaction_hits > 0
-            && secret_policy == axon_security::l0_redact::OutboundSecretPolicy::Block
-        {
+        if scan.is_blocked() {
             self.record_cli_writer_l0_blocked(
                 &BlockedL0Meta {
                     attempt_id: &attempt_id,
@@ -627,6 +625,7 @@ impl PoolScheduler {
             routing_snapshot_sha256: state.route_snap().map(str::to_string),
             timings,
             writer_turns: None,
+            explorer_turns: None,
             verify_passed: None,
         })))
     }

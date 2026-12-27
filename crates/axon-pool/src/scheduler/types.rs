@@ -97,6 +97,8 @@ pub struct DispatchRequest {
     pub logical_task_id: Option<String>,
     pub budget: Option<DispatchBudgetSpec>,
     pub task_profile_key: Option<String>,
+    pub task_kind: Option<String>,
+    pub min_capability: Option<crate::scheduler::TaskCapabilityTier>,
     pub best_of_n: usize,
 }
 
@@ -123,6 +125,8 @@ impl DispatchRequest {
             logical_task_id: None,
             budget: None,
             task_profile_key: None,
+            task_kind: None,
+            min_capability: None,
             best_of_n: 1,
         }
     }
@@ -160,6 +164,8 @@ impl DispatchRequest {
             logical_task_id: None,
             budget: None,
             task_profile_key: None,
+            task_kind: None,
+            min_capability: None,
             best_of_n: 1,
         }
     }
@@ -278,6 +284,8 @@ pub struct DispatchReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer_turns: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explorer_turns: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_passed: Option<bool>,
 }
 
@@ -305,6 +313,8 @@ pub struct WriterDispatchRequest {
     pub logical_task_id: Option<String>,
     pub budget: Option<DispatchBudgetSpec>,
     pub task_profile_key: Option<String>,
+    pub task_kind: Option<String>,
+    pub min_capability: Option<crate::scheduler::TaskCapabilityTier>,
 }
 
 /// Admission and slot-selection plan for bounded same-tier Best-of-N execution.

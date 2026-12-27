@@ -21,6 +21,7 @@ pub mod fast_path;
 pub mod file_budget;
 pub mod host_guard;
 pub mod http;
+pub mod http_explorer;
 pub mod http_writer;
 pub mod http_writer_loop;
 pub mod ledger;

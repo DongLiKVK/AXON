@@ -464,13 +464,17 @@ fn daemon_mcp_exposes_8_tools_and_preserves_legacy_status() {
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str))
         .collect();
-    assert_eq!(names.len(), 10, "expected 10 MCP tools, got {names:?}");
+    assert_eq!(names.len(), 14, "expected 14 MCP tools, got {names:?}");
     for expected in [
         "axon_status",
         "axon_dispatch",
+        "axon_dispatch_batch",
         "axon_job_status",
         "axon_wait",
         "axon_read_output",
+        "axon_read_diff",
+        "axon_cancel",
+        "axon_discard_worktree",
         "axon_apply_worktree",
         "axon_retry",
         "axon_apply_batch",

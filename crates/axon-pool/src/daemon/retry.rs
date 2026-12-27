@@ -33,6 +33,8 @@ pub(in crate::daemon) struct WriterRetryMeta {
     pub(in crate::daemon) exclude_slots: Vec<String>,
     pub(in crate::daemon) exclude_models: Vec<String>,
     pub(in crate::daemon) exclude_families: Vec<String>,
+    pub(in crate::daemon) task_kind: Option<String>,
+    pub(in crate::daemon) min_capability: Option<crate::scheduler::TaskCapabilityTier>,
     #[allow(dead_code)]
     pub(in crate::daemon) context_symbols: Vec<String>,
     #[allow(dead_code)]
@@ -182,7 +184,10 @@ fn load_retry_writer_meta(
         });
         (wt, slot)
     } else {
-        (meta.failed_worktree_path.clone(), meta.failed_slot_id.clone())
+        (
+            meta.failed_worktree_path.clone(),
+            meta.failed_slot_id.clone(),
+        )
     };
     Ok(LoadedRetryJob {
         meta,
@@ -474,6 +479,8 @@ mod tests {
             exclude_families: Vec::new(),
             context_symbols: Vec::new(),
             context_budget_bytes: 4096,
+            task_kind: None,
+            min_capability: None,
             failed_worktree_path: None,
             failed_slot_id: None,
             failure_reason: None,
@@ -654,8 +661,8 @@ mod tests {
         std::fs::create_dir_all(&wt).unwrap();
         insert_completed_job(&state, "job-done", true, Some(wt), Some("slot-ok"));
 
-        let err_default = tool_retry(&json!({"jobId": "job-done", "hint": "tweak"}), &state)
-            .unwrap_err();
+        let err_default =
+            tool_retry(&json!({"jobId": "job-done", "hint": "tweak"}), &state).unwrap_err();
         assert!(err_default.contains("is not failed (status=completed)"));
 
         let err_false = tool_retry(
@@ -682,11 +689,8 @@ mod tests {
             Some("slot-ok"),
         );
 
-        let missing_hint = tool_retry(
-            &json!({"jobId": "job-ok", "allowCompleted": true}),
-            &state,
-        )
-        .unwrap_err();
+        let missing_hint =
+            tool_retry(&json!({"jobId": "job-ok", "allowCompleted": true}), &state).unwrap_err();
         assert!(missing_hint.contains("requires non-empty `hint`"));
 
         let blank_hint = tool_retry(

@@ -302,10 +302,7 @@ fn axon_retry_completed_worktree_refine_e2e() {
     );
     assert!(no_hint_err, "missing hint must reject");
     assert!(
-        no_hint_res["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("hint"),
+        no_hint_res["error"].as_str().unwrap_or("").contains("hint"),
         "unexpected error: {no_hint_res}"
     );
 
@@ -365,8 +362,14 @@ fn axon_retry_completed_worktree_refine_e2e() {
             .as_str()
             .unwrap(),
     );
-    assert_eq!(fs::read_to_string(wt2.join("src/a.txt")).unwrap(), "v1_verified\n");
-    assert_eq!(fs::read_to_string(wt2.join("src/b.txt")).unwrap(), "v2_refined\n");
+    assert_eq!(
+        fs::read_to_string(wt2.join("src/a.txt")).unwrap(),
+        "v1_verified\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt2.join("src/b.txt")).unwrap(),
+        "v2_refined\n"
+    );
     let prompt2 = seen_primary.lock().unwrap().last().cloned().unwrap();
     assert!(
         prompt2.contains("当前 worktree 已包含上一轮通过验证的改动，请严格按主控 Review 意见做增量微调，保留既有通过逻辑"),
@@ -402,8 +405,14 @@ fn axon_retry_completed_worktree_refine_e2e() {
             .as_str()
             .unwrap(),
     );
-    assert_eq!(fs::read_to_string(wt3.join("src/a.txt")).unwrap(), "v1_verified\n");
-    assert_eq!(fs::read_to_string(wt3.join("src/b.txt")).unwrap(), "v3_backup\n");
+    assert_eq!(
+        fs::read_to_string(wt3.join("src/a.txt")).unwrap(),
+        "v1_verified\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt3.join("src/b.txt")).unwrap(),
+        "v3_backup\n"
+    );
 
     // 8. Completed job with keepWorktree=false must reject.
     let (is_err4, res4) = mcp_call(
@@ -483,12 +492,8 @@ fn reference_files_line_slices_and_non_rust_large_files() {
     fs::write(root.join("docs/notes.md"), "# Notes\nHello markdown.\n").unwrap();
 
     // Exact 10-30 slice on Rust file.
-    let rs_packed = pack_reference_files(
-        root,
-        &["crates/demo/src/lib.rs:10-30".to_string()],
-        16_384,
-    )
-    .unwrap();
+    let rs_packed =
+        pack_reference_files(root, &["crates/demo/src/lib.rs:10-30".to_string()], 16_384).unwrap();
     assert!(rs_packed.contains("--- [REF] crates/demo/src/lib.rs:10-30 (total 40 lines) ---"));
     assert!(rs_packed.contains("10: fn f_10() {}"));
     assert!(rs_packed.contains("30: fn f_30() {}"));

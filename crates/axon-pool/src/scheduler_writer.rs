@@ -66,6 +66,8 @@ impl WriterDispatchRequest {
             logical_task_id: None,
             budget: None,
             task_profile_key: None,
+            task_kind: None,
+            min_capability: None,
         }
     }
 
@@ -91,6 +93,8 @@ impl WriterDispatchRequest {
             logical_task_id: self.logical_task_id.clone(),
             budget: self.budget.clone(),
             task_profile_key: self.task_profile_key.clone(),
+            task_kind: self.task_kind.clone(),
+            min_capability: self.min_capability,
             best_of_n: 1,
         }
     }

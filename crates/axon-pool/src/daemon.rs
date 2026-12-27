@@ -74,15 +74,21 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DAEMON_MCP_INSTRUCTIONS: &str = "\
 Read-only readiness checks via `axon_status` are safe without extra setup prompts. \
 Whenever `free_pool` slots are ready on a trusted workspace, prefer `axon_dispatch` \
-(`role: \"readonly\"`, `maxCostTier: \"free_pool\"`, `async: true`) to offload multi-file \
-investigation, independent review, or parallel analysis and save lead quota. Note: `readonly` \
-slots (especially CLI readonly slots) have NO disk/file-reading tools; always pass \
-`referenceFiles` or `contextSymbols` (or inline code snippets) when inspecting repository files. \
-Use `role: \"writer\"` (`isolation: \"worktree\"`, disjoint `ownedFiles`, `keepWorktree: true`) \
-only when `writerEnabled` is true; always attach precise `contextSymbols` and a minimal \
-single-crate `verifyCommand` so writers finish cleanly without over-running verification. \
-Writers never auto-merge: for multi-job concurrency, drive a rolling streaming pipeline with \
-`axon_wait(mode=\"any\")` — as each job completes, inspect `worktree.diffBrief`, enqueue verified \
+(`role: \"readonly\"`, `maxCostTier: \"free_pool\"`, `async: true`) or `axon_dispatch_batch` \
+(sharing `workspaceKey`/`swarmId`/`maxCostTier`) to offload multi-file investigation, independent \
+review, or parallel analysis and save lead quota. Note: `readonly` slots (especially CLI readonly \
+slots) have NO disk/file-reading tools by default; pass `referenceFiles` (supports \
+`path:start-end` line slices) or `contextSymbols`, OR pass `enableReadonlyTools: true` with \
+`workspaceKey` to run zero-worktree explorer mode (`read_file` + `search_text` + `list_files` \
+only, tiered L0 placeholder redaction with high-confidence secrets hard-blocked). Pass optional \
+`taskKind`/`minCapability` (`light`/`standard`/`deep`) for semantic capability-tier routing, and \
+`outputSchema` on readonly calls for JSON validation with automatic 1x slot-rotation retry. Use \
+`role: \"writer\"` (`isolation: \"worktree\"`, disjoint `ownedFiles`, `keepWorktree: true`) only \
+when `writerEnabled` is true; always attach precise `contextSymbols` and a minimal single-crate \
+`verifyCommand` so writers finish cleanly without over-running verification. Writers never \
+auto-merge: for multi-job concurrency, drive a rolling streaming pipeline with \
+`axon_wait(mode=\"any\")` — as each job completes, inspect `axon_read_diff` / `worktree.diffBrief`, \
+refine completed worktrees if needed with `axon_retry(allowCompleted=true)`, enqueue verified \
 slices into `axon_apply_batch`, and refill idle slots immediately instead of blocking on \
 `mode=\"all\"`. Free-pool writers automatically enable adaptive tail-latency hedging (override \
 with `hedgeAfterMs`, or pass `0` to disable). Read truncated outputs with `axon_read_output`, \

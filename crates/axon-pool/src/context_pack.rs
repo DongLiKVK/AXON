@@ -399,9 +399,7 @@ pub fn parse_reference_file_spec(raw: &str) -> Result<ReferenceFileSpec, String>
 
 fn parse_line_range(range_part: &str, raw: &str) -> Result<(usize, usize), String> {
     let Some((start_str, end_str)) = range_part.split_once('-') else {
-        return Err(format!(
-            "invalid line range in `{raw}`: expected START-END"
-        ));
+        return Err(format!("invalid line range in `{raw}`: expected START-END"));
     };
     if start_str.is_empty()
         || end_str.is_empty()
@@ -429,8 +427,7 @@ fn parse_line_range(range_part: &str, raw: &str) -> Result<(usize, usize), Strin
 fn is_blacklisted_reference_path(norm: &str) -> bool {
     let lower = norm.to_ascii_lowercase();
     for seg in lower.split('/') {
-        let is_env_template =
-            matches!(seg, ".env.example" | ".env.sample" | ".env.template");
+        let is_env_template = matches!(seg, ".env.example" | ".env.sample" | ".env.template");
         if (seg == ".env" || seg.starts_with(".env.")) && !is_env_template {
             return true;
         }
@@ -724,7 +721,10 @@ mod tests {
             path: "scripts/a.py".into(),
             line_range: Some((4, 99)),
         };
-        assert!(format_reference_header(&spec2, &s2).contains("scripts/a.py:4-5 (clamped from 4-99; total 5 lines)"));
+        assert!(
+            format_reference_header(&spec2, &s2)
+                .contains("scripts/a.py:4-5 (clamped from 4-99; total 5 lines)")
+        );
 
         let s3 = slice_reference_content(content, Some((20, 30)));
         assert_eq!(s3.actual_range, Some((5, 5)));
@@ -738,6 +738,9 @@ mod tests {
             path: "docs/empty.md".into(),
             line_range: Some((1, 10)),
         };
-        assert!(format_reference_header(&empty_spec, &empty).contains("empty file; requested 1-10, total 0 lines"));
+        assert!(
+            format_reference_header(&empty_spec, &empty)
+                .contains("empty file; requested 1-10, total 0 lines")
+        );
     }
 }

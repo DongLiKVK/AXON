@@ -539,9 +539,8 @@ pub(super) fn read_job_worktree_diff(
     }
     .map_err(git_err)?;
     let raw_changed = run_git_readonly(&wt_git, &["diff", "--name-only"]).map_err(git_err)?;
-    let raw_untracked =
-        run_git_readonly(&wt_git, &["ls-files", "--others", "--exclude-standard"])
-            .map_err(git_err)?;
+    let raw_untracked = run_git_readonly(&wt_git, &["ls-files", "--others", "--exclude-standard"])
+        .map_err(git_err)?;
 
     let changed_files = parse_git_file_lines(&raw_changed);
     let untracked_files = parse_git_file_lines(&raw_untracked);

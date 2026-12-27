@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -8,65 +8,42 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::PoolError;
-use crate::config::CostTier;
 use crate::scheduler::{
     DispatchBudgetSpec, DispatchReceipt, DispatchRequest, WriterDispatchRequest, wall_now_ms,
 };
-use crate::worktree::{IsolatedWorktree, WorktreeChangeReport, validate_owned_files};
+use crate::worktree::{IsolatedWorktree, WorktreeChangeReport};
 
 use super::jobs_api::store_and_truncate;
 use super::mcp::tool_job_status;
 use super::{AdmissionOutcome, AdmissionSender, DaemonJob, DaemonState};
 
+#[path = "dispatch_batch.rs"]
+mod dispatch_batch;
+#[path = "dispatch_params.rs"]
+mod dispatch_params;
 #[path = "dispatch_queue.rs"]
 mod dispatch_queue;
 #[path = "dispatch_race.rs"]
 mod dispatch_race;
+#[path = "output_schema.rs"]
+mod output_schema;
 
+pub(in crate::daemon) use dispatch_batch::{dispatch_batch_tool_spec, tool_dispatch_batch};
+use dispatch_params::{
+    CommonDispatchArgs, WriterTaskConfig, parse_common_dispatch_args, parse_writer_task_config,
+};
 use dispatch_queue::{
     QueueAdmissionCtx, acquire_queued_permit, build_async_dispatch_response, finish_failed,
-    make_job_title, make_live_observer, new_queued_daemon_job, parse_hedge_after_ms,
-    parse_string_array, parse_timeout_ms, set_job_stage,
+    make_job_title, make_live_observer, new_queued_daemon_job, set_job_stage,
 };
 pub(in crate::daemon) use dispatch_queue::{
     compute_activity_state, finish_cancelled, queue_position, remove_from_queue, stage_label_zh,
 };
 
-struct CommonDispatchArgs {
-    prompt: String,
-    role: String,
-    requested_tier: CostTier,
-    model: Option<String>,
-    family: Option<String>,
-    slot_id: Option<String>,
-    max_tokens: Option<u32>,
-    min_output_tokens: Option<u32>,
-    allow_truncated: bool,
-    timeout_ms: Option<u64>,
-    hedge_after_ms: Option<u64>,
-    exclude_slots: Vec<String>,
-    exclude_models: Vec<String>,
-    exclude_families: Vec<String>,
-    workspace_root: Option<PathBuf>,
-    reference_files: Vec<String>,
-    context_symbols: Vec<String>,
-    context_budget_bytes: usize,
-    race: usize,
-    is_async: bool,
-    job_id: String,
-    swarm_id: Option<String>,
-    parent_job_id: Option<String>,
-}
-
-struct WriterTaskConfig {
-    repo_root: PathBuf,
-    owned_files: Vec<String>,
-    reference_files: Vec<String>,
-    keep_worktree: bool,
-    keep_failed_worktree: Option<bool>,
-    verify_command: Option<String>,
+struct ReadonlyExecOptions {
+    explorer_workspace: Option<PathBuf>,
     max_turns: Option<usize>,
-    overlay_uncommitted: bool,
+    output_schema: Option<Value>,
 }
 
 struct WriterRunCtx {
@@ -93,240 +70,6 @@ pub(super) fn tool_dispatch_arc(args: &Value, state: &Arc<DaemonState>) -> Resul
         "writer" => dispatch_writer(args, common, state),
         other => Err(format!("unsupported role `{other}`")),
     }
-}
-
-fn parse_swarm_links(
-    args: &Value,
-    state: &DaemonState,
-) -> Result<(Option<String>, Option<String>), String> {
-    let swarm_id = args
-        .get("swarmId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let parent_job_id = args
-        .get("parentJobId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    if let Some(ref sid) = swarm_id
-        && state.swarms.is_retired(sid)
-    {
-        return Err(format!("swarm `{sid}` is retired; refusing orphan wakeup"));
-    }
-    Ok((swarm_id, parent_job_id))
-}
-
-fn parse_common_dispatch_args(
-    args: &Value,
-    state: &DaemonState,
-) -> Result<CommonDispatchArgs, String> {
-    let prompt = args
-        .get("prompt")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "missing non-empty prompt".to_string())?
-        .to_string();
-    let role = args
-        .get("role")
-        .and_then(Value::as_str)
-        .unwrap_or("readonly")
-        .to_ascii_lowercase();
-    let sched = state.scheduler();
-    let policy = &sched.config().policy;
-    let requested_tier = match args.get("maxCostTier").and_then(Value::as_str) {
-        Some(tier_str) => {
-            CostTier::parse(tier_str).ok_or_else(|| format!("invalid maxCostTier `{tier_str}`"))?
-        }
-        None => policy.effective_default_cost_tier(),
-    };
-    let sched_policy_tier = policy.max_cost_tier;
-    if requested_tier > sched_policy_tier {
-        return Err(format!(
-            "requested maxCostTier `{}` exceeds policy ceiling `{}`",
-            requested_tier.as_str(),
-            sched_policy_tier.as_str()
-        ));
-    }
-    let model = args
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let family = args
-        .get("family")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let slot_id = args
-        .get("slotId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let max_tokens = args
-        .get("maxTokens")
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .filter(|&v| v >= 1);
-    let min_output_tokens = args
-        .get("minOutputTokens")
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .filter(|&v| v >= 1);
-    let allow_truncated = args
-        .get("allowTruncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let timeout_ms = parse_timeout_ms(args)?;
-    let hedge_after_ms = parse_hedge_after_ms(args)?;
-    let workspace_root = args
-        .get("workspaceKey")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .and_then(|s| Path::new(s).canonicalize().ok());
-    let active_policy = state.policy_profile.snapshot().profile;
-    let mut reference_files = parse_string_array(args, "referenceFiles");
-    reference_files.truncate(active_policy.reference_files_max_count as usize);
-    let mut context_symbols = parse_string_array(args, "contextSymbols");
-    context_symbols.truncate(32);
-    let context_budget_bytes = active_policy.effective_symbol_pack_budget(
-        args.get("contextBudgetBytes")
-            .and_then(Value::as_u64)
-            .map(|v| v as usize),
-    );
-    let race = match args.get("race") {
-        None | Some(Value::Null) => 1usize,
-        Some(v) => v
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| "invalid race: expected integer in 1..=3".to_string())?,
-    };
-    dispatch_race::validate_race_args(
-        race,
-        requested_tier,
-        state.scheduler().config().policy.allow_paid_race,
-        &role,
-        slot_id.as_deref(),
-    )?;
-    let (swarm_id, parent_job_id) = parse_swarm_links(args, state)?;
-    let is_async = args.get("async").and_then(Value::as_bool).unwrap_or(true);
-    let job_id = format!("job_{}", &Uuid::new_v4().simple().to_string()[..16]);
-
-    Ok(CommonDispatchArgs {
-        prompt,
-        role,
-        requested_tier,
-        model,
-        family,
-        slot_id,
-        max_tokens,
-        min_output_tokens,
-        allow_truncated,
-        timeout_ms,
-        hedge_after_ms,
-        exclude_slots: parse_string_array(args, "excludeSlots"),
-        exclude_models: parse_string_array(args, "excludeModels"),
-        exclude_families: parse_string_array(args, "excludeFamilies"),
-        workspace_root,
-        reference_files,
-        context_symbols,
-        context_budget_bytes,
-        race,
-        is_async,
-        job_id,
-        swarm_id,
-        parent_job_id,
-    })
-}
-
-fn parse_writer_task_config(args: &Value, state: &DaemonState) -> Result<WriterTaskConfig, String> {
-    if !state.writer_enabled {
-        return Err("writer lane is disabled on this daemon".into());
-    }
-    let isolation = args
-        .get("isolation")
-        .and_then(Value::as_str)
-        .unwrap_or("worktree");
-    if isolation != "worktree" {
-        return Err("writer tasks require isolation=worktree".into());
-    }
-    let workspace_raw = args
-        .get("workspaceKey")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "writer tasks require workspaceKey".to_string())?;
-    let repo_root = Path::new(workspace_raw)
-        .canonicalize()
-        .map_err(|_| "cannot resolve workspaceKey".to_string())?;
-    let owned_raw: Vec<String> = args
-        .get("ownedFiles")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let owned_files = validate_owned_files(&owned_raw).map_err(|e| e.to_string())?;
-    let reference_raw = parse_string_array(args, "referenceFiles");
-    if reference_raw.len() > 8 {
-        return Err("referenceFiles supports at most 8 files".into());
-    }
-    let reference_files = if reference_raw.is_empty() {
-        Vec::new()
-    } else {
-        validate_owned_files(&reference_raw).map_err(|e| format!("invalid referenceFiles: {e}"))?
-    };
-    let keep_worktree = args
-        .get("keepWorktree")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let verify_command = args
-        .get("verifyCommand")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    if let Some(ref vcmd) = verify_command {
-        let decision = axon_security::l0_command::check_shell_command(vcmd);
-        if !decision.allowed {
-            return Err(format!(
-                "verifyCommand blocked by L0 command guard ({:?}): {}",
-                decision.rule_id,
-                decision.reason.unwrap_or_default()
-            ));
-        }
-    }
-    let max_turns = args
-        .get("maxTurns")
-        .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok());
-    if let Some(n) = max_turns
-        && !(1..=32).contains(&n)
-    {
-        return Err("maxTurns must be in 1..=32".into());
-    }
-    let overlay_uncommitted = args
-        .get("overlayUncommitted")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if overlay_uncommitted {
-        crate::file_budget::validate_referee_protection(&owned_files).map_err(|e| e.to_string())?;
-    }
-
-    let keep_failed_worktree = args.get("keepFailedWorktree").and_then(Value::as_bool);
-    Ok(WriterTaskConfig {
-        repo_root,
-        owned_files,
-        reference_files,
-        keep_worktree,
-        keep_failed_worktree,
-        verify_command,
-        max_turns,
-        overlay_uncommitted,
-    })
 }
 
 fn apply_receipt_completion(job: &mut DaemonJob, receipt: &DispatchReceipt, now: u64) {
@@ -390,13 +133,49 @@ fn dispatch_readonly(
 ) -> Result<Value, String> {
     let enqueued_at_ms = wall_now_ms();
     let title = make_job_title(&common.prompt);
-    let warnings = super::readonly_guard::build_readonly_no_disk_tools_warnings(
-        &common.prompt,
-        &common.reference_files,
-        &common.context_symbols,
-    );
+    let is_explorer = common.enable_readonly_tools;
+    let warnings = if is_explorer {
+        Vec::new()
+    } else {
+        super::readonly_guard::build_readonly_no_disk_tools_warnings(
+            &common.prompt,
+            &common.reference_files,
+            &common.context_symbols,
+        )
+    };
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let job_id = common.job_id;
+    let mut prompt_with_ctx = if !common.context_symbols.is_empty()
+        && let Some(ref ws) = common.workspace_root
+    {
+        let packed = crate::context_pack::resolve_packed_context(
+            &state.hooks,
+            ws,
+            &[],
+            &common.context_symbols,
+            common.context_budget_bytes,
+        );
+        crate::context_pack::append_packed_context_to_prompt(&common.prompt, &packed)
+    } else {
+        common.prompt
+    };
+    if !common.reference_files.is_empty()
+        && let Some(ref ws) = common.workspace_root
+    {
+        let (_, ref_max_bytes) = state
+            .policy_profile
+            .snapshot()
+            .profile
+            .reference_file_limits();
+        let packed_refs =
+            crate::context_pack::pack_reference_files(ws, &common.reference_files, ref_max_bytes)?;
+        prompt_with_ctx =
+            crate::context_pack::append_reference_files_to_prompt(&prompt_with_ctx, &packed_refs);
+    }
+    if let Some(ref schema) = common.output_schema {
+        prompt_with_ctx =
+            output_schema::append_output_schema_instructions(&prompt_with_ctx, schema);
+    }
     if let Some(ref sid) = common.swarm_id {
         let parent_key = common.parent_job_id.as_deref().unwrap_or(job_id.as_str());
         state
@@ -419,20 +198,6 @@ fn dispatch_readonly(
         jobs.insert(job);
     }
 
-    let prompt_with_ctx = if !common.context_symbols.is_empty()
-        && let Some(ref ws) = common.workspace_root
-    {
-        let packed = crate::context_pack::resolve_packed_context(
-            &state.hooks,
-            ws,
-            &[],
-            &common.context_symbols,
-            common.context_budget_bytes,
-        );
-        crate::context_pack::append_packed_context_to_prompt(&common.prompt, &packed)
-    } else {
-        common.prompt
-    };
     let mut req = DispatchRequest::simple(prompt_with_ctx, common.requested_tier);
     req.request_id = job_id.clone();
     req.model = common.model;
@@ -447,18 +212,31 @@ fn dispatch_readonly(
     req.exclude_families = common.exclude_families;
     req.logical_task_id = Some(format!("ltask_{job_id}"));
     req.task_profile_key = Some(axon_router::TASK_PROFILE_READONLY.to_string());
+    req.task_kind = common.task_kind;
+    req.min_capability = common.min_capability;
     req.budget = Some(DispatchBudgetSpec::logical_default(&job_id));
 
+    let opts = ReadonlyExecOptions {
+        explorer_workspace: is_explorer.then_some(common.workspace_root).flatten(),
+        max_turns: common.max_turns,
+        output_schema: common.output_schema,
+    };
     let (admission_tx, admission_rx) = if common.is_async {
         let (tx, rx) = mpsc::sync_channel::<AdmissionOutcome>(1);
         (Some(tx), Some(rx))
     } else {
         (None, None)
     };
-
     let state_bg = Arc::clone(state);
     let run = move || -> Result<(), String> {
-        execute_readonly_job(&state_bg, &req, enqueued_at_ms, &cancel_flag, &admission_tx)
+        execute_readonly_job(
+            &state_bg,
+            &req,
+            &opts,
+            enqueued_at_ms,
+            &cancel_flag,
+            &admission_tx,
+        )
     };
 
     let mut resp = run_sync_or_async(state, &job_id, common.is_async, admission_rx, run)?;
@@ -466,13 +244,14 @@ fn dispatch_readonly(
     Ok(resp)
 }
 
-fn execute_readonly_job(
+fn run_readonly_once(
     state: &Arc<DaemonState>,
     req: &DispatchRequest,
+    opts: &ReadonlyExecOptions,
     enqueued_at_ms: u64,
     cancel: &AtomicBool,
     admission_tx: &Option<AdmissionSender>,
-) -> Result<(), String> {
+) -> Result<Option<(u64, Result<DispatchReceipt, PoolError>)>, String> {
     let sched = state.scheduler();
     let job_id = req.request_id.as_str();
     let ctx = QueueAdmissionCtx {
@@ -491,21 +270,151 @@ fn execute_readonly_job(
         |now_ms| sched.has_free_openai_readonly(req, now_ms),
     )?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let observer = make_live_observer(state, job_id);
-    let outcome = sched.dispatch_readonly_with_permit_and_observer(
-        req,
-        permit,
-        queue_wait_ms,
-        cancel,
-        Some(observer),
-    );
+    let outcome = if let Some(ref ws) = opts.explorer_workspace {
+        sched.dispatch_explorer_with_permit_and_observer(
+            req,
+            ws,
+            opts.max_turns,
+            permit,
+            queue_wait_ms,
+            cancel,
+            Some(observer),
+        )
+    } else {
+        sched.dispatch_readonly_with_permit_and_observer(
+            req,
+            permit,
+            queue_wait_ms,
+            cancel,
+            Some(observer),
+        )
+    };
+    Ok(Some((queue_wait_ms, outcome)))
+}
+
+fn build_schema_retry_request(
+    base_req: &DispatchRequest,
+    failed_slot: &str,
+    reason: &str,
+    schema: &Value,
+) -> DispatchRequest {
+    let mut retry = base_req.clone();
+    retry.request_id = format!("{}-schema-retry", base_req.request_id);
+    retry.budget = Some(DispatchBudgetSpec::logical_default(&retry.request_id));
+    if !failed_slot.is_empty()
+        && !retry
+            .exclude_slots
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(failed_slot))
+    {
+        retry.exclude_slots.push(failed_slot.to_string());
+    }
+    let hint = output_schema::schema_retry_hint(reason, schema);
+    retry.messages.push(axon_provider::ChatMessage {
+        role: "user".into(),
+        content: hint,
+    });
+    retry
+}
+
+fn execute_readonly_job(
+    state: &Arc<DaemonState>,
+    req: &DispatchRequest,
+    opts: &ReadonlyExecOptions,
+    enqueued_at_ms: u64,
+    cancel: &AtomicBool,
+    admission_tx: &Option<AdmissionSender>,
+) -> Result<(), String> {
+    let job_id = req.request_id.as_str();
+    let is_explorer = opts.explorer_workspace.is_some();
+    let Some((queue_wait_ms, outcome)) =
+        run_readonly_once(state, req, opts, enqueued_at_ms, cancel, admission_tx)?
+    else {
+        return Ok(());
+    };
     if matches!(outcome, Err(PoolError::Cancelled)) || cancel.load(Ordering::Acquire) {
         finish_cancelled(state, job_id);
         return Ok(());
     }
-    record_readonly_outcome(state, job_id, queue_wait_ms, outcome);
+    let Some(ref schema) = opts.output_schema else {
+        record_readonly_outcome(state, job_id, queue_wait_ms, is_explorer, outcome, None);
+        return Ok(());
+    };
+    let (failed_slot, first_err) = match outcome {
+        Ok(receipt) => match output_schema::validate_output_against_schema(&receipt.text, schema) {
+            Ok(parsed) => {
+                record_readonly_outcome(
+                    state,
+                    job_id,
+                    queue_wait_ms,
+                    is_explorer,
+                    Ok(receipt),
+                    Some((parsed, 0)),
+                );
+                return Ok(());
+            }
+            Err(schema_err) => (receipt.slot_id, schema_err),
+        },
+        Err(PoolError::EmptyOutput { ref slot_id }) => {
+            (slot_id.clone(), "empty output".to_string())
+        }
+        Err(other) => {
+            record_readonly_outcome(state, job_id, queue_wait_ms, is_explorer, Err(other), None);
+            return Ok(());
+        }
+    };
+    set_job_stage(
+        state,
+        job_id,
+        "probing_slots",
+        Some("outputSchema 换槽重投"),
+    );
+    let retry_req = build_schema_retry_request(req, &failed_slot, &first_err, schema);
+    let Some((retry_wait_ms, retry_outcome)) =
+        run_readonly_once(state, &retry_req, opts, wall_now_ms(), cancel, &None)?
+    else {
+        return Ok(());
+    };
+    if matches!(retry_outcome, Err(PoolError::Cancelled)) || cancel.load(Ordering::Acquire) {
+        finish_cancelled(state, job_id);
+        return Ok(());
+    }
+    match retry_outcome {
+        Ok(receipt) => match output_schema::validate_output_against_schema(&receipt.text, schema) {
+            Ok(parsed) => record_readonly_outcome(
+                state,
+                job_id,
+                queue_wait_ms.saturating_add(retry_wait_ms),
+                is_explorer,
+                Ok(receipt),
+                Some((parsed, 1)),
+            ),
+            Err(err2) => record_readonly_outcome(
+                state,
+                job_id,
+                queue_wait_ms.saturating_add(retry_wait_ms),
+                is_explorer,
+                Err(PoolError::InvalidResponse(format!(
+                    "outputSchema validation failed after 1 retry (slot `{failed_slot}`: {first_err}; slot `{}`: {err2})",
+                    receipt.slot_id
+                ))),
+                None,
+            ),
+        },
+        Err(err2) => record_readonly_outcome(
+            state,
+            job_id,
+            queue_wait_ms.saturating_add(retry_wait_ms),
+            is_explorer,
+            Err(PoolError::InvalidResponse(format!(
+                "outputSchema retry failed after slot `{failed_slot}` ({first_err}): {err2}"
+            ))),
+            None,
+        ),
+    }
     Ok(())
 }
 
@@ -513,7 +422,9 @@ fn record_readonly_outcome(
     state: &DaemonState,
     job_id: &str,
     queue_wait_ms: u64,
+    is_explorer: bool,
     outcome: Result<DispatchReceipt, PoolError>,
+    parsed_output: Option<(Value, u32)>,
 ) {
     let now = wall_now_ms();
     let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -529,7 +440,7 @@ fn record_readonly_outcome(
             let mut res = json!({
                 "ok": true,
                 "role": "readonly",
-                "readonlyDiskTools": crate::cli_driver::CLI_READONLY_HAS_DISK_TOOLS,
+                "readonlyDiskTools": is_explorer || crate::cli_driver::CLI_READONLY_HAS_DISK_TOOLS,
                 "runId": receipt.run_id,
                 "logicalTaskId": receipt.logical_task_id,
                 "attemptId": receipt.attempt_id,
@@ -554,6 +465,17 @@ fn record_readonly_outcome(
                     "totalChars": total_utf16,
                 }
             });
+            if is_explorer {
+                res["explorerMode"] = json!(true);
+                if let Some(t) = receipt.explorer_turns {
+                    res["explorerTurns"] = json!(t);
+                }
+            }
+            if let Some((parsed, retries)) = parsed_output {
+                res["parsedOutput"] = parsed;
+                res["schemaValidated"] = json!(true);
+                res["schemaRetryCount"] = json!(retries);
+            }
             super::readonly_guard::attach_warnings(&mut res, &job.warnings);
             job.result = Some(res);
         }
@@ -601,6 +523,8 @@ fn build_writer_retry_meta(
         exclude_families: common.exclude_families.clone(),
         context_symbols: common.context_symbols.clone(),
         context_budget_bytes: common.context_budget_bytes,
+        task_kind: common.task_kind.clone(),
+        min_capability: common.min_capability,
         failed_worktree_path: None,
         failed_slot_id: None,
         failure_reason: None,
@@ -608,6 +532,41 @@ fn build_writer_retry_meta(
         failed_worktree_expires_ms: None,
         reconciliation_verdict: None,
         operation_id: None,
+    }
+}
+
+fn build_writer_dispatch_request(
+    common: &CommonDispatchArgs,
+    cfg: &WriterTaskConfig,
+    effective_prompt: String,
+) -> WriterDispatchRequest {
+    let budget_spec = DispatchBudgetSpec::logical_default(&common.job_id);
+    let logical_task_id = budget_spec.logical_task_id.clone();
+    let task_profile = axon_router::infer_writer_task_profile_key(&cfg.owned_files);
+    WriterDispatchRequest {
+        request_id: common.job_id.clone(),
+        prompt: effective_prompt,
+        owned_files: cfg.owned_files.clone(),
+        reference_files: cfg.reference_files.clone(),
+        max_cost_tier: common.requested_tier,
+        model: common.model.clone(),
+        family: common.family.clone(),
+        slot_id: common.slot_id.clone(),
+        max_tokens: common.max_tokens,
+        min_output_tokens: common.min_output_tokens,
+        exclude_slots: common.exclude_slots.clone(),
+        exclude_models: common.exclude_models.clone(),
+        exclude_families: common.exclude_families.clone(),
+        timeout_ms: common.timeout_ms,
+        verify_command: cfg.verify_command.clone(),
+        verify_timeout_ms: None,
+        cargo_target_dir: None,
+        max_turns: cfg.max_turns,
+        logical_task_id: Some(logical_task_id),
+        budget: Some(budget_spec),
+        task_profile_key: Some(task_profile.to_string()),
+        task_kind: common.task_kind.clone(),
+        min_capability: common.min_capability,
     }
 }
 
@@ -622,7 +581,7 @@ fn dispatch_writer(
         &state.hardening.restricted_scopes,
     )?;
     super::lifecycle::check_pre_isolation_sandbox_probe(&state.hardening)?;
-    let cfg = parse_writer_task_config(args, state)?;
+    let cfg = parse_writer_task_config(args, &common, state)?;
     let retry_meta = build_writer_retry_meta(&common, &cfg);
     let packed = if !common.context_symbols.is_empty() {
         crate::context_pack::resolve_packed_context(
@@ -639,32 +598,7 @@ fn dispatch_writer(
     let effective_prompt =
         crate::context_pack::append_packed_context_to_prompt(&common.prompt, &packed);
     let job_id = common.job_id.clone();
-    let budget_spec = DispatchBudgetSpec::logical_default(&job_id);
-    let logical_task_id = budget_spec.logical_task_id.clone();
-    let task_profile = axon_router::infer_writer_task_profile_key(&cfg.owned_files);
-    let writer_req = WriterDispatchRequest {
-        request_id: job_id.clone(),
-        prompt: effective_prompt,
-        owned_files: cfg.owned_files.clone(),
-        reference_files: cfg.reference_files.clone(),
-        max_cost_tier: common.requested_tier,
-        model: common.model,
-        family: common.family.clone(),
-        slot_id: common.slot_id,
-        max_tokens: common.max_tokens,
-        min_output_tokens: common.min_output_tokens,
-        exclude_slots: common.exclude_slots.clone(),
-        exclude_models: common.exclude_models,
-        exclude_families: common.exclude_families.clone(),
-        timeout_ms: common.timeout_ms,
-        verify_command: cfg.verify_command,
-        verify_timeout_ms: None,
-        cargo_target_dir: None,
-        max_turns: cfg.max_turns,
-        logical_task_id: Some(logical_task_id),
-        budget: Some(budget_spec),
-        task_profile_key: Some(task_profile.to_string()),
-    };
+    let writer_req = build_writer_dispatch_request(&common, &cfg, effective_prompt);
     let has_swarm_link = common.swarm_id.is_some() || common.parent_job_id.is_some();
     if common.race > 1 && !has_swarm_link {
         let targets = dispatch_race::select_race_targets(
@@ -838,6 +772,8 @@ pub(super) fn dispatch_writer_from_retry(
         logical_task_id: Some(logical_task_id),
         budget: Some(budget_spec),
         task_profile_key: Some(task_profile.to_string()),
+        task_kind: meta.task_kind.clone(),
+        min_capability: meta.min_capability,
     };
     let repo_root = meta.repo_root.clone();
     let keep_wt = meta.keep_worktree;
@@ -1177,47 +1113,4 @@ fn record_writer_completion(
     }
     job.result = Some(obj);
     state.job_events.notify_all();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_timeout_ms;
-    use serde_json::json;
-
-    #[test]
-    fn parse_timeout_ms_omitted_or_null_is_none() {
-        assert_eq!(parse_timeout_ms(&json!({})).unwrap(), None);
-        assert_eq!(parse_timeout_ms(&json!({"timeoutMs": null})).unwrap(), None);
-    }
-
-    #[test]
-    fn parse_timeout_ms_valid_and_clamped() {
-        assert_eq!(
-            parse_timeout_ms(&json!({"timeoutMs": 50})).unwrap(),
-            Some(50)
-        );
-        assert_eq!(
-            parse_timeout_ms(&json!({"timeoutMs": 180_000})).unwrap(),
-            Some(180_000)
-        );
-        assert_eq!(
-            parse_timeout_ms(&json!({"timeoutMs": 999_999})).unwrap(),
-            Some(600_000)
-        );
-    }
-
-    #[test]
-    fn parse_timeout_ms_rejects_invalid_values() {
-        for invalid in [
-            json!(0),
-            json!(49),
-            json!(-1),
-            json!(-500),
-            json!("180000"),
-            json!(100.5),
-        ] {
-            let err = parse_timeout_ms(&json!({"timeoutMs": invalid})).unwrap_err();
-            assert_eq!(err, "invalid timeoutMs: expected integer >= 50");
-        }
-    }
 }

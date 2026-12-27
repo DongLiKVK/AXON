@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axon_core::ExecutionStatus;
 use axon_provider::UsageReport;
-use axon_security::l0_redact::{OutboundSecretPolicy, scan_outbound_text};
+use axon_security::l0_redact::scan_outbound_text;
 
 use super::*;
 use crate::cli_driver::{
@@ -97,7 +97,7 @@ impl PoolScheduler {
         let redaction_hits = scan.hits as u32;
         let redaction_cats: Vec<String> = scan.categories.iter().map(|c| c.to_string()).collect();
         let redaction_cats_csv = (!redaction_cats.is_empty()).then(|| redaction_cats.join(","));
-        if redaction_hits > 0 && secret_policy == OutboundSecretPolicy::Block {
+        if scan.is_blocked() {
             let err = self.handle_cli_l0_block(
                 ctx,
                 &slot_id,
@@ -576,6 +576,7 @@ impl PoolScheduler {
             routing_snapshot_sha256: meta.route.snapshot_sha256.map(str::to_string),
             timings,
             writer_turns: None,
+            explorer_turns: None,
             verify_passed: ctx.req.verify_command.is_some().then_some(true),
         })
     }

@@ -11,6 +11,7 @@ mod tools;
 pub(crate) mod verify;
 
 pub use tools::build_writer_tools;
+pub(crate) use tools::{apply_read_delta_cache, handle_read_file, read_file_tool_schema};
 pub use verify::{VerifyRunOutput, execute_verify_command, execute_verify_command_with_target_dir};
 
 use std::collections::BTreeMap;
@@ -35,13 +36,22 @@ use tools::{dispatch_tool_call, is_symlink_or_reparse, resolve_safe_worktree_pat
 use verify::first_error_signature;
 
 #[cfg(test)]
-use tools::{MAX_READ_LINES, contains_lazy_placeholder, handle_edit_file, handle_read_file};
+use tools::{MAX_READ_LINES, contains_lazy_placeholder, handle_edit_file};
 
 pub const DEFAULT_INITIAL_FILE_BYTES: usize = 48 * 1024;
 pub const DEFAULT_INITIAL_TOTAL_BYTES: usize = 96 * 1024;
 pub const HARD_MAX_INITIAL_FILE_BYTES: usize = 128 * 1024;
 pub const HARD_MAX_INITIAL_TOTAL_BYTES: usize = 256 * 1024;
 const MAX_TOOL_CALLS_PER_TURN: usize = 16;
+
+pub(crate) fn effective_readonly_tool_secret_policy(
+    policy: OutboundSecretPolicy,
+) -> OutboundSecretPolicy {
+    match policy {
+        OutboundSecretPolicy::Block => OutboundSecretPolicy::TieredRedact,
+        other => other,
+    }
+}
 
 fn effective_initial_budgets(file_max: usize, total_max: usize) -> (usize, usize) {
     let raw_file = if file_max == 0 {
@@ -385,7 +395,7 @@ fn prepare_writer_session<'a>(
             prompt_scan.hits,
             &prompt_scan.categories,
         );
-        if cfg.outbound_secret_policy == OutboundSecretPolicy::Block {
+        if prompt_scan.is_blocked() {
             return Err(build_writer_error(
                 state,
                 PoolError::L0SecretBlocked {
@@ -421,7 +431,7 @@ fn prepare_writer_session<'a>(
             &cfg.reference_files,
             cfg.reference_files_max_count,
             cfg.reference_files_max_bytes,
-            cfg.outbound_secret_policy,
+            effective_readonly_tool_secret_policy(cfg.outbound_secret_policy),
             &mut state.redaction_hits,
             &mut state.redaction_categories,
         );
@@ -754,7 +764,7 @@ fn run_final_verify(
     Ok(false)
 }
 
-fn classify_pool_error(err: &PoolError) -> &'static str {
+pub(crate) fn classify_pool_error(err: &PoolError) -> &'static str {
     match err {
         PoolError::Timeout => "timeout",
         PoolError::Cancelled => "killed",
@@ -776,7 +786,7 @@ fn classify_pool_error(err: &PoolError) -> &'static str {
     }
 }
 
-fn record_redaction(
+pub(crate) fn record_redaction(
     hits_acc: &mut u32,
     cats_acc: &mut Vec<String>,
     hits: usize,
@@ -877,24 +887,20 @@ fn pack_initial_user_message(
 
         let scan = scan_outbound_text(&content, policy);
         if scan.hits > 0 {
-            match policy {
-                OutboundSecretPolicy::Block => {
-                    all_inlined = false;
-                    out.push_str("[inline preview blocked by L0 secret guard]\n");
-                    continue;
-                }
-                OutboundSecretPolicy::Redact => {
-                    record_redaction(
-                        redaction_hits,
-                        redaction_categories,
-                        scan.hits,
-                        &scan.categories,
-                    );
-                    let redacted = scan.redacted_text.as_deref().unwrap_or(&content);
-                    total_packed_bytes = total_packed_bytes.saturating_add(byte_len);
-                    append_numbered_lines(&mut out, redacted);
-                }
+            if scan.is_blocked() {
+                all_inlined = false;
+                out.push_str("[inline preview blocked by L0 secret guard]\n");
+                continue;
             }
+            record_redaction(
+                redaction_hits,
+                redaction_categories,
+                scan.hits,
+                &scan.categories,
+            );
+            let redacted = scan.redacted_text.as_deref().unwrap_or(&content);
+            total_packed_bytes = total_packed_bytes.saturating_add(byte_len);
+            append_numbered_lines(&mut out, redacted);
         } else {
             total_packed_bytes = total_packed_bytes.saturating_add(byte_len);
             append_numbered_lines(&mut out, &content);
@@ -940,13 +946,15 @@ fn pack_reference_snapshots(
         if count >= max_count {
             break;
         }
-        let Ok(norm) = crate::worktree::normalize_owned_path(raw) else {
+        let Ok(spec) = crate::context_pack::parse_reference_file_spec(raw) else {
             continue;
         };
-        if normalized_owned.iter().any(|o| o == &norm) || !seen.insert(norm.clone()) {
+        if normalized_owned.iter().any(|o| o == &spec.path)
+            || !seen.insert((spec.path.clone(), spec.line_range))
+        {
             continue;
         }
-        let Ok((_, target)) = resolve_safe_worktree_path(canon_wt, &norm, false) else {
+        let Ok((_, target)) = resolve_safe_worktree_path(canon_wt, &spec.path, false) else {
             continue;
         };
         let Ok(meta) = fs::symlink_metadata(&target) else {
@@ -964,39 +972,81 @@ fn pack_reference_snapshots(
         let Ok(content) = String::from_utf8(bytes) else {
             continue;
         };
-        if content.len() > max_per_file
-            || total_bytes.saturating_add(content.len()) > max_total_bytes
-        {
-            continue;
+        let added = append_reference_snapshot_entry(
+            &mut out,
+            &spec,
+            &content,
+            count == 0,
+            max_per_file,
+            max_total_bytes.saturating_sub(total_bytes),
+            policy,
+            redaction_hits,
+            redaction_categories,
+        );
+        if let Some(n) = added {
+            total_bytes = total_bytes.saturating_add(n);
+            count += 1;
         }
-        let scan = scan_outbound_text(&content, policy);
-        let text = if scan.hits > 0 {
-            match policy {
-                OutboundSecretPolicy::Block => continue,
-                OutboundSecretPolicy::Redact => {
-                    record_redaction(
-                        redaction_hits,
-                        redaction_categories,
-                        scan.hits,
-                        &scan.categories,
-                    );
-                    scan.redacted_text.as_deref().unwrap_or(&content)
-                }
-            }
-        } else {
-            &content
-        };
-        if count == 0 {
-            out.push_str("\nRead-only referenceFiles snapshots (DO NOT edit these files):\n");
-        }
-        out.push_str("\n--- [REF] ");
-        out.push_str(&norm);
-        out.push_str(" ---\n");
-        append_numbered_lines(&mut out, text);
-        total_bytes = total_bytes.saturating_add(content.len());
-        count += 1;
     }
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_reference_snapshot_entry(
+    out: &mut String,
+    spec: &crate::context_pack::ReferenceFileSpec,
+    content: &str,
+    is_first: bool,
+    max_per_file: usize,
+    remaining_bytes: usize,
+    policy: OutboundSecretPolicy,
+    redaction_hits: &mut u32,
+    redaction_categories: &mut Vec<String>,
+) -> Option<usize> {
+    let (body, header, measured_len) = if spec.line_range.is_some() {
+        let sliced = crate::context_pack::slice_reference_content(content, spec.line_range);
+        let len = sliced.numbered_body.len();
+        if len > max_per_file || len > remaining_bytes {
+            return None;
+        }
+        let header = match sliced.actual_range {
+            Some((s, e)) => format!("\n--- [REF] {}:{s}-{e} ---\n", spec.path),
+            None => format!("\n--- [REF] {} ---\n", spec.path),
+        };
+        (Some(sliced.numbered_body), header, len)
+    } else {
+        let len = content.len();
+        if len > max_per_file || len > remaining_bytes {
+            return None;
+        }
+        (None, format!("\n--- [REF] {} ---\n", spec.path), len)
+    };
+    let raw_text = body.as_deref().unwrap_or(content);
+    let scan = scan_outbound_text(raw_text, policy);
+    let text = if scan.hits > 0 {
+        if scan.is_blocked() {
+            return None;
+        }
+        record_redaction(
+            redaction_hits,
+            redaction_categories,
+            scan.hits,
+            &scan.categories,
+        );
+        scan.redacted_text.as_deref().unwrap_or(raw_text)
+    } else {
+        raw_text
+    };
+    if is_first {
+        out.push_str("\nRead-only referenceFiles snapshots (DO NOT edit these files):\n");
+    }
+    out.push_str(&header);
+    if body.is_some() {
+        out.push_str(text);
+    } else {
+        append_numbered_lines(out, text);
+    }
+    Some(measured_len)
 }
 
 fn append_numbered_lines(dst: &mut String, text: &str) {

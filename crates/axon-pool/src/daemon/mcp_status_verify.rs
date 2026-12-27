@@ -318,7 +318,12 @@ fn summarize_role_rows(rows: &[&DispatchLogEntry]) -> Value {
         latencies.push(row.latency_ms);
     }
     latencies.sort_unstable();
-    let pct = |p: usize| latencies[(samples * p).div_ceil(100).saturating_sub(1).min(samples - 1)];
+    let pct = |p: usize| {
+        latencies[(samples * p)
+            .div_ceil(100)
+            .saturating_sub(1)
+            .min(samples - 1)]
+    };
     let rate = |c: usize| ((c as f64 / samples as f64) * 1000.0).round() / 1000.0;
     json!({
         "samples": samples,
@@ -388,7 +393,11 @@ fn aggregate_slot_role_profiles(
 }
 
 fn shrink_compact_status(resp: &mut Value, max_bytes: usize) {
-    while serde_json::to_vec(resp).map(|b| b.len()).unwrap_or(usize::MAX) > max_bytes {
+    while serde_json::to_vec(resp)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX)
+        > max_bytes
+    {
         let popped_profile = resp
             .pointer_mut("/pool/slotProfiles")
             .and_then(Value::as_array_mut)

@@ -50,7 +50,9 @@ pub(super) fn parse_cancel_target(args: &Value) -> Result<CancelTarget<'_>, Stri
     match (job_id, swarm_id) {
         (Some(jid), None) => Ok(CancelTarget::Job(jid)),
         (None, Some(sid)) => Ok(CancelTarget::Swarm(sid)),
-        (Some(_), Some(_)) => Err("axon_cancel accepts either `jobId` or `swarmId`, not both".into()),
+        (Some(_), Some(_)) => {
+            Err("axon_cancel accepts either `jobId` or `swarmId`, not both".into())
+        }
         (None, None) => Err("axon_cancel requires either `jobId` or `swarmId`".into()),
     }
 }
@@ -162,8 +164,8 @@ pub(super) fn discard_worktree_tool_spec() -> Value {
 }
 
 pub(super) fn tool_read_diff(args: &Value, state: &DaemonState) -> Result<Value, String> {
-    let job_id = parse_optional_nonempty_str(args, "jobId")?
-        .ok_or_else(|| "missing jobId".to_string())?;
+    let job_id =
+        parse_optional_nonempty_str(args, "jobId")?.ok_or_else(|| "missing jobId".to_string())?;
     let file_filter = parse_diff_file_filter(args)?;
     let offset = match args.get("offset") {
         None | Some(Value::Null) => 0u64,
@@ -184,14 +186,15 @@ pub(super) fn tool_read_diff(args: &Value, state: &DaemonState) -> Result<Value,
         }
     };
 
-    let diff_data = read_job_worktree_diff(job_id, file_filter.as_deref(), true, state)
-        .map_err(|(_, _, err_json)| {
+    let diff_data = read_job_worktree_diff(job_id, file_filter.as_deref(), true, state).map_err(
+        |(_, _, err_json)| {
             err_json
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("failed to read job diff")
                 .to_string()
-        })?;
+        },
+    )?;
 
     let mut files_set: BTreeSet<String> = diff_data
         .changed_files
@@ -337,8 +340,7 @@ fn check_discard_targets_safe(
             continue;
         };
         let j_wt_canon = j_wt_raw.canonicalize().ok();
-        let norm_match = axon_store::worktree_git::normalize_fs_path(j_wt_raw)
-            .to_ascii_lowercase()
+        let norm_match = axon_store::worktree_git::normalize_fs_path(j_wt_raw).to_ascii_lowercase()
             == target_norm;
         let overlaps = norm_match
             || j_wt_canon
@@ -392,8 +394,7 @@ fn remove_worktree_dirs(
     if let Some(wrapper) = canon_wt.parent()
         && wrapper != canon_base
         && wrapper.parent() == Some(canon_base)
-        && fs::symlink_metadata(wrapper)
-            .is_ok_and(|m| !crate::staging::is_symlink_or_reparse(&m))
+        && fs::symlink_metadata(wrapper).is_ok_and(|m| !crate::staging::is_symlink_or_reparse(&m))
     {
         let wrapper_busy = {
             let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -435,7 +436,9 @@ pub(super) fn tool_discard_worktree(args: &Value, state: &DaemonState) -> Result
             .get(jid)
             .ok_or_else(|| format!("unknown jobId `{jid}`"))?;
         if matches!(job.status, "queued" | "running") {
-            return Err(format!("refusing to discard worktree for active job `{jid}`"));
+            return Err(format!(
+                "refusing to discard worktree for active job `{jid}`"
+            ));
         }
         let wt = job
             .worktree_path
@@ -446,7 +449,11 @@ pub(super) fn tool_discard_worktree(args: &Value, state: &DaemonState) -> Result
                     .and_then(|m| m.failed_worktree_path.clone())
             })
             .ok_or_else(|| format!("job `{jid}` has no worktree"))?;
-        Some(validate_raw_worktree_path(&wt, &state.worktree_dir, &canon_base)?)
+        Some(validate_raw_worktree_path(
+            &wt,
+            &state.worktree_dir,
+            &canon_base,
+        )?)
     } else {
         None
     };

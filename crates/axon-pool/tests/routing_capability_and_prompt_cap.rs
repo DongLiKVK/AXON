@@ -108,12 +108,16 @@ fn large_prompt_over_64kb_avoids_cli_and_routes_to_http_in_v41_and_live_dispatch
     let mut cfg = PoolConfig::default();
     cfg.policy.host_guard_enabled = false;
     cfg.cli_accounts.push(make_cli_account("slot-a", 10));
-    cfg.endpoints
-        .push(make_http_endpoint("http-free", mock.base_url(), "mock-model", 1));
+    cfg.endpoints.push(make_http_endpoint(
+        "http-free",
+        mock.base_url(),
+        "mock-model",
+        1,
+    ));
 
     let driver = CliDriver::with_paths(resolve_node_exe(), Some(script));
-    let sched = PoolScheduler::with_cli_driver(cfg, PoolLedger::open_in_memory().unwrap(), driver)
-        .unwrap();
+    let sched =
+        PoolScheduler::with_cli_driver(cfg, PoolLedger::open_in_memory().unwrap(), driver).unwrap();
 
     let v41_req = V41RoutingRequest {
         task_risk: TaskRisk::Standard,
@@ -123,14 +127,21 @@ fn large_prompt_over_64kb_avoids_cli_and_routes_to_http_in_v41_and_live_dispatch
     };
 
     // Exactly 64 KiB: CLI slot remains eligible and wins by rank.
-    let at_cap = sched.evaluate_v41_routing_with_prompt_and_tier(&v41_req, 65_536, None, false, 10_000);
-    assert_eq!(at_cap.selected().map(|s| s.slot_id.as_str()), Some("cli:slot-a"));
+    let at_cap =
+        sched.evaluate_v41_routing_with_prompt_and_tier(&v41_req, 65_536, None, false, 10_000);
+    assert_eq!(
+        at_cap.selected().map(|s| s.slot_id.as_str()),
+        Some("cli:slot-a")
+    );
     assert!(!at_cap.skipped.iter().any(|s| s.slot_id == "cli:slot-a"));
 
     // Over 64 KiB: CLI slot is automatically skipped and HTTP slot is selected.
     let over_cap =
         sched.evaluate_v41_routing_with_prompt_and_tier(&v41_req, 65_537, None, false, 10_000);
-    assert_eq!(over_cap.selected().map(|s| s.slot_id.as_str()), Some("http-free"));
+    assert_eq!(
+        over_cap.selected().map(|s| s.slot_id.as_str()),
+        Some("http-free")
+    );
     assert!(
         over_cap
             .skipped
@@ -150,7 +161,10 @@ fn large_prompt_over_64kb_avoids_cli_and_routes_to_http_in_v41_and_live_dispatch
         .expect("large prompt should route to HTTP slot");
     assert_eq!(receipt.slot_id, "http-free");
     assert_eq!(receipt.text, "http-fallback-ok");
-    assert!(!marker.exists(), "CLI `task` action must never be invoked for >64KB prompt");
+    assert!(
+        !marker.exists(),
+        "CLI `task` action must never be invoked for >64KB prompt"
+    );
 }
 
 #[test]
@@ -184,9 +198,18 @@ fn deep_task_avoids_lan_qwen35_4b_and_e4b_in_v41_online_and_live_dispatch() {
     )
     .unwrap();
 
-    assert_eq!(sched.infer_slot_capability_tier_str("lan-qwen35-4b"), Some("light"));
-    assert_eq!(sched.infer_slot_capability_tier_str("lan-gemma-e4b"), Some("light"));
-    assert_eq!(sched.infer_slot_capability_tier_str("http-coder"), Some("standard"));
+    assert_eq!(
+        sched.infer_slot_capability_tier_str("lan-qwen35-4b"),
+        Some("light")
+    );
+    assert_eq!(
+        sched.infer_slot_capability_tier_str("lan-gemma-e4b"),
+        Some("light")
+    );
+    assert_eq!(
+        sched.infer_slot_capability_tier_str("http-coder"),
+        Some("standard")
+    );
 
     let v41_req = V41RoutingRequest {
         task_risk: TaskRisk::Standard,
@@ -194,14 +217,12 @@ fn deep_task_avoids_lan_qwen35_4b_and_e4b_in_v41_online_and_live_dispatch() {
         total_dispatches: 1,
         ..Default::default()
     };
-    let dec = sched.evaluate_v41_routing_with_prompt_and_tier(
-        &v41_req,
-        100,
-        Some("deep"),
-        false,
-        10_000,
+    let dec =
+        sched.evaluate_v41_routing_with_prompt_and_tier(&v41_req, 100, Some("deep"), false, 10_000);
+    assert_eq!(
+        dec.selected().map(|s| s.slot_id.as_str()),
+        Some("http-coder")
     );
-    assert_eq!(dec.selected().map(|s| s.slot_id.as_str()), Some("http-coder"));
     for tiny in ["lan-qwen35-4b", "lan-gemma-e4b"] {
         assert!(
             dec.skipped.iter().any(|s| {
@@ -274,13 +295,8 @@ fn deep_task_with_only_light_slots_explicitly_degrades_or_reports_clear_reason()
     };
 
     // Strict mode: returns empty ranked list with explicit skip + approval reason.
-    let strict = sched.evaluate_v41_routing_with_prompt_and_tier(
-        &v41_req,
-        100,
-        Some("deep"),
-        false,
-        10_000,
-    );
+    let strict =
+        sched.evaluate_v41_routing_with_prompt_and_tier(&v41_req, 100, Some("deep"), false, 10_000);
     assert!(strict.ranked.is_empty());
     assert!(
         strict.skipped.iter().any(|s| {
@@ -300,13 +316,8 @@ fn deep_task_with_only_light_slots_explicitly_degrades_or_reports_clear_reason()
     );
 
     // Explicit degradation mode: falls back to lan-qwen35-4b with clear markers.
-    let degraded = sched.evaluate_v41_routing_with_prompt_and_tier(
-        &v41_req,
-        100,
-        Some("deep"),
-        true,
-        10_000,
-    );
+    let degraded =
+        sched.evaluate_v41_routing_with_prompt_and_tier(&v41_req, 100, Some("deep"), true, 10_000);
     let picked = degraded.selected().expect("should degrade to light slot");
     assert_eq!(picked.slot_id, "lan-qwen35-4b");
     assert!(

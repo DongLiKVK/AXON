@@ -48,12 +48,10 @@ impl TaskCapabilityTier {
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|t| !t.is_empty())
             .collect();
-        if tokens.iter().any(|t| {
-            matches!(
-                *t,
-                "deep" | "heavy" | "apex" | "planner" | "highrisk"
-            )
-        }) || tokens.windows(2).any(|w| w == ["high", "risk"])
+        if tokens
+            .iter()
+            .any(|t| matches!(*t, "deep" | "heavy" | "apex" | "planner" | "highrisk"))
+            || tokens.windows(2).any(|w| w == ["high", "risk"])
         {
             return Self::Deep;
         }
@@ -66,7 +64,26 @@ impl TaskCapabilityTier {
         Self::Standard
     }
 
+    pub fn from_task_kind(kind: Option<&str>) -> Option<Self> {
+        let trimmed = kind.map(str::trim).filter(|s| !s.is_empty())?;
+        let lower = trimmed.to_ascii_lowercase();
+        match lower.as_str() {
+            "deep" | "heavy" | "apex" | "plan" | "planner" | "architect" | "architecture"
+            | "audit" | "security_audit" | "debug" | "root_cause" | "high_risk" | "high-risk"
+            | "reasoning" | "deep_reasoning" | "review_deep" => Some(Self::Deep),
+            "light" | "fast" | "bulk" | "tiny" | "small" | "summarize" | "classify" | "extract"
+            | "format" | "lint" | "scout_fast" => Some(Self::Light),
+            _ => Some(Self::Standard),
+        }
+    }
+
     pub fn from_dispatch_request(req: &DispatchRequest) -> Self {
+        if let Some(min_cap) = req.min_capability {
+            return min_cap;
+        }
+        if let Some(from_kind) = Self::from_task_kind(req.task_kind.as_deref()) {
+            return from_kind;
+        }
         Self::from_task_profile(req.task_profile_key.as_deref())
     }
 }
@@ -101,10 +118,10 @@ pub(crate) fn parse_max_prompt_bytes_cap(capabilities: &[String]) -> Option<usiz
 }
 
 pub(crate) fn effective_cli_max_prompt_bytes(acc: &CliAccountConfig) -> usize {
-    parse_max_prompt_bytes_cap(&acc.capabilities).map_or(
-        crate::cli_driver::CLI_READONLY_MAX_PROMPT_BYTES,
-        |n| n.min(crate::cli_driver::CLI_READONLY_MAX_PROMPT_BYTES),
-    )
+    parse_max_prompt_bytes_cap(&acc.capabilities)
+        .map_or(crate::cli_driver::CLI_READONLY_MAX_PROMPT_BYTES, |n| {
+            n.min(crate::cli_driver::CLI_READONLY_MAX_PROMPT_BYTES)
+        })
 }
 
 pub(crate) fn effective_endpoint_max_prompt_bytes(ep: &EndpointConfig) -> Option<usize> {
@@ -474,8 +491,10 @@ impl PoolScheduler {
         effective_req: &axon_router::V41RoutingRequest,
         allow_light_degrade: bool,
     ) -> axon_router::V41RoutingDecision {
-        let mut tier_by_key: BTreeMap<(String, String, axon_router::EffortLevel), TaskCapabilityTier> =
-            BTreeMap::new();
+        let mut tier_by_key: BTreeMap<
+            (String, String, axon_router::EffortLevel),
+            TaskCapabilityTier,
+        > = BTreeMap::new();
         let mut non_light = Vec::new();
         let mut light = Vec::new();
         for item in remaining {
@@ -552,7 +571,10 @@ impl PoolScheduler {
             .map(effective_cli_max_prompt_bytes)
     }
 
-    pub(super) fn infer_slot_capability_tier_str_impl(&self, slot_id: &str) -> Option<&'static str> {
+    pub(super) fn infer_slot_capability_tier_str_impl(
+        &self,
+        slot_id: &str,
+    ) -> Option<&'static str> {
         let trimmed = slot_id.trim();
         if let Some(ep) = self
             .config
@@ -570,10 +592,82 @@ impl PoolScheduler {
             .map(|a| infer_cli_capability_tier(a).as_str())
     }
 
+    pub(super) fn capability_tier_skip_reason(
+        &self,
+        req: &DispatchRequest,
+        slot_id: &str,
+        account: Option<&str>,
+    ) -> Option<String> {
+        let required = TaskCapabilityTier::from_dispatch_request(req);
+        let enforce_non_light = required == TaskCapabilityTier::Deep
+            || req.min_capability == Some(TaskCapabilityTier::Standard);
+        if !enforce_non_light {
+            return None;
+        }
+        let slot_tier = if let Some(acc_name) = account {
+            self.config
+                .cli_accounts
+                .iter()
+                .find(|a| a.account.eq_ignore_ascii_case(acc_name))
+                .map(infer_cli_capability_tier)
+        } else {
+            self.config
+                .endpoints
+                .iter()
+                .find(|e| e.id.eq_ignore_ascii_case(slot_id))
+                .map(infer_endpoint_capability_tier)
+        };
+        let Some(actual) = slot_tier else {
+            return None;
+        };
+        let now_ms = wall_now_ms();
+        if req.min_capability == Some(TaskCapabilityTier::Deep)
+            && actual < TaskCapabilityTier::Deep
+            && self.has_eligible_slot_at_min_tier(
+                req,
+                slot_id,
+                TaskCapabilityTier::Deep,
+                None,
+                now_ms,
+            )
+        {
+            return Some(format!(
+                "capability_tier_too_low:slot={},required=deep",
+                actual.as_str()
+            ));
+        }
+        if actual == TaskCapabilityTier::Light
+            && self.has_eligible_non_light_slot_for_request(req, slot_id, None, now_ms)
+        {
+            return Some(format!(
+                "capability_tier_too_low:slot=light,required={}",
+                required.as_str()
+            ));
+        }
+        None
+    }
+
     pub(super) fn has_eligible_non_light_slot_for_request(
         &self,
         req: &DispatchRequest,
         current_slot_id: &str,
+        health_opt: Option<&BTreeMap<String, SlotHealth>>,
+        now_ms: u64,
+    ) -> bool {
+        self.has_eligible_slot_at_min_tier(
+            req,
+            current_slot_id,
+            TaskCapabilityTier::Standard,
+            health_opt,
+            now_ms,
+        )
+    }
+
+    pub(super) fn has_eligible_slot_at_min_tier(
+        &self,
+        req: &DispatchRequest,
+        current_slot_id: &str,
+        min_tier: TaskCapabilityTier,
         health_opt: Option<&BTreeMap<String, SlotHealth>>,
         now_ms: u64,
     ) -> bool {
@@ -586,16 +680,22 @@ impl PoolScheduler {
             None
         };
         let health = health_opt.or(owned_health.as_ref());
-        let probes = self
-            .cli_probes
-            .try_lock()
-            .ok()
-            .map(|c| c.probes.clone());
+        let probes = self.cli_probes.try_lock().ok().map(|c| c.probes.clone());
         let ceiling = req.max_cost_tier.min(self.config.policy.max_cost_tier);
         let prompt_bytes = dispatch_prompt_bytes(req);
 
         for ep in &self.config.endpoints {
-            if self.endpoint_qualifies_non_light(ep, current_slot_id, ceiling, req, prompt_bytes, health, now_ms) {
+            if infer_endpoint_capability_tier(ep) >= min_tier
+                && self.endpoint_qualifies_non_light(
+                    ep,
+                    current_slot_id,
+                    ceiling,
+                    req,
+                    prompt_bytes,
+                    health,
+                    now_ms,
+                )
+            {
                 return true;
             }
         }
@@ -604,15 +704,17 @@ impl PoolScheduler {
             && req.required_capabilities.is_empty()
         {
             for acc in &self.config.cli_accounts {
-                if self.cli_qualifies_non_light(
-                    acc,
-                    current_slot_id,
-                    req,
-                    prompt_bytes,
-                    health,
-                    probes.as_ref(),
-                    now_ms,
-                ) {
+                if infer_cli_capability_tier(acc) >= min_tier
+                    && self.cli_qualifies_non_light(
+                        acc,
+                        current_slot_id,
+                        req,
+                        prompt_bytes,
+                        health,
+                        probes.as_ref(),
+                        now_ms,
+                    )
+                {
                     return true;
                 }
             }
@@ -644,12 +746,22 @@ impl PoolScheduler {
         {
             return false;
         }
-        if req.exclude_slots.iter().any(|s| s.eq_ignore_ascii_case(&ep.id)) {
+        if req
+            .exclude_slots
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&ep.id))
+        {
             return false;
         }
         let eff_model = req.model.as_deref().unwrap_or(&ep.model);
-        if req.exclude_models.iter().any(|m| m.eq_ignore_ascii_case(eff_model))
-            || req.exclude_families.iter().any(|f| f.eq_ignore_ascii_case(&ep.family))
+        if req
+            .exclude_models
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(eff_model))
+            || req
+                .exclude_families
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(&ep.family))
         {
             return false;
         }

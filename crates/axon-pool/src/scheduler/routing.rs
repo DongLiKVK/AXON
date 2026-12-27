@@ -606,26 +606,9 @@ impl PoolScheduler {
             }
         }
         if pinned_target.is_none()
-            && TaskCapabilityTier::from_dispatch_request(req) == TaskCapabilityTier::Deep
+            && let Some(reason) = self.capability_tier_skip_reason(req, slot_id, account)
         {
-            let slot_tier = if let Some(acc_name) = account {
-                self.config
-                    .cli_accounts
-                    .iter()
-                    .find(|a| a.account.eq_ignore_ascii_case(acc_name))
-                    .map(v41_routing::infer_cli_capability_tier)
-            } else {
-                self.config
-                    .endpoints
-                    .iter()
-                    .find(|e| e.id.eq_ignore_ascii_case(slot_id))
-                    .map(v41_routing::infer_endpoint_capability_tier)
-            };
-            if slot_tier == Some(TaskCapabilityTier::Light)
-                && self.has_eligible_non_light_slot_for_request(req, slot_id, None, wall_now_ms())
-            {
-                return Some("capability_tier_too_low:slot=light,required=deep".into());
-            }
+            return Some(reason);
         }
         None
     }
@@ -968,12 +951,16 @@ mod slot_pin_tests {
 
     #[test]
     fn capability_tier_parsing_and_profile_inference() {
-        assert_eq!(TaskCapabilityTier::parse("light"), Some(TaskCapabilityTier::Light));
-        assert_eq!(TaskCapabilityTier::parse("fast"), Some(TaskCapabilityTier::Light));
-        assert_eq!(TaskCapabilityTier::parse("standard"), Some(TaskCapabilityTier::Standard));
-        assert_eq!(TaskCapabilityTier::parse("DEEP"), Some(TaskCapabilityTier::Deep));
-        assert_eq!(TaskCapabilityTier::parse("reasoning"), Some(TaskCapabilityTier::Deep));
-        assert_eq!(TaskCapabilityTier::parse("unknown"), None);
+        for (raw, expected) in [
+            ("light", Some(TaskCapabilityTier::Light)),
+            ("fast", Some(TaskCapabilityTier::Light)),
+            ("standard", Some(TaskCapabilityTier::Standard)),
+            ("DEEP", Some(TaskCapabilityTier::Deep)),
+            ("reasoning", Some(TaskCapabilityTier::Deep)),
+            ("unknown", None),
+        ] {
+            assert_eq!(TaskCapabilityTier::parse(raw), expected, "{raw}");
+        }
         assert_eq!(TaskCapabilityTier::Light.as_str(), "light");
         assert_eq!(TaskCapabilityTier::Standard.as_str(), "standard");
         assert_eq!(TaskCapabilityTier::Deep.as_str(), "deep");
@@ -1108,7 +1095,8 @@ mod slot_pin_tests {
             v41_routing::dispatch_prompt_bytes(&single),
             single.prompt_text().len()
         );
-        let multi = DispatchRequest::with_frozen_prefix("sys 前缀", "user 问题", CostTier::FreePool);
+        let multi =
+            DispatchRequest::with_frozen_prefix("sys 前缀", "user 问题", CostTier::FreePool);
         assert_eq!(
             v41_routing::dispatch_prompt_bytes(&multi),
             multi.prompt_text().len()
@@ -1127,8 +1115,9 @@ mod slot_pin_tests {
             ..EndpointConfig::default()
         });
         let ledger = PoolLedger::open_in_memory().expect("ledger");
-        let only_light = PoolScheduler::with_cli_driver(cfg.clone(), ledger, CliDriver::discover(None))
-            .expect("scheduler");
+        let only_light =
+            PoolScheduler::with_cli_driver(cfg.clone(), ledger, CliDriver::discover(None))
+                .expect("scheduler");
         let mut deep_req = DispatchRequest::simple("analyze", CostTier::FreePool);
         deep_req.task_profile_key = Some("deep".into());
         assert_eq!(

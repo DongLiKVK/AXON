@@ -22,14 +22,16 @@ struct OpenAiExecMeta<'a> {
 fn scan_openai_messages_l0(
     messages: &[axon_provider::ChatMessage],
     policy: axon_security::l0_redact::OutboundSecretPolicy,
-) -> (Vec<axon_provider::ChatMessage>, u32, Vec<String>) {
+) -> (Vec<axon_provider::ChatMessage>, u32, Vec<String>, bool) {
     let mut outgoing = messages.to_vec();
     let mut hits: u32 = 0;
     let mut cats: Vec<String> = Vec::new();
+    let mut blocked = false;
     for msg in &mut outgoing {
         let scan = axon_security::l0_redact::scan_outbound_text(&msg.content, policy);
         if scan.hits > 0 {
             hits = hits.saturating_add(scan.hits as u32);
+            blocked |= scan.is_blocked();
             cats.extend(scan.categories.into_iter().map(|c| c.to_string()));
             if let Some(redacted) = scan.redacted_text {
                 msg.content = redacted;
@@ -38,7 +40,7 @@ fn scan_openai_messages_l0(
     }
     cats.sort();
     cats.dedup();
-    (outgoing, hits, cats)
+    (outgoing, hits, cats, blocked)
 }
 
 impl PoolScheduler {
@@ -71,7 +73,7 @@ impl PoolScheduler {
         let model = req.model.as_deref().unwrap_or(&ep.model);
         let timeout_ms = req.timeout_ms.unwrap_or(ep.timeout_ms).max(50);
         let secret_policy = self.config.policy.outbound_secret_policy;
-        let (outgoing_messages, redaction_hits, redaction_cats) =
+        let (outgoing_messages, redaction_hits, redaction_cats, blocked) =
             scan_openai_messages_l0(&req.messages, secret_policy);
         let meta = Self::build_openai_exec_meta(
             ep,
@@ -83,9 +85,7 @@ impl PoolScheduler {
             &redaction_cats,
         );
 
-        if meta.redaction_hits > 0
-            && secret_policy == axon_security::l0_redact::OutboundSecretPolicy::Block
-        {
+        if blocked {
             self.record_openai_l0_block(ep, &meta, queue_wait_ms);
             drop(slot_permit);
             return Err(PoolError::L0SecretBlocked {
@@ -463,6 +463,7 @@ impl PoolScheduler {
             routing_snapshot_sha256: meta.route_snap.map(str::to_string),
             timings,
             writer_turns: None,
+            explorer_turns: None,
             verify_passed: None,
         }
     }

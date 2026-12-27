@@ -24,37 +24,42 @@ pub(super) const MAX_READ_LINES: usize = 400;
 const MAX_READ_BYTES: usize = 48 * 1024;
 const MAX_FULL_WRITE_EXISTING_LINES: usize = 300;
 
+/// OpenAI function-calling schema for `read_file`.
+pub(crate) fn read_file_tool_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a bounded 1-indexed line window from a UTF-8 file inside the worktree.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Repository-relative file path."
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "1-indexed inclusive start line (defaults to 1)."
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "1-indexed inclusive end line (clamped to 400 lines per call)."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
 /// Build the OpenAI Function-Calling tool schemas exposed to the constrained HTTP writer.
 pub fn build_writer_tools(has_verify: bool) -> Vec<Value> {
     let mut tools = vec![
-        json!({
-            "type": "function",
-            "function": {
-                "name": "read_file",
-                "description": "Read a bounded 1-indexed line window from a UTF-8 file inside the worktree.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Repository-relative file path."
-                        },
-                        "start_line": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "description": "1-indexed inclusive start line (defaults to 1)."
-                        },
-                        "end_line": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "description": "1-indexed inclusive end line (clamped to 400 lines per call)."
-                        }
-                    },
-                    "required": ["path"],
-                    "additionalProperties": false
-                }
-            }
-        }),
+        read_file_tool_schema(),
         json!({
             "type": "function",
             "function": {
@@ -245,7 +250,7 @@ pub(super) fn dispatch_tool_call(
             let res = handle_read_file(
                 canon_wt,
                 &args,
-                cfg.outbound_secret_policy,
+                super::effective_readonly_tool_secret_policy(cfg.outbound_secret_policy),
                 &mut state.redaction_hits,
                 &mut state.redaction_categories,
             );
@@ -273,7 +278,7 @@ pub(super) fn dispatch_tool_call(
         "search_text" => Ok(super::search::handle_search_text(
             canon_wt,
             &args,
-            cfg.outbound_secret_policy,
+            super::effective_readonly_tool_secret_policy(cfg.outbound_secret_policy),
             &mut state.redaction_hits,
             &mut state.redaction_categories,
         )),
@@ -344,7 +349,7 @@ fn handle_run_verify_tool(
         let focused = build_focused_verify_context(
             canon_wt,
             &out.redacted_output,
-            cfg.outbound_secret_policy,
+            super::effective_readonly_tool_secret_policy(cfg.outbound_secret_policy),
         );
         if !focused.is_empty()
             && let Some(obj) = resp.as_object_mut()
@@ -355,7 +360,7 @@ fn handle_run_verify_tool(
     Ok(resp)
 }
 
-pub(super) fn apply_read_delta_cache(
+pub(crate) fn apply_read_delta_cache(
     res: Value,
     args: &Value,
     read_delta_enabled: bool,
@@ -395,7 +400,7 @@ pub(super) fn apply_read_delta_cache(
     res
 }
 
-pub(super) fn handle_read_file(
+pub(crate) fn handle_read_file(
     canon_wt: &Path,
     args: &Value,
     policy: OutboundSecretPolicy,
@@ -444,24 +449,20 @@ pub(super) fn handle_read_file(
 
     let scan = scan_outbound_text(&output, policy);
     if scan.hits > 0 {
-        match policy {
-            OutboundSecretPolicy::Block => {
-                return json!({
-                    "ok": false,
-                    "error": "read_file blocked by L0 secret guard"
-                });
-            }
-            OutboundSecretPolicy::Redact => {
-                record_redaction(
-                    redaction_hits,
-                    redaction_categories,
-                    scan.hits,
-                    &scan.categories,
-                );
-                if let Some(redacted) = scan.redacted_text {
-                    output = redacted;
-                }
-            }
+        if scan.is_blocked() {
+            return json!({
+                "ok": false,
+                "error": "read_file blocked by L0 secret guard"
+            });
+        }
+        record_redaction(
+            redaction_hits,
+            redaction_categories,
+            scan.hits,
+            &scan.categories,
+        );
+        if let Some(redacted) = scan.redacted_text {
+            output = redacted;
         }
     }
 

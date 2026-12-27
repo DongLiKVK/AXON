@@ -75,9 +75,7 @@ impl PoolScheduler {
             &redaction_cats,
         );
 
-        if meta.redaction_hits > 0
-            && secret_policy == axon_security::l0_redact::OutboundSecretPolicy::Block
-        {
+        if scan.is_blocked() {
             self.record_cli_readonly_l0_block(&meta, queue_wait_ms);
             drop(slot_permit);
             drop(cli_permit);
@@ -420,6 +418,7 @@ impl PoolScheduler {
             routing_snapshot_sha256: meta.route_snap.map(str::to_string),
             timings,
             writer_turns: None,
+            explorer_turns: None,
             verify_passed: None,
         }))
     }

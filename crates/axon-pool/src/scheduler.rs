@@ -33,11 +33,13 @@ use crate::ledger::{
 };
 
 mod dispatch_exec;
+mod dispatch_explorer;
 mod kernel_bridge;
 mod routing;
 mod slot_exec;
 mod types;
 
+pub use routing::TaskCapabilityTier;
 pub use types::*;
 
 use kernel_bridge::{circuit_state_str, from_online_tier};

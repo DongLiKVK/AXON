@@ -238,7 +238,12 @@ fn mock_text_response(text: &str) -> Value {
     })
 }
 
-fn make_endpoint(id: &str, base_url: String, supports_tools: bool, tier: PoolTier) -> EndpointConfig {
+fn make_endpoint(
+    id: &str,
+    base_url: String,
+    supports_tools: bool,
+    tier: PoolTier,
+) -> EndpointConfig {
     EndpointConfig {
         id: id.into(),
         enabled: true,
@@ -348,7 +353,12 @@ fn seed_ledger_row(
 fn mcp_tools_list_and_instructions_expose_control_closure_tools() {
     let tmp = tempdir().unwrap();
     let cfg = PoolConfig::default();
-    let daemon = spawn_test_daemon(tmp.path(), cfg, PoolLedger::open_in_memory().unwrap(), false);
+    let daemon = spawn_test_daemon(
+        tmp.path(),
+        cfg,
+        PoolLedger::open_in_memory().unwrap(),
+        false,
+    );
     let port = daemon.port();
 
     let init = mcp_rpc(
@@ -357,11 +367,7 @@ fn mcp_tools_list_and_instructions_expose_control_closure_tools() {
         json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}),
     );
     let instructions = init["result"]["instructions"].as_str().unwrap();
-    for kw in [
-        "axon_read_diff",
-        "axon_cancel",
-        "axon_discard_worktree",
-    ] {
+    for kw in ["axon_read_diff", "axon_cancel", "axon_discard_worktree"] {
         assert!(instructions.contains(kw), "instructions missing `{kw}`");
     }
 
@@ -543,7 +549,12 @@ fn axon_cancel_single_job_and_swarm_with_idempotency() {
         false,
         PoolTier::Workhorse,
     ));
-    let daemon = spawn_test_daemon(tmp.path(), cfg, PoolLedger::open_in_memory().unwrap(), false);
+    let daemon = spawn_test_daemon(
+        tmp.path(),
+        cfg,
+        PoolLedger::open_in_memory().unwrap(),
+        false,
+    );
     let port = daemon.port();
 
     // Input validation: XOR between jobId and swarmId.
@@ -779,9 +790,7 @@ fn axon_discard_worktree_cleanup_and_security_boundaries() {
         }
         thread::sleep(Duration::from_millis(20));
     }
-    assert!(
-        mcp_call(port, "axon_discard_worktree", json!({"jobId": active_jid})).0
-    );
+    assert!(mcp_call(port, "axon_discard_worktree", json!({"jobId": active_jid})).0);
     let _ = mcp_call(port, "axon_cancel", json!({"jobId": active_jid}));
     let _ = mcp_call(
         port,
@@ -831,10 +840,50 @@ fn axon_status_writer_enabled_role_profiles_and_compact_budget() {
 
     // 2. writerEnabled == true, role-split slotProfiles, readySlots.meta, and <=3KB budget with 25 endpoints.
     let ledger = PoolLedger::open_in_memory().unwrap();
-    seed_ledger_row(&ledger, "w1", "ep-00", "openai_http_writer", "writer_rust", "completed", 200, now - 1000, None);
-    seed_ledger_row(&ledger, "w2", "ep-00", "openai_http_writer", "writer_rust", "timeout", 400, now - 900, Some("timeout"));
-    seed_ledger_row(&ledger, "r1", "ep-00", "openai_http", "readonly", "completed", 100, now - 800, None);
-    seed_ledger_row(&ledger, "r2", "ep-00", "openai_http", "readonly", "completed", 150, now - 700, None);
+    seed_ledger_row(
+        &ledger,
+        "w1",
+        "ep-00",
+        "openai_http_writer",
+        "writer_rust",
+        "completed",
+        200,
+        now - 1000,
+        None,
+    );
+    seed_ledger_row(
+        &ledger,
+        "w2",
+        "ep-00",
+        "openai_http_writer",
+        "writer_rust",
+        "timeout",
+        400,
+        now - 900,
+        Some("timeout"),
+    );
+    seed_ledger_row(
+        &ledger,
+        "r1",
+        "ep-00",
+        "openai_http",
+        "readonly",
+        "completed",
+        100,
+        now - 800,
+        None,
+    );
+    seed_ledger_row(
+        &ledger,
+        "r2",
+        "ep-00",
+        "openai_http",
+        "readonly",
+        "completed",
+        150,
+        now - 700,
+        None,
+    );
 
     let mut cfg = PoolConfig::default();
     cfg.policy.max_cost_tier = CostTier::FreePool;

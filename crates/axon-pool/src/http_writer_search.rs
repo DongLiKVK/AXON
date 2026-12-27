@@ -447,20 +447,16 @@ fn sanitize_and_truncate_line(
 ) -> Result<String, String> {
     let scan = scan_outbound_text(line, policy);
     let checked = if scan.hits > 0 {
-        match policy {
-            OutboundSecretPolicy::Block => {
-                return Err("search_text blocked by L0 secret guard".to_string());
-            }
-            OutboundSecretPolicy::Redact => {
-                record_redaction(
-                    redaction_hits,
-                    redaction_categories,
-                    scan.hits,
-                    &scan.categories,
-                );
-                scan.redacted_text.unwrap_or_else(|| line.to_string())
-            }
+        if scan.is_blocked() {
+            return Err("search_text blocked by L0 secret guard".to_string());
         }
+        record_redaction(
+            redaction_hits,
+            redaction_categories,
+            scan.hits,
+            &scan.categories,
+        );
+        scan.redacted_text.unwrap_or_else(|| line.to_string())
     } else {
         line.to_string()
     };
