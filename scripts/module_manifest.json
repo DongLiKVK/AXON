@@ -120,8 +120,8 @@
         "axon-store"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
-      "file_count": 91,
-      "prod_lines": 48534,
+      "file_count": 92,
+      "prod_lines": 48909,
       "protected_tests": [
         "crates/axon-pool/tests/adaptive_admission_v3.rs",
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
@@ -140,6 +140,7 @@
         "crates/axon-pool/tests/frontier_speed.rs",
         "crates/axon-pool/tests/host_guard_daemon.rs",
         "crates/axon-pool/tests/http_writer_daemon.rs",
+        "crates/axon-pool/tests/http_writer_doom_guard.rs",
         "crates/axon-pool/tests/http_writer_loop.rs",
         "crates/axon-pool/tests/http_writer_search_tools.rs",
         "crates/axon-pool/tests/hub_patterns.rs",
@@ -2786,6 +2787,7 @@
         "crates/axon-pool/tests/frontier_speed.rs",
         "crates/axon-pool/tests/host_guard_daemon.rs",
         "crates/axon-pool/tests/http_writer_daemon.rs",
+        "crates/axon-pool/tests/http_writer_doom_guard.rs",
         "crates/axon-pool/tests/http_writer_loop.rs",
         "crates/axon-pool/tests/http_writer_search_tools.rs",
         "crates/axon-pool/tests/hub_patterns.rs",
@@ -3592,6 +3594,7 @@
         "crates/axon-pool/tests/frontier_speed.rs",
         "crates/axon-pool/tests/host_guard_daemon.rs",
         "crates/axon-pool/tests/http_writer_daemon.rs",
+        "crates/axon-pool/tests/http_writer_doom_guard.rs",
         "crates/axon-pool/tests/http_writer_loop.rs",
         "crates/axon-pool/tests/http_writer_search_tools.rs",
         "crates/axon-pool/tests/hub_patterns.rs",
@@ -3752,7 +3755,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 143,
+      "budget_headroom": 116,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3766,13 +3769,33 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/http_writer.rs",
-      "prod_lines": 1057,
+      "prod_lines": 1084,
       "protected_tests": [
         "crates/axon-pool/tests/bootstrap_telemetry_loop.rs",
+        "crates/axon-pool/tests/http_writer_doom_guard.rs",
         "crates/axon-pool/tests/http_writer_search_tools.rs"
       ],
       "role": "io_shell",
       "summary": "Constrained OpenAI Function-Calling writer loop inside an isolated detached Git worktree."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 852,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib http_writer_guard",
+      "invariants": [],
+      "path": "crates/axon-pool/src/http_writer_guard.rs",
+      "prod_lines": 348,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Pure, zero-I/O execution-time doom-loop guard for the constrained HTTP tool writer."
     },
     {
       "budget_ceiling": 1200,
@@ -4647,6 +4670,7 @@
         "crates/axon-pool/tests/frontier_speed.rs",
         "crates/axon-pool/tests/host_guard_daemon.rs",
         "crates/axon-pool/tests/http_writer_daemon.rs",
+        "crates/axon-pool/tests/http_writer_doom_guard.rs",
         "crates/axon-pool/tests/http_writer_loop.rs",
         "crates/axon-pool/tests/mcp_control_closure.rs",
         "crates/axon-pool/tests/online_routing_eval.rs",
