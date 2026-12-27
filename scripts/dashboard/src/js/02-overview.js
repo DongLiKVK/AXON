@@ -393,13 +393,13 @@
         <div class="synergy-flow">
           <button type="button" class="synergy-node" data-route="engine/arch">
             <div class="row between"><span class="track-badge engine">底层引擎核 · axon-rs</span><code class="small">:4771</code></div>
-            <strong>12 Crates 纯引擎与形式化内核</strong>
+            <strong>${esc((APP.architecture && APP.architecture.totals && APP.architecture.totals.crates) || 16)} Crates 纯引擎与形式化内核</strong>
             <span class="small muted">提供免费算力池路由、Git Worktree 并发编排、Windows LPAC+Job 原生沙箱与 WAL 账本。</span>
           </button>
           <div class="synergy-arrow" aria-hidden="true"><span>MCP + HTTP/SSE</span><span>⇄</span><span>零源码耦合</span></div>
           <button type="button" class="synergy-node" data-route="client/arch">
             <div class="row between"><span class="track-badge client">交互客户端 · axon-soma</span><code class="small">:4780</code></div>
-            <strong>13 Crates 同核 CLI / TUI / Desktop</strong>
+            <strong>${esc((APP.architecture && APP.architecture.clientRepo && APP.architecture.clientRepo.totals && APP.architecture.clientRepo.totals.crates) || 13)} Crates 同核 CLI / TUI / Desktop</strong>
             <span class="small muted">全仓 0 unsafe，承载会话编排、上下文压缩、权限门禁与 30 题多 Harness 真实盲测基准。</span>
           </button>
           <div class="synergy-arrow" aria-hidden="true"><span>Commit-Reveal</span><span>→</span><span>脱敏轨迹 &amp; 包</span></div>

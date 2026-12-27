@@ -1,11 +1,11 @@
 {
   "edition": "Rust 2024 · MSRV 1.89",
-  "unsafePolicy": "unsafe_code = \"forbid\"（唯一 FFI 舱：axon-sandbox 55 处）",
-  "nodeTests": 245,
+  "unsafePolicy": "unsafe_code = \"forbid\"（唯一 FFI 舱：axon-sandbox 52 处）",
+  "nodeTests": 271,
   "crateMeta": {
     "axon-cli": {
       "layer": "L0 / L1 接入与编排入口",
-      "role": "统一 `axon` 可执行文件入口（23 个子命令，含 `sandbox-probe` / `sandbox-exec` / 独立 `emergency-stop`）、跨宿主 Fail-Open Hook 门禁、stdio MCP harness、离线/路由执行管线与 Git CAS 写回。",
+      "role": "统一 `axon` 可执行文件入口（23 个子命令，含 `sandbox-probe` / `sandbox-exec` / 独立 `emergency-stop`）、跨宿主 Fail-Open Hook 门禁（含开局 scout 宽限配额）、stdio MCP harness、离线/路由执行管线与 Git CAS 写回。",
       "badges": [
         "23 CLI",
         "Hook 门禁",
@@ -14,24 +14,13 @@
       "tier": 0
     },
     "axon-pool": {
-      "layer": "L1–L3 算力池与 Mission 守护进程",
-      "role": "纯 Rust 回环守护进程（`127.0.0.1:4771`）：28 路由 HTTP/SSE/OpenAI 兼容网关（含逐调用 `/api/usage/*`、三档 `/api/resource-profile`、`/api/sandbox/*`）+ 10 工具 `/mcp`、外写回执对账与槽位 Token 账本抽屉看板。",
+      "layer": "L5 兼容门面与集成测试",
+      "role": "103L 薄门面 re-export `axon-pool-daemon`/`scheduler`/`worktree`/`transport` 四大子 Crate 并承载 50 份跨层集成测试，对 `axon-cli` 保持零破坏兼容。",
       "badges": [
-        "10 MCP",
-        "28 HTTP/SSE",
-        "三档资源"
+        "103L 门面",
+        "50 集成测"
       ],
       "tier": 1
-    },
-    "axon-store": {
-      "layer": "L5 SQLite WAL 账本与租约",
-      "role": "事件溯源 SQLite WAL 存储、检查点与只读重放投影、崩溃恢复租约、`managed_jobs` 与 `user_cancelled` 重启防复活守卫、算力池冷却表及脱敏负反馈存储。",
-      "badges": [
-        "Lean4",
-        "BFS 模型检查",
-        "WAL 账本"
-      ],
-      "tier": 3
     },
     "axon-swarm": {
       "layer": "L3 多波次 DAG 编排",
@@ -43,16 +32,24 @@
       ],
       "tier": 1
     },
-    "axon-core": {
-      "layer": "L5 零 IO 证明内核",
-      "role": "纯零 IO 四态执行状态机（已拆为 `state`/`state_plan`/`state_plan_delivery`/`state_apply`）、预算守恒内核、路径隔离与位级 Kani 证明。",
+    "axon-pool-daemon": {
+      "layer": "L4 守护进程与 HTTP/MCP 网关",
+      "role": "纯 Rust 回环守护进程（`127.0.0.1:4771`）：HTTP/SSE/OpenAI 兼容网关（含 `/api/usage/*`、`/api/resource-profile`、`/api/policy-profile` 热载回滚、`/api/sandbox/*`）、14 工具 `/mcp` 控制面与离线看板。",
       "badges": [
-        "零 IO",
-        "Kani",
-        "Lean4",
-        "裁判只读"
+        "14 MCP",
+        "31 HTTP/SSE",
+        "策略热载"
       ],
-      "tier": 4
+      "tier": 2
+    },
+    "axon-pool-scheduler": {
+      "layer": "L3 Mission/波次与路由调度",
+      "role": "Mission 执行规划、能力分级路由、Swarm 波次调度、并发竞速与批量任务扇出。",
+      "badges": [
+        "能力分级路由",
+        "批量扇出"
+      ],
+      "tier": 2
     },
     "axon-context": {
       "layer": "L2 上下文索引与降噪",
@@ -64,21 +61,21 @@
       ],
       "tier": 2
     },
-    "axon-router": {
-      "layer": "L2 正交池与在线路由",
-      "role": "v4.1 双字段正交池路由（`pool_tier × billing`，免费/套餐优先无倒挂）、在线 Bandit 选槽与冻结留出集评测。",
+    "axon-pool-worktree": {
+      "layer": "L2 工作树、合并队列与写手护栏",
+      "role": "隔离 Git worktree 生命周期、串行 MergeQueue、私有 Staging、`http_writer` 死循环护栏与只读搜索，以及双路径裁判锁（`file_budget`/`test_guard`）。",
       "badges": [
-        "v4.1 无倒挂",
-        "在线路由"
+        "死循环护栏",
+        "双路径裁判锁"
       ],
-      "tier": 4
+      "tier": 3
     },
-    "axon-security": {
-      "layer": "L4 安全预检与脱敏",
-      "role": "L0 预检护栏、命令白名单校验与密钥/凭据自动脱敏（防泄露至日志、模型或账本）。",
+    "axon-pool-transport": {
+      "layer": "L1 CLI/HTTP 传输、账本与缓存",
+      "role": "CLI/HTTP 上游驱动（64KB CLI 只读提示词上限）、配置加载、槽位 Token 账本、策略档位与构建缓存池。",
       "badges": [
-        "L0 预检",
-        "密钥脱敏"
+        "64KB 只读",
+        "账本/缓存"
       ],
       "tier": 3
     },
@@ -91,25 +88,6 @@
       ],
       "tier": 3
     },
-    "axon-provider": {
-      "layer": "L3/L5 HTTP/SSE 协议与熔断",
-      "role": "同步 HTTP/SSE 上游协议客户端、回放、熔断、限流与背压控制。",
-      "badges": [
-        "SSE 容错",
-        "熔断限流"
-      ],
-      "tier": 4
-    },
-    "axon-sandbox": {
-      "layer": "L4 Windows FFI 隔离舱",
-      "role": "全仓唯一允许 `unsafe` 的 FFI 隔离舱（55 处 Windows API 调用）：LPAC 低权限容器、Job Object 进程树限制与创建时间戳指纹强停（`emergency_stop.rs`）。",
-      "badges": [
-        "唯一 FFI (55)",
-        "LPAC + Job",
-        "指纹强停"
-      ],
-      "tier": 4
-    },
     "axon-monty": {
       "layer": "L4 实验性子进程（受控封存）",
       "role": "L3 实验解释器独立子进程（`axon_monty_runner`），默认阻断启用，保留实验特性隔离边界。",
@@ -118,6 +96,64 @@
         "实验封存"
       ],
       "tier": 3
+    },
+    "axon-store": {
+      "layer": "L5 SQLite WAL 账本与租约",
+      "role": "事件溯源 SQLite WAL 存储、检查点与只读重放投影、崩溃恢复租约、`managed_jobs` 与 `user_cancelled` 重启防复活守卫、算力池冷却表及脱敏负反馈存储。",
+      "badges": [
+        "Lean4",
+        "BFS 模型检查",
+        "WAL 账本"
+      ],
+      "tier": 4
+    },
+    "axon-security": {
+      "layer": "L4 安全预检与脱敏",
+      "role": "L0 预检护栏、命令白名单校验与分级置信度外发密钥脱敏（防泄露至日志、模型或账本）。",
+      "badges": [
+        "L0 预检",
+        "分级脱敏"
+      ],
+      "tier": 4
+    },
+    "axon-sandbox": {
+      "layer": "L4 Windows FFI 隔离舱",
+      "role": "全仓唯一允许 `unsafe` 的 FFI 隔离舱（52 处 Windows API 调用）：LPAC 低权限容器（已忽略构建噪声目录 ACL）、Job Object 进程树限制与时间戳指纹强停。",
+      "badges": [
+        "唯一 FFI (52)",
+        "LPAC + Job",
+        "指纹强停"
+      ],
+      "tier": 4
+    },
+    "axon-router": {
+      "layer": "L2 正交池与在线路由",
+      "role": "v4.1 双字段正交池路由（`pool_tier × billing`，免费/套餐优先无倒挂）、在线 Bandit 选槽与冻结留出集评测。",
+      "badges": [
+        "v4.1 无倒挂",
+        "在线路由"
+      ],
+      "tier": 5
+    },
+    "axon-provider": {
+      "layer": "L3/L5 HTTP/SSE 协议与熔断",
+      "role": "同步 HTTP/SSE 上游协议客户端、回放、熔断、限流与背压控制。",
+      "badges": [
+        "SSE 容错",
+        "熔断限流"
+      ],
+      "tier": 5
+    },
+    "axon-core": {
+      "layer": "L5 零 IO 证明内核",
+      "role": "纯零 IO 四态执行状态机（已拆为 `state`/`state_plan`/`state_plan_delivery`/`state_apply`）、预算守恒内核、路径隔离与位级 Kani 证明。",
+      "badges": [
+        "零 IO",
+        "Kani",
+        "Lean4",
+        "裁判只读"
+      ],
+      "tier": 5
     }
   },
   "layers": [
@@ -136,10 +172,10 @@
           "title": "外部宿主 AI / IDE",
           "sub": "薄转发 + 展示结果",
           "tone": "navy",
-          "crate": "axon-pool",
+          "crate": "axon-pool-daemon",
           "desc": "Antigravity / Codex / Claude Code / DSH 等外部宿主：只做意图转发、呈现门禁与终态回执，通过 MCP 1 秒接入。",
           "paths": [
-            "crates/axon-pool/src/daemon/mission_mcp.rs",
+            "crates/axon-pool-daemon/src/daemon/mission_mcp.rs",
             "crates/axon-cli/src/harness/mod.rs"
           ]
         },
@@ -178,11 +214,11 @@
           "title": "实时看板 :4771",
           "sub": "账本抽屉 + SSE 投影",
           "tone": "blue",
-          "crate": "axon-pool",
+          "crate": "axon-pool-daemon",
           "desc": "离线内嵌 HTML 监控看板与 SSE 事件流，支持 15 槽位 Token/缓存汇总、点击槽位分页账本抽屉、5h/周配额、任务 diff 与 Mission 状态。",
           "paths": [
-            "crates/axon-pool/src/dashboard.rs",
-            "crates/axon-pool/src/daemon/mission_http.rs"
+            "crates/axon-pool-daemon/src/dashboard.rs",
+            "crates/axon-pool-daemon/src/daemon/mission_http.rs"
           ]
         },
         {
@@ -214,13 +250,13 @@
           "x": 185,
           "w": 212,
           "title": "daemon/http_api",
-          "sub": "28 路由 REST/SSE/v1",
+          "sub": "31 路由 REST/SSE/v1",
           "tone": "blue",
-          "crate": "axon-pool",
-          "desc": "纯 Rust 回环 HTTP/1.1 服务（无外网暴露），承载看板、槽位账本抽屉、/api/usage/{calls,summary}、/api/resource-profile、/api/sandbox/*、/v1/chat/completions 兼容网关、端点管理、任务切片/归档/取消与 Mission SSE。",
+          "crate": "axon-pool-daemon",
+          "desc": "纯 Rust 回环 HTTP/1.1 服务（无外网暴露），承载看板、槽位账本抽屉、/api/usage/{calls,summary}、/api/resource-profile、/api/policy-profile 热载回滚、/api/sandbox/*、/v1/chat/completions 兼容网关与 Mission SSE。",
           "paths": [
-            "crates/axon-pool/src/daemon/http_api.rs",
-            "crates/axon-pool/src/daemon/jobs_api.rs"
+            "crates/axon-pool-daemon/src/daemon/http_api.rs",
+            "crates/axon-pool-daemon/src/daemon/jobs_api.rs"
           ]
         },
         {
@@ -228,13 +264,13 @@
           "x": 411,
           "w": 212,
           "title": "daemon/mcp",
-          "sub": "10 MCP 工具自闭环",
+          "sub": "14 MCP 工具自闭环",
           "tone": "teal",
-          "crate": "axon-pool",
-          "desc": "暴露 2 个高层 v4.1 工具（axon_mission / watch）与 8 个原子工具（含 Wave A/B 新增 axon_retry、axon_apply_batch 及 contextSymbols / diffBrief / race / slotProfiles）。",
+          "crate": "axon-pool-daemon",
+          "desc": "暴露 2 个高层 v4.1 工具（axon_mission / watch）与 12 个原子/编排工具（含 axon_retry / axon_apply_batch / axon_dispatch_batch / axon_read_diff / axon_cancel / axon_discard_worktree）。",
           "paths": [
-            "crates/axon-pool/src/daemon/mcp.rs",
-            "crates/axon-pool/src/daemon/mission_mcp.rs"
+            "crates/axon-pool-daemon/src/daemon/mcp.rs",
+            "crates/axon-pool-daemon/src/daemon/mcp_job_ops.rs"
           ]
         },
         {
@@ -281,10 +317,10 @@
           "title": "DirectFastPathGate",
           "sub": "<30ms 扇出扫描",
           "tone": "teal",
-          "crate": "axon-pool",
+          "crate": "axon-pool-scheduler",
           "desc": "纯 Rust 确定性直通门禁：单文件锚定、入口黑名单过滤、符号扇出统计与 PublicApiHashGuard，越界零浪费带 seed_patch 退回 Planner。",
           "paths": [
-            "crates/axon-pool/src/fast_path.rs"
+            "crates/axon-pool-scheduler/src/fast_path.rs"
           ]
         },
         {
@@ -323,11 +359,11 @@
           "title": "mission_exec",
           "sub": "Planning · Checkpoint",
           "tone": "blue",
-          "crate": "axon-pool",
+          "crate": "axon-pool-scheduler",
           "desc": "v4.1 Mission 主循环：Reasoning 起跳规划、成本/审批门禁 CheckpointSaved 放锁、审查打回返工与终态回执。",
           "paths": [
-            "crates/axon-pool/src/mission_exec.rs",
-            "crates/axon-pool/src/mission_exec/planning.rs"
+            "crates/axon-pool-scheduler/src/mission_exec.rs",
+            "crates/axon-pool-scheduler/src/mission_exec/planning.rs"
           ]
         }
       ]
@@ -362,12 +398,12 @@
           "title": "scheduler / writers",
           "sub": "HTTP/CLI 受限写手",
           "tone": "blue",
-          "crate": "axon-pool",
-          "desc": "统一受限 HTTP Function-Calling 与 CLI Writer 调度器，含 AIMD 并发软着陆、构建缓存池与 host_guard。",
+          "crate": "axon-pool-scheduler",
+          "desc": "统一受限 HTTP Function-Calling（含死循环护栏与只读搜索）与 CLI Writer（64KB 只读上限）调度器，含 AIMD 软着陆与构建缓存池。",
           "paths": [
-            "crates/axon-pool/src/scheduler.rs",
-            "crates/axon-pool/src/http_writer.rs",
-            "crates/axon-pool/src/cli_driver.rs"
+            "crates/axon-pool-scheduler/src/scheduler.rs",
+            "crates/axon-pool-worktree/src/http_writer.rs",
+            "crates/axon-pool-transport/src/cli_driver.rs"
           ]
         },
         {
@@ -377,11 +413,11 @@
           "title": "staging + merge_queue",
           "sub": "主工作区零触碰",
           "tone": "teal",
-          "crate": "axon-pool",
+          "crate": "axon-pool-worktree",
           "desc": "私有 refs/axon/staging/<id> 累积波次成果，串行 MergeQueue 在私有 worktree 内 rebase + 复验，脏工作区安全落分支。",
           "paths": [
-            "crates/axon-pool/src/staging.rs",
-            "crates/axon-pool/src/merge_queue.rs"
+            "crates/axon-pool-worktree/src/staging.rs",
+            "crates/axon-pool-worktree/src/merge_queue.rs"
           ]
         },
         {
@@ -427,10 +463,10 @@
           "x": 411,
           "w": 212,
           "title": "axon-sandbox",
-          "sub": "LPAC + Job + 强停 (55 FFI)",
+          "sub": "LPAC + Job + 强停 (52 FFI)",
           "tone": "amber",
           "crate": "axon-sandbox",
-          "desc": "全仓唯一允许 unsafe（55 处）的 Windows 原生隔离舱，限制子进程权限、进程树资源并提供基于创建时间戳指纹的独立强停。",
+          "desc": "全仓唯一允许 unsafe（52 处）的 Windows 原生隔离舱，限制子进程权限、进程树资源并提供基于创建时间戳指纹的独立强停。",
           "paths": [
             "crates/axon-sandbox/src/windows.rs",
             "crates/axon-sandbox/src/cargo_tools.rs",
@@ -444,11 +480,11 @@
           "title": "test_guard + file_budget",
           "sub": "反弱化 · 裁判只读",
           "tone": "amber",
-          "crate": "axon-pool",
-          "desc": "静态审计反弱化测试篡改、参数化 verify 白名单与隔离工作树文件预算/黑名单守卫。",
+          "crate": "axon-pool-worktree",
+          "desc": "静态审计反弱化测试篡改、参数化 verify 白名单与双路径隔离工作树文件预算/黑名单守卫。",
           "paths": [
-            "crates/axon-pool/src/test_guard.rs",
-            "crates/axon-pool/src/file_budget.rs"
+            "crates/axon-pool-worktree/src/test_guard.rs",
+            "crates/axon-pool-worktree/src/file_budget.rs"
           ]
         },
         {
@@ -513,7 +549,7 @@
           "sub": "Lean4 · Kani · BFS",
           "tone": "teal",
           "crate": "axon-core",
-          "desc": "BudgetModel/DeliveryModel.lean + 1,005L Kani 位级证明 + protocol_model_check BFS + 893 Rust #[test] / 178 Node / 42 Python（GitHub CI 与 axon-lab 双绿）。",
+          "desc": "BudgetModel/DeliveryModel.lean + 1,005L Kani 位级证明 + protocol_model_check BFS + 998 Rust #[test] / 271 Node / 16 Python（GitHub CI 与 axon-lab 双绿）。",
           "paths": [
             "verification/BudgetModel.lean",
             "verification/DeliveryModel.lean",
@@ -548,10 +584,10 @@
       "title": "宿主薄转发",
       "sub": "sessionId + focusFiles",
       "tone": "navy",
-      "crate": "axon-pool",
+      "crate": "axon-pool-daemon",
       "desc": "宿主调用 axon_mission(action=run) 与 axon_mission_watch，不预读全仓。",
       "paths": [
-        "crates/axon-pool/src/daemon/mission_mcp.rs"
+        "crates/axon-pool-daemon/src/daemon/mission_mcp.rs"
       ]
     },
     {
@@ -563,10 +599,10 @@
       "title": "Mission Intake",
       "sub": "意图校验 · 副作用拦截",
       "tone": "blue",
-      "crate": "axon-pool",
+      "crate": "axon-pool-scheduler",
       "desc": "高风险外部副作用或极度模糊需求直接落 CheckpointSaved，watch 早返 needs_action。",
       "paths": [
-        "crates/axon-pool/src/mission_exec.rs"
+        "crates/axon-pool-scheduler/src/mission_exec.rs"
       ]
     },
     {
@@ -578,10 +614,10 @@
       "title": "DirectFastPathGate",
       "sub": "<30ms 符号扇出扫描",
       "tone": "teal",
-      "crate": "axon-pool",
+      "crate": "axon-pool-scheduler",
       "desc": "唯一已存非黑名单文件且 fan_out<=3 时直通（附 PublicApiHashGuard），否则进 Planner。",
       "paths": [
-        "crates/axon-pool/src/fast_path.rs"
+        "crates/axon-pool-scheduler/src/fast_path.rs"
       ]
     },
     {
@@ -593,10 +629,10 @@
       "title": "Reasoning Planner",
       "sub": "禁 Workhorse 拆 DAG",
       "tone": "blue",
-      "crate": "axon-pool",
+      "crate": "axon-pool-scheduler",
       "desc": "Planner 固定 reasoning 起跳，产出 standard / high_risk 二元风险与白名单 verify。",
       "paths": [
-        "crates/axon-pool/src/mission_exec/planning.rs"
+        "crates/axon-pool-scheduler/src/mission_exec/planning.rs"
       ]
     },
     {
@@ -653,11 +689,11 @@
       "title": "隔离 Worktree 执行",
       "sub": "池化 CARGO_TARGET_DIR",
       "tone": "blue",
-      "crate": "axon-pool",
+      "crate": "axon-pool-worktree",
       "desc": "在独立 worktree 中运行 HTTP/CLI Writer，复用构建缓存槽，CLI 采用零主动探针 + AIMD。",
       "paths": [
-        "crates/axon-pool/src/worktree.rs",
-        "crates/axon-pool/src/build_cache.rs"
+        "crates/axon-pool-worktree/src/worktree.rs",
+        "crates/axon-pool-transport/src/build_cache.rs"
       ]
     },
     {
@@ -669,11 +705,11 @@
       "title": "L0 + 反弱化 + verify",
       "sub": "file_budget · 白名单",
       "tone": "amber",
-      "crate": "axon-pool",
-      "desc": "执行脱敏、测试反弱化静态审计、文件预算拦截与白名单 verifyCommand 验证。",
+      "crate": "axon-pool-worktree",
+      "desc": "执行脱敏、测试反弱化静态审计、双路径文件预算拦截与白名单 verifyCommand 验证。",
       "paths": [
-        "crates/axon-pool/src/test_guard.rs",
-        "crates/axon-pool/src/file_budget.rs",
+        "crates/axon-pool-worktree/src/test_guard.rs",
+        "crates/axon-pool-worktree/src/file_budget.rs",
         "crates/axon-security/src/l0_preflight.rs"
       ]
     },
@@ -686,10 +722,10 @@
       "title": "结果分类器",
       "sub": "短退避 / 冷却 / 升档",
       "tone": "amber",
-      "crate": "axon-pool",
+      "crate": "axon-pool-scheduler",
       "desc": "区分协议硬故障（短冷却/风控长冷却）与业务失败（不扣槽位分，带负反馈先提 effort 再升池）。直通越界带 seed_patch 回 Planner。",
       "paths": [
-        "crates/axon-pool/src/mission_exec.rs",
+        "crates/axon-pool-scheduler/src/mission_exec.rs",
         "crates/axon-store/src/negative_results.rs"
       ]
     },
@@ -702,10 +738,10 @@
       "title": "CheckpointSaved",
       "sub": "释放全部租约 · watch 早返",
       "tone": "amber",
-      "crate": "axon-pool",
+      "crate": "axon-pool-scheduler",
       "desc": "触碰 payg/apex 未授权、澄清或高风险副作用时立即持久化断点并释放全部锁，等待用户 resume(once|today|deny)。",
       "paths": [
-        "crates/axon-pool/src/mission_exec/planning.rs"
+        "crates/axon-pool-scheduler/src/mission_exec/planning.rs"
       ]
     },
     {
@@ -717,10 +753,10 @@
       "title": "refs/axon/staging/<id>",
       "sub": "私有集成分支累积",
       "tone": "teal",
-      "crate": "axon-pool",
+      "crate": "axon-pool-worktree",
       "desc": "本波全绿后写入私有 staging 引用，主工作区保持零触碰。",
       "paths": [
-        "crates/axon-pool/src/staging.rs"
+        "crates/axon-pool-worktree/src/staging.rs"
       ]
     },
     {
@@ -732,10 +768,10 @@
       "title": "异家族 ReviewAudit",
       "sub": "high_risk 或改既有测试",
       "tone": "amber",
-      "crate": "axon-pool",
+      "crate": "axon-pool-scheduler",
       "desc": "对 high_risk 或改动既有测试的波次触发独立审查；首次打回走 SameSlotFix(≤1)，超 2 轮落分支。",
       "paths": [
-        "crates/axon-pool/src/mission_audit.rs"
+        "crates/axon-pool-scheduler/src/mission_audit.rs"
       ]
     },
     {
@@ -747,10 +783,10 @@
       "title": "SameSlotFix (≤1 次)",
       "sub": "",
       "tone": "slate",
-      "crate": "axon-pool",
+      "crate": "axon-pool-scheduler",
       "desc": "首次审查打回后原槽带具体修改意见返工 1 次，避免直接升顶烧钱。",
       "paths": [
-        "crates/axon-pool/src/mission_audit.rs"
+        "crates/axon-pool-scheduler/src/mission_audit.rs"
       ]
     },
     {
@@ -762,10 +798,10 @@
       "title": "串行 MergeQueue",
       "sub": "私有 rebase + 复验",
       "tone": "teal",
-      "crate": "axon-pool",
+      "crate": "axon-pool-worktree",
       "desc": "仓库级串行队列在私有 merge-worktree 内执行 rebase、fmt 与 postMergeVerify，防止并发撞库。",
       "paths": [
-        "crates/axon-pool/src/merge_queue.rs"
+        "crates/axon-pool-worktree/src/merge_queue.rs"
       ]
     },
     {
@@ -777,10 +813,10 @@
       "title": "原子落主分支",
       "sub": "单颗 Mission Commit",
       "tone": "teal",
-      "crate": "axon-pool",
+      "crate": "axon-pool-worktree",
       "desc": "全绿且主工作区目标文件干净时原子推进主分支并同步干净文件，附 git revert 撤回锚点。",
       "paths": [
-        "crates/axon-pool/src/merge_queue.rs",
+        "crates/axon-pool-worktree/src/merge_queue.rs",
         "crates/axon-cli/src/git_ops.rs"
       ]
     },
@@ -793,10 +829,10 @@
       "title": "安全落分支",
       "sub": "axon/mission-<id>",
       "tone": "slate",
-      "crate": "axon-pool",
+      "crate": "axon-pool-worktree",
       "desc": "主工作区脏、冲突或审查超轮次时安全落独立分支，绝不丢代码、绝不 reset 主分支。",
       "paths": [
-        "crates/axon-pool/src/staging.rs"
+        "crates/axon-pool-worktree/src/staging.rs"
       ]
     }
   ],
@@ -861,6 +897,30 @@
         "group": "Wave A 编排",
         "path": "daemon/mcp_status_verify.rs",
         "desc": "批量合并多个互不重叠的隔离 writer worktree，单次联合验收并在失败时自动二分定位故障切片"
+      },
+      {
+        "name": "axon_dispatch_batch",
+        "group": "Wave 2 闭环",
+        "path": "daemon/dispatch_batch.rs",
+        "desc": "单次扇出 1..=32 个独立任务（共享 workspaceKey/swarmId/maxCostTier/role 默认值）"
+      },
+      {
+        "name": "axon_read_diff",
+        "group": "Wave 1 闭环",
+        "path": "daemon/mcp_job_ops.rs",
+        "desc": "按 UTF-16 安全分页读取保留工作树的 unified diff 与改动文件列表（只读）"
+      },
+      {
+        "name": "axon_cancel",
+        "group": "Wave 1 闭环",
+        "path": "daemon/mcp_job_ops.rs",
+        "desc": "按 jobId 或 swarmId 幂等取消排队/运行中任务并回收槽位"
+      },
+      {
+        "name": "axon_discard_worktree",
+        "group": "Wave 1 闭环",
+        "path": "daemon/mcp_job_ops.rs",
+        "desc": "安全删除不再合入的保留隔离工作树（严禁越界、活跃任务与符号链接）"
       }
     ],
     "http": [
@@ -971,6 +1031,24 @@
         "path": "/api/resource-profile",
         "src": "daemon/resource_profile_api.rs",
         "desc": "鉴权热切换守护进程资源档位（light/balanced/full）并即时更新准入上限"
+      },
+      {
+        "method": "GET",
+        "path": "/api/policy-profile",
+        "src": "daemon/policy_profile_api.rs",
+        "desc": "查询当前策略档位、SHA-256 指纹与历史回滚深度"
+      },
+      {
+        "method": "PUT",
+        "path": "/api/policy-profile",
+        "src": "daemon/policy_profile_api.rs",
+        "desc": "鉴权热更新守护进程 PolicyProfile 路由/预算参数"
+      },
+      {
+        "method": "POST",
+        "path": "/api/policy-profile/rollback",
+        "src": "daemon/policy_profile_api.rs",
+        "desc": "鉴权原子回滚至上一版本 PolicyProfile"
       },
       {
         "method": "GET",
@@ -1157,13 +1235,13 @@
       "title": "池化构建缓存槽",
       "tag": "性能隔离",
       "tone": "doing",
-      "desc": "`axon-pool/src/build_cache.rs` 为并发 worktree 分配池化 `CARGO_TARGET_DIR`，减少重复编译并防止共享锁争用。"
+      "desc": "`axon-pool-transport/src/build_cache.rs` 为并发 worktree 分配池化 `CARGO_TARGET_DIR`，减少重复编译并防止共享锁争用。"
     },
     {
       "title": "Windows LPAC + Job Object",
       "tag": "唯一 FFI",
       "tone": "doing",
-      "desc": "`axon-sandbox/` 承载全仓唯一 55 处 `unsafe` FFI（含 `emergency_stop.rs` 创建时间戳指纹强停），对受控命令与基准测试实施权限收敛与资源回收。"
+      "desc": "`axon-sandbox/` 承载全仓唯一 52 处 `unsafe` FFI（含 `emergency_stop.rs` 创建时间戳指纹强停），对受控命令与基准测试实施权限收敛与资源回收。"
     }
   ],
   "verification": [
@@ -1184,22 +1262,22 @@
     },
     {
       "layer": "L4 · 回归测试与健康棘轮",
-      "scope": "963 Rust #[test] + 245 Node + 16 Python(scripts/tests) + S1 12/12 突变击杀 + check_code_health.py + axon-lab",
-      "detail": "配合 `docs/REPO_MAP.md`、10 项裁判黑名单、`leak_guard` 防答案穿越守卫、误导经验反向计分与 `axon-lab` 远程全套验证。"
+      "scope": "998 Rust #[test] + 271 Node + 16 Python(scripts/tests) + S1 12/12 突变击杀 + check_code_health.py + axon-lab",
+      "detail": "配合 `docs/REPO_MAP.md`、11 项裁判黑名单（含双路径 `file_budget`/`test_guard`）、`leak_guard` 防答案穿越守卫与 `axon-lab` 远程验证。"
     }
   ],
   "boundaries": {
     "live": [
-      "12 个 `axon-rs` 纯引擎 Crate（`f97766b`，`251` 源码 `.rs`，`prod=0 / inline_test=0 / unwrap=0`）",
-      "`127.0.0.1:4771` 守护进程（PID 41128，SHA256 `d6aa110b3e9d...`）、10 MCP、HTTP/SSE/OpenAI 路由（含 `/api/policy-profile` 11 参数实时热路径 + `policy-evo.mjs` 自动回滚闭环）、23 CLI（含独立 `emergency-stop`）",
-      "`v0.2.1` 四平台 Release 已公开 Latest（`DongLiKVK/AXON` PUBLIC，9/9 资产完整）",
+      "16 个 `axon-rs` 纯引擎 Crate（`32a5441`，`v0.2.2`，含 `axon-pool` 103L 门面 + 4 子 Crate，265 生产 `.rs` / 402 总 `.rs`，`prod=0 / inline_test=0 / unwrap=0`）",
+      "`127.0.0.1:4771` 守护进程（PID 102716，运行 `4d7d32f`，SHA256 `8f55434908f1...`）、14 MCP、31 HTTP/SSE/OpenAI 路由（含 `/api/policy-profile` 热载回滚）、23 CLI（含独立 `emergency-stop`）",
+      "`v0.2.1` 四平台 Release 已公开 Latest（`DongLiKVK/AXON` PUBLIC，9/9 资产完整）；`v0.2.2` 已 bump 待 rebase 推送",
       "v3 12 题长程纯商业付费 API（`relay-tier`）Gfg CSV 终审通过（`12/12`、`-80.25%` 实付、`0` 强脑、`-15.7%` 耗时）；LAN 7 节点热态 64 并发 `63/64`（`531.74 tok/s`）",
-      "4 层验证护栏（GitHub CI + `axon-lab` 双重 Lean4 / Kani 6/6 / BFS / S1 全范围 12/12 突变 0% 逃逸 / S2 20/20 零故障进验证 / 963 Rust + 245 Node + 16 Python）与 0 违规健康棘轮"
+      "4 层验证护栏（Lean4 / Kani 6/6 / BFS / S1 12/12 突变 0% 逃逸 / S2 8/20 首中 30% / 998 Rust + 271 Node + 16 Python）与 0 违规健康棘轮"
     ],
     "paused": [
       "Window 1 商业账单终审：Google Day 2 Settled CSV 待出账（7→8）与第 3 家 DeepSeek 官方消融待授权",
-      "S2 盲修模型解题率提升（工程故障已清零 `slot_unavailable=0`，当前 `4/20` 目标 `≥60%`）",
-      "余 17 项 `long_fn_budgets` 与 33 条 >800L 软告警持续收敛（`prod_line_ceilings` 已归零）"
+      "S2 盲修模型解题率提升（当前 `8/20`，首中 `30%`，目标 `≥60%`）",
+      "余 17 项 `long_fn_budgets` 与 36 条 >800L 软告警持续收敛（`prod_line_ceilings` 已归零）"
     ],
     "deferred": [
       "`axon-monty` L3 实验解释器（默认阻断，受控封存）",
@@ -1260,7 +1338,7 @@
     {
       "dim": "编排与工具面",
       "legacy": "8 MCP 原子工具，失败需整单重跑、单工作树串行合入",
-      "v41": "10 MCP 工具（新增 axon_retry / axon_apply_batch），支持 contextSymbols / diffBrief / race / slotProfiles",
+      "v41": "14 MCP 工具（含 dispatch_batch / retry / read_diff / cancel / discard_worktree / apply_batch）+ axon-pool 4 子 Crate 无损拆分",
       "status": "已落地"
     }
   ],

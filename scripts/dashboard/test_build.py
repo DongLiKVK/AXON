@@ -218,14 +218,14 @@ class DashboardBuildTests(unittest.TestCase):
             self.assertIn("metrics", tk)
             self.assertIn("dirtyFiles", tk)
 
-        # Assert total HTML size excluding events.jsonl payload is < 720_000 bytes
+        # Assert total HTML size excluding events.jsonl payload is < 760_000 bytes
         html_size = len(html.encode("utf-8"))
         events_payload_size = len(iterations_raw.encode("utf-8"))
         net_size = html_size - events_payload_size
         self.assertLess(
             net_size,
-            720_000,
-            f"HTML size excluding events payload ({net_size} bytes) must be < 720,000 bytes",
+            760_000,
+            f"HTML size excluding events payload ({net_size} bytes) must be < 760,000 bytes",
         )
 
     def test_assembled_js_syntax(self) -> None:

@@ -6,7 +6,7 @@
       "label": "引擎线 :4771 → 客户端线",
       "status": "已接通",
       "tone": "done",
-      "detail": "axon-rs :4771 提供 Windows 原生 LPAC+Job 零降级沙箱、Stage-2 算力池回环通道、/api/usage/{calls,summary}、/api/resource-profile（light/balanced/full）、/api/sandbox/* 及独立 axon emergency-stop --json，支撑 Soma 沙箱 9/10 与免费池子代理派工。"
+      "detail": "axon-rs :4771（16 Crate / 14 MCP）提供 Windows 原生 LPAC+Job 零降级沙箱、Stage-2 算力池回环通道、/api/usage/{calls,summary}、/api/resource-profile、/api/policy-profile、/api/sandbox/* 及独立 axon emergency-stop --json。"
     },
     {
       "from": "client",
@@ -14,7 +14,7 @@
       "label": "客户端线 → 官网线",
       "status": "真实回执就绪 · 待发布",
       "tone": "doing",
-      "detail": "axon-soma 已产出 480/480 条 deepseek-chat 真实盲测回执（eval_suite_v2 5 强 30 题 + eval_suite_v3 零重合 30 题 vs Pi），待脱敏发布至官网 leaderboard.v1.json 翻绿 REAL_VERIFIED。"
+      "detail": "axon-soma（ff0e555）已累计 v8·W14.3 256 题实测与 480/480 条 deepseek-chat 盲测回执，待脱敏发布至官网 leaderboard.v1.json 翻绿 REAL_VERIFIED。"
     },
     {
       "from": "all",
@@ -22,7 +22,7 @@
       "label": "三线同步发布门禁",
       "status": "筹备中",
       "tone": "doing",
-      "detail": "引擎 v0.2.1 已公开 Latest（9/9 资产），boot-v2 Stage 2 验收完成并已推送 origin/main（0a05f5c，:4771 PID 89380），严守 138/170 零自动涨分；axon-soma main 已不含 d92ce3d，S3B（ffebcb1）待主工作区干净后合入。"
+      "detail": "引擎 v0.2.2 已完成 axon-pool 4 子 Crate 拆分（32a5441，待 rebase origin/main 1 个提交后推送），严守 140/170 零自动涨分；客户端 main@ff0e555 完成 W5 加固（850 测 / 0 unsafe）。"
     }
   ],
   "tracks": {
@@ -37,7 +37,7 @@
       "repoUrl": "https://github.com/DongLiKVK/AXON",
       "license": "AGPL-3.0-only / MIT (sdk)",
       "goal": "少花套餐费、稳态高并发、零 unsafe 扩散与可证明预算账本",
-      "focus": "17维拍板 140/170 · S2 8/20 (40%, 首中30%, leak=0) · :4771 PID 85800",
+      "focus": "v0.2.2 · 16 Crates 拆分完成 (32a5441) · 17维 140/170 · :4771 PID 102716",
       "deepLinks": [
         {
           "label": "引擎架构",
@@ -112,6 +112,13 @@
           "status": "已完成",
           "progress": 100,
           "detail": "Swarm 8→9、自动化验证 9→10 落盘；15.8KB+L0回退+补丁历史达 8/20（40%，首中 30%，6/8 零付费，30 paid，leak=0）。"
+        },
+        {
+          "id": "e9",
+          "title": "v0.2.2、14 MCP 闭环与 axon-pool 4 子 Crate 无损拆分",
+          "status": "已完成",
+          "progress": 100,
+          "detail": "32a5441 将 axon-pool 拆为 103L 门面 + daemon/scheduler/worktree/transport 4 子 Crate（12→16 Crates），双路径裁判锁、998 Rust / 271 Node / 16 Python 测，prod=0/unwrap=0/violations=0。"
         }
       ],
       "actions": [
@@ -146,7 +153,7 @@
       "repoUrl": "https://github.com/DongLiKVK/axon-soma",
       "license": "MITNC-1.1",
       "goal": "纯 Rust 同核双端、零 unsafe、真实沙箱隔离与极低 HarnessTax",
-      "focus": "main 已不含 d92ce3d；S3B（ffebcb1）完成 :4771 实机冒烟，待主工作区干净后合入",
+      "focus": "main@ff0e555 (W5 桌面加固 + 动态侧栏标签 + v8·W14.3 256 题实测，850 测 / 0 unsafe / 62 棘轮 0 违规)",
       "deepLinks": [
         {
           "label": "客户端架构",
@@ -217,6 +224,13 @@
           "status": "进行中",
           "progress": 90,
           "detail": "axon-soma main（66902c2）已不含 d92ce3d 夹具拦截；S3B（boot-v2-s2/s3b-soma-ui @ ffebcb1）通过 E2E 6/6、check_code_health 0 违规，并与线上 :4771 跑通 /desktop/v022/* 实机非破坏冒烟。"
+        },
+        {
+          "id": "c9",
+          "title": "Wave 4/5 架构拆分、桌面 CSP/SSE 加固与 v8·W14.3 演进",
+          "status": "已完成",
+          "progress": 100,
+          "detail": "main@ff0e555 覆盖 13 Crates / 293 .rs / 850 Rust 测 / 0 unsafe / 62 棘轮 0 违规；完成 W4 模块拆分与动态侧栏标签、W5 Tauri CSP/SSE 回放/UI 偏好/原生桌面加固；Excel v8·W14.3 已同步。"
         }
       ],
       "actions": [

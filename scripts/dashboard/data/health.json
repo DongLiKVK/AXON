@@ -1,17 +1,27 @@
 {
-  "evaluatedAt": "2026-12-27 20:40 (UTC+9)",
-  "commit": "1eb97a2",
-  "fullCommit": "1eb97a2fd9be57b3fb147c28762ed16317d245fc",
-  "describe": "v0.2.1-29-g1eb97a2 (Stage 2 拍板 140/170 · S2 8/20 首中30% · :4771 PID 85800)",
-  "binarySha256": "d6aa110b3e9d2e68be3c262e9bca69e3f3d0f53e423fcb8619e3df05b80f767a",
+  "evaluatedAt": "2026-12-28 01:55 (UTC+9)",
+  "commit": "32a5441",
+  "fullCommit": "32a54417a36ed43c94c3a36d68b6548d199622da",
+  "describe": "v0.2.2 (16 Crates 拆分完成 · 17维 140/170 · :4771 PID 102716)",
+  "binarySha256": "8f55434908f1eb124b389e7f24b7cc75b21b1d70aa8f3f9e3e50087975c923d1",
   "overallScore": 92.0,
   "grade": "A",
-  "verdict": "按用户拍板落盘 17 维复议 138→140/170（大规模 Swarm 8→9、自动化验证 9→10）。1eb97a2 升级 15.8KB 锚点上下文、L0 回退与失败补丁历史，20 题实测 8/20（40%，首中 30%，single/multi 40%，6/8 零付费首中，30 paid，leak=0）；自主生成自身修复未达 60% 维持 7。",
-  "headline": "17维拍板 140/170 (Swarm 9/自验 10) · S2 8/20 (40%, 首中30%) · :4771 PID 85800",
+  "verdict": "按用户拍板维持 17 维 140/170（92.0/A，零自动涨分）。main@32a5441 已完成 v0.2.2 与 axon-pool 无损 4 子 Crate 拆分（12→16 Crates、14 MCP、998 Rust / 271 Node / 16 Python 测、prod=0/unwrap=0/violations=0）；:4771 运行 4d7d32f（PID 102716）。S2 盲修维持 8/20（40%，首中 30%，leak=0），自主生成自身修复维持 7。",
+  "headline": "v0.2.2 · 16 Crates 拆分完成 (32a5441) · 17维 140/170 · 14 MCP · :4771 PID 102716",
   "violations": 0,
   "retrospective": {
-    "updatedAt": "2026-12-27 20:40 · Stage 2 复议拍板 (1eb97a2)",
+    "updatedAt": "2026-12-28 01:55 · axon-pool 拆分 & v0.2.2 (32a5441)",
     "wins": [
+      {
+        "tag": "axon-pool 拆分",
+        "title": "12→16 Crates 无损拆分（axon-pool 103L 门面 + 4 子 Crate，32a5441）",
+        "detail": "拆出 daemon/scheduler/worktree/transport 4 个分层子 Crate 并加双路径裁判锁；265 生产 .rs（402 总 .rs）、998 Rust 测，prod=0 / inline_test=0 / unwrap=0 / long_fn=17 / violations=0。"
+      },
+      {
+        "tag": "v0.2.2 & Wave 1/2",
+        "title": "14 MCP 控制面闭环、死循环护栏与分级脱敏（6469e17..ef485d0）",
+        "detail": "新增 axon_cancel / discard_worktree / read_diff / dispatch_batch；落地 http_writer 死循环护栏与只读搜索、64KB CLI 只读上限+能力分级路由、分级脱敏策略与 LPAC ACL 降噪。"
+      },
       {
         "tag": "S2/17维拍板",
         "title": "17 维 138→140/170 + S2 盲修 0→3→4→7→8/20 (1eb97a2)",
@@ -173,14 +183,14 @@
       "weight": 20,
       "score": 95,
       "tone": "done",
-      "summary": "axon-rs 11/12 Crate 为 0 处 unsafe，唯一 Win32 FFI 隔离于 axon-sandbox（55 处）；prod unwrap()=0；boot-v2 补齐 wave_file_leases daemon_epoch 释放围栏与 SSE 截断 EOF fail-closed，真实 emergency-stop 强停零孤儿/user_cancelled 零复活。扣分：缺跨运行磁盘配额与 L3 VM。"
+      "summary": "axon-rs 15/16 Crate 为 0 处 unsafe，唯一 Win32 FFI 隔离于 axon-sandbox（52 处）；prod unwrap()=0；分级外发脱敏与 LPAC ACL 降噪落地，boot-v2 补齐 wave_file_leases daemon_epoch 释放围栏与 SSE 截断 EOF fail-closed，emergency-stop 强停零孤儿/防复活。扣分：缺跨运行磁盘配额与 L3 VM。"
     },
     {
       "name": "测试与形式化验证",
       "weight": 20,
       "score": 98,
       "tone": "done",
-      "summary": "main@1eb97a2 全仓 Rust 963 #[test]、Node 255 项、Python 16 项；S1 突变 12/12（0% 逃逸）；S2 盲修 0→3→4→7→8/20（leak=0）；Lean4 3/3 + Kani 6/6 + 1128 态 BFS 全绿。"
+      "summary": "main@32a5441 全仓 Rust 998 #[test]、Node 271 项、Python 16 项；双路径裁判锁与 http_writer 死循环护栏落地；S1 突变 12/12（0% 逃逸）；S2 盲修 0→3→4→7→8/20（leak=0）；Lean4 3/3 + Kani 6/6 + 1128 态 BFS 全绿。"
     },
     {
       "name": "17维技术能力成熟度",
@@ -194,14 +204,14 @@
       "weight": 20,
       "score": 97,
       "tone": "done",
-      "summary": "引擎仓 12 纯引擎 Crate / 251 源码 .rs（总计 379 .rs）；prod_line_ceilings=0、inline_test_ceilings=0、long_fn_budgets=17、violations=0、prod unwrap=0。扣分：余 17 项长函数与 31 条软告警。"
+      "summary": "引擎仓 16 纯引擎 Crate（含 axon-pool 103L 门面 + 4 子 Crate）/ 265 生产 .rs（总计 402 .rs）；prod_line_ceilings=0、inline_test_ceilings=0、long_fn_budgets=17、violations=0、prod unwrap=0。扣分：余 17 项长函数与 36 条软告警。"
     },
     {
       "name": "工程卫生与发布同步",
       "weight": 15,
       "score": 90,
       "tone": "done",
-      "summary": "v0.2.1 已公开 Latest（9/9 资产）；0a05f5c 已推 origin/main，:4771 已热切 PID 89380（备份 axon.exe.bak-e9d2b0d3），axon-soma main 已不含 d92ce3d。扣分：S3B（ffebcb1）待合入干净 axon-soma main；EV 签名与外部留存待补。"
+      "summary": "v0.2.2 已 bump 且 32a5441 完成 axon-pool 拆分（origin/main 领先 8 / 落后 1 待 rebase）；:4771 当前运行 4d7d32f（PID 102716，SHA 8f554349...）。扣分：待 rebase 推送远端、S3B 待合入及 EV 签名/外部留存。"
     }
   ],
   "pillars": [
@@ -212,7 +222,7 @@
         "预算管理",
         "形式化验证"
       ],
-      "note": "12 纯引擎 Crate 收口（prod=0/inline_test=0/unwrap=0）+ managed_jobs 与外写回执对账 + StagingLeaseModel/Lean4/Kani 6/6 双绿（均分 9.00）"
+      "note": "16 纯引擎 Crate（含 axon-pool 4 层拆分，prod=0/inline_test=0/unwrap=0）+ managed_jobs 与外写回执对账 + StagingLeaseModel/Lean4/Kani 6/6 双绿（均分 9.00）"
     },
     {
       "name": "推理接入、路由与上下文",
@@ -255,27 +265,87 @@
   ],
   "crates": [
     {
-      "name": "axon-pool",
-      "layer": "原生算力池与 /mcp 守护",
-      "files": 127,
-      "loc": 70665,
-      "tests": 365,
-      "unsafe": 0,
-      "unwraps": 0,
-      "hotspot": "worktree.rs (1,191) / daemon/dispatch.rs (1,181)",
-      "health": "策略热载+SSE+用量API",
-      "tone": "done"
-    },
-    {
       "name": "axon-cli",
       "layer": "接入与编排 CLI",
       "files": 99,
-      "loc": 49833,
-      "tests": 216,
+      "loc": 50370,
+      "tests": 214,
       "unsafe": 0,
       "unwraps": 0,
-      "hotspot": "setup.rs (1,104) / hook_cmd.rs (1,046)",
+      "hotspot": "setup.rs (1,104) / hook_cmd.rs (1,011)",
       "health": "23 CLI+独立强停+unwrap=0",
+      "tone": "done"
+    },
+    {
+      "name": "axon-pool",
+      "layer": "L5 兼容门面与集成测试",
+      "files": 51,
+      "loc": 27699,
+      "tests": 239,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "lib.rs (103) / 50 集成测试",
+      "health": "103L门面+239集成测",
+      "tone": "done"
+    },
+    {
+      "name": "axon-pool-daemon",
+      "layer": "L4 守护进程与 HTTP/MCP 网关",
+      "files": 29,
+      "loc": 15316,
+      "tests": 25,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "daemon/dispatch_race.rs (1,166) / daemon/dispatch.rs (1,119)",
+      "health": "14 MCP+策略热载+看板",
+      "tone": "done"
+    },
+    {
+      "name": "axon-pool-scheduler",
+      "layer": "L3 Mission/波次与路由调度",
+      "files": 23,
+      "loc": 15200,
+      "tests": 29,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "mission_exec.rs (995) / scheduler.rs (899)",
+      "health": "能力分级路由+批量扇出",
+      "tone": "done"
+    },
+    {
+      "name": "axon-pool-worktree",
+      "layer": "L2 工作树、合并队列与写手护栏",
+      "files": 22,
+      "loc": 12768,
+      "tests": 44,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "worktree.rs (1,189) / http_writer.rs (1,086)",
+      "health": "死循环护栏+双路径裁判锁",
+      "tone": "done"
+    },
+    {
+      "name": "axon-pool-transport",
+      "layer": "L1 CLI/HTTP 传输、账本与缓存",
+      "files": 23,
+      "loc": 11293,
+      "tests": 60,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "cli_driver.rs (1,186) / http.rs (1,126)",
+      "health": "64KB只读+配置/账本",
+      "tone": "done"
+    },
+    {
+      "name": "axon-store",
+      "layer": "SQLite WAL 账本与重放",
+      "files": 29,
+      "loc": 15467,
+      "tests": 58,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "store.rs (931) / scheduler/recovery.rs (829)",
+      "health": "epoch围栏+BFS+防复活",
       "tone": "done"
     },
     {
@@ -291,39 +361,15 @@
       "tone": "done"
     },
     {
-      "name": "axon-store",
-      "layer": "SQLite WAL 账本与重放",
-      "files": 29,
-      "loc": 15457,
-      "tests": 58,
-      "unsafe": 0,
-      "unwraps": 0,
-      "hotspot": "store.rs (931) / scheduler/recovery.rs (829)",
-      "health": "epoch围栏+BFS+防复活",
-      "tone": "done"
-    },
-    {
       "name": "axon-core",
       "layer": "零 IO 状态机与 Kani 证明核",
       "files": 15,
-      "loc": 8795,
+      "loc": 8798,
       "tests": 36,
       "unsafe": 0,
       "unwraps": 0,
       "hotspot": "kani_proofs.rs (1,005) / state.rs (652)",
       "health": "Lean4+Kani+error测",
-      "tone": "done"
-    },
-    {
-      "name": "axon-context",
-      "layer": "符号打包、折叠与差分读",
-      "files": 19,
-      "loc": 5457,
-      "tests": 33,
-      "unsafe": 0,
-      "unwraps": 0,
-      "hotspot": "rust_index.rs (795) / symbol_pack.rs (621)",
-      "health": "撤权墓碑+0长函数",
       "tone": "done"
     },
     {
@@ -341,25 +387,37 @@
     {
       "name": "axon-sandbox",
       "layer": "Windows LPAC + Job FFI",
-      "files": 14,
-      "loc": 4783,
-      "tests": 26,
-      "unsafe": 55,
+      "files": 15,
+      "loc": 5507,
+      "tests": 39,
+      "unsafe": 52,
       "unwraps": 0,
-      "hotspot": "windows.rs (1,136) / workspace_exec.rs (854)",
+      "hotspot": "windows.rs (1,098) / workspace_exec.rs (997)",
       "health": "LPAC+强停指纹FFI",
+      "tone": "done"
+    },
+    {
+      "name": "axon-context",
+      "layer": "符号打包、折叠与差分读",
+      "files": 19,
+      "loc": 5457,
+      "tests": 29,
+      "unsafe": 0,
+      "unwraps": 0,
+      "hotspot": "rust_index.rs (795) / symbol_pack.rs (621)",
+      "health": "撤权墓碑+0长函数",
       "tone": "done"
     },
     {
       "name": "axon-security",
       "layer": "L0 预检、脱敏与只读探针",
-      "files": 8,
-      "loc": 3770,
-      "tests": 25,
+      "files": 9,
+      "loc": 4371,
+      "tests": 24,
       "unsafe": 0,
       "unwraps": 0,
-      "hotspot": "l0_preflight/lexical.rs (718) / l0_command.rs (621)",
-      "health": "预检已拆+unwrap=0",
+      "hotspot": "l0_redact.rs (794) / l0_preflight/lexical.rs (718)",
+      "health": "分级脱敏+unwrap=0",
       "tone": "done"
     },
     {

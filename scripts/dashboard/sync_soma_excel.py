@@ -41,6 +41,10 @@ def _est_cost(inp: float, ca: float, out: float) -> float:
 
 def _suite_key(suite_text: str) -> str:
     s = suite_text.lower()
+    if "v8_large" in s:
+        return "v8_large"
+    if "v8_30" in s:
+        return "v8_30"
     if "v7_large" in s:
         return "v7_large"
     if "v7_30" in s:
@@ -72,17 +76,21 @@ def _short_wave(label: str) -> str:
     m = re.search(r"(W\d+(?:\.\d+)?(?:-[A-Za-z0-9]+)?)", label)
     if m:
         return m.group(1)
+    if "Prog11" in label:
+        return "Prog11"
     return label[:10]
 
 
 def _extract_audit_stats(ws_large: openpyxl.worksheet.worksheet.Worksheet) -> list[dict[str, object]]:
-    """Read compact tool-evolution metrics from 12_v6大仓16题_W11_vs_Pi summary/audit block."""
-    # Exact audited counts recorded from real trajectory.jsonl scans
+    """Return exact trajectory-audited large-repo tool-evolution metrics."""
     return [
         {"w": "W10", "edit": 178, "arr": 0, "write": 16, "read": 163, "cmd": 122},
         {"w": "W11-KV", "edit": 178, "arr": 0, "write": 16, "read": 45, "cmd": 122},
         {"w": "W12", "edit": 106, "arr": 96, "write": 39, "read": 40, "cmd": 290},
         {"w": "W12.1", "edit": 85, "arr": 76, "write": 13, "read": 38, "cmd": 254},
+        {"w": "W14(v7)", "edit": 86, "arr": 63, "write": 23, "read": 31, "cmd": 111},
+        {"w": "W14.2(v8)", "edit": 83, "arr": 69, "write": 25, "read": 41, "cmd": 99},
+        {"w": "W14.3(v8)", "edit": 64, "arr": 64, "write": 38, "read": 43, "cmd": 108},
     ]
 
 
@@ -149,8 +157,14 @@ def parse_workbook(xlsx: Path) -> tuple[dict[str, object], dict[str, object]]:
     v7l_pi = latest_pi("v7_large")
     v730_soma = by_suite("v7_30", 0)
     v730_pi = latest_pi("v7_30")
+    v8l_soma = by_suite("v8_large", 0)
+    v8l_pi = latest_pi("v8_large")
+    v830_soma = by_suite("v8_30", 0)
+    v830_pi = latest_pi("v8_30")
 
     ws_large = wb["12_v6大仓16题_W11_vs_Pi"]
+    ws_v8l = wb["18_v8大仓16题_W14_vs_Pi"] if "18_v8大仓16题_W14_vs_Pi" in wb.sheetnames else None
+    ws_v7l_w14 = wb["16_v7大仓16题_W14_vs_Pi"] if "16_v7大仓16题_W14_vs_Pi" in wb.sheetnames else None
     ws_v7l = wb["14_v7大仓16题_W12_2_vs_Pi"] if "14_v7大仓16题_W12_2_vs_Pi" in wb.sheetnames else None
 
     def _find_row(ws_obj: openpyxl.worksheet.worksheet.Worksheet, needle: str) -> int:
@@ -159,7 +173,34 @@ def parse_workbook(xlsx: Path) -> tuple[dict[str, object], dict[str, object]]:
                 return rr
         raise ValueError(f"Row containing {needle!r} not found in {ws_obj.title}")
 
-    if ws_v7l is not None:
+    if ws_v8l is not None:
+        r46_s = _find_row(ws_v8l, "Soma W14.3 (4f6251e · 46题)")
+        r46_pi = _find_row(ws_v8l, "Pi 1.10.0 (46题)")
+        r256_s = _find_row(ws_v8l, "Soma 演进合计（256题）")
+        r256_pi = _find_row(ws_v8l, "Pi 1.10.0（256题）")
+        top_46_sp = int(_num(ws_v8l.cell(r46_s, 2).value))
+        top_46_t = int(_num(ws_v8l.cell(r46_s, 3).value))
+        top_46_pp = int(_num(ws_v8l.cell(r46_pi, 2).value))
+        cum_soma_p = int(_num(ws_v8l.cell(r256_s, 2).value))
+        cum_soma_t = int(_num(ws_v8l.cell(r256_s, 3).value))
+        cum_pi_p = int(_num(ws_v8l.cell(r256_pi, 2).value))
+        lg_soma, lg_pi = (v8l_soma[-1] if v8l_soma else None), v8l_pi
+        s30_soma, s30_pi = (v830_soma[-1] if v830_soma else None), v830_pi
+        latest_tag = "v8·W14.3"
+    elif ws_v7l_w14 is not None:
+        r46_s = _find_row(ws_v7l_w14, "Soma W14 (877ee7e · 46题)")
+        r46_pi = _find_row(ws_v7l_w14, "Pi 1.10.0 (46题)")
+        r210_s = _find_row(ws_v7l_w14, "Soma 演进合计（210题）")
+        top_46_sp = int(_num(ws_v7l_w14.cell(r46_s, 2).value))
+        top_46_t = int(_num(ws_v7l_w14.cell(r46_s, 3).value))
+        top_46_pp = int(_num(ws_v7l_w14.cell(r46_pi, 2).value))
+        cum_soma_p = int(_num(ws_v7l_w14.cell(r210_s, 2).value))
+        cum_soma_t = int(_num(ws_v7l_w14.cell(r210_s, 3).value))
+        cum_pi_p = int(_num(ws_v7l_w14.cell(r210_s + 1, 2).value))
+        lg_soma, lg_pi = (v7l_soma[-1] if v7l_soma else None), v7l_pi
+        s30_soma, s30_pi = (v730_soma[-1] if v730_soma else None), v730_pi
+        latest_tag = "v7·W14"
+    elif ws_v7l is not None:
         r46_s = _find_row(ws_v7l, "Soma W12.2 (6012414 · 46题)")
         r210_s = _find_row(ws_v7l, "Soma 演进合计（210题）")
         top_46_sp = int(_num(ws_v7l.cell(r46_s, 2).value))
