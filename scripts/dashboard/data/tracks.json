@@ -37,7 +37,7 @@
       "repoUrl": "https://github.com/DongLiKVK/AXON",
       "license": "AGPL-3.0-only / MIT (sdk)",
       "goal": "少花套餐费、稳态高并发、零 unsafe 扩散与可证明预算账本",
-      "focus": "S3A 热路径+闭环 · S2 强模型盲修 4/20→7/20 (35%, leak=0) · :4771 PID 41128",
+      "focus": "17维拍板 140/170 · S2 8/20 (40%, 首中30%, leak=0) · :4771 PID 85800",
       "deepLinks": [
         {
           "label": "引擎架构",
@@ -108,10 +108,10 @@
         },
         {
           "id": "e8",
-          "title": "S3A 闭环 + S2 强模型盲修 4/20→7/20（c918419）",
+          "title": "17维拍板 140/170 + S2 8/20（1eb97a2）",
           "status": "已完成",
           "progress": 100,
-          "detail": "11 参数接热路径且 policy-evo 闭环全绿；c918419 修 NO_ANSWER/400 换槽与公共诊断脱敏，20 题分层强模型（54 paid）7/20（35%，multi 40%，14/20 过公开测，leak=0）。"
+          "detail": "Swarm 8→9、自动化验证 9→10 落盘；15.8KB+L0回退+补丁历史达 8/20（40%，首中 30%，6/8 零付费，30 paid，leak=0）。"
         }
       ],
       "actions": [
@@ -129,8 +129,8 @@
         },
         {
           "prio": "P2",
-          "title": "提升 S2 盲修模型解题率（7/20 → ≥60%）",
-          "detail": "分层强模型复测达 7/20（multi 10%→40%，leak=0，54 paid）；余 7 题卡隐藏边缘测，下一步评估多轮/全文上下文。",
+          "title": "提升 S2 盲修模型解题率（8/20 → ≥60%）",
+          "detail": "1eb97a2 达 8/20（首中 30%，leak=0，30 paid）；待修 Google API 403 并扩上下文。",
           "cmd": "node scripts/self-repair/blind-harvest-runner.mjs --help"
         }
       ]

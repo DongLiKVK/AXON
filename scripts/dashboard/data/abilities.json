@@ -1283,20 +1283,28 @@
     },
     {
       "runId": "run_review_f97766b_20261227",
-      "time": "2026-12-27T11:12:00+09:00",
-      "note": "main@f97766b S2/S3A 补齐收口复盘（严守 138/170 零自动涨分）：11 参数全接热路径 + policy-evo 线上闭环全绿；S2 20 题复测 slot_unavailable 14→0、20/20 真实进验证（4/20 通过，10 题过公开测）",
+      "time": "2026-12-27T20:40:00+09:00",
+      "note": "main@1eb97a2 人工拍板 Stage 2 复议（138→140/170）：大规模 Swarm 8→9、自动化验证 9→10；自主生成自身修复 8/20 (40%, 首中30%, leak=0) 维持 7",
       "changes": {
+        "大规模 Swarm": {
+          "score": 9,
+          "evidence": "8 → 9 分（+1，人工拍板）。LAN 7/7 节点热态 64 并发 httpOk=64/64（100%）、qualified=63/64（98.44%）、531.74 tok/s、P50 5.05s、P95 9.51s、残留工作树 0。"
+        },
+        "自动化验证": {
+          "score": 10,
+          "evidence": "9 → 10 分（+1，人工拍板）。S1 全范围语义突变 12/12 击杀（逃逸率 91.67%→0%），全仓 Rust 963 / Node 255 / Python 16 全绿。"
+        },
         "模型智能路由": {
           "score": 8,
-          "evidence": "维持 8 分。f97766b 已将 tailP95WindowMinSamples/tailP95DegradeRatio/recoveryProbeInterval/hedgeDelayMs/cooldownBaseMs/cooldownMaxMs 全部接入 PoolScheduler 与冷却/对冲实时热路径（保留 pool.toml 显式 hedge=0 优先）。待真实货币帕累托曲线。"
+          "evidence": "维持 8 分。11 参数全接热路径（保留 pool.toml hedge=0 优先）；待真实货币帕累托曲线。"
         },
         "自动版本进化": {
           "score": 8,
-          "evidence": "维持 8 分。policy-evo.mjs 已补齐 applyPolicyToDaemon/rollbackDaemonPolicy 并在 :4771（PID 41128）实测 promote→PUT(28a206ff...) 与 overfit→auto-rollback(35f8ffbc...) 闭环全绿。待多代真实商业轨迹无人值守曲线。"
+          "evidence": "维持 8 分。policy-evo.mjs 线上实测 promote→PUT 与 overfit→auto-rollback 全绿；待多代真实轨迹曲线。"
         },
         "自主生成自身修复": {
           "score": 7,
-          "evidence": "维持 7 分。f97766b 零故障进验证 4/20；c918419 修 NO_ANSWER/400 换槽与公共诊断脱敏后，20 题分层强模型复测（54 paid）达 7/20（35%，single 30%/multi 40%，14/20 过公开测，leak=0，invalid_json=0，slot_unavailable=2）。"
+          "evidence": "维持 7 分（未达 60%）。1eb97a2（15.8KB+L0回退+补丁历史）达 8/20（40%，首中 30%，single/multi 均 40%，6/8 零付费首中，30 paid，13/15 过公开测，leak=0，invalid_json=0，before_not_found=0，slot_unavailable=5）。"
         }
       }
     }

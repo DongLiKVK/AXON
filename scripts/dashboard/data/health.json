@@ -1,21 +1,21 @@
 {
-  "evaluatedAt": "2026-12-27 13:05 (UTC+9)",
-  "commit": "c918419",
-  "fullCommit": "c918419f55dae97a2ac06d48e459c627d276b9e4",
-  "describe": "v0.2.1-24-gc918419 (S3A 热路径+闭环 · S2 强模型 7/20 · 138/170 · :4771 PID 41128)",
+  "evaluatedAt": "2026-12-27 20:40 (UTC+9)",
+  "commit": "1eb97a2",
+  "fullCommit": "1eb97a2fd9be57b3fb147c28762ed16317d245fc",
+  "describe": "v0.2.1-29-g1eb97a2 (Stage 2 拍板 140/170 · S2 8/20 首中30% · :4771 PID 85800)",
   "binarySha256": "d6aa110b3e9d2e68be3c262e9bca69e3f3d0f53e423fcb8619e3df05b80f767a",
-  "overallScore": 91.8,
+  "overallScore": 92.0,
   "grade": "A",
-  "verdict": "S3A 11 参数热路径与 policy-evo 自动下发/回滚已上线（:4771 PID 41128）；c918419 修复 NO_ANSWER/HTTP 400 换槽与公共诊断泄密误拦（leak=0）。S2 20 题分层强模型复测（54 paid）达 7/20（35%，single 30%/multi 40%，14/20 过公开测，invalid_json=0，slot_unavailable=2）。严守 138/170，main 领先 7 提交未推。",
-  "headline": "S3A 热路径+闭环 · S2 强模型盲修 4/20→7/20 (35%) · 138/170 · :4771 PID 41128",
+  "verdict": "按用户拍板落盘 17 维复议 138→140/170（大规模 Swarm 8→9、自动化验证 9→10）。1eb97a2 升级 15.8KB 锚点上下文、L0 回退与失败补丁历史，20 题实测 8/20（40%，首中 30%，single/multi 40%，6/8 零付费首中，30 paid，leak=0）；自主生成自身修复未达 60% 维持 7。",
+  "headline": "17维拍板 140/170 (Swarm 9/自验 10) · S2 8/20 (40%, 首中30%) · :4771 PID 85800",
   "violations": 0,
   "retrospective": {
-    "updatedAt": "2026-12-27 13:05 · S2 强模型复测 (c918419)",
+    "updatedAt": "2026-12-27 20:40 · Stage 2 复议拍板 (1eb97a2)",
     "wins": [
       {
-        "tag": "S2/S3A 补齐",
-        "title": "S3A 热路径+闭环 + S2 盲修 0→3→4→7/20 (c918419)",
-        "detail": "11 参数接热路径且 policy-evo 闭环全绿；c918419 修 NO_ANSWER/400 换槽与诊断脱敏，20 题分层强模型复测（54 paid）7/20（35%，multi 10%→40%，14/20 过公开测，leak=0）。"
+        "tag": "S2/17维拍板",
+        "title": "17 维 138→140/170 + S2 盲修 0→3→4→7→8/20 (1eb97a2)",
+        "detail": "Swarm 8→9、自动化验证 9→10 落盘；15.8KB 上下文+L0回退+补丁历史把 20 题推至 8/20（首中 5%→30%，6/8 零付费首中，30 paid，leak=0，invalid_json=0）。"
       },
       {
         "tag": "boot-v2 Stage 2",
@@ -60,11 +60,11 @@
     ],
     "benchmarks": [
       {
-        "name": "S2 强模型盲修与 S3A 闭环 (c918419)",
-        "delivery": "7/20 (35%) · 14/20 过公开测",
-        "result": "0→3→4(free)→7/20 · single 30%/multi 40% · leak=0 · invalid_json=0",
+        "name": "S2 盲修 15.8KB+补丁历史 (1eb97a2)",
+        "delivery": "8/20 (40%) · 首中 30%",
+        "result": "0→3→4→7→8/20 · single/multi 40% · 6/8 零付费 · leak=0",
         "tone": "ok",
-        "note": "54 paid; pub=3/hid=7/before=1/slot=2; gemini-api-deep 2/7, gpt-local-proxy 2/9"
+        "note": "30 paid; pub=2/hid=5/slot=5; cli:jie 4, cli:lido 2, treat-gpt 2"
       },
       {
         "name": "boot-v2 Stage 2 Z2 实证验收 (0a05f5c)",
@@ -152,8 +152,8 @@
       },
       {
         "prio": "P1",
-        "title": "S2 盲修冲 ≥60%（当前 7/20）与 Window 1 终审",
-        "detail": "c918419 强模型复测达 7/20（35%，multi 40%，leak=0，54 paid），但余 7 题卡隐藏边缘测且受 9.5KB 单轮片段限制，2 题超时/无槽。需更长上下文或多轮检索；Window 1 待已结算 CSV。"
+        "title": "S2 盲修冲 ≥60%（当前 8/20）与 Window 1 终审",
+        "detail": "1eb97a2 达 8/20（40%，首中 30%，leak=0，30 paid），15 题触模中 8/15 (53.3%)。余 5 题超时/L0/400、5 题卡隐藏测；Google API 403 账单待处理；Window 1 待已结算 CSV。"
       },
       {
         "prio": "P2",
@@ -180,14 +180,14 @@
       "weight": 20,
       "score": 98,
       "tone": "done",
-      "summary": "main@c918419 全仓 Rust 963 #[test]、Node 251 项、Python 16 项；S1 突变 12/12（0% 逃逸）；S2 盲修 0→3→4→7/20（leak=0）；Lean4 3/3 + Kani 6/6 + 1128 态 BFS 全绿。"
+      "summary": "main@1eb97a2 全仓 Rust 963 #[test]、Node 255 项、Python 16 项；S1 突变 12/12（0% 逃逸）；S2 盲修 0→3→4→7→8/20（leak=0）；Lean4 3/3 + Kani 6/6 + 1128 态 BFS 全绿。"
     },
     {
       "name": "17维技术能力成熟度",
       "weight": 25,
-      "score": 81,
+      "score": 82,
       "tone": "done",
-      "summary": "严守 138 / 170（均分 8.12 / 10，零自动涨分）；Z2 报告建议人工复议大规模 Swarm 8→9 与自动化验证 9→10（或扩样至 40+ 突变后升）。≤5 分短板仅剩商业化成熟度 5 分。"
+      "summary": "人工拍板 140 / 170（均分 8.24 / 10）：大规模 Swarm 8→9、自动化验证 9→10；自主生成自身修复维持 7（8/20 未达 60%）。≤5 分仅商业化成熟度 5 分。"
     },
     {
       "name": "代码结构与可维护性",
@@ -232,7 +232,7 @@
         "故障恢复",
         "Windows 沙箱"
       ],
-      "note": "LAN 7/7 节点 cap=24/32/50 全 100% + 同槽严格 FIFO + 独立 axon emergency-stop 指纹强停 + LPAC 受管 exec 与边界测试（均分 8.60）"
+      "note": "LAN 7/7 节点热态 64 并发 63/64 (531.74 tok/s) + S1 突变 12/12 击杀 + 独立强停与 LPAC 受管 exec（均分 9.00）"
     },
     {
       "name": "自举闭环与自治进化",
@@ -417,8 +417,8 @@
     {
       "prio": "P2",
       "tone": "todo",
-      "title": "提升 S2 盲修解题率（7/20 → ≥60%）",
-      "detail": "分层强模型复测达 7/20（single 30%/multi 40%，14/20 过公开测，leak=0，54 paid），卡点转向 9.5KB 单轮截断与 7 题隐藏测边缘用例；待评估多轮读档或更强求解器。",
+      "title": "提升 S2 盲修解题率（8/20 → ≥60%）",
+      "detail": "1eb97a2 达 8/20（首中 30%，6/8 零付费，leak=0）；待修 CLI 400 头/L0 误拦并补更长上下文与修复 Google AI Studio 403 账单。",
       "cmd": "node scripts/self-repair/blind-harvest-runner.mjs --help"
     }
   ],
