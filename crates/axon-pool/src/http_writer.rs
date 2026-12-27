@@ -3,6 +3,8 @@
 //! Provides strict path confinement, `ownedFiles` scope enforcement, lazy-placeholder rejection,
 //! L0 secret scanning/redaction, and bounded verification command execution.
 
+#[path = "http_writer_guard.rs"]
+pub mod guard;
 #[path = "http_writer_search.rs"]
 pub mod search;
 #[path = "http_writer_tools.rs"]
@@ -229,6 +231,7 @@ pub fn run_http_tool_writer(
     let mut nudged_no_edits = false;
     let mut last_model = model.to_string();
     let mut loop_guard = crate::http_writer_loop::WriterLoopGuard::new();
+    let mut doom_guard = guard::WriterDoomGuard::new();
 
     for turn in 1..=session.max_turns {
         let step = run_single_writer_turn(
@@ -244,11 +247,9 @@ pub fn run_http_tool_writer(
         )?;
 
         if !step.tool_calls.is_empty() {
-            process_writer_tool_calls(&step.tool_calls, cfg, cancel, &mut session, &mut state)?;
-            let called_verify = step
-                .tool_calls
-                .iter()
-                .any(|c| c.function.name == "run_verify");
+            let obs =
+                process_writer_tool_calls(&step.tool_calls, cfg, cancel, &mut session, &mut state)?;
+            let called_verify = obs.iter().any(|o| o.tool_name == "run_verify");
             if called_verify
                 && state.edits_applied > 0
                 && state.verify_runs > 0
@@ -275,17 +276,34 @@ pub fn run_http_tool_writer(
                     prefix_bytes: session.prefix_bytes,
                 });
             }
-            match loop_guard.observe_turn(&step.tool_calls, state.edits_applied) {
-                crate::http_writer_loop::LoopGuardAction::Continue => {}
-                crate::http_writer_loop::LoopGuardAction::Nudge(msg) => {
-                    session.messages.push(ToolChatMessage::user(msg));
+            match guard::eval_turn_guards(
+                &mut doom_guard,
+                &mut loop_guard,
+                &step.tool_calls,
+                &obs,
+                session.max_turns.saturating_sub(turn),
+                state.edits_applied,
+                session.verify_cmd_opt.is_some() && state.dirty_since_last_verify,
+            ) {
+                guard::GuardAction::Continue => {}
+                guard::GuardAction::InjectHint(m) => {
+                    session.messages.push(ToolChatMessage::user(m));
                 }
-                crate::http_writer_loop::LoopGuardAction::Abort(reason) => {
+                guard::GuardAction::AbortDoomLoop {
+                    reason,
+                    signature,
+                    detail,
+                } => {
+                    let sig = guard::resolve_abort_signature(
+                        reason,
+                        signature,
+                        state.last_verify_signature.as_deref(),
+                    );
                     return Err(build_writer_error(
                         &state,
-                        PoolError::Worktree(reason),
-                        "tool_loop_detected",
-                        state.last_verify_signature.clone(),
+                        PoolError::Worktree(detail),
+                        reason,
+                        sig,
                     ));
                 }
             }
@@ -556,7 +574,8 @@ fn process_writer_tool_calls(
     cancel: &AtomicBool,
     session: &mut PreparedSession<'_>,
     state: &mut WriterState,
-) -> Result<(), HttpWriterError> {
+) -> Result<Vec<guard::TurnToolObservation>, HttpWriterError> {
+    let mut obs = Vec::with_capacity(tool_calls.len());
     for (idx, call) in tool_calls.iter().enumerate() {
         if idx >= MAX_TOOL_CALLS_PER_TURN {
             let err_json = json!({
@@ -565,6 +584,9 @@ fn process_writer_tool_calls(
                     "exceeded maximum of {MAX_TOOL_CALLS_PER_TURN} tool calls per turn"
                 )
             });
+            obs.push(guard::TurnToolObservation::from_tool_call(
+                call, &err_json, None,
+            ));
             session.messages.push(ToolChatMessage::tool_result(
                 call.id.clone(),
                 err_json.to_string(),
@@ -597,12 +619,17 @@ fn process_writer_tool_calls(
             }),
         };
 
+        obs.push(guard::TurnToolObservation::from_tool_call(
+            call,
+            &tool_output,
+            state.last_verify_signature.as_deref(),
+        ));
         session.messages.push(ToolChatMessage::tool_result(
             call.id.clone(),
             tool_output.to_string(),
         ));
     }
-    Ok(())
+    Ok(obs)
 }
 
 #[allow(clippy::too_many_arguments)]
