@@ -407,3 +407,113 @@ fn policy_profile_rejects_oversized_payload_with_413() {
 
     daemon.stop();
 }
+
+#[test]
+fn policy_profile_hotpath_mappings_and_rollback_affect_scheduler_and_cooldown() {
+    use axon_pool::policy_profile::{PolicyProfile, PolicyProfileStore};
+    use axon_pool::scheduler_writer_policy::{
+        compute_error_cooldown_ms_with_bounds, compute_fast_timeout_cooldown_ms_with_bounds,
+        compute_slot_cooldown_ms_with_bounds,
+    };
+    use axon_pool::{PoolConfig, PoolError, PoolLedger, PoolScheduler};
+    use axon_router::OnlineRoutingPolicy;
+
+    // 1. Default profile maps identically to base OnlineRoutingPolicy and budget defaults.
+    let store = Arc::new(PolicyProfileStore::new());
+    let tmp = TempDir::new().expect("tempdir");
+    let ledger = PoolLedger::open(&tmp.path().join("sched.db")).expect("open ledger");
+    let sched = PoolScheduler::new(PoolConfig::default(), ledger)
+        .expect("scheduler")
+        .with_policy_profile(Arc::clone(&store));
+
+    let base_online = OnlineRoutingPolicy::default();
+    assert_eq!(sched.effective_online_policy(), base_online);
+    assert_eq!(
+        sched.active_policy_profile().effective_symbol_pack_budget(None),
+        axon_pool::context_pack::DEFAULT_CONTEXT_BUDGET_BYTES
+    );
+    assert_eq!(sched.active_policy_profile().reference_file_limits(), (8, 65_536));
+    assert!(sched.active_policy_profile().read_delta_enabled);
+
+    // 2. Hot-update all 11 parameters and assert live scheduler/cooldown/context helpers reflect them.
+    let updated = PolicyProfile {
+        tail_p95_window_min_samples: 12,
+        tail_p95_degrade_ratio: 2.25,
+        hedge_delay_ms: 9_000,
+        cooldown_base_ms: 10_000,
+        cooldown_max_ms: 25_000,
+        recovery_probe_interval: 35,
+        symbol_pack_budget_ratio: 0.9,
+        reference_files_max_count: 3,
+        reference_files_max_bytes: 12_288,
+        output_fold_min_lines: 40,
+        read_delta_enabled: false,
+    };
+    store
+        .apply_update(updated.clone(), Some("cyc-1".into()), Some("hotpath-test".into()))
+        .expect("apply update");
+
+    let eff = sched.effective_online_policy();
+    assert_eq!(eff.min_samples_for_tail_penalty, 12);
+    assert_eq!(eff.tail_recovery_probe_every_n_dispatches, 35);
+    assert_eq!(eff.tail_latency_p95_threshold_ms, 45_000);
+
+    let active = sched.active_policy_profile();
+    assert_eq!(active.hedge_delay_ms, 9_000);
+    assert_eq!(active.effective_symbol_pack_budget(None), 32_768);
+    assert_eq!(active.effective_symbol_pack_budget(Some(4_096)), 4_096);
+    assert_eq!(active.reference_file_limits(), (3, 12_288));
+    assert!(!active.should_fold_output(&"line\n".repeat(39)));
+    assert!(active.should_fold_output(&"line\n".repeat(40)));
+    assert!(!active.read_delta_enabled);
+
+    assert_eq!(
+        compute_slot_cooldown_ms_with_bounds(
+            false,
+            "http_error",
+            0,
+            active.cooldown_base_ms,
+            active.cooldown_max_ms,
+        ),
+        10_000
+    );
+    assert_eq!(
+        compute_slot_cooldown_ms_with_bounds(
+            false,
+            "http_error",
+            5,
+            active.cooldown_base_ms,
+            active.cooldown_max_ms,
+        ),
+        25_000
+    );
+    assert_eq!(
+        compute_fast_timeout_cooldown_ms_with_bounds(
+            false,
+            "timeout",
+            0,
+            false,
+            active.cooldown_base_ms,
+            active.cooldown_max_ms,
+        ),
+        10_000
+    );
+    assert_eq!(
+        compute_error_cooldown_ms_with_bounds(
+            &PoolError::Timeout,
+            false,
+            "timeout",
+            2,
+            false,
+            active.cooldown_base_ms,
+            active.cooldown_max_ms,
+        ),
+        25_000
+    );
+
+    // 3. Atomic rollback restores defaults live on the scheduler.
+    store.rollback().expect("rollback");
+    assert_eq!(sched.effective_online_policy(), base_online);
+    assert!(sched.active_policy_profile().read_delta_enabled);
+    assert_eq!(sched.active_policy_profile().reference_file_limits(), (8, 65_536));
+}

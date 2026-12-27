@@ -37,7 +37,7 @@ impl PoolScheduler {
                 &map_observations(observations.get(&ep.id)),
                 &to_health_snapshot(h),
                 now_ms,
-                &self.online_policy,
+                &self.effective_online_policy(),
             );
             for (effort, model) in ep.effort_tier_entries() {
                 out.push(axon_router::V41SlotCandidate {
@@ -104,7 +104,7 @@ impl PoolScheduler {
                 &map_observations(observations.get(&slot_id)),
                 &to_health_snapshot(h),
                 now_ms,
-                &self.online_policy,
+                &self.effective_online_policy(),
             );
             for (effort, model) in acc.effort_tier_entries() {
                 out.push(axon_router::V41SlotCandidate {
@@ -138,7 +138,7 @@ impl PoolScheduler {
             let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             let health = ledger.load_slot_health().unwrap_or_default();
             let obs = ledger
-                .load_slot_observations(self.online_policy.window_size, None)
+                .load_slot_observations(self.effective_online_policy().window_size, None)
                 .unwrap_or_default();
             let total = ledger
                 .summary_counts()

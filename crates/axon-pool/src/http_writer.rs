@@ -60,6 +60,9 @@ pub struct HttpWriterConfig {
     pub verify_timeout_ms: u64,
     pub cargo_target_dir: Option<PathBuf>,
     pub reference_files: Vec<String>,
+    pub reference_files_max_count: usize,
+    pub reference_files_max_bytes: usize,
+    pub read_delta_enabled: bool,
     pub reasoning_effort: Option<String>,
     pub outbound_secret_policy: OutboundSecretPolicy,
 }
@@ -74,6 +77,9 @@ impl Default for HttpWriterConfig {
             verify_timeout_ms: 60_000,
             cargo_target_dir: None,
             reference_files: Vec::new(),
+            reference_files_max_count: 8,
+            reference_files_max_bytes: MAX_REFERENCE_TOTAL_BYTES,
+            read_delta_enabled: true,
             reasoning_effort: None,
             outbound_secret_policy: OutboundSecretPolicy::Block,
         }
@@ -129,6 +135,7 @@ pub(super) struct WriterState {
     pub(super) last_verify_output: Option<String>,
     pub(super) redaction_hits: u32,
     pub(super) redaction_categories: Vec<String>,
+    pub(super) read_cache: std::collections::BTreeMap<(String, usize, Option<usize>), String>,
 }
 
 impl WriterState {
@@ -147,6 +154,7 @@ impl WriterState {
             last_verify_output: None,
             redaction_hits: 0,
             redaction_categories: Vec::new(),
+            read_cache: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -383,6 +391,8 @@ fn prepare_writer_session<'a>(
             &canon_wt,
             &normalized_owned,
             &cfg.reference_files,
+            cfg.reference_files_max_count,
+            cfg.reference_files_max_bytes,
             cfg.outbound_secret_policy,
             &mut state.redaction_hits,
             &mut state.redaction_categories,
@@ -884,16 +894,19 @@ fn pack_reference_snapshots(
     canon_wt: &Path,
     normalized_owned: &[String],
     reference_files: &[String],
+    max_count: usize,
+    max_total_bytes: usize,
     policy: OutboundSecretPolicy,
     redaction_hits: &mut u32,
     redaction_categories: &mut Vec<String>,
 ) -> String {
+    let max_per_file = MAX_REFERENCE_FILE_BYTES.min(max_total_bytes);
     let mut seen = std::collections::BTreeSet::new();
     let mut out = String::new();
     let mut total_bytes = 0usize;
     let mut count = 0usize;
     for raw in reference_files {
-        if count >= 8 {
+        if count >= max_count {
             break;
         }
         let Ok(norm) = crate::worktree::normalize_owned_path(raw) else {
@@ -920,8 +933,8 @@ fn pack_reference_snapshots(
         let Ok(content) = String::from_utf8(bytes) else {
             continue;
         };
-        if content.len() > MAX_REFERENCE_FILE_BYTES
-            || total_bytes.saturating_add(content.len()) > MAX_REFERENCE_TOTAL_BYTES
+        if content.len() > max_per_file
+            || total_bytes.saturating_add(content.len()) > max_total_bytes
         {
             continue;
         }

@@ -323,7 +323,7 @@ impl PoolScheduler {
             let (scoped, global) = ledger
                 .load_scoped_slot_observations(
                     &ctx.profile_key,
-                    self.online_policy.window_size,
+                    self.effective_online_policy().window_size,
                     None,
                 )
                 .unwrap_or_default();
@@ -383,7 +383,7 @@ impl PoolScheduler {
             &map_observations(routing.global_obs.get(&ep.id)),
             &to_health_snapshot(routing.health.get(&ep.id)),
             routing.now_ms,
-            &self.online_policy,
+            &self.effective_online_policy(),
         )
         .with_max_output_tokens(ep.max_output_tokens);
         OnlineSlotCandidate {
@@ -417,7 +417,7 @@ impl PoolScheduler {
             &map_observations(routing.global_obs.get(slot_id)),
             &to_health_snapshot(routing.health.get(slot_id)),
             routing.now_ms,
-            &self.online_policy,
+            &self.effective_online_policy(),
         )
         .with_max_output_tokens(acc.max_output_tokens);
         OnlineSlotCandidate {
@@ -491,7 +491,7 @@ impl PoolScheduler {
                     to_online_tier(self.config.policy.max_cost_tier),
                     routing.budget_ctx.as_ref(),
                     routing.total_dispatches,
-                    &self.online_policy,
+                    &self.effective_online_policy(),
                 )
             });
         let demoted_by_id: BTreeMap<String, bool> = cands

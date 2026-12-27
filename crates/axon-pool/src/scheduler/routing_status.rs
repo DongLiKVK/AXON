@@ -113,11 +113,12 @@ impl PoolScheduler {
             return Ok(0);
         }
 
+        let online_policy = self.effective_online_policy();
         let (health, observations) = {
             let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             let health = ledger.load_slot_health()?;
             let obs = ledger
-                .load_slot_observations(self.online_policy.window_size, None)
+                .load_slot_observations(online_policy.window_size, None)
                 .unwrap_or_default();
             (health, obs)
         };
@@ -143,7 +144,7 @@ impl PoolScheduler {
                 &samples,
                 &hs,
                 now_ms,
-                &self.online_policy,
+                &self.effective_online_policy(),
             );
             if profile.capability_demoted {
                 continue;
@@ -199,10 +200,11 @@ impl PoolScheduler {
         if probe_cli {
             let _ = self.probe_cli_if_needed(true, &AtomicBool::new(false));
         }
+        let online_policy = self.effective_online_policy();
         let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         let health = ledger.load_slot_health()?;
         let observations = ledger
-            .load_slot_observations(self.online_policy.window_size, None)
+            .load_slot_observations(online_policy.window_size, None)
             .unwrap_or_default();
         let summary = ledger.summary_counts()?;
         drop(ledger);
@@ -217,7 +219,7 @@ impl PoolScheduler {
                     to_online_tier(self.config.policy.max_cost_tier),
                     None,
                     summary.total_dispatches,
-                    &self.online_policy,
+                    &online_policy,
                 )
             });
 
@@ -301,7 +303,7 @@ impl PoolScheduler {
                 &samples,
                 &hs,
                 now_ms,
-                &self.online_policy,
+                &self.effective_online_policy(),
             )
             .with_max_output_tokens(ep.max_output_tokens);
             online_cands.push(OnlineSlotCandidate {
@@ -379,7 +381,7 @@ impl PoolScheduler {
                 &map_observations(observations.get(&slot_id)),
                 &to_health_snapshot(slot_health),
                 now_ms,
-                &self.online_policy,
+                &self.effective_online_policy(),
             )
             .with_max_output_tokens(acc.max_output_tokens);
             cli_accounts.push(CliSlotStatus {

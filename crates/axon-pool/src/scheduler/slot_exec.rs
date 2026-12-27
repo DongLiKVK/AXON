@@ -117,12 +117,16 @@ impl PoolScheduler {
             } else {
                 "transient_error"
             };
-            let cooldown_ms = crate::scheduler_writer_policy::compute_fast_timeout_cooldown_ms(
-                long_cooldown,
-                reason,
-                prev_failures,
-                !long_cooldown && !is_rate_limit && acc_max_conc > 1,
-            );
+            let active_profile = self.active_policy_profile();
+            let cooldown_ms =
+                crate::scheduler_writer_policy::compute_fast_timeout_cooldown_ms_with_bounds(
+                    long_cooldown,
+                    reason,
+                    prev_failures,
+                    !long_cooldown && !is_rate_limit && acc_max_conc > 1,
+                    active_profile.cooldown_base_ms,
+                    active_profile.cooldown_max_ms,
+                );
             let until_ms = if cooldown_ms == 0 {
                 0
             } else {

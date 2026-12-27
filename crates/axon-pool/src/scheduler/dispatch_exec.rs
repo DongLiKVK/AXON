@@ -176,11 +176,12 @@ impl PoolScheduler {
         profile_key: &str,
         budget: Option<&DispatchBudgetSpec>,
     ) -> Result<RoutingLedgerSnapshot, PoolError> {
+        let online_policy = self.effective_online_policy();
         let (health, scoped_obs, global_obs, total_dispatches, budget_ctx) = {
             let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             let health = ledger.load_slot_health()?;
             let (scoped, global) = ledger
-                .load_scoped_slot_observations(profile_key, self.online_policy.window_size, None)
+                .load_scoped_slot_observations(profile_key, online_policy.window_size, None)
                 .unwrap_or_default();
             let total = ledger
                 .summary_counts()
@@ -240,7 +241,7 @@ impl PoolScheduler {
                 &map_observations(snapshot.global_obs.get(&ep.id)),
                 &to_health_snapshot(snapshot.health.get(&ep.id)),
                 now_ms,
-                &self.online_policy,
+                &self.effective_online_policy(),
             )
             .with_max_output_tokens(ep.max_output_tokens);
             pool.cands.push(OnlineSlotCandidate {
@@ -297,7 +298,7 @@ impl PoolScheduler {
                 &map_observations(snapshot.global_obs.get(&slot_id)),
                 &to_health_snapshot(snapshot.health.get(&slot_id)),
                 now_ms,
-                &self.online_policy,
+                &self.effective_online_policy(),
             )
             .with_max_output_tokens(acc.max_output_tokens);
             pool.cands.push(OnlineSlotCandidate {
@@ -472,7 +473,7 @@ impl PoolScheduler {
                     to_online_tier(self.config.policy.max_cost_tier),
                     snapshot.budget_ctx.as_ref(),
                     snapshot.total_dispatches,
-                    &self.online_policy,
+                    &self.effective_online_policy(),
                 )
             });
         let cands = std::mem::take(&mut pool.cands);

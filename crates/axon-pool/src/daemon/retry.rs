@@ -294,7 +294,14 @@ pub(super) fn tool_retry(args: &Value, state: &Arc<DaemonState>) -> Result<Value
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(fallback_err.as_str());
-    let folded_error = if let Some(ref folder) = state.hooks.output_folder {
+    let should_fold = state
+        .policy_profile
+        .snapshot()
+        .profile
+        .should_fold_output(raw_failure);
+    let folded_error = if !should_fold {
+        raw_failure.to_string()
+    } else if let Some(ref folder) = state.hooks.output_folder {
         folder(raw_failure, meta.verify_command.as_deref())
     } else {
         fold_failure_output_fallback(raw_failure, meta.verify_command.as_deref())

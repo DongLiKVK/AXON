@@ -636,6 +636,7 @@ fn prepare_daemon(
     }
     let secret_store = Arc::clone(scheduler.secret_store());
 
+    let policy_profile = Arc::clone(scheduler.policy_profile_store());
     let state = Arc::new(DaemonState {
         scheduler: RwLock::new(scheduler),
         config_path: opts.config_path,
@@ -656,7 +657,7 @@ fn prepare_daemon(
         worktree_pool,
         merge_queues,
         missions: Arc::new(crate::mission::MissionManager::new()),
-        policy_profile: Arc::new(crate::policy_profile::PolicyProfileStore::new()),
+        policy_profile,
         startup_reaped_worktrees,
         shutdown: Arc::new(AtomicBool::new(false)),
         in_flight_http: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -773,6 +774,7 @@ fn reload_daemon_scheduler(
         .map_err(|e| format!("重建调度器失败: {e}"))?
         .with_scheduling_mode(old.scheduling_mode())
         .with_online_policy(old.online_policy().clone())
+        .with_policy_profile(Arc::clone(&state.policy_profile))
         .with_secret_store(Arc::clone(&state.secret_store));
     new_sched.inherit_runtime_state_from(&old);
     if new_sched.config().policy.host_guard_enabled {

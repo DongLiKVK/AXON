@@ -8,7 +8,7 @@ use crate::ledger::{DispatchFinish, StageTimings};
 use crate::scheduler::SlotNotifyGuard;
 use crate::scheduler_writer_policy::{
     CooldownAction, FailoverDirective, build_attempt_id, build_http_writer_config,
-    decide_http_writer_failure, extract_cost_visibility, format_route_summary,
+    decide_http_writer_failure_with_cooldown, extract_cost_visibility, format_route_summary,
 };
 
 fn apply_http_receipt_reconciliation(
@@ -265,8 +265,13 @@ impl PoolScheduler {
                 .unwrap_or(DEFAULT_VERIFY_TIMEOUT_MS),
             self.config.policy.outbound_secret_policy,
         );
+        let active_profile = self.active_policy_profile();
+        let (ref_max_count, ref_max_bytes) = active_profile.reference_file_limits();
         hw_cfg.cargo_target_dir = ctx.req.cargo_target_dir.clone();
         hw_cfg.reference_files = ctx.req.reference_files.clone();
+        hw_cfg.reference_files_max_count = ref_max_count;
+        hw_cfg.reference_files_max_bytes = ref_max_bytes;
+        hw_cfg.read_delta_enabled = active_profile.read_delta_enabled;
         hw_cfg.reasoning_effort = ep.reasoning_effort.clone();
         let call = run_http_tool_writer(
             &ep.base_url,
@@ -429,14 +434,11 @@ impl PoolScheduler {
                 .ok()
                 .and_then(|m| m.get(&ep.id).map(|h| h.consecutive_failures))
                 .unwrap_or(0);
-            let mut decision = decide_http_writer_failure(
-                werr.failure_reason,
-                &werr.error,
-                werr.mutated_worktree,
-                ctx.effective_ltask.is_some(),
-                werr.failure_signature.as_deref(),
-                prev_failures,
-                route.event_tag,
+            let active_profile = self.active_policy_profile();
+            let mut decision = decide_http_writer_failure_with_cooldown(
+                werr.failure_reason, &werr.error, werr.mutated_worktree,
+                ctx.effective_ltask.is_some(), werr.failure_signature.as_deref(), prev_failures,
+                route.event_tag, active_profile.cooldown_base_ms, active_profile.cooldown_max_ms,
             );
             let reconciled = verdict_override.then(|| {
                 apply_http_receipt_reconciliation(

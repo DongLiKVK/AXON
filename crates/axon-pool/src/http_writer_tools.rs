@@ -239,19 +239,32 @@ pub(super) fn dispatch_tool_call(
     };
 
     match call.function.name.as_str() {
-        "read_file" => Ok(handle_read_file(
-            canon_wt,
-            &args,
-            cfg.outbound_secret_policy,
-            &mut state.redaction_hits,
-            &mut state.redaction_categories,
-        )),
+        "read_file" => {
+            let res = handle_read_file(
+                canon_wt,
+                &args,
+                cfg.outbound_secret_policy,
+                &mut state.redaction_hits,
+                &mut state.redaction_categories,
+            );
+            Ok(apply_read_delta_cache(
+                res,
+                &args,
+                cfg.read_delta_enabled,
+                &mut state.read_cache,
+            ))
+        }
         "edit_file" => {
             let res = handle_edit_file(canon_wt, normalized_owned, &args);
             if res.get("ok").and_then(Value::as_bool) == Some(true) {
                 state.edits_applied += 1;
                 state.mutated_worktree = true;
                 state.dirty_since_last_verify = true;
+                if let Some(edited) = res.get("path").and_then(Value::as_str) {
+                    state.read_cache.retain(|(p, _, _), _| p != edited);
+                } else {
+                    state.read_cache.clear();
+                }
             }
             Ok(res)
         }
@@ -319,6 +332,43 @@ pub(super) fn dispatch_tool_call(
             "error": format!("unknown tool `{other}`")
         })),
     }
+}
+
+pub(super) fn apply_read_delta_cache(
+    res: Value,
+    args: &Value,
+    read_delta_enabled: bool,
+    cache: &mut std::collections::BTreeMap<(String, usize, Option<usize>), String>,
+) -> Value {
+    if !read_delta_enabled || res.get("ok").and_then(Value::as_bool) != Some(true) {
+        return res;
+    }
+    let Some(path) = res.get("path").and_then(Value::as_str) else {
+        return res;
+    };
+    let Some(content) = res.get("content").and_then(Value::as_str) else {
+        return res;
+    };
+    let start_line = res.get("startLine").and_then(Value::as_u64).unwrap_or(1) as usize;
+    let req_end = args.get("end_line").and_then(Value::as_u64).map(|v| v as usize);
+    let end_line = res.get("endLine").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let digest = super::sha256_hex(content.as_bytes());
+    let key = (path.to_string(), start_line, req_end);
+    if cache.get(&key).is_some_and(|prev| prev == &digest) {
+        return json!({
+            "ok": true,
+            "path": path,
+            "startLine": start_line,
+            "endLine": end_line,
+            "totalLines": res.get("totalLines").and_then(Value::as_u64).unwrap_or(0),
+            "truncated": false,
+            "delta": true,
+            "sha256": digest,
+            "content": format!("[read_delta: unchanged {path}:{start_line}-{end_line} sha256={}]", &digest[..digest.len().min(12)])
+        });
+    }
+    cache.insert(key, digest);
+    res
 }
 
 pub(super) fn handle_read_file(
@@ -744,4 +794,85 @@ fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
     tmp.persist(target)
         .map_err(|e| format!("failed to persist file: {}", e.error))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod delta_and_ref_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn read_delta_cache_stubs_unchanged_reads_and_respects_disable_flag() {
+        let mut cache = std::collections::BTreeMap::new();
+        let args = json!({"path": "a.rs", "start_line": 1, "end_line": 5});
+        let raw = json!({
+            "ok": true,
+            "path": "a.rs",
+            "startLine": 1,
+            "endLine": 2,
+            "totalLines": 2,
+            "truncated": false,
+            "content": "fn a() {}\nfn b() {}\n"
+        });
+
+        let first = apply_read_delta_cache(raw.clone(), &args, true, &mut cache);
+        assert_eq!(first.get("delta"), None);
+        assert_eq!(first["content"], raw["content"]);
+
+        let second = apply_read_delta_cache(raw.clone(), &args, true, &mut cache);
+        assert_eq!(second["delta"], json!(true));
+        assert!(
+            second["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[read_delta: unchanged a.rs:1-2 sha256=")
+        );
+
+        let disabled = apply_read_delta_cache(raw.clone(), &args, false, &mut cache);
+        assert_eq!(disabled.get("delta"), None);
+        assert_eq!(disabled["content"], raw["content"]);
+
+        cache.retain(|(p, _, _), _| p != "a.rs");
+        let after_invalidation = apply_read_delta_cache(raw.clone(), &args, true, &mut cache);
+        assert_eq!(after_invalidation.get("delta"), None);
+        assert_eq!(after_invalidation["content"], raw["content"]);
+    }
+
+    #[test]
+    fn pack_reference_snapshots_enforces_dynamic_count_and_byte_limits() {
+        let dir = TempDir::new().unwrap();
+        let canon = dir.path().canonicalize().unwrap();
+        fs::write(canon.join("r1.rs"), "pub fn r1() {}\n").unwrap();
+        fs::write(canon.join("r2.rs"), "pub fn r2() {}\n").unwrap();
+        fs::write(canon.join("r3.rs"), "pub fn r3() {}\n").unwrap();
+        let refs = vec!["r1.rs".into(), "r2.rs".into(), "r3.rs".into()];
+        let mut hits = 0u32;
+        let mut cats = Vec::new();
+
+        let capped_count = super::super::pack_reference_snapshots(
+            &canon,
+            &[],
+            &refs,
+            1,
+            4096,
+            OutboundSecretPolicy::Block,
+            &mut hits,
+            &mut cats,
+        );
+        assert!(capped_count.contains("[REF] r1.rs"));
+        assert!(!capped_count.contains("[REF] r2.rs"));
+
+        let capped_bytes = super::super::pack_reference_snapshots(
+            &canon,
+            &[],
+            &refs,
+            8,
+            20,
+            OutboundSecretPolicy::Block,
+            &mut hits,
+            &mut cats,
+        );
+        assert!(capped_bytes.contains("[REF] r1.rs"));
+        assert!(!capped_bytes.contains("[REF] r2.rs"));
+    }
 }

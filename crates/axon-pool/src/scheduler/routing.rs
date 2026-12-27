@@ -31,11 +31,12 @@ impl PoolScheduler {
     ) -> OnlineRoutingDecision {
         let ceiling = req.max_cost_tier.min(self.config.policy.max_cost_tier);
         let profile_key = req.effective_task_profile_key(TASK_PROFILE_READONLY);
+        let online_policy = self.effective_online_policy();
         let (health, scoped_obs, global_obs, total_dispatches, budget_ctx) = {
             let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             let health = ledger.load_slot_health().unwrap_or_default();
             let (scoped, global) = ledger
-                .load_scoped_slot_observations(&profile_key, self.online_policy.window_size, None)
+                .load_scoped_slot_observations(&profile_key, online_policy.window_size, None)
                 .unwrap_or_default();
             let total = ledger
                 .summary_counts()
@@ -73,7 +74,7 @@ impl PoolScheduler {
                 &global_samples,
                 &hs,
                 now_ms,
-                &self.online_policy,
+                &online_policy,
             )
             .with_max_output_tokens(ep.max_output_tokens);
             cands.push(OnlineSlotCandidate {
@@ -88,7 +89,7 @@ impl PoolScheduler {
             to_online_tier(self.config.policy.max_cost_tier),
             budget_ctx.as_ref(),
             total_dispatches,
-            &self.online_policy,
+            &online_policy,
         )
     }
 
@@ -568,12 +569,13 @@ impl PoolScheduler {
         now_ms: u64,
         health: &'a BTreeMap<String, SlotHealth>,
     ) -> impl Fn(&str, OnlineCostTier, i32) -> (bool, bool) + 'a {
+        let online_policy = self.effective_online_policy();
         let profile_key = req.effective_task_profile_key();
         let (scoped, global) = self
             .ledger
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .load_scoped_slot_observations(&profile_key, self.online_policy.window_size, None)
+            .load_scoped_slot_observations(&profile_key, online_policy.window_size, None)
             .unwrap_or_default();
         move |sid, tier, rank| {
             if self.scheduling_mode != PoolSchedulingMode::OnlineFeedback {
@@ -589,7 +591,7 @@ impl PoolScheduler {
                 &map_observations(gl),
                 &to_health_snapshot(hs),
                 now_ms,
-                &self.online_policy,
+                &online_policy,
             );
             let soft = crate::scheduler_writer_policy::evaluate_writer_slot_efficiency(
                 &prof,

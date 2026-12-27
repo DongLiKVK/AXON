@@ -527,9 +527,11 @@ impl PoolScheduler {
             .ok()
             .and_then(|m| m.get(&ep.id).map(|h| h.consecutive_failures))
             .unwrap_or(0);
-        let cooldown_ms = BASE_COOLDOWN_MS
+        let active_profile = self.active_policy_profile();
+        let cooldown_ms = active_profile
+            .cooldown_base_ms
             .saturating_mul(1u64 << prev_failures.min(5))
-            .min(MAX_COOLDOWN_MS);
+            .min(active_profile.cooldown_max_ms.max(active_profile.cooldown_base_ms));
         let _ = ledger.record_slot_failure(
             &ep.id,
             "empty_output",
@@ -676,12 +678,15 @@ impl PoolScheduler {
                 .ok()
                 .and_then(|m| m.get(&ep.id).map(|h| h.consecutive_failures))
                 .unwrap_or(0);
-            let cooldown_ms = crate::scheduler_writer_policy::compute_error_cooldown_ms(
+            let active_profile = self.active_policy_profile();
+            let cooldown_ms = crate::scheduler_writer_policy::compute_error_cooldown_ms_with_bounds(
                 &err,
                 is_auth,
                 failure_reason,
                 prev_failures,
                 false,
+                active_profile.cooldown_base_ms,
+                active_profile.cooldown_max_ms,
             );
             let _ = ledger.record_slot_failure(
                 &ep.id,

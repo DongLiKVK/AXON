@@ -297,7 +297,7 @@ impl PoolScheduler {
                 &map_observations(snapshot.global_obs.get(&slot_id)),
                 &to_health_snapshot(snapshot.health.get(&slot_id)),
                 now_ms,
-                &self.online_policy,
+                &self.effective_online_policy(),
             )
             .with_max_output_tokens(acc.max_output_tokens);
             online_cands.push(OnlineSlotCandidate {
@@ -315,7 +315,7 @@ impl PoolScheduler {
             to_online_tier(self.config.policy.max_cost_tier),
             snapshot.budget_ctx.as_ref(),
             snapshot.total_dispatches,
-            &self.online_policy,
+            &self.effective_online_policy(),
         );
         decision
             .ranked

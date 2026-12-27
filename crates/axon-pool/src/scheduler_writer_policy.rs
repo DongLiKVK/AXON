@@ -293,6 +293,7 @@ pub fn build_http_writer_config(
         cargo_target_dir: None,
         reference_files: Vec::new(),
         reasoning_effort: None,
+        ..HttpWriterConfig::default()
     }
 }
 
@@ -438,6 +439,26 @@ pub fn compute_error_cooldown_ms(
     prev_failures: u32,
     is_cli: bool,
 ) -> u64 {
+    compute_error_cooldown_ms_with_bounds(
+        err,
+        is_auth,
+        failure_reason,
+        prev_failures,
+        is_cli,
+        BASE_COOLDOWN_MS,
+        MAX_COOLDOWN_MS,
+    )
+}
+
+pub fn compute_error_cooldown_ms_with_bounds(
+    err: &PoolError,
+    is_auth: bool,
+    failure_reason: &str,
+    prev_failures: u32,
+    is_cli: bool,
+    base_cooldown_ms: u64,
+    max_cooldown_ms: u64,
+) -> u64 {
     if let Some(ms) = crate::retry_after::extract_retry_after_ms(err) {
         return ms;
     }
@@ -446,7 +467,14 @@ pub fn compute_error_cooldown_ms(
     {
         return crate::retry_after::DEAD_MODEL_COOLDOWN_MS;
     }
-    compute_fast_timeout_cooldown_ms(is_auth, failure_reason, prev_failures, is_cli)
+    compute_fast_timeout_cooldown_ms_with_bounds(
+        is_auth,
+        failure_reason,
+        prev_failures,
+        is_cli,
+        base_cooldown_ms,
+        max_cooldown_ms,
+    )
 }
 
 /// Compute slot cooldown with fast 2-consecutive-timeout tripping and exponential backoff.
@@ -460,35 +488,79 @@ pub fn compute_fast_timeout_cooldown_ms(
     prev_failures: u32,
     is_multi_conc_cli: bool,
 ) -> u64 {
+    compute_fast_timeout_cooldown_ms_with_bounds(
+        is_auth,
+        failure_reason,
+        prev_failures,
+        is_multi_conc_cli,
+        BASE_COOLDOWN_MS,
+        MAX_COOLDOWN_MS,
+    )
+}
+
+pub fn compute_fast_timeout_cooldown_ms_with_bounds(
+    is_auth: bool,
+    failure_reason: &str,
+    prev_failures: u32,
+    is_multi_conc_cli: bool,
+    base_cooldown_ms: u64,
+    max_cooldown_ms: u64,
+) -> u64 {
+    let max_ms = max_cooldown_ms.max(base_cooldown_ms);
     if failure_reason == "timeout" {
         if prev_failures == 0 {
             if is_multi_conc_cli {
                 0
             } else {
-                BASE_COOLDOWN_MS
+                base_cooldown_ms
             }
         } else {
             FAST_TIMEOUT_COOLDOWN_MS
+                .max(base_cooldown_ms)
                 .saturating_mul(1u64 << (prev_failures - 1).min(3))
-                .min(MAX_COOLDOWN_MS)
+                .min(max_ms)
         }
     } else {
-        compute_slot_cooldown_ms(is_auth, failure_reason, prev_failures)
+        compute_slot_cooldown_ms_with_bounds(
+            is_auth,
+            failure_reason,
+            prev_failures,
+            base_cooldown_ms,
+            max_ms,
+        )
     }
 }
 
 /// Compute the slot cooldown duration in milliseconds after a non-capability failure.
 pub fn compute_slot_cooldown_ms(is_auth: bool, failure_reason: &str, prev_failures: u32) -> u64 {
+    compute_slot_cooldown_ms_with_bounds(
+        is_auth,
+        failure_reason,
+        prev_failures,
+        BASE_COOLDOWN_MS,
+        MAX_COOLDOWN_MS,
+    )
+}
+
+pub fn compute_slot_cooldown_ms_with_bounds(
+    is_auth: bool,
+    failure_reason: &str,
+    prev_failures: u32,
+    base_cooldown_ms: u64,
+    max_cooldown_ms: u64,
+) -> u64 {
+    let max_ms = max_cooldown_ms.max(base_cooldown_ms);
     if is_auth {
         AUTH_COOLDOWN_MS
     } else if failure_reason == "rate_limited_429" {
         RATE_LIMIT_BASE_COOLDOWN_MS
+            .max(base_cooldown_ms)
             .saturating_mul(1u64 << prev_failures.min(4))
-            .min(MAX_COOLDOWN_MS)
+            .min(max_ms)
     } else {
-        BASE_COOLDOWN_MS
+        base_cooldown_ms
             .saturating_mul(1u64 << prev_failures.min(5))
-            .min(MAX_COOLDOWN_MS)
+            .min(max_ms)
     }
 }
 
@@ -527,6 +599,31 @@ pub fn decide_http_writer_failure(
     failure_signature: Option<&str>,
     prev_failures: u32,
     route_event_tag: &str,
+) -> HttpWriterFailureDecision {
+    decide_http_writer_failure_with_cooldown(
+        werr_failure_reason,
+        werr_error,
+        mutated_worktree,
+        has_logical_task,
+        failure_signature,
+        prev_failures,
+        route_event_tag,
+        BASE_COOLDOWN_MS,
+        MAX_COOLDOWN_MS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn decide_http_writer_failure_with_cooldown(
+    werr_failure_reason: &'static str,
+    werr_error: &PoolError,
+    mutated_worktree: bool,
+    has_logical_task: bool,
+    failure_signature: Option<&str>,
+    prev_failures: u32,
+    route_event_tag: &str,
+    base_cooldown_ms: u64,
+    max_cooldown_ms: u64,
 ) -> HttpWriterFailureDecision {
     let is_capability = is_http_capability_failure(werr_failure_reason);
     let (status_label, err_code, is_auth, base_fc, base_fr) = classify_error(werr_error);
@@ -585,12 +682,14 @@ pub fn decide_http_writer_failure(
 
     let cooldown = if !is_capability && status_label != "cancelled" {
         CooldownAction::ApplyCooldown {
-            cooldown_ms: compute_error_cooldown_ms(
+            cooldown_ms: compute_error_cooldown_ms_with_bounds(
                 werr_error,
                 is_auth,
                 failure_reason,
                 prev_failures,
                 false,
+                base_cooldown_ms,
+                max_cooldown_ms,
             ),
         }
     } else {

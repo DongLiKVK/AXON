@@ -81,6 +81,57 @@ fn normalize_opt_text(value: Option<String>) -> Option<String> {
 }
 
 impl PolicyProfile {
+    /// Return `(max_count, max_total_bytes)` limits for `referenceFiles` snapshots.
+    pub fn reference_file_limits(&self) -> (usize, usize) {
+        (
+            self.reference_files_max_count as usize,
+            self.reference_files_max_bytes as usize,
+        )
+    }
+
+    /// Map this profile onto a live `OnlineRoutingPolicy` without mutating unrelated fields.
+    ///
+    /// At default values (`tailP95WindowMinSamples=5`, `tailP95DegradeRatio=1.5`,
+    /// `recoveryProbeInterval=20`), every mapped field equals `base` identically.
+    pub fn apply_to_online_policy(
+        &self,
+        base: &axon_router::OnlineRoutingPolicy,
+    ) -> axon_router::OnlineRoutingPolicy {
+        let mut out = base.clone();
+        out.min_samples_for_tail_penalty = self.tail_p95_window_min_samples as usize;
+        out.tail_recovery_probe_every_n_dispatches = self.recovery_probe_interval;
+        let scaled_threshold = (base.tail_latency_p95_threshold_ms as f64)
+            * (self.tail_p95_degrade_ratio / 1.5);
+        if scaled_threshold.is_finite() {
+            out.tail_latency_p95_threshold_ms =
+                scaled_threshold.round().clamp(5_000.0, 120_000.0) as u64;
+        }
+        out
+    }
+
+    /// Compute the effective byte budget for auto-packed `contextSymbols`.
+    ///
+    /// Explicit caller budgets always take precedence (clamped). When omitted,
+    /// `symbolPackBudgetRatio` scales `DEFAULT_CONTEXT_BUDGET_BYTES` relative to `0.45`.
+    pub fn effective_symbol_pack_budget(&self, explicit_budget: Option<usize>) -> usize {
+        if let Some(explicit) = explicit_budget {
+            return crate::context_pack::clamp_context_budget_bytes(explicit);
+        }
+        let default_bytes = crate::context_pack::DEFAULT_CONTEXT_BUDGET_BYTES as f64;
+        let scaled = (default_bytes * (self.symbol_pack_budget_ratio / 0.45)).round();
+        let bytes = if scaled.is_finite() && scaled > 0.0 {
+            scaled as usize
+        } else {
+            crate::context_pack::DEFAULT_CONTEXT_BUDGET_BYTES
+        };
+        crate::context_pack::clamp_context_budget_bytes(bytes)
+    }
+
+    /// Return `true` when diagnostic output meets the configured line threshold for folding.
+    pub fn should_fold_output(&self, raw: &str) -> bool {
+        raw.lines().count() >= self.output_fold_min_lines as usize
+    }
+
     /// Validate all parameter bounds, finiteness, and cross-field constraints.
     pub fn validate(&self) -> Result<(), String> {
         let mut errors = Vec::new();

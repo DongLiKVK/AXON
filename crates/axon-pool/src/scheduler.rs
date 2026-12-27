@@ -63,6 +63,7 @@ pub struct PoolScheduler {
     pub(crate) secret_store: Arc<crate::secrets::SecretStore>,
     pub(crate) scheduling_mode: PoolSchedulingMode,
     pub(crate) online_policy: OnlineRoutingPolicy,
+    pub(crate) policy_profile: Arc<crate::policy_profile::PolicyProfileStore>,
     pub(crate) host_guard: Mutex<HostGuard>,
     pub(super) admission_lock: Mutex<()>,
     pub(crate) adaptive_admission: crate::adaptive_admission::AdaptiveAdmissionController,
@@ -158,6 +159,7 @@ impl PoolScheduler {
                 speed_first,
                 ..OnlineRoutingPolicy::default()
             },
+            policy_profile: Arc::new(crate::policy_profile::PolicyProfileStore::new()),
             host_guard,
             admission_lock: Mutex::new(()),
             adaptive_admission: crate::adaptive_admission::AdaptiveAdmissionController::new(),
@@ -176,6 +178,31 @@ impl PoolScheduler {
     pub fn with_online_policy(mut self, policy: OnlineRoutingPolicy) -> Self {
         self.online_policy = policy;
         self
+    }
+
+    /// Attach a shared runtime `PolicyProfileStore` so hot-reloads take immediate effect.
+    pub fn with_policy_profile(
+        mut self,
+        store: Arc<crate::policy_profile::PolicyProfileStore>,
+    ) -> Self {
+        self.policy_profile = store;
+        self
+    }
+
+    /// Return the shared runtime `PolicyProfileStore`.
+    pub fn policy_profile_store(&self) -> &Arc<crate::policy_profile::PolicyProfileStore> {
+        &self.policy_profile
+    }
+
+    /// Return a cloned snapshot of the currently active runtime `PolicyProfile`.
+    pub fn active_policy_profile(&self) -> crate::policy_profile::PolicyProfile {
+        self.policy_profile.snapshot().profile
+    }
+
+    /// Return the effective `OnlineRoutingPolicy` overlaid with the active runtime `PolicyProfile`.
+    pub fn effective_online_policy(&self) -> OnlineRoutingPolicy {
+        let profile = self.policy_profile.snapshot().profile;
+        profile.apply_to_online_policy(&self.online_policy)
     }
 
     /// Sweep abandoned writer worktrees under `worktree_dir` via the unified store ledger.

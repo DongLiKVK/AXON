@@ -185,16 +185,16 @@ fn parse_common_dispatch_args(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .and_then(|s| Path::new(s).canonicalize().ok());
+    let active_policy = state.policy_profile.snapshot().profile;
     let mut reference_files = parse_string_array(args, "referenceFiles");
-    reference_files.truncate(8);
+    reference_files.truncate(active_policy.reference_files_max_count as usize);
     let mut context_symbols = parse_string_array(args, "contextSymbols");
     context_symbols.truncate(32);
-    let context_budget_bytes = args
-        .get("contextBudgetBytes")
-        .and_then(Value::as_u64)
-        .map_or(crate::context_pack::DEFAULT_CONTEXT_BUDGET_BYTES, |v| {
-            crate::context_pack::clamp_context_budget_bytes(v as usize)
-        });
+    let context_budget_bytes = active_policy.effective_symbol_pack_budget(
+        args.get("contextBudgetBytes")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize),
+    );
     let race = match args.get("race") {
         None | Some(Value::Null) => 1usize,
         Some(v) => v
@@ -695,26 +695,18 @@ fn dispatch_writer(
         && let Some(hedge_ms) = dispatch_race::resolve_effective_hedge_ms(
             common.hedge_after_ms,
             common.requested_tier,
-            state.scheduler().config().policy.default_hedge_after_ms,
+            state.scheduler().config().policy.default_hedge_after_ms
+                .or_else(|| Some(state.policy_profile.snapshot().profile.hedge_delay_ms)),
             common.race,
             writer_req.slot_id.as_deref(),
         )
     {
-        return dispatch_race::run_hedged_writer_dispatch(
-            state,
-            dispatch_race::HedgeLaunchCtx {
-                parent_job_id: job_id,
-                base_req: writer_req,
-                repo_root: cfg.repo_root,
-                keep_worktree: cfg.keep_worktree,
-                keep_failed_worktree: cfg.keep_failed_worktree,
-                overlay_uncommitted: cfg.overlay_uncommitted,
-                retry_meta,
-                hedge_after_ms: hedge_ms,
-                is_async: common.is_async,
-                context_pack_bytes,
-            },
-        );
+        return dispatch_race::run_hedged_writer_dispatch(state, dispatch_race::HedgeLaunchCtx {
+            parent_job_id: job_id, base_req: writer_req, repo_root: cfg.repo_root,
+            keep_worktree: cfg.keep_worktree, keep_failed_worktree: cfg.keep_failed_worktree,
+            overlay_uncommitted: cfg.overlay_uncommitted, retry_meta,
+            hedge_after_ms: hedge_ms, is_async: common.is_async, context_pack_bytes,
+        });
     }
     launch_single_writer(
         state,
