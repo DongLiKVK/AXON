@@ -1180,7 +1180,225 @@ export function evaluatePolicyEvolution({
   }
 }
 
-// 6. CLI Entrypoint
+// 6. Daemon Apply / Rollback Control Plane Client
+
+function normalizeDaemonUrl(daemonUrl) {
+  if (!isNonEmptyString(daemonUrl)) {
+    throw makeCodedError('INVALID_DAEMON_URL', 'daemonUrl must be a non-empty string')
+  }
+  const trimmed = daemonUrl.trim().replace(/\/+$/, '')
+  let parsed
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw makeCodedError('INVALID_DAEMON_URL', `invalid daemonUrl: ${trimmed}`)
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw makeCodedError('INVALID_DAEMON_URL', `unsupported daemonUrl protocol: ${parsed.protocol}`)
+  }
+  return trimmed
+}
+
+function sanitizeToken(text, token) {
+  let out = String(text ?? '')
+  if (typeof token === 'string' && token.length > 0) {
+    out = out.split(token).join('[REDACTED]')
+    const trimmed = token.trim()
+    if (trimmed.length > 0 && trimmed !== token) {
+      out = out.split(trimmed).join('[REDACTED]')
+    }
+  }
+  return out
+}
+
+function buildDaemonHeaders(token) {
+  const headers = { 'Content-Type': 'application/json' }
+  if (isNonEmptyString(token)) {
+    headers.Authorization = `Bearer ${token.trim()}`
+  }
+  return headers
+}
+
+async function fetchDaemonJson({ url, method, headers, body, fetchImpl, timeoutMs, token, errorCode }) {
+  if (typeof fetchImpl !== 'function') {
+    throw makeCodedError('FETCH_UNAVAILABLE', 'fetch implementation is not available')
+  }
+  const controller = new AbortController()
+  const useTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+  const timer = useTimeout ? setTimeout(() => controller.abort(), timeoutMs) : null
+  let res
+  try {
+    res = await fetchImpl(url, {
+      method,
+      headers,
+      body,
+      signal: controller.signal,
+    })
+  } catch (err) {
+    const rawMsg = err?.name === 'AbortError' ? `request timed out after ${timeoutMs}ms` : (err?.message ?? String(err))
+    throw makeCodedError(errorCode, sanitizeToken(rawMsg, token))
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+  }
+
+  let rawText = ''
+  try {
+    rawText = await res.text()
+  } catch (err) {
+    throw makeCodedError(errorCode, `HTTP ${res.status}: failed to read response body (${sanitizeToken(err?.message ?? err, token)})`, {
+      status: res.status,
+    })
+  }
+
+  let data = null
+  if (rawText.trim().length > 0) {
+    try {
+      data = JSON.parse(rawText)
+    } catch {
+      data = null
+    }
+  }
+
+  if (!res.ok) {
+    const serverMsg =
+      (isPlainObject(data) && (isNonEmptyString(data.error) ? data.error : isNonEmptyString(data.message) ? data.message : null)) ??
+      (rawText.trim().length > 0 ? rawText.trim().slice(0, 300) : res.statusText || 'request failed')
+    throw makeCodedError(
+      errorCode,
+      `HTTP ${res.status}: ${sanitizeToken(serverMsg, token)}`,
+      { status: res.status }
+    )
+  }
+
+  if (!isPlainObject(data)) {
+    throw makeCodedError('DAEMON_INVALID_RESPONSE', `HTTP ${res.status}: daemon returned non-object JSON response`, {
+      status: res.status,
+    })
+  }
+
+  return { status: res.status, data }
+}
+
+export async function applyPolicyToDaemon({
+  daemonUrl,
+  profile,
+  token,
+  sourceCycleId,
+  reason,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 15000,
+} = {}) {
+  const base = normalizeDaemonUrl(daemonUrl)
+  const canonicalProfile = canonicalize(assertValidPolicy(profile))
+  const expectedSha = computePolicyId(canonicalProfile)
+
+  const payload = {
+    profile: canonicalProfile,
+    ...(isNonEmptyString(sourceCycleId) ? { sourceCycleId: sourceCycleId.trim() } : {}),
+    ...(isNonEmptyString(reason) ? { reason: reason.trim() } : {}),
+  }
+
+  const { status, data } = await fetchDaemonJson({
+    url: `${base}/api/policy-profile`,
+    method: 'PUT',
+    headers: buildDaemonHeaders(token),
+    body: JSON.stringify(payload),
+    fetchImpl,
+    timeoutMs,
+    token,
+    errorCode: 'DAEMON_APPLY_FAILED',
+  })
+
+  const actualSha = data?.active?.policySha256
+  if (!isSha256Hex(actualSha) || actualSha !== expectedSha) {
+    throw makeCodedError(
+      'DAEMON_POLICY_SHA_MISMATCH',
+      `daemon active policySha256 (${sanitizeToken(actualSha ?? 'missing', token)}) does not match expected (${expectedSha})`,
+      {
+        status,
+        expectedPolicySha256: expectedSha,
+        actualPolicySha256: actualSha ?? null,
+      }
+    )
+  }
+
+  return {
+    ok: true,
+    status,
+    previousPolicySha256: data.previousPolicySha256 ?? null,
+    policySha256: data.active.policySha256,
+    version: data.active.version ?? null,
+    canRollback: Boolean(data.active.canRollback),
+  }
+}
+
+export async function rollbackDaemonPolicy({
+  daemonUrl,
+  token,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 15000,
+} = {}) {
+  const base = normalizeDaemonUrl(daemonUrl)
+  const { status, data } = await fetchDaemonJson({
+    url: `${base}/api/policy-profile/rollback`,
+    method: 'POST',
+    headers: buildDaemonHeaders(token),
+    body: '{}',
+    fetchImpl,
+    timeoutMs,
+    token,
+    errorCode: 'DAEMON_ROLLBACK_FAILED',
+  })
+
+  return {
+    ok: true,
+    status,
+    rolledBackFromSha256: data.rolledBackFromSha256 ?? null,
+    policySha256: data?.active?.policySha256 ?? null,
+    version: data?.active?.version ?? null,
+    canRollback: Boolean(data?.active?.canRollback),
+  }
+}
+
+export function readDaemonToken({ tokenFile, tokenEnv } = {}) {
+  const hasFile = isNonEmptyString(tokenFile)
+  const hasEnv = isNonEmptyString(tokenEnv)
+  if (hasFile && hasEnv) {
+    throw makeCodedError('INVALID_TOKEN_CONFIG', 'specify only one of --daemon-token-file or --daemon-token-env')
+  }
+  if (hasFile) {
+    const filePath = tokenFile.trim()
+    if (!existsSync(filePath)) {
+      throw makeCodedError('FILE_NOT_FOUND', `daemon token file not found: ${filePath}`)
+    }
+    const raw = readFileSync(filePath, 'utf8')
+    let parsed = null
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      parsed = null
+    }
+    const token =
+      isPlainObject(parsed) && typeof parsed.controlToken === 'string'
+        ? parsed.controlToken.trim()
+        : raw.trim()
+    if (!token) {
+      throw makeCodedError('EMPTY_DAEMON_TOKEN', `daemon token file is empty: ${filePath}`)
+    }
+    return token
+  }
+  if (hasEnv) {
+    const envName = tokenEnv.trim()
+    const val = process.env[envName]
+    if (!isNonEmptyString(val)) {
+      throw makeCodedError('MISSING_DAEMON_TOKEN_ENV', `environment variable not set or empty: ${envName}`)
+    }
+    return val.trim()
+  }
+  return undefined
+}
+
+// 7. CLI Entrypoint
 
 function parseCliArgs(argv) {
   const flags = {}
@@ -1205,7 +1423,7 @@ function readJsonFile(filePath, label) {
   }
 }
 
-function runCli(argv) {
+async function runCli(argv) {
   const flags = parseCliArgs(argv)
   const trajectoriesPath = flags.trajectories
   const baselinePath = flags['baseline-policy']
@@ -1213,7 +1431,7 @@ function runCli(argv) {
   if (!isNonEmptyString(trajectoriesPath) || !isNonEmptyString(baselinePath) || !isNonEmptyString(candidatesPath)) {
     throw makeCodedError(
       'USAGE',
-      'Usage: node policy-evo.mjs --trajectories <path> --baseline-policy <path> --candidates <path> [--held-out <path>] [--out-dir <path>] [--json]'
+      'Usage: node policy-evo.mjs --trajectories <path> --baseline-policy <path> --candidates <path> [--held-out <path>] [--out-dir <path>] [--apply-daemon-url <url>] [--daemon-token-file <path> | --daemon-token-env <ENV>] [--auto-rollback-on-overfit] [--source-cycle-id <id>] [--json]'
     )
   }
 
@@ -1237,6 +1455,43 @@ function runCli(argv) {
     heldOutSpec,
   })
 
+  const applyDaemonUrl = isNonEmptyString(flags['apply-daemon-url']) ? flags['apply-daemon-url'].trim() : null
+  const autoRollbackOnOverfit = flags['auto-rollback-on-overfit'] === true
+  const shouldApply = Boolean(applyDaemonUrl && report.decision === 'promote')
+  const shouldRollback = Boolean(applyDaemonUrl && autoRollbackOnOverfit && report.rollback?.required === true)
+
+  if (isNonEmptyString(flags['daemon-token-file']) && isNonEmptyString(flags['daemon-token-env'])) {
+    throw makeCodedError('INVALID_TOKEN_CONFIG', 'specify only one of --daemon-token-file or --daemon-token-env')
+  }
+
+  if (shouldApply || shouldRollback) {
+    const token = readDaemonToken({
+      tokenFile: flags['daemon-token-file'],
+      tokenEnv: flags['daemon-token-env'],
+    })
+
+    if (shouldApply) {
+      const selectedCandidate = report.candidates.find(c => c.policyId === report.selectedPolicyId)
+      if (!selectedCandidate) {
+        throw makeCodedError('MISSING_SELECTED_POLICY', `selected policy not found: ${report.selectedPolicyId}`)
+      }
+      report.daemonApply = await applyPolicyToDaemon({
+        daemonUrl: applyDaemonUrl,
+        profile: selectedCandidate.policy,
+        token,
+        sourceCycleId: isNonEmptyString(flags['source-cycle-id']) ? flags['source-cycle-id'].trim() : undefined,
+        reason: `policy-evo promote ${selectedCandidate.policyId}`,
+      })
+    }
+
+    if (shouldRollback) {
+      report.daemonRollback = await rollbackDaemonPolicy({
+        daemonUrl: applyDaemonUrl,
+        token,
+      })
+    }
+  }
+
   if (isNonEmptyString(flags['out-dir'])) {
     mkdirSync(flags['out-dir'], { recursive: true })
     writeFileSync(
@@ -1256,7 +1511,7 @@ function runCli(argv) {
 
 if (import.meta.main) {
   try {
-    runCli(process.argv.slice(2))
+    await runCli(process.argv.slice(2))
   } catch (err) {
     console.error(JSON.stringify({ ok: false, code: err.code ?? 'ERROR', error: err.message }))
     process.exit(1)
