@@ -89,6 +89,7 @@
       "prod_lines": 4868,
       "protected_tests": [
         "crates/axon-core/tests/kernel_tests.rs",
+        "crates/axon-core/tests/mutation_kill_s2.rs",
         "crates/axon-core/tests/spec_conformance.rs",
         "crates/axon-core/tests/state_machine_props.rs"
       ],
@@ -119,8 +120,8 @@
         "axon-store"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib",
-      "file_count": 82,
-      "prod_lines": 43181,
+      "file_count": 84,
+      "prod_lines": 43798,
       "protected_tests": [
         "crates/axon-pool/tests/adaptive_admission_v3.rs",
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
@@ -144,7 +145,9 @@
         "crates/axon-pool/tests/ingraham_hardening.rs",
         "crates/axon-pool/tests/l0_redaction.rs",
         "crates/axon-pool/tests/lifecycle_prefill_v3.rs",
+        "crates/axon-pool/tests/mutation_kill_s2.rs",
         "crates/axon-pool/tests/online_routing_eval.rs",
+        "crates/axon-pool/tests/policy_profile_api_s2.rs",
         "crates/axon-pool/tests/pool_suite.rs",
         "crates/axon-pool/tests/prefix_stability.rs",
         "crates/axon-pool/tests/readonly_guard_and_tail_routing.rs",
@@ -188,6 +191,7 @@
       "prod_lines": 2787,
       "protected_tests": [
         "crates/axon-router/tests/heldout_routing.rs",
+        "crates/axon-router/tests/mutation_kill_s2.rs",
         "crates/axon-router/tests/online_router_tests.rs",
         "crates/axon-router/tests/router_tests.rs",
         "crates/axon-router/tests/tail_latency_boundaries.rs",
@@ -238,6 +242,7 @@
         "crates/axon-store/tests/fault_recovery_boundaries.rs",
         "crates/axon-store/tests/idempotency_correlation_v012.rs",
         "crates/axon-store/tests/lease_staging_model_check.rs",
+        "crates/axon-store/tests/mutation_kill_s2.rs",
         "crates/axon-store/tests/persistence_and_crash.rs",
         "crates/axon-store/tests/protocol_model_check.rs",
         "crates/axon-store/tests/scheduler_and_recovery_v015.rs",
@@ -2523,6 +2528,7 @@
       "prod_lines": 652,
       "protected_tests": [
         "crates/axon-core/tests/kernel_tests.rs",
+        "crates/axon-core/tests/mutation_kill_s2.rs",
         "crates/axon-core/tests/spec_conformance.rs",
         "crates/axon-core/tests/state_machine_props.rs",
         "scripts/self-repair/trial.mjs"
@@ -2536,10 +2542,14 @@
       "crate": "axon-core",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-core --lib state_apply",
-      "invariants": [],
+      "invariants": [
+        "test_guard"
+      ],
       "path": "crates/axon-core/src/state_apply.rs",
       "prod_lines": 622,
-      "protected_tests": [],
+      "protected_tests": [
+        "crates/axon-core/tests/mutation_kill_s2.rs"
+      ],
       "role": "pure_core",
       "summary": "Deterministic event-payload application for [`KernelState`]."
     },
@@ -2831,7 +2841,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 415,
+      "budget_headroom": 413,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2845,7 +2855,7 @@
         "test_guard"
       ],
       "path": "crates/axon-pool/src/daemon.rs",
-      "prod_lines": 785,
+      "prod_lines": 787,
       "protected_tests": [
         "crates/axon-pool/tests/ai_ergonomics_daemon.rs",
         "crates/axon-pool/tests/ai_superpowers_wave_a.rs",
@@ -2860,6 +2870,7 @@
         "crates/axon-pool/tests/http_writer_daemon.rs",
         "crates/axon-pool/tests/hub_patterns.rs",
         "crates/axon-pool/tests/lifecycle_prefill_v3.rs",
+        "crates/axon-pool/tests/policy_profile_api_s2.rs",
         "crates/axon-pool/tests/readonly_guard_and_tail_routing.rs",
         "crates/axon-pool/tests/sandbox_http_api.rs",
         "crates/axon-pool/tests/sandbox_scope_dispatch_v3.rs",
@@ -2976,7 +2987,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 364,
+      "budget_headroom": 354,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -2988,7 +2999,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib http_api",
       "invariants": [],
       "path": "crates/axon-pool/src/daemon/http_api.rs",
-      "prod_lines": 836,
+      "prod_lines": 846,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Rust module http_api"
@@ -3163,6 +3174,25 @@
       "protected_tests": [],
       "role": "io_shell",
       "summary": "OpenAI `/v1` compatible loopback HTTP gateway for `axon daemon`."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 966,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib policy_profile_api",
+      "invariants": [],
+      "path": "crates/axon-pool/src/daemon/policy_profile_api.rs",
+      "prod_lines": 234,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Auth-guarded hot-reload and atomic rollback endpoints for `PolicyProfile`."
     },
     {
       "budget_ceiling": 1200,
@@ -3411,10 +3441,14 @@
         "axon-store"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib host_guard",
-      "invariants": [],
+      "invariants": [
+        "test_guard"
+      ],
       "path": "crates/axon-pool/src/host_guard.rs",
       "prod_lines": 927,
-      "protected_tests": [],
+      "protected_tests": [
+        "crates/axon-pool/tests/mutation_kill_s2.rs"
+      ],
       "role": "io_shell",
       "summary": "Safe cross-platform host resource guard that caps pool/swarm concurrency"
     },
@@ -3456,6 +3490,7 @@
         "crates/axon-pool/tests/l0_redaction.rs",
         "crates/axon-pool/tests/lifecycle_prefill_v3.rs",
         "crates/axon-pool/tests/online_routing_eval.rs",
+        "crates/axon-pool/tests/policy_profile_api_s2.rs",
         "crates/axon-pool/tests/pool_suite.rs",
         "crates/axon-pool/tests/prefix_stability.rs",
         "crates/axon-pool/tests/scheduler_writer_policy.rs",
@@ -3703,7 +3738,9 @@
         "crates/axon-pool/tests/ingraham_hardening.rs",
         "crates/axon-pool/tests/l0_redaction.rs",
         "crates/axon-pool/tests/lifecycle_prefill_v3.rs",
+        "crates/axon-pool/tests/mutation_kill_s2.rs",
         "crates/axon-pool/tests/online_routing_eval.rs",
+        "crates/axon-pool/tests/policy_profile_api_s2.rs",
         "crates/axon-pool/tests/pool_suite.rs",
         "crates/axon-pool/tests/readonly_guard_and_tail_routing.rs",
         "crates/axon-pool/tests/sandbox_http_api.rs",
@@ -3740,7 +3777,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 939,
+      "budget_headroom": 938,
       "crate": "axon-pool",
       "deps": [
         "axon-core",
@@ -3754,7 +3791,7 @@
         "public_api_guard"
       ],
       "path": "crates/axon-pool/src/lib.rs",
-      "prod_lines": 261,
+      "prod_lines": 262,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Pure-Rust compute pool foundation for AXON."
@@ -3817,6 +3854,7 @@
       "path": "crates/axon-pool/src/mission.rs",
       "prod_lines": 548,
       "protected_tests": [
+        "crates/axon-pool/tests/mutation_kill_s2.rs",
         "crates/axon-pool/tests/v41_merge_queue_scale.rs",
         "crates/axon-pool/tests/v41_phase1_pool.rs",
         "crates/axon-pool/tests/v41_phase2_staging.rs",
@@ -3888,6 +3926,29 @@
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Mission planning, cost/lease gating, checkpoint persistence, and trace helpers."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 830,
+      "crate": "axon-pool",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool --lib policy_profile",
+      "invariants": [
+        "test_guard"
+      ],
+      "path": "crates/axon-pool/src/policy_profile.rs",
+      "prod_lines": 370,
+      "protected_tests": [
+        "crates/axon-pool/tests/policy_profile_api_s2.rs"
+      ],
+      "role": "pure_core",
+      "summary": "Runtime policy profile state, strict schema validation, canonical SHA-256,"
     },
     {
       "budget_ceiling": 1200,
@@ -3980,7 +4041,9 @@
         "crates/axon-pool/tests/hub_patterns.rs",
         "crates/axon-pool/tests/ingraham_hardening.rs",
         "crates/axon-pool/tests/l0_redaction.rs",
+        "crates/axon-pool/tests/mutation_kill_s2.rs",
         "crates/axon-pool/tests/online_routing_eval.rs",
+        "crates/axon-pool/tests/policy_profile_api_s2.rs",
         "crates/axon-pool/tests/pool_suite.rs",
         "crates/axon-pool/tests/prefix_stability.rs",
         "crates/axon-pool/tests/readonly_guard_and_tail_routing.rs",
@@ -4681,6 +4744,7 @@
       "path": "crates/axon-router/src/online.rs",
       "prod_lines": 1180,
       "protected_tests": [
+        "crates/axon-router/tests/mutation_kill_s2.rs",
         "crates/axon-router/tests/online_router_tests.rs",
         "crates/axon-router/tests/tail_latency_boundaries.rs"
       ],
@@ -4955,6 +5019,7 @@
       "prod_lines": 91,
       "protected_tests": [
         "crates/axon-store/tests/fault_recovery_boundaries.rs",
+        "crates/axon-store/tests/mutation_kill_s2.rs",
         "crates/axon-store/tests/persistence_and_crash.rs"
       ],
       "role": "io_shell",
@@ -5005,7 +5070,8 @@
       "path": "crates/axon-store/src/mission_leases.rs",
       "prod_lines": 351,
       "protected_tests": [
-        "crates/axon-store/tests/lease_staging_model_check.rs"
+        "crates/axon-store/tests/lease_staging_model_check.rs",
+        "crates/axon-store/tests/mutation_kill_s2.rs"
       ],
       "role": "io_shell",
       "summary": "Wave-level lexicographic file leases and atomic mission checkpoint persistence."
@@ -5024,6 +5090,7 @@
       "path": "crates/axon-store/src/negative_results.rs",
       "prod_lines": 735,
       "protected_tests": [
+        "crates/axon-store/tests/mutation_kill_s2.rs",
         "crates/axon-store/tests/unified_spine.rs"
       ],
       "role": "io_shell",
@@ -5037,10 +5104,14 @@
         "axon-core"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-store --lib pool_ledger",
-      "invariants": [],
+      "invariants": [
+        "test_guard"
+      ],
       "path": "crates/axon-store/src/pool_ledger.rs",
       "prod_lines": 549,
-      "protected_tests": [],
+      "protected_tests": [
+        "crates/axon-store/tests/mutation_kill_s2.rs"
+      ],
       "role": "io_shell",
       "summary": "Unified pool dispatch ledger and slot-health persistence inside `SqliteStore`."
     },
@@ -5052,10 +5123,14 @@
         "axon-core"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-store --lib queries",
-      "invariants": [],
+      "invariants": [
+        "test_guard"
+      ],
       "path": "crates/axon-store/src/pool_ledger/queries.rs",
       "prod_lines": 580,
-      "protected_tests": [],
+      "protected_tests": [
+        "crates/axon-store/tests/mutation_kill_s2.rs"
+      ],
       "role": "io_shell",
       "summary": "Query sanitized dispatch rows across v0.1.x, 18-col, 36-col, 38-col, and 43-col DBs."
     },
@@ -5264,6 +5339,7 @@
         "crates/axon-store/tests/fault_recovery_boundaries.rs",
         "crates/axon-store/tests/idempotency_correlation_v012.rs",
         "crates/axon-store/tests/lease_staging_model_check.rs",
+        "crates/axon-store/tests/mutation_kill_s2.rs",
         "crates/axon-store/tests/persistence_and_crash.rs",
         "crates/axon-store/tests/scheduler_and_recovery_v015.rs",
         "crates/axon-store/tests/store_props.rs",

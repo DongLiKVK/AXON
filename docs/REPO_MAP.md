@@ -13,7 +13,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `axon-context` | `crates` | 12 | 4144 | bench | `-p axon-context --lib` |
 | `axon-core` | `crates` | 11 | 4868 | - | `-p axon-core --lib` |
 | `axon-monty` | `crates` | 3 | 839 | security | `-p axon-monty --lib` |
-| `axon-pool` | `crates` | 82 | 43181 | core, provider, router, security, store | `-p axon-pool --lib` |
+| `axon-pool` | `crates` | 84 | 43798 | core, provider, router, security, store | `-p axon-pool --lib` |
 | `axon-provider` | `crates` | 7 | 2041 | - | `-p axon-provider --lib` |
 | `axon-router` | `crates` | 6 | 2787 | - | `-p axon-router --lib` |
 | `axon-sandbox` | `crates` | 8 | 3616 | - | `-p axon-sandbox --lib` |
@@ -42,15 +42,15 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `crates/axon-cli/src/pipeline/attempt_exec.rs` | 951 | `io_shell` | - |
 | `crates/axon-pool/src/ledger.rs` | 933 | `io_shell` | test_guard |
 | `crates/axon-store/src/store.rs` | 931 | `io_shell` | lean4, protocol_model_check, test_guard |
-| `crates/axon-pool/src/host_guard.rs` | 927 | `io_shell` | - |
+| `crates/axon-pool/src/host_guard.rs` | 927 | `io_shell` | test_guard |
 | `crates/axon-bench/src/runner.rs` | 925 | `io_shell` | - |
 | `crates/axon-pool/src/merge_queue.rs` | 914 | `io_shell` | lean4 |
 | `crates/axon-pool/src/file_budget.rs` | 863 | `io_shell` | referee_protected, test_guard |
 | `crates/axon-swarm/src/worktree.rs` | 857 | `io_shell` | test_guard |
 | `crates/axon-pool/src/scheduler.rs` | 855 | `io_shell` | test_guard |
 | `crates/axon-sandbox/src/workspace_exec.rs` | 854 | `io_shell` | test_guard |
+| `crates/axon-pool/src/daemon/http_api.rs` | 846 | `io_shell` | - |
 | `crates/axon-cli/src/hook_cmd/tests.rs` | 840 | `test_helper` | test_guard |
-| `crates/axon-pool/src/daemon/http_api.rs` | 836 | `io_shell` | - |
 | `crates/axon-store/src/scheduler/recovery.rs` | 829 | `io_shell` | test_guard |
 | `crates/axon-cli/src/cli_dispatch.rs` | 812 | `io_shell` | - |
 | `crates/axon-cli/src/pipeline/settlement_preflight.rs` | 812 | `io_shell` | - |
