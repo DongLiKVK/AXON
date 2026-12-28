@@ -74,6 +74,48 @@ fn apply_http_receipt_reconciliation(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn persist_http_failure_diag(
+    ctx: &WriterDispatchContext<'_>,
+    slot_id: &str,
+    resolved_model: String,
+    attempt_id: &str,
+    werr: &HttpWriterError,
+    reconciled: Option<&axon_pool_transport::write_receipt_reconcile::WriteReceiptReconciliation>,
+    retain_dirty: bool,
+    finish_ms: u64,
+) {
+    let mut diag = WriterFailureDiag {
+        slot_id: Some(slot_id.to_string()),
+        failure_reason: werr.failure_reason.to_string(),
+        failure_signature: werr.failure_signature.clone(),
+        verify_output: werr.verify_output.clone(),
+        model: Some(resolved_model),
+        usage: Some(werr.usage.clone()),
+        reconciliation_verdict: None,
+        operation_id: Some(attempt_id.to_string()),
+    };
+    if let Some(rec) = reconciled {
+        diag.reconciliation_verdict = Some(rec.verdict);
+        if rec.verdict == WriteReceiptVerdict::Indeterminate {
+            diag.failure_reason = "write_receipt_indeterminate".to_string();
+        }
+        let dirty = rec.worktree_dirty.unwrap_or(werr.mutated_worktree)
+            || rec.head_advanced.unwrap_or(false);
+        let _ = axon_pool_worktree::worktree_artifact_manifest::apply_failed_worktree_retention(
+            ctx.worktree_path,
+            &ctx.req.request_id,
+            Some(slot_id),
+            ctx.base_head,
+            &diag.failure_reason,
+            dirty,
+            retain_dirty,
+            finish_ms,
+        );
+    }
+    let _ = write_writer_failure_diag(ctx.worktree_path, &diag);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn record_http_failure_finish(
     ledger: &PoolLedger,
     attempt_id: &str,
@@ -206,7 +248,11 @@ impl PoolScheduler {
         };
 
         let total_queue_wait_ms = ctx.total_queue_wait_ms();
-        let model = ctx.req.model.as_deref().unwrap_or(&ep.model);
+        let model = self.resolve_endpoint_model_for(
+            ctx.req.model.as_deref(),
+            ctx.req.slot_id.as_deref(),
+            ep,
+        );
         let attempt_id = build_attempt_id(&ctx.req.request_id, *attempt_idx, &ep.id);
         *attempt_idx += 1;
 
@@ -220,7 +266,7 @@ impl PoolScheduler {
             "openai_tool_writer",
             &ep.id,
             &ep.family,
-            model,
+            &model,
             ep.cost_tier.as_str(),
             start_ms,
             kernel_attempt.as_ref(),
@@ -229,7 +275,7 @@ impl PoolScheduler {
             Some((prefix_hash.as_str(), prefix_bytes)),
             route,
         )?;
-        let call = self.announce_and_run_http_writer(ctx, ep, model, key_opt);
+        let call = self.announce_and_run_http_writer(ctx, ep, &model, key_opt);
         let finish_ms = wall_now_ms();
 
         let outcome = match call {
@@ -334,6 +380,7 @@ impl PoolScheduler {
         out: HttpWriterOutcome,
     ) -> Result<DispatchReceipt, PoolError> {
         apply_breaker_action(guards, is_probe, BreakerAction::RecordSuccess);
+        self.record_endpoint_domain_success(ep, finish_ms);
         let (cost_known, cost_unit, cost_amount) = extract_cost_visibility(&out.usage);
         let redaction_cats_csv =
             (!out.redaction_categories.is_empty()).then(|| out.redaction_categories.join(","));
@@ -431,19 +478,13 @@ impl PoolScheduler {
         finish_ms: u64,
         werr: HttpWriterError,
     ) -> CandidateOutcome {
-        let (mut diag, verdict_override) = (
-            WriterFailureDiag {
-                slot_id: Some(ep.id.clone()),
-                failure_reason: werr.failure_reason.to_string(),
-                failure_signature: werr.failure_signature.clone(),
-                verify_output: werr.verify_output.clone(),
-                model: Some(ctx.req.model.as_deref().unwrap_or(&ep.model).to_string()),
-                usage: Some(werr.usage.clone()),
-                reconciliation_verdict: None,
-                operation_id: Some(attempt_id.to_string()),
-            },
-            is_receipt_loss_error(&werr.error, werr.mutated_worktree, werr.mutated_worktree),
+        let resolved_model = self.resolve_endpoint_model_for(
+            ctx.req.model.as_deref(),
+            ctx.req.slot_id.as_deref(),
+            ep,
         );
+        let verdict_override =
+            is_receipt_loss_error(&werr.error, werr.mutated_worktree, werr.mutated_worktree);
         let (cost_known, cost_unit, cost_amount) = extract_cost_visibility(&werr.usage);
         let redaction_cats_csv =
             (!werr.redaction_categories.is_empty()).then(|| werr.redaction_categories.join(","));
@@ -520,15 +561,21 @@ impl PoolScheduler {
             );
             (decision, reconciled)
         };
-        if let Some(ref rec) = reconciled {
-            diag.reconciliation_verdict = Some(rec.verdict);
-            if rec.verdict == WriteReceiptVerdict::Indeterminate {
-                diag.failure_reason = "write_receipt_indeterminate".to_string();
-            }
-        }
-        let _ = write_writer_failure_diag(ctx.worktree_path, &diag);
+        persist_http_failure_diag(
+            ctx,
+            &ep.id,
+            resolved_model,
+            attempt_id,
+            &werr,
+            reconciled.as_ref(),
+            self.active_policy_profile().retain_dirty_timeout_artifacts,
+            finish_ms,
+        );
 
         apply_breaker_action(guards, is_probe, decision.breaker);
+        if decision.status_label != "cancelled" {
+            self.record_endpoint_domain_error(ep, &werr.error, &decision.err_code, finish_ms);
+        }
         match decision.failover {
             FailoverDirective::ContinueNextCandidate => CandidateOutcome::Continue(werr.error),
             FailoverDirective::StopAndReturnError => CandidateOutcome::Stop(werr.error),

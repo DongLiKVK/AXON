@@ -661,6 +661,9 @@ fn prepare_daemon(
             axon_pool_transport::secrets::secrets_path_for_state_dir(&opts.state_dir),
         )?;
     }
+    axon_pool_transport::set_default_connect_policy(
+        scheduler.config().policy.network_connect_policy(),
+    );
     let secret_store = Arc::clone(scheduler.secret_store());
 
     let policy_profile = Arc::clone(scheduler.policy_profile_store());
@@ -804,6 +807,9 @@ fn reload_daemon_scheduler(
         .with_policy_profile(Arc::clone(&state.policy_profile))
         .with_secret_store(Arc::clone(&state.secret_store));
     new_sched.inherit_runtime_state_from(&old);
+    axon_pool_transport::set_default_connect_policy(
+        new_sched.config().policy.network_connect_policy(),
+    );
     if new_sched.config().policy.host_guard_enabled {
         let snapshot = axon_pool_transport::host_guard::probe_host_resources(None, wall_now_ms());
         let _ = new_sched.update_host_snapshot(snapshot);

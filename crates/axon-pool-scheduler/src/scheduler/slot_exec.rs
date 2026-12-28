@@ -317,11 +317,12 @@ impl PoolScheduler {
         if let Some(reason) = self.slot_filter_skip_reason(req, &ep.id, None) {
             return Some(reason);
         }
-        let effective_model = req.model.as_deref().unwrap_or(&ep.model);
+        let effective_model =
+            self.resolve_endpoint_model_for(req.model.as_deref(), req.slot_id.as_deref(), ep);
         if req
             .exclude_models
             .iter()
-            .any(|m| m.eq_ignore_ascii_case(effective_model))
+            .any(|m| m.eq_ignore_ascii_case(&effective_model))
         {
             return Some("excluded_model".into());
         }
@@ -352,6 +353,9 @@ impl PoolScheduler {
             && !self.has_api_key(env_name)
         {
             return Some(format!("missing_env:{env_name}"));
+        }
+        if let Some(reason) = self.failure_domain_skip_reason(ep, now_ms) {
+            return Some(reason);
         }
         if let Some(h) = health.get(&ep.id)
             && h.cooldown_until_ms > now_ms

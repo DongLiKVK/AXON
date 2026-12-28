@@ -11,6 +11,10 @@ use sha2::{Digest, Sha256};
 /// Maximum number of previous policy snapshots retained for atomic rollback.
 pub const MAX_POLICY_HISTORY: usize = 16;
 
+fn default_true() -> bool {
+    true
+}
+
 /// Policy parameters strictly aligned with `POLICY_PARAM_SCHEMA` in `scripts/evolution/policy-evo.mjs`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -26,6 +30,16 @@ pub struct PolicyProfile {
     pub reference_files_max_bytes: u64,
     pub output_fold_min_lines: u64,
     pub read_delta_enabled: bool,
+    #[serde(default)]
+    pub hedge_enabled_for_cli: bool,
+    #[serde(default)]
+    pub hedge_allow_half_open: bool,
+    #[serde(default = "default_true")]
+    pub strict_model_rewrite: bool,
+    #[serde(default = "default_true")]
+    pub failure_domain_isolation_enabled: bool,
+    #[serde(default = "default_true")]
+    pub retain_dirty_timeout_artifacts: bool,
 }
 
 impl Default for PolicyProfile {
@@ -42,6 +56,11 @@ impl Default for PolicyProfile {
             reference_files_max_bytes: 65_536,
             output_fold_min_lines: 80,
             read_delta_enabled: true,
+            hedge_enabled_for_cli: false,
+            hedge_allow_half_open: false,
+            strict_model_rewrite: true,
+            failure_domain_isolation_enabled: true,
+            retain_dirty_timeout_artifacts: true,
         }
     }
 }
@@ -224,21 +243,51 @@ impl PolicyProfile {
     }
 
     /// Emit deterministic compact JSON with ASCII-sorted keys matching `policy-evo.mjs`.
+    ///
+    /// Preserves the exact legacy 11-field digest when all P0 reliability switches are at their
+    /// default values, and emits the full 16-field sorted JSON whenever any P0 flag is overridden.
     pub fn canonical_json(&self) -> String {
-        format!(
-            "{{\"cooldownBaseMs\":{},\"cooldownMaxMs\":{},\"hedgeDelayMs\":{},\"outputFoldMinLines\":{},\"readDeltaEnabled\":{},\"recoveryProbeInterval\":{},\"referenceFilesMaxBytes\":{},\"referenceFilesMaxCount\":{},\"symbolPackBudgetRatio\":{},\"tailP95DegradeRatio\":{},\"tailP95WindowMinSamples\":{}}}",
-            self.cooldown_base_ms,
-            self.cooldown_max_ms,
-            self.hedge_delay_ms,
-            self.output_fold_min_lines,
-            self.read_delta_enabled,
-            self.recovery_probe_interval,
-            self.reference_files_max_bytes,
-            self.reference_files_max_count,
-            format_canonical_f64(self.symbol_pack_budget_ratio),
-            format_canonical_f64(self.tail_p95_degrade_ratio),
-            self.tail_p95_window_min_samples,
-        )
+        let is_default_p0 = !self.hedge_enabled_for_cli
+            && !self.hedge_allow_half_open
+            && self.strict_model_rewrite
+            && self.failure_domain_isolation_enabled
+            && self.retain_dirty_timeout_artifacts;
+        if is_default_p0 {
+            format!(
+                "{{\"cooldownBaseMs\":{},\"cooldownMaxMs\":{},\"hedgeDelayMs\":{},\"outputFoldMinLines\":{},\"readDeltaEnabled\":{},\"recoveryProbeInterval\":{},\"referenceFilesMaxBytes\":{},\"referenceFilesMaxCount\":{},\"symbolPackBudgetRatio\":{},\"tailP95DegradeRatio\":{},\"tailP95WindowMinSamples\":{}}}",
+                self.cooldown_base_ms,
+                self.cooldown_max_ms,
+                self.hedge_delay_ms,
+                self.output_fold_min_lines,
+                self.read_delta_enabled,
+                self.recovery_probe_interval,
+                self.reference_files_max_bytes,
+                self.reference_files_max_count,
+                format_canonical_f64(self.symbol_pack_budget_ratio),
+                format_canonical_f64(self.tail_p95_degrade_ratio),
+                self.tail_p95_window_min_samples,
+            )
+        } else {
+            format!(
+                "{{\"cooldownBaseMs\":{},\"cooldownMaxMs\":{},\"failureDomainIsolationEnabled\":{},\"hedgeAllowHalfOpen\":{},\"hedgeDelayMs\":{},\"hedgeEnabledForCli\":{},\"outputFoldMinLines\":{},\"readDeltaEnabled\":{},\"recoveryProbeInterval\":{},\"referenceFilesMaxBytes\":{},\"referenceFilesMaxCount\":{},\"retainDirtyTimeoutArtifacts\":{},\"strictModelRewrite\":{},\"symbolPackBudgetRatio\":{},\"tailP95DegradeRatio\":{},\"tailP95WindowMinSamples\":{}}}",
+                self.cooldown_base_ms,
+                self.cooldown_max_ms,
+                self.failure_domain_isolation_enabled,
+                self.hedge_allow_half_open,
+                self.hedge_delay_ms,
+                self.hedge_enabled_for_cli,
+                self.output_fold_min_lines,
+                self.read_delta_enabled,
+                self.recovery_probe_interval,
+                self.reference_files_max_bytes,
+                self.reference_files_max_count,
+                self.retain_dirty_timeout_artifacts,
+                self.strict_model_rewrite,
+                format_canonical_f64(self.symbol_pack_budget_ratio),
+                format_canonical_f64(self.tail_p95_degrade_ratio),
+                self.tail_p95_window_min_samples,
+            )
+        }
     }
 
     /// Compute lowercase 64-hex SHA-256 digest of the canonical JSON representation.
@@ -478,6 +527,7 @@ mod tests {
             reference_files_max_bytes: 4_096,
             output_fold_min_lines: 20,
             read_delta_enabled: false,
+            ..PolicyProfile::default()
         };
         assert!(min_ok.validate().is_ok());
 
@@ -493,6 +543,7 @@ mod tests {
             reference_files_max_bytes: 524_288,
             output_fold_min_lines: 400,
             read_delta_enabled: true,
+            ..PolicyProfile::default()
         };
         assert!(max_ok.validate().is_ok());
 
@@ -579,5 +630,22 @@ mod tests {
         assert_eq!(store.history_len(), 0);
         assert!(!store.snapshot().can_rollback);
         assert_eq!(store.rollback(), Err(PolicyProfileError::NoPreviousPolicy));
+    }
+
+    #[test]
+    fn legacy_11_field_json_deserializes_with_p0_defaults_and_flag_flip_changes_sha() {
+        let legacy = r#"{"tailP95WindowMinSamples":5,"tailP95DegradeRatio":1.5,"hedgeDelayMs":12000,"cooldownBaseMs":5000,"cooldownMaxMs":120000,"recoveryProbeInterval":20,"symbolPackBudgetRatio":0.45,"referenceFilesMaxCount":8,"referenceFilesMaxBytes":65536,"outputFoldMinLines":80,"readDeltaEnabled":true}"#;
+        let parsed: PolicyProfile = serde_json::from_str(legacy).expect("legacy JSON compat");
+        assert!(!parsed.hedge_enabled_for_cli);
+        assert!(!parsed.hedge_allow_half_open);
+        assert!(parsed.strict_model_rewrite);
+        assert!(parsed.failure_domain_isolation_enabled);
+        assert!(parsed.retain_dirty_timeout_artifacts);
+
+        let flipped = PolicyProfile {
+            hedge_enabled_for_cli: true,
+            ..parsed.clone()
+        };
+        assert_ne!(parsed.canonical_sha256(), flipped.canonical_sha256());
     }
 }

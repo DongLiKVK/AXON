@@ -7,6 +7,7 @@ pub mod config;
 pub mod context_pack;
 pub mod host_guard;
 pub mod http;
+pub mod http_connect_policy;
 pub mod ledger;
 pub mod legacy_import;
 pub mod policy_profile;
@@ -45,6 +46,12 @@ pub use http::{
     EndpointCallResult, ModelsListResult, ParsedUrl, ToolCall, ToolCallResult, ToolChatMessage,
     ToolFunctionCall, accumulate_usage, build_tls_config, fetch_openai_models, parse_endpoint_url,
     post_openai_chat, post_openai_chat_with_tools, post_openai_chat_with_tools_with_effort,
+};
+pub use http_connect_policy::{
+    ConnectPolicy, DEFAULT_NO_PROXY, ProxyEndpoint, ProxyMode, ProxyRoute,
+    connect_any_addr_with_policy, current_connect_policy, host_matches_no_proxy,
+    order_addrs_by_preference, parse_proxy_url, resolve_proxy_route, resolve_proxy_route_from_env,
+    set_default_connect_policy,
 };
 pub use ledger::{
     DispatchFailureClass, DispatchFinish, DispatchLogEntry, DispatchStart, LedgerSummary,

@@ -90,7 +90,8 @@ impl PoolScheduler {
         Ok((total_read as u64, total_write as u64))
     }
 
-    /// Return idle `free_pool` writer slots excluding `capability_demoted` HTTP endpoints.
+    /// Return idle `free_pool` writer slots excluding `half_open`, `protocol_unhealthy`,
+    /// unhealthy failure-domain, cooldown/open-breaker, and `capability_demoted` slots.
     pub fn healthy_free_writer_idle(
         &self,
         now_ms: u64,
@@ -132,7 +133,12 @@ impl PoolScheduler {
                 || self
                     .skip_reason_for(ep, ceiling, &dummy, &health, now_ms)
                     .is_some()
+                || self.failure_domain_skip_reason(ep, now_ms).is_some()
             {
+                continue;
+            }
+            let g = &self.guards[&ep.id];
+            if g.breaker.state() != CircuitState::Closed {
                 continue;
             }
             let samples = map_observations(observations.get(&ep.id));
@@ -144,12 +150,11 @@ impl PoolScheduler {
                 &samples,
                 &hs,
                 now_ms,
-                &self.effective_online_policy(),
+                &online_policy,
             );
-            if profile.capability_demoted {
+            if profile.capability_demoted || !profile.is_protocol_healthy() {
                 continue;
             }
-            let g = &self.guards[&ep.id];
             let avail = ep.max_concurrency.saturating_sub(g.limiter.in_flight());
             http_write_free = http_write_free.saturating_add(avail);
         }
@@ -166,6 +171,24 @@ impl PoolScheduler {
                     continue;
                 }
                 let g = &self.cli_guards[&acc.account];
+                if g.breaker.state() != CircuitState::Closed {
+                    continue;
+                }
+                let slot_id = format!("cli:{}", acc.account);
+                let samples = map_observations(observations.get(&slot_id));
+                let hs = to_health_snapshot(health.get(&slot_id));
+                let profile = build_slot_profile(
+                    &slot_id,
+                    OnlineCostTier::FreePool,
+                    acc.rank,
+                    &samples,
+                    &hs,
+                    now_ms,
+                    &online_policy,
+                );
+                if profile.capability_demoted || !profile.is_protocol_healthy() {
+                    continue;
+                }
                 let avail = acc.max_concurrency.saturating_sub(g.limiter.in_flight());
                 cli_write_free = cli_write_free.saturating_add(avail);
             }

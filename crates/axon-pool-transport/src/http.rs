@@ -33,9 +33,12 @@ use http_framing::{
     check_deadline, parse_status_code, read_chunked, read_exact_with_deadline, read_line_bounded,
     read_line_bounded_with_prefill, read_to_eof_bounded,
 };
+#[cfg(test)]
+use http_transport::open_connected_transport;
 use http_transport::{
-    Transport, open_connected_transport, read_json_response_headers,
-    send_openai_chat_stream_request, write_http_request,
+    Transport, open_connected_transport_with_route, read_json_response_headers,
+    request_target_for_route, resolve_target_proxy_route, send_openai_chat_stream_request,
+    write_http_request,
 };
 
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -254,6 +257,40 @@ pub fn fetch_openai_models(
     Err(last_err.unwrap_or_else(|| PoolError::InvalidResponse("no /models path succeeded".into())))
 }
 
+fn resolve_safe_direct_addrs(
+    parsed: &ParsedUrl,
+    host_unbracketed: &str,
+    explicit_loopback: bool,
+    allow_private_network: bool,
+) -> Result<Vec<SocketAddr>, PoolError> {
+    let resolved: Vec<SocketAddr> = (host_unbracketed, parsed.port)
+        .to_socket_addrs()
+        .map_err(|e| PoolError::Http {
+            status: None,
+            message: format!("resolve {}: {}", parsed.host_header(), e),
+        })?
+        .collect();
+    let mut addrs = Vec::with_capacity(resolved.len());
+    for addr in resolved {
+        let ip = addr.ip();
+        if crate::config::is_metadata_ip(ip) {
+            return Err(PoolError::InvalidConfig(format!(
+                "resolved cloud metadata IP `{ip}` is blocked"
+            )));
+        }
+        if !explicit_loopback
+            && !allow_private_network
+            && (ip.is_loopback() || crate::config::is_non_public_ip(ip))
+        {
+            return Err(PoolError::InvalidConfig(format!(
+                "domain resolved to private/loopback IP `{ip}` (enable allowPrivateNetwork if intentional)"
+            )));
+        }
+        addrs.push(addr);
+    }
+    Ok(addrs)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_openai_get_json_request(
     parsed: &ParsedUrl,
@@ -273,44 +310,33 @@ fn send_openai_get_json_request(
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_string();
-    let resolved: Vec<SocketAddr> = (host_unbracketed.as_str(), parsed.port)
-        .to_socket_addrs()
-        .map_err(|e| PoolError::Http {
-            status: None,
-            message: format!("resolve {}: {}", parsed.host_header(), e),
-        })?
-        .collect();
+    let route = resolve_target_proxy_route(parsed.tls, &host_unbracketed, parsed.port)?;
+    let safe_addrs = if matches!(route, crate::http_connect_policy::ProxyRoute::Direct) {
+        resolve_safe_direct_addrs(
+            parsed,
+            &host_unbracketed,
+            explicit_loopback,
+            allow_private_network,
+        )?
+    } else {
+        Vec::new()
+    };
 
-    let mut safe_addrs = Vec::with_capacity(resolved.len());
-    for addr in resolved {
-        let ip = addr.ip();
-        if crate::config::is_metadata_ip(ip) {
-            return Err(PoolError::InvalidConfig(format!(
-                "resolved cloud metadata IP `{ip}` is blocked"
-            )));
-        }
-        if !explicit_loopback
-            && !allow_private_network
-            && (ip.is_loopback() || crate::config::is_non_public_ip(ip))
-        {
-            return Err(PoolError::InvalidConfig(format!(
-                "domain resolved to private/loopback IP `{ip}` (enable allowPrivateNetwork if intentional)"
-            )));
-        }
-        safe_addrs.push(addr);
-    }
-
-    let mut transport = open_connected_transport(
+    let mut transport = open_connected_transport_with_route(
         &safe_addrs,
+        parsed.port,
         &parsed.host_header(),
         parsed.tls,
         &host_unbracketed,
+        &route,
         deadline,
         cancel,
     )?;
 
+    let req_target =
+        request_target_for_route(parsed.tls, &parsed.host_header(), request_path, &route);
     let mut req = format!(
-        "GET {request_path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
+        "GET {req_target} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
         parsed.host_header(),
     );
     for (k, v) in extra_headers {
@@ -637,15 +663,22 @@ fn send_openai_json_request_with_prefill(
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_string();
+    let route = resolve_target_proxy_route(parsed.tls, &host_unbracketed, parsed.port)?;
+    let use_keepalive = matches!(route, crate::http_connect_policy::ProxyRoute::Direct);
     let pool_key = http_pool::PoolKey {
         tls: parsed.tls,
         host: host_unbracketed.clone(),
         port: parsed.port,
     };
 
+    let req_target = request_target_for_route(
+        parsed.tls,
+        &parsed.host_header(),
+        &parsed.chat_completions_path(),
+        &route,
+    );
     let mut req = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: keep-alive\r\nContent-Length: {}\r\n",
-        parsed.chat_completions_path(),
+        "POST {req_target} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: keep-alive\r\nContent-Length: {}\r\n",
         parsed.host_header(),
         body_bytes.len(),
     );
@@ -670,6 +703,7 @@ fn send_openai_json_request_with_prefill(
         &pool_key,
         &parsed,
         &host_unbracketed,
+        &route,
         &req,
         &body_bytes,
         &mut cached_addrs,
@@ -694,7 +728,8 @@ fn send_openai_json_request_with_prefill(
     } else {
         read_to_eof_bounded(&mut reader, deadline, cancel)?
     };
-    if (is_chunked || content_length.is_some())
+    if use_keepalive
+        && (is_chunked || content_length.is_some())
         && !server_wants_close
         && (200..500).contains(&status)
         && reader.buffer().is_empty()
@@ -729,6 +764,7 @@ fn send_with_keepalive_retry(
     pool_key: &http_pool::PoolKey,
     parsed: &ParsedUrl,
     host_unbracketed: &str,
+    route: &crate::http_connect_policy::ProxyRoute,
     req: &str,
     body_bytes: &[u8],
     cached_addrs: &mut Option<Vec<SocketAddr>>,
@@ -736,30 +772,38 @@ fn send_with_keepalive_retry(
     cancel: &AtomicBool,
     mut prefill: Option<&mut PrefillState<'_>>,
 ) -> Result<(BufReader<Transport>, String), PoolError> {
+    let is_direct = matches!(route, crate::http_connect_policy::ProxyRoute::Direct);
     for attempt in 0..2 {
         let (mut transport, reused) = if attempt == 0
+            && is_direct
             && let Some(t) = http_pool::take(pool_key)
         {
             (t, true)
         } else {
-            let addrs = match cached_addrs.as_deref() {
-                Some(a) => a,
-                None => {
-                    let resolved: Vec<SocketAddr> = (host_unbracketed, parsed.port)
-                        .to_socket_addrs()
-                        .map_err(|e| PoolError::Http {
-                            status: None,
-                            message: format!("resolve {}: {}", parsed.host_header(), e),
-                        })?
-                        .collect();
-                    cached_addrs.insert(resolved).as_slice()
+            let addrs = if is_direct {
+                match cached_addrs.as_deref() {
+                    Some(a) => a,
+                    None => {
+                        let resolved: Vec<SocketAddr> = (host_unbracketed, parsed.port)
+                            .to_socket_addrs()
+                            .map_err(|e| PoolError::Http {
+                                status: None,
+                                message: format!("resolve {}: {}", parsed.host_header(), e),
+                            })?
+                            .collect();
+                        cached_addrs.insert(resolved).as_slice()
+                    }
                 }
+            } else {
+                &[]
             };
-            let t = open_connected_transport(
+            let t = open_connected_transport_with_route(
                 addrs,
+                parsed.port,
                 &parsed.host_header(),
                 parsed.tls,
                 host_unbracketed,
+                route,
                 deadline,
                 cancel,
             )?;

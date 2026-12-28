@@ -352,7 +352,7 @@ impl PoolScheduler {
                     .map_or(0, |h| h.consecutive_failures);
                 let (demoted, soft_degraded) = prof.map_or((false, consec >= 2), |p| {
                     (
-                        p.capability_demoted,
+                        p.capability_demoted || !p.is_protocol_healthy(),
                         crate::scheduler_writer_policy::evaluate_writer_slot_efficiency(
                             p, sc, gl, consec,
                         )
@@ -405,7 +405,7 @@ impl PoolScheduler {
                     .map_or(0, |h| h.consecutive_failures);
                 let (demoted, soft_degraded) = prof.map_or((false, consec >= 2), |p| {
                     (
-                        p.capability_demoted,
+                        p.capability_demoted || !p.is_protocol_healthy(),
                         crate::scheduler_writer_policy::evaluate_writer_slot_efficiency(
                             p, sc, gl, consec,
                         )
@@ -564,6 +564,9 @@ impl PoolScheduler {
                 .map(|(r, s, t)| (r.as_str(), s.as_str(), t.as_str()));
             match candidate {
                 ReadonlyCandidate::OpenAi(ep) => {
+                    if self.failure_domain_skip_reason(ep, wall_now_ms()).is_some() {
+                        continue;
+                    }
                     let res = self.try_openai_slot_with_route(
                         ep,
                         ctx.req,
@@ -689,6 +692,9 @@ impl PoolScheduler {
 
         let mut last_err: Option<PoolError> = None;
         for (idx, ep) in candidates.into_iter().enumerate() {
+            if self.failure_domain_skip_reason(ep, wall_now_ms()).is_some() {
+                continue;
+            }
             let route_meta = decision_opt.as_ref().and_then(|dec| {
                 dec.ranked.iter().find(|r| r.slot_id == ep.id).map(|r| {
                     (

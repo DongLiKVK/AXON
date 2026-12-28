@@ -19,10 +19,16 @@ use axon_pool_worktree::worktree::{IsolatedWorktree, WorktreeChangeReport};
 
 use super::super::DaemonState;
 use super::super::mcp::tool_job_status;
+use super::dispatch_hedge_policy::{
+    HedgeTargetQuery, cli_eligible_for_hedge_or_race, endpoint_eligible_for_hedge_or_race,
+    hedge_allowed_for_primary, pick_hedge_target,
+};
+use super::dispatch_model_compat::apply_model_compat_to_request;
 use super::dispatch_queue::{
     build_async_dispatch_response, finish_cancelled, finish_failed, make_job_title,
     new_queued_daemon_job,
 };
+use super::dispatch_verdict_guard::is_empty_writer_receipt;
 use super::{apply_receipt_completion, receipt_usage_json};
 
 pub(super) const MAX_RACE_COUNT: usize = 3;
@@ -75,6 +81,7 @@ pub(super) fn select_race_targets(
     };
     let sched = state.scheduler();
     let cfg = sched.config();
+    let profile = state.policy_profile.snapshot().profile;
     let speed_first = cfg.policy.routing_objective == axon_router::RoutingObjective::SpeedFirst;
     let ep_ranks: std::collections::BTreeMap<&str, i32> = cfg
         .endpoints
@@ -94,11 +101,7 @@ pub(super) fn select_race_targets(
         }
         all_writer_ids.push(ep.id.clone());
         let ok_ready = ep.cost_tier <= max_cost_tier
-            && ep.eligible_under_policy
-            && ep.cooldown_until_ms <= now_ms
-            && ep.circuit_state != "open"
-            && !ep.profile.as_ref().is_some_and(|p| p.capability_demoted)
-            && ep.in_flight < ep.max_concurrency
+            && endpoint_eligible_for_hedge_or_race(ep, now_ms, &profile)
             && !exclude_slots.iter().any(|s| s == &ep.id)
             && !exclude_families
                 .iter()
@@ -120,9 +123,7 @@ pub(super) fn select_race_targets(
         }
         let sid = format!("cli:{}", acc.account);
         all_writer_ids.push(sid.clone());
-        let ok_ready = acc.enabled
-            && matches!(acc.driver_state, "ready" | "conserve" | "unprobed")
-            && acc.in_flight < acc.max_concurrency
+        let ok_ready = cli_eligible_for_hedge_or_race(acc, &profile, false)
             && !exclude_slots.iter().any(|s| s == &sid)
             && !exclude_families
                 .iter()
@@ -268,6 +269,22 @@ fn spawn_race_legs(state: &Arc<DaemonState>, ctx: &RaceLaunchCtx) -> SpawnedRace
         leg_req.exclude_slots = target.exclude_slots.clone();
         leg_req.budget = Some(DispatchBudgetSpec::logical_default(&leg_id));
         leg_req.logical_task_id = Some(format!("ltask_{leg_id}"));
+        let strict_rewrite = state.policy_profile.snapshot().profile.strict_model_rewrite;
+        let sched_cfg = state.scheduler().config().clone();
+        if let Err(err) = apply_model_compat_to_request(
+            &mut leg_req,
+            &sched_cfg,
+            &target.slot_id,
+            strict_rewrite,
+            false,
+        ) {
+            let _ = tx.send(LegResult {
+                leg_job_id: leg_id,
+                slot_id: target.slot_id.clone(),
+                outcome: Err(err),
+            });
+            continue;
+        }
         let state_leg = Arc::clone(state);
         let repo_root = ctx.repo_root.clone();
         let slot_id = target.slot_id.clone();
@@ -311,7 +328,8 @@ fn execute_race_coordinator(
                     Ok((receipt, report, mut wt))
                         if winner.is_none()
                             && !parent_cancel.load(Ordering::Acquire)
-                            && receipt.verify_passed != Some(false) =>
+                            && receipt.verify_passed != Some(false)
+                            && !is_empty_writer_receipt(&receipt, &report) =>
                     {
                         for (lid, flag) in &leg_cancels {
                             if lid != &res.leg_job_id {
@@ -566,78 +584,34 @@ fn select_hedge_target(
     family_filter: Option<&str>,
     exclude_slots: &[String],
     exclude_families: &[String],
+    requested_model: Option<&str>,
 ) -> Option<RaceTarget> {
+    let profile = state.policy_profile.snapshot().profile;
+    if !hedge_allowed_for_primary(&profile, primary_slot, primary_family) {
+        return None;
+    }
     let now_ms = wall_now_ms();
-    let pool = state.scheduler().status(now_ms).ok()?;
-    let mut all_writer_ids = Vec::new();
-    let speed_first = state.scheduler().config().policy.routing_objective
-        == axon_router::RoutingObjective::SpeedFirst;
-    let mut candidates = Vec::new();
-    let allowed = |slot: &str, family: &str| {
-        primary_slot != Some(slot)
-            && !exclude_slots.iter().any(|s| s == slot)
-            && !exclude_families
-                .iter()
-                .any(|f| f.eq_ignore_ascii_case(family))
-            && family_filter.is_none_or(|f| f.eq_ignore_ascii_case(family))
-    };
-    let same_family = |family: &str| primary_family.is_some_and(|f| f.eq_ignore_ascii_case(family));
-    for ep in pool.endpoints.iter().filter(|ep| ep.writer_capable) {
-        all_writer_ids.push(ep.id.clone());
-        if ep.cost_tier <= max_cost_tier
-            && ep.eligible_under_policy
-            && ep.cooldown_until_ms <= now_ms
-            && ep.circuit_state != "open"
-            && !ep.profile.as_ref().is_some_and(|p| p.capability_demoted)
-            && ep.in_flight < ep.max_concurrency
-            && allowed(&ep.id, &ep.family)
-        {
-            let p95 = ep.profile.as_ref().and_then(|p| p.latency_p95_ms);
-            candidates.push((
-                same_family(&ep.family),
-                ep.cost_tier,
-                p95.unwrap_or(60_000),
-                false,
-                ep.id.clone(),
-                ep.family.clone(),
-            ));
-        }
-    }
-    for acc in pool.cli_accounts.iter().filter(|acc| acc.writer_capable) {
-        let slot = format!("cli:{}", acc.account);
-        all_writer_ids.push(slot.clone());
-        if acc.enabled
-            && matches!(acc.driver_state, "ready" | "conserve" | "unprobed")
-            && acc.in_flight < acc.max_concurrency
-            && allowed(&slot, "cli")
-        {
-            let p95 = acc.profile.as_ref().and_then(|p| p.latency_p95_ms);
-            candidates.push((
-                same_family("cli"),
-                CostTier::FreePool,
-                p95.unwrap_or(180_000),
-                true,
-                slot,
-                "cli".to_string(),
-            ));
-        }
-    }
-    if speed_first {
-        candidates.sort_by_key(|c| (c.0, c.3, c.2, c.1));
-    } else {
-        candidates.sort_by_key(|c| (c.0, c.1, c.2, c.3));
-    }
-    let (_, _, _, _, slot_id, family) = candidates.into_iter().next()?;
-    let mut exclude_slots = exclude_slots.to_vec();
-    for id in all_writer_ids {
-        if id != slot_id && !exclude_slots.contains(&id) {
-            exclude_slots.push(id);
-        }
-    }
+    let sched = state.scheduler();
+    let pool = sched.status(now_ms).ok()?;
+    let picked = pick_hedge_target(
+        &pool,
+        sched.config(),
+        &profile,
+        now_ms,
+        &HedgeTargetQuery {
+            max_cost_tier,
+            primary_slot,
+            primary_family,
+            family_filter,
+            exclude_slots,
+            exclude_families,
+            requested_model,
+        },
+    )?;
     Some(RaceTarget {
-        slot_id,
-        family,
-        exclude_slots,
+        slot_id: picked.slot_id,
+        family: picked.family,
+        exclude_slots: picked.exclude_slots,
     })
 }
 
@@ -888,6 +862,7 @@ fn pending_hedge_target(
         req.family.as_deref(),
         &req.exclude_slots,
         &req.exclude_families,
+        req.model.as_deref(),
     )?;
     let p = progress.lock().unwrap_or_else(|e| e.into_inner());
     (!too_late(&p.stage) && p.slot_id == Some(slot)).then_some(target)
@@ -905,6 +880,20 @@ fn run_secondary_hedge_leg(
     req.exclude_slots = target.exclude_slots;
     req.budget = Some(DispatchBudgetSpec::logical_default(&req.request_id));
     req.logical_task_id = Some(format!("ltask_{}", req.request_id));
+    let strict_rewrite = state.policy_profile.snapshot().profile.strict_model_rewrite;
+    let sched_cfg = state.scheduler().config().clone();
+    if let Err(err) =
+        apply_model_compat_to_request(&mut req, &sched_cfg, &target.slot_id, strict_rewrite, false)
+    {
+        let _ = tx.send(HedgeLegResult {
+            leg_job_id: req.request_id,
+            slot_id: target.slot_id,
+            is_hedge: true,
+            queue_wait_ms: 0,
+            outcome: HedgeLegOutcome::Failed(err, None),
+        });
+        return;
+    }
     let leg = LegResult {
         outcome: run_single_race_leg(state, &req, &ctx.repo_root, ctx.overlay_uncommitted, cancel),
         leg_job_id: req.request_id,
@@ -947,7 +936,10 @@ impl HedgeResults {
         }
         match res.outcome {
             HedgeLegOutcome::WonOrOk((receipt, report, mut wt))
-                if !cancelled && self.winner.is_none() && receipt.verify_passed != Some(false) =>
+                if !cancelled
+                    && self.winner.is_none()
+                    && receipt.verify_passed != Some(false)
+                    && !is_empty_writer_receipt(&receipt, &report) =>
             {
                 let other_id = if res.is_hedge {
                     primary_cancel.store(true, Ordering::Release);

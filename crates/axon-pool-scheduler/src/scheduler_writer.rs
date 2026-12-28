@@ -274,6 +274,9 @@ impl PoolScheduler {
             let route = RouteMetaRef::from_owned(route_owned.as_ref());
             let outcome = match candidate {
                 WriterCandidate::Http(ep) => {
+                    if self.failure_domain_skip_reason(ep, wall_now_ms()).is_some() {
+                        continue;
+                    }
                     self.execute_http_writer_candidate(&ctx, ep, route, &mut attempt_idx)?
                 }
                 WriterCandidate::Cli(acc) => self.execute_cli_writer_candidate(
@@ -502,7 +505,12 @@ impl PoolScheduler {
             });
         let demoted_by_id: BTreeMap<String, bool> = cands
             .iter()
-            .map(|c| (c.profile.slot_id.clone(), c.profile.capability_demoted))
+            .map(|c| {
+                (
+                    c.profile.slot_id.clone(),
+                    c.profile.capability_demoted || !c.profile.is_protocol_healthy(),
+                )
+            })
             .collect();
 
         let ordered: Vec<(WriterCandidate<'a>, Option<RouteMeta>)> =
@@ -572,7 +580,11 @@ impl PoolScheduler {
                         .get(sid.as_str())
                         .map(|p| {
                             let e = evaluate_writer_slot_efficiency(p, sc, gl, consec);
-                            (p.capability_demoted, e.soft_degraded, -e.efficiency_score)
+                            (
+                                p.capability_demoted || !p.is_protocol_healthy(),
+                                e.soft_degraded,
+                                -e.efficiency_score,
+                            )
                         })
                         .unwrap_or((false, consec >= 2, 0));
                     WriterHealthSortKey {

@@ -168,6 +168,11 @@ fn default_host_writer_ram_mb() -> u64 {
 fn default_daily_budget_units() -> u64 {
     1000
 }
+fn default_http_proxy_mode() -> String {
+    crate::http_connect_policy::ProxyMode::Env
+        .as_str()
+        .to_string()
+}
 
 /// Mission-level routing, privacy, and budget preferences for v4.1 scheduling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,6 +232,14 @@ pub struct PoolPolicy {
     pub host_resume_hysteresis_percent: u8,
     pub host_probe_interval_ms: u64,
     pub host_writer_ram_mb: u64,
+    #[serde(default = "default_true")]
+    pub connect_prefer_ipv4: bool,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+    #[serde(default = "default_http_proxy_mode")]
+    pub http_proxy_mode: String,
+    #[serde(default)]
+    pub no_proxy: Option<String>,
 }
 
 impl Default for PoolPolicy {
@@ -257,6 +270,10 @@ impl Default for PoolPolicy {
             host_resume_hysteresis_percent: default_host_resume_hysteresis_percent(),
             host_probe_interval_ms: default_host_probe_interval_ms(),
             host_writer_ram_mb: default_host_writer_ram_mb(),
+            connect_prefer_ipv4: true,
+            connect_timeout_ms: None,
+            http_proxy_mode: default_http_proxy_mode(),
+            no_proxy: None,
         }
     }
 }
@@ -268,6 +285,24 @@ impl PoolPolicy {
         self.default_cost_tier
             .unwrap_or(CostTier::FreePool)
             .min(self.max_cost_tier)
+    }
+
+    /// Return the effective `NO_PROXY` list, defaulting to the built-in loopback/LAN allowlist.
+    pub fn effective_no_proxy(&self) -> &str {
+        self.no_proxy
+            .as_deref()
+            .unwrap_or(crate::http_connect_policy::DEFAULT_NO_PROXY)
+    }
+
+    /// Build the runtime [`crate::http_connect_policy::ConnectPolicy`] derived from this policy.
+    pub fn network_connect_policy(&self) -> crate::http_connect_policy::ConnectPolicy {
+        crate::http_connect_policy::ConnectPolicy {
+            prefer_ipv4: self.connect_prefer_ipv4,
+            connect_timeout_ms: self.connect_timeout_ms,
+            proxy_mode: crate::http_connect_policy::ProxyMode::parse(&self.http_proxy_mode)
+                .unwrap_or(crate::http_connect_policy::ProxyMode::Env),
+            no_proxy: self.effective_no_proxy().to_string(),
+        }
     }
 
     /// Build the runtime [`crate::host_guard::HostGuardPolicy`] derived from this pool policy.
@@ -331,6 +366,8 @@ pub struct EndpointConfig {
     pub stream: bool,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub failure_domain_id: Option<String>,
 }
 
 impl Default for EndpointConfig {
@@ -359,11 +396,35 @@ impl Default for EndpointConfig {
             is_relay: false,
             stream: false,
             reasoning_effort: None,
+            failure_domain_id: None,
         }
     }
 }
 
 impl EndpointConfig {
+    /// Return the explicit `failure_domain_id` if configured, or normalize `base_url` to
+    /// `scheme://host:port` (lowercased, explicit default port) for shared-outage isolation.
+    pub fn effective_failure_domain_id(&self) -> String {
+        if let Some(explicit) = self
+            .failure_domain_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return explicit.to_ascii_lowercase();
+        }
+        match parse_endpoint_url(&self.base_url) {
+            Ok(parsed) => {
+                let scheme = if parsed.tls { "https" } else { "http" };
+                format!(
+                    "{scheme}://{}:{}",
+                    parsed.host.to_ascii_lowercase(),
+                    parsed.port
+                )
+            }
+            Err(_) => self.base_url.trim().to_ascii_lowercase(),
+        }
+    }
     /// Return true when this endpoint is enabled and advertises tool-calling support for constrained writers.
     pub fn writer_capable(&self) -> bool {
         self.enabled && self.supports_tools
@@ -776,6 +837,19 @@ fn validate_pool_policy(policy: &PoolPolicy) -> Result<(), PoolError> {
     {
         return Err(PoolError::InvalidConfig(
             "policy.default_hedge_after_ms must be 0 or in 50..=300000".into(),
+        ));
+    }
+    if crate::http_connect_policy::ProxyMode::parse(&policy.http_proxy_mode).is_none() {
+        return Err(PoolError::InvalidConfig(format!(
+            "policy.http_proxy_mode must be `env` or `direct` (got `{}`)",
+            policy.http_proxy_mode
+        )));
+    }
+    if let Some(ms) = policy.connect_timeout_ms
+        && !(50..=300_000).contains(&ms)
+    {
+        return Err(PoolError::InvalidConfig(
+            "policy.connect_timeout_ms must be in 50..=300000".into(),
         ));
     }
     Ok(())

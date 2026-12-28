@@ -453,6 +453,7 @@ fn policy_profile_hotpath_mappings_and_rollback_affect_scheduler_and_cooldown() 
         reference_files_max_bytes: 12_288,
         output_fold_min_lines: 40,
         read_delta_enabled: false,
+        ..PolicyProfile::default()
     };
     store
         .apply_update(

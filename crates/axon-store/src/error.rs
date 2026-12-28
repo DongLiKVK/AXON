@@ -44,6 +44,15 @@ pub enum StoreError {
 
     #[error("queued task {task_id} not found in run {run_id}")]
     QueueTaskNotFound { run_id: String, task_id: String },
+
+    #[error(
+        "invalid dispatch state transition for {request_id}: cannot apply `{attempted_outcome}` when current state is `{from_status}`"
+    )]
+    InvalidStateTransition {
+        request_id: String,
+        from_status: String,
+        attempted_outcome: String,
+    },
 }
 
 impl StoreError {

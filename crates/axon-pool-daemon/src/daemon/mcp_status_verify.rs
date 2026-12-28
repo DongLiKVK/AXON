@@ -646,6 +646,29 @@ pub(super) fn record_apply_verification_feedback(
     let Some(request_id) = resolve_apply_request_id(state, worktree_path, explicit_job_id) else {
         return false;
     };
+    let job_status = {
+        let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.map
+            .get(explicit_job_id.unwrap_or(request_id.as_str()))
+            .map(|j| j.status)
+            .or_else(|| {
+                jobs.map
+                    .values()
+                    .find(|j| {
+                        j.result
+                            .as_ref()
+                            .and_then(|r| r.get("attemptId"))
+                            .and_then(Value::as_str)
+                            == Some(request_id.as_str())
+                    })
+                    .map(|j| j.status)
+            })
+    };
+    if let Some(status) = job_status
+        && super::super::dispatch::allow_verification_outcome_for_status(status, outcome).is_err()
+    {
+        return false;
+    }
     let update = axon_store::StoredDispatchVerification {
         outcome,
         failure_signature: sig,

@@ -10,8 +10,14 @@
 //! Produces a canonical SHA-256 `snapshot_sha256` digest so `axon replay` can cross-check the exact
 //! routing decision stored in the immutable event stream without re-evaluating mutable live profiles.
 
+use crate::online_protocol_health::{
+    ProtocolHealthSummary, default_availability_bps, evaluate_protocol_health,
+    protocol_health_penalty,
+};
+use crate::online_snapshot::{
+    build_canonical_snapshot_payload, format_profile_diag, percentile, sha256_hex,
+};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// Strictly ordered cost tier mirroring `axon_pool::CostTier`.
 #[derive(
@@ -317,6 +323,16 @@ pub struct SlotProfile {
     pub timeout_rate_bps: u32,
     #[serde(default)]
     pub tail_demoted: bool,
+    #[serde(default)]
+    pub protocol_sample_count: usize,
+    #[serde(default)]
+    pub protocol_failure_count: usize,
+    #[serde(default = "default_availability_bps")]
+    pub protocol_availability_bps: u32,
+    #[serde(default)]
+    pub consecutive_protocol_failures: u32,
+    #[serde(default)]
+    pub protocol_unhealthy: bool,
 }
 
 impl SlotProfile {
@@ -324,6 +340,22 @@ impl SlotProfile {
     pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u32>) -> Self {
         self.max_output_tokens = max_output_tokens;
         self
+    }
+
+    /// Return the decoupled sliding-window protocol/connectivity health summary.
+    pub fn protocol_health(&self) -> ProtocolHealthSummary {
+        ProtocolHealthSummary {
+            protocol_sample_count: self.protocol_sample_count,
+            protocol_failure_count: self.protocol_failure_count,
+            protocol_availability_bps: self.protocol_availability_bps,
+            consecutive_protocol_failures: self.consecutive_protocol_failures,
+            protocol_unhealthy: self.protocol_unhealthy,
+        }
+    }
+
+    /// Return `true` when the slot has no active protocol/connectivity outage signal.
+    pub fn is_protocol_healthy(&self) -> bool {
+        !self.protocol_unhealthy
     }
 }
 
@@ -533,6 +565,8 @@ pub fn build_slot_profile(
         && (latency_p95_ms.is_some_and(|ms| ms >= policy.tail_latency_p95_threshold_ms)
             || timeout_rate_bps >= policy.tail_timeout_rate_bps);
 
+    let proto = evaluate_protocol_health(window);
+
     SlotProfile {
         slot_id: slot_id.to_string(),
         cost_tier,
@@ -567,6 +601,11 @@ pub fn build_slot_profile(
         timeout_count: c.timeout,
         timeout_rate_bps,
         tail_demoted,
+        protocol_sample_count: proto.protocol_sample_count,
+        protocol_failure_count: proto.protocol_failure_count,
+        protocol_availability_bps: proto.protocol_availability_bps,
+        consecutive_protocol_failures: proto.consecutive_protocol_failures,
+        protocol_unhealthy: proto.protocol_unhealthy,
     }
 }
 
@@ -849,6 +888,7 @@ fn score_slot_entry(
         && !p.capability_demoted;
     let tail_pen = compute_tail_penalty(p, policy);
     let diag = format_profile_diag(p);
+    let proto_pen = protocol_health_penalty(p.protocol_health());
     let (adjusted_score, action, reason) = if p.capability_demoted {
         let tag = if p.reward_tamper_count >= 1 {
             "reward_tamper_demoted"
@@ -856,14 +896,29 @@ fn score_slot_entry(
             "capability_demoted"
         };
         (
-            score - 5_000,
+            score - 5_000 - proto_pen,
             SlotRoutingAction::Demoted,
             format!(
-                "{tag} cap_n={} eff={}bps empty={}bps transient_ignored={} {diag}",
+                "{tag} cap_n={} eff={}bps empty={}bps transient_ignored={} proto_avail={}bps proto_streak={} {diag}",
                 p.capability_sample_count,
                 p.effective_completion_rate_bps,
                 p.empty_receipt_rate_bps,
-                p.transient_failure_count
+                p.transient_failure_count,
+                p.protocol_availability_bps,
+                p.consecutive_protocol_failures
+            ),
+        )
+    } else if p.protocol_unhealthy {
+        (
+            score - proto_pen,
+            SlotRoutingAction::Demoted,
+            format!(
+                "protocol_unhealthy proto_avail={}bps proto_streak={} proto_n={} cap_n={} eff={}bps {diag}",
+                p.protocol_availability_bps,
+                p.consecutive_protocol_failures,
+                p.protocol_sample_count,
+                p.capability_sample_count,
+                p.effective_completion_rate_bps
             ),
         )
     } else if is_explore_turn {
@@ -961,8 +1016,10 @@ fn rank_cost_first_slots(
     budget_ctx: Option<&OnlineBudgetContext>,
     policy: &OnlineRoutingPolicy,
 ) -> (Vec<RankedSlotDecision>, bool, Option<String>) {
-    let all_free_degraded_or_empty =
-        free_eligible.is_empty() || free_eligible.iter().all(|c| c.profile.capability_demoted);
+    let all_free_degraded_or_empty = free_eligible.is_empty()
+        || free_eligible
+            .iter()
+            .all(|c| c.profile.capability_demoted || c.profile.protocol_unhealthy);
     let (escalation_allowed, escalation_reason) = if effective_ceiling == OnlineCostTier::FreePool {
         (false, Some("max_cost_tier_locked_free_pool".into()))
     } else if !policy.allow_paid_escalation {
@@ -1047,21 +1104,6 @@ fn rank_cost_first_slots(
     (ranked, escalation_allowed, escalation_reason)
 }
 
-fn format_profile_diag(p: &SlotProfile) -> String {
-    let ver_str = match p.verified_pass_rate_bps {
-        Some(bps) => format!("{bps}bps"),
-        None => "unverified".to_string(),
-    };
-    let profile_part = match p.task_profile_key.as_deref() {
-        Some(k) => format!("profile={k} "),
-        None => String::new(),
-    };
-    format!(
-        "{profile_part}profile_scope={} ver_n={} ver={ver_str} tamper={}",
-        p.profile_scope, p.verified_sample_count, p.reward_tamper_count
-    )
-}
-
 fn compute_tail_penalty(p: &SlotProfile, policy: &OnlineRoutingPolicy) -> i64 {
     if p.sample_count < policy.min_samples_for_tail_penalty {
         return 0;
@@ -1110,71 +1152,4 @@ fn compute_capability_score(p: &SlotProfile, policy: &OnlineRoutingPolicy) -> i6
     // Small deterministic tie-breaker favoring lower static rank.
     let rank_bonus = -(p.base_rank as i64);
     smoothed - tamper_penalty - empty_penalty - latency_penalty + rank_bonus
-}
-
-fn build_canonical_snapshot_payload(
-    ceiling: OnlineCostTier,
-    escalation_allowed: bool,
-    total_pool_dispatches: u64,
-    ranked: &[RankedSlotDecision],
-    candidates: &[OnlineSlotCandidate],
-) -> String {
-    let mut parts = Vec::new();
-    parts.push(format!("ceiling={}", ceiling.as_str()));
-    parts.push(format!("esc={escalation_allowed}"));
-    parts.push(format!("n={total_pool_dispatches}"));
-    for r in ranked {
-        parts.push(format!(
-            "r:{}:{}:{}:{}",
-            r.slot_id,
-            r.cost_tier.as_str(),
-            r.action.as_str(),
-            r.score
-        ));
-    }
-    let mut sorted_cands: Vec<&OnlineSlotCandidate> = candidates.iter().collect();
-    sorted_cands.sort_by(|a, b| a.profile.slot_id.cmp(&b.profile.slot_id));
-    for c in sorted_cands {
-        let p = &c.profile;
-        let profile_part = match p.task_profile_key.as_deref() {
-            Some(k) => format!(":profile={k}"),
-            None => String::new(),
-        };
-        parts.push(format!(
-            "c:{}:cap={}/{}:empty={}:tr={}:to={}:cd={}:p95={}:ver={}/{}:tamper={}:scope={}{profile_part}",
-            p.slot_id,
-            p.effective_completed_count,
-            p.capability_sample_count,
-            p.empty_receipt_count,
-            p.transient_failure_count,
-            p.timeout_count,
-            p.in_cooldown,
-            p.latency_p95_ms.unwrap_or(0),
-            p.verified_ok_count,
-            p.verified_sample_count,
-            p.reward_tamper_count,
-            p.profile_scope,
-        ));
-    }
-    parts.join("|")
-}
-
-fn percentile(sorted: &[u64], pct: usize) -> Option<u64> {
-    if sorted.is_empty() {
-        return None;
-    }
-    let idx = ((sorted.len().saturating_sub(1)) * pct + 50) / 100;
-    sorted.get(idx.min(sorted.len() - 1)).copied()
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
 }

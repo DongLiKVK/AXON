@@ -34,11 +34,22 @@ use axon_pool_transport::ledger::{
 
 mod dispatch_exec;
 mod dispatch_explorer;
+pub mod failure_domain;
 mod kernel_bridge;
+pub mod model_rewrite;
 mod routing;
 mod slot_exec;
 mod types;
 
+pub use failure_domain::{
+    DomainHealthProbeResult, DomainHealthState, FAILURE_DOMAIN_COOLDOWN_MS,
+    FAILURE_DOMAIN_HEALTH_UNHEALTHY_COOLDOWN_MS, FAILURE_DOMAIN_MAX_COOLDOWN_MS,
+    FAILURE_DOMAIN_TRIP_THRESHOLD, FailureDomainTracker, is_domain_protocol_failure_error,
+    parse_lan_health_body,
+};
+pub use model_rewrite::{
+    is_model_allowed_on_endpoint, is_pinned_to_endpoint, resolve_endpoint_model,
+};
 pub use routing::TaskCapabilityTier;
 pub use types::*;
 
@@ -63,6 +74,7 @@ pub struct PoolScheduler {
     pub(crate) cli_guards: BTreeMap<String, SlotGuards>,
     pub(crate) cli_driver: CliDriver,
     pub(crate) cli_probes: Mutex<CliProbeCache>,
+    pub(crate) failure_domains: Arc<FailureDomainTracker>,
     pub(crate) secret_store: Arc<axon_pool_transport::secrets::SecretStore>,
     pub(crate) scheduling_mode: PoolSchedulingMode,
     pub(crate) online_policy: OnlineRoutingPolicy,
@@ -157,6 +169,7 @@ impl PoolScheduler {
             cli_guards,
             cli_driver,
             cli_probes: Mutex::new(CliProbeCache::default()),
+            failure_domains: Arc::new(FailureDomainTracker::new()),
             secret_store: Arc::new(axon_pool_transport::secrets::SecretStore::empty()),
             scheduling_mode: PoolSchedulingMode::OnlineFeedback,
             online_policy: OnlineRoutingPolicy {
@@ -201,6 +214,78 @@ impl PoolScheduler {
         &self,
     ) -> &Arc<axon_pool_transport::policy_profile::PolicyProfileStore> {
         &self.policy_profile
+    }
+
+    /// Return the shared HTTP/LAN [`FailureDomainTracker`].
+    pub fn failure_domain_tracker(&self) -> &FailureDomainTracker {
+        &self.failure_domains
+    }
+
+    /// Record an explicit HTTP/LAN `/health` probe response for `domain_id`.
+    ///
+    /// Never probes CLI accounts (`cli:` prefixes are ignored).
+    pub fn record_lan_health_probe(
+        &self,
+        domain_id: &str,
+        http_status: u16,
+        body: &str,
+        now_ms: u64,
+    ) -> DomainHealthProbeResult {
+        self.failure_domains.record_health_probe_response(
+            domain_id,
+            http_status,
+            body,
+            now_ms,
+            FAILURE_DOMAIN_HEALTH_UNHEALTHY_COOLDOWN_MS,
+        )
+    }
+
+    pub(crate) fn failure_domain_skip_reason(
+        &self,
+        ep: &EndpointConfig,
+        now_ms: u64,
+    ) -> Option<String> {
+        let enabled = self
+            .active_policy_profile()
+            .failure_domain_isolation_enabled;
+        self.failure_domains
+            .endpoint_skip_reason(ep, enabled, now_ms)
+    }
+
+    pub(crate) fn record_endpoint_domain_success(&self, ep: &EndpointConfig, now_ms: u64) {
+        self.failure_domains
+            .record_success(&ep.effective_failure_domain_id(), now_ms);
+    }
+
+    pub(crate) fn record_endpoint_domain_error(
+        &self,
+        ep: &EndpointConfig,
+        err: &PoolError,
+        err_code: &str,
+        now_ms: u64,
+    ) {
+        if !is_domain_protocol_failure_error(err) {
+            return;
+        }
+        let profile = self.active_policy_profile();
+        self.failure_domains.record_protocol_failure(
+            &ep.effective_failure_domain_id(),
+            err_code,
+            now_ms,
+            profile.cooldown_base_ms,
+            profile.cooldown_max_ms,
+        );
+    }
+
+    pub(crate) fn resolve_endpoint_model_for(
+        &self,
+        req_model: Option<&str>,
+        slot_pin: Option<&str>,
+        ep: &EndpointConfig,
+    ) -> String {
+        let strict = self.active_policy_profile().strict_model_rewrite;
+        let pinned = is_pinned_to_endpoint(slot_pin, ep);
+        resolve_endpoint_model(req_model, ep, strict, pinned)
     }
 
     /// Return a cloned snapshot of the currently active runtime `PolicyProfile`.
@@ -309,6 +394,7 @@ impl PoolScheduler {
         cur_probes.probed_at_ms = prev_probes.probed_at_ms;
         drop(cur_probes);
         drop(prev_probes);
+        self.failure_domains.copy_from(&prev.failure_domains);
         let prev_profile = prev.resource_profile();
         let _ = self
             .host_guard

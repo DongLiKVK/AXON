@@ -401,7 +401,7 @@ impl PoolScheduler {
         }
         let wt_path = wt.as_ref().map(|w| w.worktree_path());
         let v_out = (ctx.verifier)(&receipt, wt_path);
-        let _ = self.record_verification(
+        let verify_res = self.record_verification(
             &receipt.request_id,
             &StoredDispatchVerification {
                 outcome: v_out.outcome,
@@ -411,6 +411,26 @@ impl PoolScheduler {
                 verify_ms: v_out.verify_ms,
             },
         );
+        if let Err(PoolError::Store(axon_store::StoreError::InvalidStateTransition {
+            ref from_status,
+            ..
+        })) = verify_res
+        {
+            if let Some(w) = wt.take() {
+                w.cleanup();
+            }
+            return (
+                bon_miss(
+                    receipt.request_id,
+                    ep.id.clone(),
+                    false,
+                    false,
+                    VerificationOutcome::Unverified,
+                    Some(format!("state_transition_rejected:{from_status}")),
+                ),
+                None,
+            );
+        }
         if v_out.outcome != VerificationOutcome::VerifiedOk {
             if let Some(w) = wt.take() {
                 w.cleanup();

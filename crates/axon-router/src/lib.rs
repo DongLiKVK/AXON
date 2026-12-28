@@ -3,6 +3,8 @@
 pub mod engine;
 pub mod fixture;
 pub mod online;
+pub mod online_protocol_health;
+mod online_snapshot;
 pub mod types;
 pub mod v41_pool;
 
@@ -16,6 +18,12 @@ pub use online::{
     TASK_PROFILE_WRITER_RUST, VerificationOutcome, apply_output_limit_gate, build_slot_profile,
     build_slot_profile_for_task, build_slot_profile_from_split, infer_writer_task_profile_key,
     normalize_task_profile_key, rank_online_slots, rank_online_slots_with_output_limit,
+};
+pub use online_protocol_health::{
+    PROTOCOL_AVAILABILITY_DEMOTE_BPS, PROTOCOL_AVAILABILITY_MIN_SAMPLES,
+    PROTOCOL_TIMEOUT_UNHEALTHY_STREAK_THRESHOLD, PROTOCOL_UNHEALTHY_PENALTY,
+    PROTOCOL_UNHEALTHY_STREAK_THRESHOLD, ProtocolHealthSummary, evaluate_protocol_health,
+    is_protocol_failure_reason, is_protocol_failure_sample, protocol_health_penalty,
 };
 pub use types::{
     AttemptTrace, ComparisonReport, OfflineModelTrace, OfflineTraceDataset, RouterError,

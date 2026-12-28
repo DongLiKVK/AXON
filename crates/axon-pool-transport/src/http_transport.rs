@@ -18,8 +18,48 @@ use super::{
     read_line_bounded, read_line_bounded_with_prefill, read_to_eof_bounded, scan_outbound_texts,
 };
 
+use crate::http_connect_policy::{
+    ProxyRoute, connect_any_addr_with_policy, connect_to_proxy, current_connect_policy,
+    open_proxy_connect_tunnel, resolve_proxy_route,
+};
 const HANDSHAKE_BACKOFF_MS: [u64; 2] = [300, 800];
 const MIN_RETRY_REMAINING: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+pub(super) fn connect_any_addr(
+    addrs: &[SocketAddr],
+    host_label: &str,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<TcpStream, PoolError> {
+    let policy = current_connect_policy();
+    connect_any_addr_with_policy(addrs, host_label, &policy, deadline, cancel)
+}
+
+#[cfg(test)]
+pub(super) fn open_connected_transport(
+    addrs: &[SocketAddr],
+    host_label: &str,
+    tls: bool,
+    host_unbracketed: &str,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<Transport, PoolError> {
+    let port = addrs
+        .first()
+        .map(SocketAddr::port)
+        .unwrap_or(if tls { 443 } else { 80 });
+    open_connected_transport_with_route(
+        addrs,
+        port,
+        host_label,
+        tls,
+        host_unbracketed,
+        &ProxyRoute::Direct,
+        deadline,
+        cancel,
+    )
+}
 
 pub(super) enum Transport {
     Plain(TcpStream),
@@ -85,54 +125,6 @@ pub(super) fn write_http_request(
         })?;
     transport.set_read_timeout(Some(Duration::from_millis(50)));
     Ok(())
-}
-
-pub(super) fn connect_any_addr(
-    addrs: &[SocketAddr],
-    host_label: &str,
-    deadline: Instant,
-    cancel: &AtomicBool,
-) -> Result<TcpStream, PoolError> {
-    if addrs.is_empty() {
-        return Err(PoolError::Http {
-            status: None,
-            message: format!("no address resolved for {host_label}"),
-        });
-    }
-    let mut last_err: Option<std::io::Error> = None;
-    for (idx, addr) in addrs.iter().enumerate() {
-        if cancel.load(Ordering::Acquire) {
-            return Err(PoolError::Cancelled);
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(PoolError::Timeout);
-        }
-        let left = (addrs.len() - idx) as u32;
-        let attempt_timeout = if left > 1 {
-            (remaining / left).max(Duration::from_millis(1))
-        } else {
-            remaining
-        };
-        match TcpStream::connect_timeout(addr, attempt_timeout) {
-            Ok(stream) => return Ok(stream),
-            Err(e) => {
-                last_err = Some(e);
-            }
-        }
-    }
-    if cancel.load(Ordering::Acquire) {
-        return Err(PoolError::Cancelled);
-    }
-    let err = last_err.expect("addrs is non-empty");
-    if err.kind() == ErrorKind::TimedOut || Instant::now() >= deadline {
-        Err(PoolError::Timeout)
-    } else {
-        Err(PoolError::Http {
-            status: None,
-            message: format!("connect {host_label}: {err}"),
-        })
-    }
 }
 
 fn is_transient_prewrite_pool_error(err: &PoolError) -> bool {
@@ -201,36 +193,91 @@ fn complete_tls_handshake(
     Ok(conn)
 }
 
-/// Connect TCP and complete any TLS handshake before a single HTTP request byte is written.
-///
-/// Retries up to 2 extra times (3 attempts total) with 300ms / 800ms backoff ONLY on transient
-/// pre-write errors while `!cancel` and remaining deadline > 2s. Never called after request write.
-pub(super) fn open_connected_transport(
+pub(super) fn request_target_for_route(
+    tls: bool,
+    host_header: &str,
+    path: &str,
+    route: &ProxyRoute,
+) -> String {
+    if !tls && matches!(route, ProxyRoute::Proxy(_)) {
+        format!("http://{host_header}{path}")
+    } else {
+        path.to_string()
+    }
+}
+
+pub(super) fn resolve_target_proxy_route(
+    tls: bool,
+    host_unbracketed: &str,
+    port: u16,
+) -> Result<ProxyRoute, PoolError> {
+    let policy = current_connect_policy();
+    resolve_proxy_route(tls, host_unbracketed, port, &policy).map_err(PoolError::InvalidConfig)
+}
+
+fn connect_transport_once(
     addrs: &[SocketAddr],
+    port: u16,
     host_label: &str,
     tls: bool,
     host_unbracketed: &str,
+    route: &ProxyRoute,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<Transport, PoolError> {
+    let policy = current_connect_policy();
+    let mut tcp = match route {
+        ProxyRoute::Direct => {
+            connect_any_addr_with_policy(addrs, host_label, &policy, deadline, cancel)?
+        }
+        ProxyRoute::Proxy(proxy) if tls => {
+            open_proxy_connect_tunnel(proxy, host_unbracketed, port, &policy, deadline, cancel)?
+        }
+        ProxyRoute::Proxy(proxy) => connect_to_proxy(proxy, &policy, deadline, cancel)?,
+    };
+    let _ = tcp.set_nodelay(true);
+    let rem = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1));
+    let _ = tcp.set_read_timeout(Some(rem));
+    let _ = tcp.set_write_timeout(Some(rem));
+    if tls {
+        let conn = complete_tls_handshake(&mut tcp, host_unbracketed, deadline, cancel)?;
+        Ok(Transport::Tls(Box::new(StreamOwned::new(conn, tcp))))
+    } else {
+        Ok(Transport::Plain(tcp))
+    }
+}
+
+/// Connect TCP (directly or through configured proxy) and complete any TLS handshake before a
+/// single HTTP request byte is written.
+///
+/// Retries up to 2 extra times (3 attempts total) with 300ms / 800ms backoff ONLY on transient
+/// pre-write errors while `!cancel` and remaining deadline > 2s. Never called after request write.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn open_connected_transport_with_route(
+    addrs: &[SocketAddr],
+    port: u16,
+    host_label: &str,
+    tls: bool,
+    host_unbracketed: &str,
+    route: &ProxyRoute,
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<Transport, PoolError> {
     let mut attempt = 0usize;
     loop {
         check_deadline(deadline, cancel)?;
-        let res = (|| -> Result<Transport, PoolError> {
-            let mut tcp = connect_any_addr(addrs, host_label, deadline, cancel)?;
-            let _ = tcp.set_nodelay(true);
-            let rem = deadline
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(1));
-            let _ = tcp.set_read_timeout(Some(rem));
-            let _ = tcp.set_write_timeout(Some(rem));
-            if tls {
-                let conn = complete_tls_handshake(&mut tcp, host_unbracketed, deadline, cancel)?;
-                Ok(Transport::Tls(Box::new(StreamOwned::new(conn, tcp))))
-            } else {
-                Ok(Transport::Plain(tcp))
-            }
-        })();
+        let res = connect_transport_once(
+            addrs,
+            port,
+            host_label,
+            tls,
+            host_unbracketed,
+            route,
+            deadline,
+            cancel,
+        );
 
         match res {
             Ok(transport) => return Ok(transport),
@@ -668,24 +715,36 @@ pub(super) fn send_openai_chat_stream_request(
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_string();
-    let addrs: Vec<SocketAddr> = (host_unbracketed.as_str(), parsed.port)
-        .to_socket_addrs()
-        .map_err(|e| PoolError::Http {
-            status: None,
-            message: format!("resolve {}: {}", parsed.host_header(), e),
-        })?
-        .collect();
-    let mut transport = open_connected_transport(
+    let route = resolve_target_proxy_route(parsed.tls, &host_unbracketed, parsed.port)?;
+    let addrs: Vec<SocketAddr> = match route {
+        ProxyRoute::Direct => (host_unbracketed.as_str(), parsed.port)
+            .to_socket_addrs()
+            .map_err(|e| PoolError::Http {
+                status: None,
+                message: format!("resolve {}: {}", parsed.host_header(), e),
+            })?
+            .collect(),
+        ProxyRoute::Proxy(_) => Vec::new(),
+    };
+    let mut transport = open_connected_transport_with_route(
         &addrs,
+        parsed.port,
         &parsed.host_header(),
         parsed.tls,
         &host_unbracketed,
+        &route,
         deadline,
         cancel,
     )?;
 
-    let req = build_sse_http_request(
+    let req_target = request_target_for_route(
+        parsed.tls,
+        &parsed.host_header(),
         &parsed.chat_completions_path(),
+        &route,
+    );
+    let req = build_sse_http_request(
+        &req_target,
         &parsed.host_header(),
         body_bytes.len(),
         extra_headers,

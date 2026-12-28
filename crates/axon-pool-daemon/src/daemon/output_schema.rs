@@ -18,12 +18,17 @@ pub(super) fn schema_retry_hint(reason: &str, schema: &Value) -> String {
     )
 }
 
+/// Return `true` when raw model output contains no non-whitespace content.
+pub(super) fn is_empty_output(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
 /// Parse raw JSON (or a single fenced JSON code block) and validate against `schema`.
 pub(super) fn validate_output_against_schema(text: &str, schema: &Value) -> Result<Value, String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
+    if is_empty_output(text) {
         return Err("empty output".into());
     }
+    let trimmed = text.trim();
     let parsed = parse_json_payload(trimmed)?;
     validate_value(&parsed, schema, "$")?;
     Ok(parsed)

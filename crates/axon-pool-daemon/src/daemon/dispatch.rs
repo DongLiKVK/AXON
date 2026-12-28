@@ -20,14 +20,26 @@ use super::{AdmissionOutcome, AdmissionSender, DaemonJob, DaemonState};
 
 #[path = "dispatch_batch.rs"]
 mod dispatch_batch;
+#[path = "dispatch_hedge_policy.rs"]
+mod dispatch_hedge_policy;
+#[path = "dispatch_model_compat.rs"]
+mod dispatch_model_compat;
 #[path = "dispatch_params.rs"]
 mod dispatch_params;
 #[path = "dispatch_queue.rs"]
 mod dispatch_queue;
 #[path = "dispatch_race.rs"]
 mod dispatch_race;
+#[path = "dispatch_verdict_guard.rs"]
+mod dispatch_verdict_guard;
 #[path = "output_schema.rs"]
 mod output_schema;
+
+pub(in crate::daemon) use dispatch_model_compat::normalize_retry_model;
+pub(in crate::daemon) use dispatch_verdict_guard::{
+    allow_verification_outcome_for_status, is_invalid_state_transition_error,
+    should_retain_failed_worktree_for_policy,
+};
 
 pub(in crate::daemon) use dispatch_batch::{dispatch_batch_tool_spec, tool_dispatch_batch};
 use dispatch_params::{
@@ -429,6 +441,10 @@ fn record_readonly_outcome(
     outcome: Result<DispatchReceipt, PoolError>,
     parsed_output: Option<(Value, u32)>,
 ) {
+    let outcome = outcome.and_then(|receipt| {
+        dispatch_verdict_guard::validate_readonly_receipt(&receipt)?;
+        Ok(receipt)
+    });
     let now = wall_now_ms();
     let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
     let Some(job) = jobs.map.get_mut(job_id) else {
@@ -991,10 +1007,46 @@ pub(super) fn handle_writer_failure(
         .as_ref()
         .map(|d| d.failure_reason.as_str())
         .unwrap_or("writer_error");
-    if super::retry::should_retain_failed_worktree(keep_failed_opt, reason) {
-        let expires_ms = wall_now_ms()
-            .saturating_add(axon_pool_worktree::retry_support::DEFAULT_FAILED_WORKTREE_TTL_MS);
+    let is_dirty = dispatch_verdict_guard::is_worktree_dirty(wt.worktree_path());
+    let retain_dirty = state
+        .policy_profile
+        .snapshot()
+        .profile
+        .retain_dirty_timeout_artifacts;
+    if super::retry::should_retain_failed_worktree_with_policy(
+        keep_failed_opt,
+        reason,
+        &err_msg,
+        is_dirty,
+        retain_dirty,
+    ) {
+        let now_ms = wall_now_ms();
+        let ttl_ms =
+            axon_pool_worktree::worktree_artifact_manifest::failed_worktree_retention_ttl_ms(
+                is_dirty,
+                retain_dirty,
+            )
+            .unwrap_or(axon_pool_worktree::retry_support::DEFAULT_FAILED_WORKTREE_TTL_MS);
+        let expires_ms = now_ms.saturating_add(ttl_ms);
         let _ = wt.mark_retained_failed(expires_ms);
+        if is_dirty
+            && retain_dirty
+            && axon_pool_worktree::worktree_artifact_manifest::read_artifact_manifest(
+                wt.worktree_path(),
+            )
+            .is_none()
+        {
+            let _ = axon_pool_worktree::worktree_artifact_manifest::apply_failed_worktree_retention(
+                wt.worktree_path(),
+                job_id,
+                diag.as_ref().and_then(|d| d.slot_id.as_deref()),
+                wt.base_head(),
+                reason,
+                true,
+                true,
+                now_ms,
+            );
+        }
         let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(job) = jobs.map.get_mut(job_id) {
             if let Some(ref mut meta) = job.retry_meta {
@@ -1070,12 +1122,19 @@ fn record_writer_completion(
         receipt.text.clone(),
         state.inline_utf16_limit,
     );
+    let verdict = dispatch_verdict_guard::classify_writer_receipt(&receipt, &report);
     let now = wall_now_ms();
     let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
     let Some(job) = jobs.map.get_mut(job_id) else {
         return;
     };
     apply_receipt_completion(job, &receipt, now);
+    if dispatch_verdict_guard::apply_non_completed_writer_verdict(
+        job, verdict, &receipt, &report, &usage,
+    ) {
+        state.job_events.notify_all();
+        return;
+    }
     let mut obj = json!({
         "ok": true,
         "role": "writer",

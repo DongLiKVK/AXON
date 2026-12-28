@@ -20,6 +20,7 @@ use axon_pool_transport::PoolError;
 
 pub(crate) use worktree_add_guard::git_worktree_move_with_retry;
 pub(crate) use worktree_hygiene::overlay_owned_files_into_worktree as overlay_owned_into_worktree;
+pub use worktree_hygiene::sweep_dirty_failed_worktrees;
 pub(crate) fn write_stamp_file(
     parent_dir: &Path,
     stamp: &WorktreeOwnerStamp,

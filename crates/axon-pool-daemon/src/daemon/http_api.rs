@@ -402,6 +402,32 @@ fn handle_verify_feedback(req: &HttpRequest, stream: &mut TcpStream, state: &Dae
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok());
     let verify_ms = body.get("verifyMs").and_then(Value::as_u64);
+    let job_status = {
+        let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.map.get(request_id).map(|j| j.status).or_else(|| {
+            jobs.map
+                .values()
+                .find(|j| {
+                    j.result
+                        .as_ref()
+                        .and_then(|r| r.get("attemptId"))
+                        .and_then(Value::as_str)
+                        == Some(request_id)
+                })
+                .map(|j| j.status)
+        })
+    };
+    if let Some(status) = job_status
+        && let Err(msg) = super::dispatch::allow_verification_outcome_for_status(status, parsed)
+    {
+        send_json_response(
+            stream,
+            409,
+            "Conflict",
+            &json!({"ok": false, "code": "invalid_state_transition", "error": msg}),
+        );
+        return;
+    }
     let update = StoredDispatchVerification {
         outcome: parsed,
         failure_signature,
@@ -415,6 +441,12 @@ fn handle_verify_feedback(req: &HttpRequest, stream: &mut TcpStream, state: &Dae
             200,
             "OK",
             &json!({"ok": true, "updated": updated, "requestId": request_id, "outcome": parsed.as_str()}),
+        ),
+        Err(ref e) if super::dispatch::is_invalid_state_transition_error(e) => send_json_response(
+            stream,
+            409,
+            "Conflict",
+            &json!({"ok": false, "code": "invalid_state_transition", "error": e.to_string()}),
         ),
         Err(e) => send_json_response(
             stream,

@@ -12,6 +12,7 @@ pub mod retry_support;
 pub mod staging;
 pub mod test_guard;
 pub mod worktree;
+pub mod worktree_artifact_manifest;
 pub mod worktree_conflict_cache;
 pub mod worktree_pool;
 
@@ -66,4 +67,11 @@ pub use worktree::{
     WorktreeChangeReport, WorktreeOwnerStamp, apply_candidate_worktree, dos_git_path,
     normalize_owned_path, reap_abandoned_writer_worktree, sweep_abandoned_writer_worktrees,
     validate_owned_files,
+};
+pub use worktree_artifact_manifest::{
+    ARTIFACT_MANIFEST_FILE, ArtifactFileStat, ArtifactManifest, DIRTY_FAILED_MAX_BYTES,
+    DIRTY_FAILED_MAX_TREES, DIRTY_FAILED_RETENTION_TTL_MS, DirtyRetentionSweepReport,
+    apply_failed_worktree_retention, collect_artifact_manifest, dir_size_bytes, is_worktree_dirty,
+    read_artifact_manifest, should_retain_failed_worktree, sweep_dirty_failed_worktrees_lru,
+    write_artifact_manifest, write_artifact_manifest_to_dir,
 };

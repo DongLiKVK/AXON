@@ -366,3 +366,51 @@ fn v41_config_effort_tiers_validation() {
         Err(PoolError::InvalidConfig(_))
     ));
 }
+
+#[test]
+fn failure_domain_and_network_policy_defaults_and_validation() {
+    let ep_implicit = EndpointConfig {
+        id: "ep1".into(),
+        family: "openai".into(),
+        base_url: "https://API.Example.com/v1".into(),
+        model: "gpt-5".into(),
+        ..EndpointConfig::default()
+    };
+    assert_eq!(
+        ep_implicit.effective_failure_domain_id(),
+        "https://api.example.com:443"
+    );
+
+    let ep_explicit = EndpointConfig {
+        failure_domain_id: Some("  Shared-Proxy-A ".into()),
+        ..ep_implicit.clone()
+    };
+    assert_eq!(ep_explicit.effective_failure_domain_id(), "shared-proxy-a");
+
+    let cfg = PoolConfig::default();
+    assert!(cfg.policy.connect_prefer_ipv4);
+    assert_eq!(cfg.policy.connect_timeout_ms, None);
+    assert_eq!(cfg.policy.http_proxy_mode, "env");
+    assert_eq!(
+        cfg.policy.effective_no_proxy(),
+        crate::http_connect_policy::DEFAULT_NO_PROXY
+    );
+    assert_eq!(
+        cfg.policy.network_connect_policy().proxy_mode,
+        crate::http_connect_policy::ProxyMode::Env
+    );
+
+    let mut bad_mode = cfg.clone();
+    bad_mode.policy.http_proxy_mode = "socks5".into();
+    assert!(matches!(
+        bad_mode.validate(),
+        Err(PoolError::InvalidConfig(_))
+    ));
+
+    let mut bad_timeout = cfg;
+    bad_timeout.policy.connect_timeout_ms = Some(10);
+    assert!(matches!(
+        bad_timeout.validate(),
+        Err(PoolError::InvalidConfig(_))
+    ));
+}

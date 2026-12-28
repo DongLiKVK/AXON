@@ -66,6 +66,12 @@ struct CachedStatus {
     payload: Value,
 }
 
+struct GatewayFetchResult {
+    result: Result<Value, String>,
+    checked_at_ms: u64,
+    probe: Option<(u16, String)>,
+}
+
 fn status_cache() -> &'static Mutex<HashMap<String, CachedStatus>> {
     static CACHE: OnceLock<Mutex<HashMap<String, CachedStatus>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -314,10 +320,7 @@ fn gateway_http_json(
     }
 }
 
-fn fetch_gateway_status_cached(
-    origin: &GatewayOrigin,
-    force_fresh: bool,
-) -> (Result<Value, String>, u64) {
+fn fetch_gateway_status_cached(origin: &GatewayOrigin, force_fresh: bool) -> GatewayFetchResult {
     let key = format!(
         "{}://{}",
         if origin.tls { "https" } else { "http" },
@@ -328,12 +331,17 @@ fn fetch_gateway_status_cached(
         if let Some(entry) = guard.get(&key)
             && entry.fetched_at.elapsed() < POWER_STATUS_TTL
         {
-            return (Ok(entry.payload.clone()), entry.checked_at_ms);
+            return GatewayFetchResult {
+                result: Ok(entry.payload.clone()),
+                checked_at_ms: entry.checked_at_ms,
+                probe: None,
+            };
         }
     }
     let checked_at_ms = wall_now_ms();
     match gateway_http_json(origin, "GET", "/cluster/status", None, STATUS_TIMEOUT) {
         Ok((200, payload)) => {
+            let raw_body = payload.to_string();
             let mut guard = status_cache().lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(
                 key,
@@ -343,20 +351,30 @@ fn fetch_gateway_status_cached(
                     payload: payload.clone(),
                 },
             );
-            (Ok(payload), checked_at_ms)
+            GatewayFetchResult {
+                result: Ok(payload),
+                checked_at_ms,
+                probe: Some((200, raw_body)),
+            }
         }
         Ok((status, payload)) => {
+            let raw_body = payload.to_string();
             let msg = payload
                 .get("error")
                 .and_then(|e| e.get("message").or(Some(e)))
                 .and_then(Value::as_str)
                 .unwrap_or("unexpected status from gateway");
-            (
-                Err(redact_msg(&format!("HTTP {status}: {msg}"))),
+            GatewayFetchResult {
+                result: Err(redact_msg(&format!("HTTP {status}: {msg}"))),
                 checked_at_ms,
-            )
+                probe: Some((status, raw_body)),
+            }
         }
-        Err(err) => (Err(redact_msg(&err)), checked_at_ms),
+        Err(err) => GatewayFetchResult {
+            result: Err(redact_msg(&err)),
+            checked_at_ms,
+            probe: None,
+        },
     }
 }
 
@@ -497,7 +515,7 @@ fn handle_power_status(raw_path: &str, stream: &mut TcpStream, state: &DaemonSta
     let force_fresh = has_fresh_query(raw_path);
     let sched = state.scheduler();
     let cfg = sched.config();
-    let mut origin_results: HashMap<GatewayOrigin, Result<Value, String>> = HashMap::new();
+    let mut origin_results: HashMap<GatewayOrigin, GatewayFetchResult> = HashMap::new();
     let mut checked_at_ms = wall_now_ms();
     let mut endpoints_out = serde_json::Map::new();
 
@@ -507,12 +525,20 @@ fn handle_power_status(raw_path: &str, stream: &mut TcpStream, state: &DaemonSta
         }
         let summary = match sanitize_gateway_url(&ep.base_url) {
             Ok(origin) => {
-                let res = origin_results.entry(origin.clone()).or_insert_with(|| {
-                    let (r, ts) = fetch_gateway_status_cached(&origin, force_fresh);
-                    checked_at_ms = ts;
-                    r
+                let fetched = origin_results.entry(origin.clone()).or_insert_with(|| {
+                    let out = fetch_gateway_status_cached(&origin, force_fresh);
+                    checked_at_ms = out.checked_at_ms;
+                    out
                 });
-                summarize_endpoint_power(ep, res)
+                if let Some((http_status, ref raw_body)) = fetched.probe {
+                    let _ = sched.record_lan_health_probe(
+                        &ep.effective_failure_domain_id(),
+                        http_status,
+                        raw_body,
+                        fetched.checked_at_ms,
+                    );
+                }
+                summarize_endpoint_power(ep, &fetched.result)
             }
             Err(err) => summarize_endpoint_power(ep, &Err(redact_msg(&err))),
         };

@@ -277,23 +277,8 @@ impl PoolScheduler {
                 .api_key_env
                 .as_deref()
                 .is_none_or(|name| self.has_api_key(name));
-            let eligible_now = ep.enabled
-                && key_ok
-                && self
-                    .guards
-                    .get(&ep.id)
-                    .is_none_or(|g| g.breaker.state() != CircuitState::Open);
+            let domain_blocked = self.failure_domain_skip_reason(ep, now_ms).is_some();
             let h = health.get(&ep.id);
-            let in_cooldown = h.is_some_and(|s| s.cooldown_until_ms > now_ms);
-            let cooldown_reason = h
-                .and_then(|s| s.cooldown_reason.as_deref())
-                .and_then(axon_router::CooldownReason::parse)
-                .unwrap_or(axon_router::CooldownReason::None);
-            let active_in_flight = self
-                .guards
-                .get(&ep.id)
-                .map(|g| g.limiter.in_flight())
-                .unwrap_or(0);
             let profile = build_slot_profile(
                 &ep.id,
                 to_online_tier(ep.cost_tier),
@@ -303,6 +288,24 @@ impl PoolScheduler {
                 now_ms,
                 &self.effective_online_policy(),
             );
+            let eligible_now = ep.enabled
+                && key_ok
+                && !domain_blocked
+                && profile.is_protocol_healthy()
+                && self
+                    .guards
+                    .get(&ep.id)
+                    .is_none_or(|g| g.breaker.state() != CircuitState::Open);
+            let in_cooldown = domain_blocked || h.is_some_and(|s| s.cooldown_until_ms > now_ms);
+            let cooldown_reason = h
+                .and_then(|s| s.cooldown_reason.as_deref())
+                .and_then(axon_router::CooldownReason::parse)
+                .unwrap_or(axon_router::CooldownReason::None);
+            let active_in_flight = self
+                .guards
+                .get(&ep.id)
+                .map(|g| g.limiter.in_flight())
+                .unwrap_or(0);
             let max_prompt_bytes = effective_endpoint_max_prompt_bytes(ep);
             let cap_tier = infer_endpoint_capability_tier(ep);
             for (effort, model) in ep.effort_tier_entries() {
@@ -751,11 +754,12 @@ impl PoolScheduler {
         {
             return false;
         }
-        let eff_model = req.model.as_deref().unwrap_or(&ep.model);
+        let eff_model =
+            self.resolve_endpoint_model_for(req.model.as_deref(), req.slot_id.as_deref(), ep);
         if req
             .exclude_models
             .iter()
-            .any(|m| m.eq_ignore_ascii_case(eff_model))
+            .any(|m| m.eq_ignore_ascii_case(&eff_model))
             || req
                 .exclude_families
                 .iter()
@@ -784,6 +788,9 @@ impl PoolScheduler {
         if let Some(env_name) = ep.api_key_env.as_deref()
             && !self.has_api_key(env_name)
         {
+            return false;
+        }
+        if self.failure_domain_skip_reason(ep, now_ms).is_some() {
             return false;
         }
         if health

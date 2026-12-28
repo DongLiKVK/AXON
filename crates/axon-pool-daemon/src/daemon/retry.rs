@@ -50,17 +50,34 @@ pub(in crate::daemon) struct WriterRetryMeta {
     pub(in crate::daemon) operation_id: Option<String>,
 }
 
+#[cfg(test)]
 pub(super) fn should_retain_failed_worktree(
     keep_failed_opt: Option<bool>,
     failure_reason: &str,
 ) -> bool {
-    match keep_failed_opt {
-        Some(explicit) => explicit,
-        None => matches!(
-            failure_reason,
-            "verify_failed" | "max_turns_exceeded" | "write_receipt_indeterminate"
-        ),
-    }
+    super::dispatch::should_retain_failed_worktree_for_policy(
+        keep_failed_opt,
+        failure_reason,
+        "",
+        false,
+        true,
+    )
+}
+
+pub(super) fn should_retain_failed_worktree_with_policy(
+    keep_failed_opt: Option<bool>,
+    failure_reason: &str,
+    err_msg: &str,
+    is_dirty: bool,
+    retain_dirty_timeout_artifacts: bool,
+) -> bool {
+    super::dispatch::should_retain_failed_worktree_for_policy(
+        keep_failed_opt,
+        failure_reason,
+        err_msg,
+        is_dirty,
+        retain_dirty_timeout_artifacts,
+    )
 }
 
 pub(super) fn apply_reconcile_diag_to_job(
@@ -423,6 +440,15 @@ pub(super) fn tool_retry(args: &Value, state: &Arc<DaemonState>) -> Result<Value
         exclude_previous_slot,
         loaded.previous_slot_id.as_deref(),
     )?;
+    let strict_rewrite = state.policy_profile.snapshot().profile.strict_model_rewrite;
+    let sched = state.scheduler();
+    let _ = super::dispatch::normalize_retry_model(
+        &mut meta.model,
+        meta.slot_id.as_deref(),
+        loaded.previous_slot_id.as_deref(),
+        sched.config(),
+        strict_rewrite,
+    );
     let (folded_error, retry_prompt) = if loaded.is_completed {
         (
             String::new(),

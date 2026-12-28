@@ -438,8 +438,57 @@ impl SqliteStore {
         Ok(found.is_some())
     }
 
+    fn ensure_dispatch_status_completed(&self, request_id: &str) -> Result<bool, StoreError> {
+        let current_status: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM dispatch_log WHERE request_id = ?1 LIMIT 1",
+                params![request_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(status) = current_status else {
+            return Ok(false);
+        };
+        if status != "completed" {
+            return Err(StoreError::InvalidStateTransition {
+                request_id: request_id.to_string(),
+                from_status: status,
+                attempted_outcome: VerificationOutcome::VerifiedOk.as_str().to_string(),
+            });
+        }
+        Ok(true)
+    }
+
+    fn ensure_dispatch_not_verified_ok(
+        &self,
+        request_id: &str,
+        attempted_status: &str,
+    ) -> Result<(), StoreError> {
+        let current_outcome: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT verification_outcome FROM dispatch_log WHERE request_id = ?1 LIMIT 1",
+                params![request_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current_outcome.as_deref() == Some(VerificationOutcome::VerifiedOk.as_str()) {
+            return Err(StoreError::InvalidStateTransition {
+                request_id: request_id.to_string(),
+                from_status: VerificationOutcome::VerifiedOk.as_str().to_string(),
+                attempted_outcome: attempted_status.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Record post-execution verification outcome without mutating dispatch status, cost,
     /// latency, timestamps, or token usage columns.
+    ///
+    /// Enforces an anti-split-brain state-machine guard: refuses to write `verified_ok` onto any
+    /// `dispatch_log` row whose `status` is not `'completed'` (e.g. `timeout`, `failed`,
+    /// `cancelled`, `running`), preventing contradictory terminal rows.
     pub fn record_dispatch_verification(
         &self,
         request_id: &str,
@@ -451,17 +500,29 @@ impl SqliteStore {
         if !table_exists(&self.conn, "dispatch_log")? {
             return Ok(false);
         }
+        let require_completed = update.outcome == VerificationOutcome::VerifiedOk;
+        if require_completed && !self.ensure_dispatch_status_completed(request_id)? {
+            return Ok(false);
+        }
         let sanitized_sig = update
             .failure_signature
             .map(|sig| sanitize_and_truncate_summary(sig, MAX_NEGATIVE_SUMMARY_BYTES));
-        let changed = self.conn.execute(
+        let where_clause = if require_completed {
+            "WHERE request_id = ?1 AND status = 'completed'"
+        } else {
+            "WHERE request_id = ?1"
+        };
+        let sql = format!(
             "UPDATE dispatch_log SET
                 verification_outcome = ?2,
                 failure_signature = ?3,
                 tests_run = COALESCE(?4, tests_run),
                 baseline_tests_run = COALESCE(?5, baseline_tests_run),
                 verify_ms = COALESCE(?6, verify_ms)
-             WHERE request_id = ?1",
+             {where_clause}"
+        );
+        let changed = self.conn.execute(
+            &sql,
             params![
                 request_id,
                 update.outcome.as_str(),
@@ -471,6 +532,9 @@ impl SqliteStore {
                 update.verify_ms.map(|v| v as i64),
             ],
         )?;
+        if changed == 0 && require_completed {
+            let _ = self.ensure_dispatch_status_completed(request_id)?;
+        }
         Ok(changed > 0)
     }
 
@@ -481,33 +545,33 @@ impl SqliteStore {
         if self.read_only {
             return Err(read_only_err());
         }
-        self.conn.execute(
+        let guard_verified_ok = entry.status != "completed"
+            && crate::schema::table_has_column(&self.conn, "dispatch_log", "verification_outcome")?;
+        if guard_verified_ok {
+            self.ensure_dispatch_not_verified_ok(entry.request_id, entry.status)?;
+        }
+        let where_clause = if guard_verified_ok {
+            "WHERE request_id = ?1 AND verification_outcome != 'verified_ok'"
+        } else {
+            "WHERE request_id = ?1"
+        };
+        let sql = format!(
             "UPDATE dispatch_log SET
-                status = ?2,
-                prompt_tokens = ?3,
-                completion_tokens = ?4,
-                total_tokens = ?5,
-                cost_known = ?6,
-                cost_unit = ?7,
-                cost_amount = ?8,
-                latency_ms = ?9,
-                error_code = ?10,
-                finished_at_ms = ?11,
-                empty_output = ?12,
-                failure_class = ?13,
-                failure_reason = ?14,
-                queue_wait_ms = ?15,
-                worktree_ms = ?16,
-                llm_wait_ms = ?17,
-                verify_ms = ?18,
-                teardown_ms = ?19,
+                status = ?2, prompt_tokens = ?3, completion_tokens = ?4, total_tokens = ?5,
+                cost_known = ?6, cost_unit = ?7, cost_amount = ?8, latency_ms = ?9,
+                error_code = ?10, finished_at_ms = ?11, empty_output = ?12,
+                failure_class = ?13, failure_reason = ?14,
+                queue_wait_ms = ?15, worktree_ms = ?16, llm_wait_ms = ?17,
+                verify_ms = ?18, teardown_ms = ?19,
                 redaction_hits = COALESCE(?20, redaction_hits),
                 redaction_categories = COALESCE(?21, redaction_categories),
                 routing_reason = COALESCE(?22, routing_reason),
                 routing_snapshot_sha256 = COALESCE(?23, routing_snapshot_sha256),
-                cached_prompt_tokens = ?24,
-                finish_reason = ?25
-             WHERE request_id = ?1",
+                cached_prompt_tokens = ?24, finish_reason = ?25
+             {where_clause}"
+        );
+        let changed = self.conn.execute(
+            &sql,
             params![
                 entry.request_id,
                 entry.status,
@@ -536,6 +600,9 @@ impl SqliteStore {
                 entry.finish_reason,
             ],
         )?;
+        if changed == 0 && guard_verified_ok {
+            self.ensure_dispatch_not_verified_ok(entry.request_id, entry.status)?;
+        }
         Ok(())
     }
 }

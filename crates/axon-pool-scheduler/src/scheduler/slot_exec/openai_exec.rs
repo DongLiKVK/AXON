@@ -70,7 +70,8 @@ impl PoolScheduler {
         let queue_wait_ms =
             base_queue_wait_ms.saturating_add(queue_t0.elapsed().as_millis() as u64);
 
-        let model = req.model.as_deref().unwrap_or(&ep.model);
+        let model =
+            self.resolve_endpoint_model_for(req.model.as_deref(), req.slot_id.as_deref(), ep);
         let timeout_ms = req.timeout_ms.unwrap_or(ep.timeout_ms).max(50);
         let secret_policy = self.config.policy.outbound_secret_policy;
         let (outgoing_messages, redaction_hits, redaction_cats, blocked) =
@@ -78,7 +79,7 @@ impl PoolScheduler {
         let meta = Self::build_openai_exec_meta(
             ep,
             req,
-            model,
+            &model,
             attempt_idx,
             route_meta,
             redaction_hits,
@@ -383,6 +384,7 @@ impl PoolScheduler {
         }
 
         guards.breaker.record_success();
+        self.record_endpoint_domain_success(ep, finish_ms);
         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         ledger.record_finish(&DispatchFinish {
             request_id: &meta.attempt_id,
@@ -678,6 +680,7 @@ impl PoolScheduler {
             }
         }
         if status_label != "cancelled" {
+            self.record_endpoint_domain_error(ep, &err, &err_code, finish_ms);
             let prev_failures = ledger
                 .load_slot_health()
                 .ok()

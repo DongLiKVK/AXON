@@ -9,10 +9,7 @@ use std::path::Path;
 use axon_security::l0_redact::redact_text_lossless;
 use serde::{Deserialize, Serialize};
 
-use crate::worktree::{
-    WORKTREE_OWNER_STAMP_FILE, WorktreeOwnerStamp, dos_git_path, is_owned_match,
-    normalize_owned_path, validate_owned_files,
-};
+use crate::worktree::{is_owned_match, normalize_owned_path, validate_owned_files};
 use axon_pool_transport::PoolError;
 
 pub const DEFAULT_FAILED_WORKTREE_TTL_MS: u64 = 30 * 60 * 1000;
@@ -231,38 +228,13 @@ pub fn build_retry_prompt(
 }
 
 pub fn sweep_expired_failed_worktrees(worktree_base_dir: &Path, now_ms: u64) -> usize {
-    let Ok(entries) = fs::read_dir(worktree_base_dir) else {
-        return 0;
-    };
-    let mut removed = 0usize;
-    for entry in entries.filter_map(Result::ok) {
-        let wrapper = entry.path();
-        if !wrapper.is_dir() {
-            continue;
-        }
-        let Ok(raw) = fs::read(wrapper.join(WORKTREE_OWNER_STAMP_FILE)) else {
-            continue;
-        };
-        let Ok(stamp) = serde_json::from_slice::<WorktreeOwnerStamp>(&raw) else {
-            continue;
-        };
-        if !stamp.retained_failed_until_ms.is_some_and(|u| u <= now_ms) {
-            continue;
-        }
-        let wt_dir = Path::new(&stamp.worktree_path);
-        let repo_root = Path::new(&stamp.repo_root);
-        if wt_dir.exists()
-            && repo_root.exists()
-            && let Ok(wt_str) = dos_git_path(wt_dir)
-        {
-            let _ = git_out_local(repo_root, &["worktree", "remove", "--force", &wt_str]);
-            let _ = git_out_local(repo_root, &["worktree", "prune"]);
-        }
-        if fs::remove_dir_all(&wrapper).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
+    crate::worktree_artifact_manifest::sweep_dirty_failed_worktrees_lru(
+        worktree_base_dir,
+        now_ms,
+        crate::worktree_artifact_manifest::DIRTY_FAILED_MAX_TREES,
+        crate::worktree_artifact_manifest::DIRTY_FAILED_MAX_BYTES,
+    )
+    .total_removed()
 }
 
 fn is_cache_artifact(norm: &str) -> bool {

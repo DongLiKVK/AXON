@@ -396,3 +396,16 @@ pub(super) fn build_bounded_diff_preview(
     }
     Some(out)
 }
+
+/// Sweep expired failed worktrees and enforce the P0-05 default LRU caps (20 trees / 2 GiB).
+pub fn sweep_dirty_failed_worktrees(
+    worktree_base_dir: &Path,
+    now_ms: u64,
+) -> crate::worktree_artifact_manifest::DirtyRetentionSweepReport {
+    crate::worktree_artifact_manifest::sweep_dirty_failed_worktrees_lru(
+        worktree_base_dir,
+        now_ms,
+        crate::worktree_artifact_manifest::DIRTY_FAILED_MAX_TREES,
+        crate::worktree_artifact_manifest::DIRTY_FAILED_MAX_BYTES,
+    )
+}

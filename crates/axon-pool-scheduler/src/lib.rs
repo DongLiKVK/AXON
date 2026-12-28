@@ -31,6 +31,10 @@ pub use mission_exec::{
 pub use scheduler::{
     AdmissionCheck, BestOfNAttemptSummary, BestOfNCandidateOutcome, BestOfNPlan, BestOfNResult,
     CliSlotStatus, DispatchBudgetSpec, DispatchLiveCallback, DispatchLiveEvent, DispatchReceipt,
-    DispatchRequest, EndpointSlotStatus, PoolScheduler, PoolSchedulingMode, PoolStatusReport,
-    ReadonlyPermit, WriterDispatchRequest, WriterPermits, wall_now_ms,
+    DispatchRequest, DomainHealthProbeResult, DomainHealthState, EndpointSlotStatus,
+    FAILURE_DOMAIN_COOLDOWN_MS, FAILURE_DOMAIN_HEALTH_UNHEALTHY_COOLDOWN_MS,
+    FAILURE_DOMAIN_MAX_COOLDOWN_MS, FAILURE_DOMAIN_TRIP_THRESHOLD, FailureDomainTracker,
+    PoolScheduler, PoolSchedulingMode, PoolStatusReport, ReadonlyPermit, WriterDispatchRequest,
+    WriterPermits, is_domain_protocol_failure_error, is_model_allowed_on_endpoint,
+    is_pinned_to_endpoint, parse_lan_health_body, resolve_endpoint_model, wall_now_ms,
 };

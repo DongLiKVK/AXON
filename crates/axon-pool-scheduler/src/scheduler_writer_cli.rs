@@ -344,16 +344,31 @@ impl PoolScheduler {
         };
         let is_indet = rec.verdict
             == axon_pool_transport::write_receipt_reconcile::WriteReceiptVerdict::Indeterminate;
+        let dirty = rec.worktree_dirty.unwrap_or_else(|| {
+            axon_pool_worktree::worktree_artifact_manifest::is_worktree_dirty(ctx.worktree_path)
+        }) || rec.head_advanced.unwrap_or(false);
+        let failure_reason = if is_indet {
+            "write_receipt_indeterminate"
+        } else {
+            decision.failure_reason
+        };
+        let retain_dirty = self.active_policy_profile().retain_dirty_timeout_artifacts;
+        let _ = axon_pool_worktree::worktree_artifact_manifest::apply_failed_worktree_retention(
+            ctx.worktree_path,
+            &ctx.req.request_id,
+            Some(&meta.slot_id),
+            ctx.base_head,
+            failure_reason,
+            dirty,
+            retain_dirty,
+            finish_ms,
+        );
         let _ = axon_pool_worktree::retry_support::write_writer_failure_diag(
             ctx.worktree_path,
             &axon_pool_worktree::retry_support::WriterFailureDiag {
                 slot_id: Some(meta.slot_id.clone()),
                 model: Some(acc.model.clone()),
-                failure_reason: if is_indet {
-                    "write_receipt_indeterminate".to_string()
-                } else {
-                    decision.failure_reason.to_string()
-                },
+                failure_reason: failure_reason.to_string(),
                 failure_signature: Some(rec.reason.clone()),
                 verify_output: None,
                 usage: None,
