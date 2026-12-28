@@ -1,0 +1,19 @@
+{
+  "schemaVersion": "synoe.tree_digests/v1",
+  "docVersion": "V1.1.2",
+  "baseHead": "64c3fba16336aad0b892a4268ebb3afaa1a393b5",
+  "syncStatus": "SYNCED",
+  "gitTreeDigests": {
+    "base": "5bddd28da33070daf927fde73c310723003686ab",
+    "candidate_a": "ac5ff752cc9cf023b3cf003ff3e217c67b928ce1",
+    "candidate_b": "0fceb6db95e5bb25960175f87cfe1b55db0cdc97",
+    "combined_conflict": "7a4223d2ac5bce702365b3ecfb6cc77031c56c2d"
+  },
+  "contractFileSha256": {
+    "acceptance-contract.v1.json": "9c5963ac93646a18bb527e8eeb8b796e86c2e71a9f0f7d7f33640c64915507a3",
+    "required-tests.v1.json": "07c4bec8abb18ef19586723280f4a9d2dce242f33d4147bf1b21a84e4b4b89cd",
+    "authorized-test-refactor-contract.v2.json": "1bbf18b0c1419c86752ecd7447e2656af45f1628cf7d5ecd2a47c258fc3fca32",
+    "trusted-verify-inputs.v1.json": "763981a9d40e72c9a43561f1c35daa413fefea22a2393abd42672ff66a12f04d"
+  },
+  "note": "SYNCED with conflict-author exact git rev-parse HEAD^{tree} digests and computed SHA-256 hashes."
+}

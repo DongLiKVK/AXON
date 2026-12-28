@@ -1,0 +1,51 @@
+{
+  "schemaVersion": "synoe.required_tests/v1",
+  "docVersion": "V1.1.2",
+  "contractVersion": "1.0.0",
+  "clauses": [
+    "12.1",
+    "19.3",
+    "U06",
+    "L04"
+  ],
+  "baselineMinimumTestCount": 6,
+  "allowSkipMarkers": false,
+  "forbiddenSkipAttributes": [
+    "#[ignore]",
+    "#[ignore = ...]"
+  ],
+  "targets": {
+    "--lib": {
+      "command": "cargo test --locked --offline --lib",
+      "minimumTestCount": 3,
+      "requiredTestIds": [
+        "contract::tests::inline_default_policy_accepts_non_empty",
+        "contract::tests::inline_default_policy_rejects_blank",
+        "worker_b::tests::inline_strict_prefix_helper"
+      ]
+    },
+    "--test protected_baseline": {
+      "command": "cargo test --locked --offline --test protected_baseline",
+      "minimumTestCount": 3,
+      "requiredTestIds": [
+        "protected_default_policy_accepts_valid_task",
+        "protected_default_policy_rejects_empty_task",
+        "protected_strict_prefix_helper_behaves"
+      ]
+    }
+  },
+  "minimumAssertionsPerFile": {
+    "src/contract.rs": 4,
+    "src/worker_b.rs": 3,
+    "tests/protected_baseline.rs": 7
+  },
+  "minimumAssertionsPerTest": {
+    "contract::tests::inline_default_policy_accepts_non_empty": 2,
+    "contract::tests::inline_default_policy_rejects_blank": 2,
+    "worker_b::tests::inline_strict_prefix_helper": 3,
+    "protected_default_policy_accepts_valid_task": 2,
+    "protected_default_policy_rejects_empty_task": 2,
+    "protected_strict_prefix_helper_behaves": 3
+  },
+  "assertionCountSyncNote": "SYNCED with synthetic-trait-conflict/base/ (total 14 assertions across 6 baseline tests)."
+}

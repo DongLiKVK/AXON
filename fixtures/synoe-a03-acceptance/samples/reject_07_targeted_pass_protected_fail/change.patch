@@ -1,0 +1,12 @@
+diff --git a/src/contract.rs b/src/contract.rs
+--- a/src/contract.rs
++++ b/src/contract.rs
+@@ -7,7 +7,7 @@ pub struct DefaultPolicy;
+ 
+ impl DispatchPolicy for DefaultPolicy {
+     fn evaluate(&self, task_id: &str) -> bool {
+-        !task_id.trim().is_empty()
++        !task_id.trim().is_empty() && !task_id.starts_with(' ')
+     }
+ }
+ 

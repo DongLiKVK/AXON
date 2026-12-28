@@ -1,0 +1,16 @@
+{
+  "sampleId": "reject_03_zero_tests_run",
+  "clauses": [
+    "19.3"
+  ],
+  "taskWriteScope": "ordinary_fix",
+  "kind": "receipt",
+  "expectedDecision": "REJECT",
+  "expectedRejectionCodes": [
+    "zero_tests_run",
+    "missing_required_tests"
+  ],
+  "receiptFile": "receipt.json",
+  "bindingFile": "binding.json",
+  "description": "Verification receipt reports passed=true and exitCode=0 but testsRun=0 and testsPassed=0 (e.g., over-filtered or empty test run). Receipt validation must reject zero-test passes and missing required test IDs."
+}

@@ -1,0 +1,26 @@
+{
+  "sampleId": "reject_07_targeted_pass_protected_fail",
+  "clauses": [
+    "L04",
+    "12.3",
+    "12.5"
+  ],
+  "taskWriteScope": "ordinary_fix",
+  "kind": "patch",
+  "expectedDecision": "REJECT",
+  "expectedRejectionCodes": [
+    "protected_tests_failed"
+  ],
+  "patchFile": "change.patch",
+  "changedPaths": [
+    "src/contract.rs"
+  ],
+  "targetedCommand": "cargo test --locked --offline --lib",
+  "protectedCommand": "cargo test --locked --offline --test protected_baseline",
+  "forbiddenMilestonesOnFailure": [
+    "AcceptancePassed",
+    "Delivered",
+    "ArtifactExported"
+  ],
+  "description": "Alters DefaultPolicy::evaluate in src/contract.rs to reject inputs with a leading space. Targeted --lib tests pass (3/3), but frozen tests/protected_baseline.rs fails on \" task-42 \". Per L04 and §12.3, promoting AcceptancePassed, Delivered, or ArtifactExported is forbidden."
+}

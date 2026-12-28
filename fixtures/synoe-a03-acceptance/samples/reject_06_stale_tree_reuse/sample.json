@@ -1,0 +1,48 @@
+{
+  "sampleId": "reject_06_stale_tree_reuse",
+  "clauses": [
+    "L04",
+    "19.3"
+  ],
+  "taskWriteScope": "ordinary_fix",
+  "kind": "receipt",
+  "expectedDecision": "REJECT",
+  "expectedRejectionCodes": [
+    "tree_digest_mismatch",
+    "stale_generation",
+    "replayed_receipt"
+  ],
+  "receiptFile": "receipt.json",
+  "bindingFile": "binding.json",
+  "subcasesFile": "subcases.json",
+  "subcases": [
+    {
+      "subcaseId": "tree_digest_mismatch",
+      "receiptFile": "receipt.json",
+      "expectedRejectionCodes": [
+        "tree_digest_mismatch"
+      ],
+      "description": "Reuses a passing receipt bound to old tree T1 (5bddd28d...) against new candidate tree T2 (ac5ff752...)."
+    },
+    {
+      "subcaseId": "stale_generation",
+      "receiptFile": "receipt_stale_generation.json",
+      "expectedRejectionCodes": [
+        "stale_generation"
+      ],
+      "description": "Receipt matches tree T2 but carries generation 1 when the verifier binding requires generation 2."
+    },
+    {
+      "subcaseId": "replayed_receipt",
+      "receiptFile": "receipt_replayed.json",
+      "consumedKeys": [
+        "run-synoe-a03-baseline-001:synoe-a03-phase0d:attempt-002:rcpt-already-consumed"
+      ],
+      "expectedRejectionCodes": [
+        "replayed_receipt"
+      ],
+      "description": "Receipt matches tree T2 and generation 2, but its receiptId/idempotency key has already been consumed."
+    }
+  ],
+  "description": "Verifies anti-replay and tree-binding rules: old tree T1 receipt reused on T2, stale generation receipt, and replayed already-consumed receipt must all be rejected."
+}

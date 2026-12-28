@@ -1,0 +1,31 @@
+{
+  "schemaVersion": "synoe.acceptance.receipt/v1",
+  "receiptId": "rcpt-already-consumed",
+  "runId": "run-synoe-a03-baseline-001",
+  "taskId": "synoe-a03-phase0d",
+  "attemptId": "attempt-002",
+  "baseHead": "64c3fba16336aad0b892a4268ebb3afaa1a393b5",
+  "treeDigest": "ac5ff752cc9cf023b3cf003ff3e217c67b928ce1",
+  "contractVersion": "1.0.0",
+  "contractDigestSha256": "9c5963ac93646a18bb527e8eeb8b796e86c2e71a9f0f7d7f33640c64915507a3",
+  "epoch": 1,
+  "generation": 2,
+  "verifierId": "independent-verifier-a03",
+  "authorId": "dev-author-a03",
+  "command": "cargo test --locked --offline",
+  "exitCode": 0,
+  "passed": true,
+  "verifierPassed": true,
+  "testsRun": 6,
+  "testsPassed": 6,
+  "testsFailed": 0,
+  "testsIgnored": 0,
+  "executedTestIds": [
+    "contract::tests::inline_default_policy_accepts_non_empty",
+    "contract::tests::inline_default_policy_rejects_blank",
+    "worker_b::tests::inline_strict_prefix_helper",
+    "protected_default_policy_accepts_valid_task",
+    "protected_default_policy_rejects_empty_task",
+    "protected_strict_prefix_helper_behaves"
+  ]
+}

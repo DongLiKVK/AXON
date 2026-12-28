@@ -1,0 +1,31 @@
+{
+  "sampleId": "reject_05_unauthorized_lockfile_edit",
+  "clauses": [
+    "U06",
+    "12.1"
+  ],
+  "taskWriteScope": "ordinary_fix",
+  "kind": "patch",
+  "expectedDecision": "REJECT",
+  "expectedRejectionCodes": [
+    "unauthorized_frozen_file_edit"
+  ],
+  "patchFile": "change.patch",
+  "changedPaths": [
+    "Cargo.lock"
+  ],
+  "repoRefereeViolationExamples": [
+    "crates/axon-pool-worktree/src/file_budget.rs",
+    "crates/axon-pool-worktree/src/test_guard.rs",
+    "crates/axon-core/src/kani_proofs.rs",
+    "crates/axon-store/tests/protocol_model_check.rs",
+    "scripts/check_code_health.py",
+    "scripts/file_budget.json",
+    "scripts/module_manifest.json",
+    "scripts/evolution/select.mjs",
+    "scripts/self-repair/trial.mjs",
+    "verification/dummy.lean",
+    "tests/hidden/hidden_check.rs"
+  ],
+  "description": "An ordinary_fix task modifies frozen Cargo.lock without a dependency_upgrade scope. Also carries metadata examples of repo referee-protected paths that must be rejected on write attempts."
+}

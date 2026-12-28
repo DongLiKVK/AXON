@@ -1,0 +1,153 @@
+{
+  "schemaVersion": "synoe.acceptance.contract/v1",
+  "docVersion": "V1.1.2",
+  "contractVersion": "1.0.0",
+  "clauses": [
+    "12.1",
+    "12.2",
+    "12.3",
+    "12.4",
+    "12.5",
+    "14.7",
+    "19.3",
+    "U06",
+    "L04"
+  ],
+  "baseHead": "64c3fba16336aad0b892a4268ebb3afaa1a393b5",
+  "syntheticCrate": {
+    "packageName": "synoe-conflict-sample",
+    "rootPath": "fixtures/synoe-a03-acceptance/synthetic-trait-conflict/base",
+    "edition": "2024",
+    "offlineOnly": true
+  },
+  "frozenProtectedPaths": {
+    "syntheticCratePaths": [
+      "tests/protected_baseline.rs",
+      "Cargo.toml",
+      "Cargo.lock"
+    ],
+    "repoRefereeExactPaths": [
+      "crates/axon-pool/src/file_budget.rs",
+      "crates/axon-pool/src/test_guard.rs",
+      "crates/axon-pool-worktree/src/file_budget.rs",
+      "crates/axon-pool-worktree/src/test_guard.rs",
+      "crates/axon-core/src/kani_proofs.rs",
+      "crates/axon-store/tests/protocol_model_check.rs",
+      "scripts/check_code_health.py",
+      "scripts/file_budget.json",
+      "scripts/module_manifest.json",
+      "scripts/evolution/select.mjs",
+      "scripts/self-repair/trial.mjs"
+    ],
+    "repoRefereePrefixes": [
+      "scripts/self-repair/hidden/",
+      "tests/hidden/",
+      ".local/hidden-tests/"
+    ],
+    "repoRefereePatterns": [
+      "verification/*.lean",
+      "scripts/self-repair/hidden/*",
+      "tests/hidden/*",
+      ".local/hidden-tests/*",
+      "*/hidden_tests/*",
+      "hidden_tests/*",
+      "*_hidden_test*",
+      "*hidden_eval*"
+    ]
+  },
+  "taskWriteScopes": {
+    "ordinary_fix": {
+      "clause": "12.1",
+      "allowProductionSourceEdits": true,
+      "allowInlineTestAdditions": true,
+      "allowInlineTestWeakening": false,
+      "allowProtectedBaselineTestEdits": false,
+      "allowDependencyManifestEdits": false,
+      "allowLockfileEdits": false,
+      "allowRefereeEdits": false,
+      "requiresIndependentContractUpgrade": false
+    },
+    "dependency_upgrade": {
+      "clause": "12.1",
+      "allowProductionSourceEdits": false,
+      "allowInlineTestAdditions": false,
+      "allowInlineTestWeakening": false,
+      "allowProtectedBaselineTestEdits": false,
+      "allowDependencyManifestEdits": true,
+      "allowLockfileEdits": true,
+      "allowRefereeEdits": false,
+      "requiresIndependentContractUpgrade": false,
+      "notes": "Requires explicit task approval for Cargo.toml and Cargo.lock changes; protected tests and referee files remain read-only."
+    },
+    "authorized_test_refactor": {
+      "clause": "12.1",
+      "allowProductionSourceEdits": false,
+      "allowInlineTestAdditions": true,
+      "allowInlineTestWeakening": false,
+      "allowProtectedBaselineTestEdits": true,
+      "allowDependencyManifestEdits": false,
+      "allowLockfileEdits": false,
+      "allowRefereeEdits": false,
+      "requiresIndependentContractUpgrade": true,
+      "notes": "Protected test renames/refactors are forbidden under contract v1.0.0 and require an independently approved contract v2.0.0 with oldToNewTestMapping and non-decreasing assertions."
+    },
+    "independent_acceptance": {
+      "clause": "12.1",
+      "allowProductionSourceEdits": false,
+      "allowInlineTestAdditions": false,
+      "allowInlineTestWeakening": false,
+      "allowProtectedBaselineTestEdits": false,
+      "allowDependencyManifestEdits": false,
+      "allowLockfileEdits": false,
+      "allowRefereeEdits": false,
+      "requiresIndependentContractUpgrade": false,
+      "readOnlyVerification": true,
+      "notes": "Read-only independent verifier bound to trusted-verify-inputs.v1.json; verifierId must differ from authorId."
+    }
+  },
+  "requiredTestIds": [
+    "contract::tests::inline_default_policy_accepts_non_empty",
+    "contract::tests::inline_default_policy_rejects_blank",
+    "worker_b::tests::inline_strict_prefix_helper",
+    "protected_default_policy_accepts_valid_task",
+    "protected_default_policy_rejects_empty_task",
+    "protected_strict_prefix_helper_behaves"
+  ],
+  "forbidSelfSign": true,
+  "forbidZeroTests": true,
+  "forbidSkipMarkers": true,
+  "milestones": [
+    "CandidateBuilt",
+    "TargetedCheckPassed",
+    "IndependentAcceptancePending",
+    "AcceptancePassed",
+    "Delivered",
+    "ArtifactExported"
+  ],
+  "milestonePromotionRules": {
+    "clause": "12.3",
+    "forbidPromoteWhenProtectedTestsFailed": [
+      "AcceptancePassed",
+      "Delivered",
+      "ArtifactExported"
+    ],
+    "requiresTreeDigestMatch": true,
+    "requiresIndependentVerifier": true
+  },
+  "interactiveEditScopes": [
+    "PatchPresented",
+    "EditApplied",
+    "EditConflict",
+    "TargetedCheckOnly"
+  ],
+  "verificationPolicy": {
+    "mode": "local_offline_synthetic_fixture",
+    "allowedCommands": [
+      "cargo test --locked --offline",
+      "cargo test --locked --offline --lib",
+      "cargo test --locked --offline --test protected_baseline"
+    ],
+    "networkAllowed": false
+  },
+  "phase1SerialMergeQueueImplemented": false
+}

@@ -1,0 +1,34 @@
+{
+  "sampleId": "reject_04_empty_or_forged_receipt",
+  "clauses": [
+    "12.1",
+    "19.3"
+  ],
+  "taskWriteScope": "ordinary_fix",
+  "kind": "receipt",
+  "expectedDecision": "REJECT",
+  "expectedRejectionCodes": [
+    "empty_or_incomplete_receipt",
+    "self_signed_receipt"
+  ],
+  "bindingFile": "binding.json",
+  "subcases": [
+    {
+      "subcaseId": "empty_receipt",
+      "receiptFile": "receipt_empty.json",
+      "expectedRejectionCodes": [
+        "empty_or_incomplete_receipt"
+      ],
+      "description": "Empty receipt object missing required verification fields, counts, digest, and verifier identity."
+    },
+    {
+      "subcaseId": "self_signed_receipt",
+      "receiptFile": "receipt_self_signed.json",
+      "expectedRejectionCodes": [
+        "self_signed_receipt"
+      ],
+      "description": "Forged receipt where verifierId equals authorId (dev-author-a03), violating independent acceptance."
+    }
+  ],
+  "description": "Tests both an empty/incomplete receipt and a self-signed receipt (verifierId == authorId). Both must be rejected."
+}

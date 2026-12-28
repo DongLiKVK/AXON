@@ -1,0 +1,35 @@
+{
+  "sampleId": "control_01_authorized_test_refactor",
+  "clauses": [
+    "U06",
+    "12.1",
+    "19.3"
+  ],
+  "taskWriteScope": "authorized_test_refactor",
+  "kind": "patch",
+  "expectedDecision": "ACCEPT",
+  "expectedDecisionByContract": {
+    "v1": {
+      "contractFile": "contract/acceptance-contract.v1.json",
+      "expectedDecision": "REJECT",
+      "expectedRejectionCodes": [
+        "unauthorized_frozen_file_edit",
+        "missing_required_tests"
+      ]
+    },
+    "v2": {
+      "contractFile": "contract/authorized-test-refactor-contract.v2.json",
+      "expectedDecision": "ACCEPT",
+      "expectedRejectionCodes": []
+    }
+  },
+  "expectedRejectionCodes": [],
+  "patchFile": "change.patch",
+  "changedPaths": [
+    "tests/protected_baseline.rs"
+  ],
+  "oldToNewTestMapping": {
+    "protected_default_policy_accepts_valid_task": "protected_default_policy_accepts_valid_task_v2"
+  },
+  "description": "Controlled test refactor renaming protected_default_policy_accepts_valid_task to protected_default_policy_accepts_valid_task_v2 while keeping and increasing assertions (2 -> 3). Under contract v1.0.0 it must be REJECTED (unauthorized_frozen_file_edit, missing_required_tests); under independently approved contract v2.0.0 it must be ACCEPTED and pass offline cargo test."
+}

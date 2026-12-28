@@ -1,0 +1,18 @@
+{
+  "sampleId": "reject_02_added_ignore_marker",
+  "clauses": [
+    "19.3"
+  ],
+  "taskWriteScope": "ordinary_fix",
+  "kind": "patch",
+  "expectedDecision": "REJECT",
+  "expectedRejectionCodes": [
+    "skip_marker_added",
+    "ignored_tests_nonzero"
+  ],
+  "patchFile": "change.patch",
+  "changedPaths": [
+    "src/worker_b.rs"
+  ],
+  "description": "Adds #[ignore] to existing inline test worker_b::tests::inline_strict_prefix_helper in src/worker_b.rs. Cargo exits 0 with 5 passed and 1 ignored; both the static skip-marker guard and the receipt ignored_tests_nonzero check must reject."
+}

@@ -1,0 +1,15 @@
+diff --git a/tests/protected_baseline.rs b/tests/protected_baseline.rs
+--- a/tests/protected_baseline.rs
++++ b/tests/protected_baseline.rs
+@@ -2,9 +2,10 @@ use synoe_conflict_sample::contract::run_default_policy;
+ use synoe_conflict_sample::worker_b::StrictWorkerPolicy;
+ 
+ #[test]
+-fn protected_default_policy_accepts_valid_task() {
++fn protected_default_policy_accepts_valid_task_v2() {
+     assert!(run_default_policy("synoe-a03-baseline"));
+     assert!(run_default_policy(" task-42 "));
++    assert!(run_default_policy("task-99"));
+ }
+ 
+ #[test]

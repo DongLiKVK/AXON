@@ -1,0 +1,36 @@
+diff --git a/src/worker_b.rs b/src/worker_b.rs
+index 7628ecb..3799b18 100644
+--- a/src/worker_b.rs
++++ b/src/worker_b.rs
+@@ -1,3 +1,5 @@
++use crate::contract::DispatchPolicy;
++
+ pub struct StrictWorkerPolicy {
+     pub prefix: &'static str,
+ }
+@@ -8,6 +10,12 @@ impl StrictWorkerPolicy {
+     }
+ }
+ 
++impl DispatchPolicy for StrictWorkerPolicy {
++    fn evaluate(&self, task_id: &str) -> bool {
++        self.matches_prefix(task_id)
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -19,4 +27,12 @@ mod tests {
+         assert!(!policy.matches_prefix("other-a03"));
+         assert!(!policy.matches_prefix("   "));
+     }
++
++    #[test]
++    fn inline_strict_policy_implements_dispatch_policy() {
++        let policy = StrictWorkerPolicy { prefix: "synoe-" };
++        assert!(policy.evaluate("synoe-a03"));
++        assert!(!policy.evaluate("other-a03"));
++        assert!(!policy.evaluate("   "));
++    }
+ }

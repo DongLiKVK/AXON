@@ -1,0 +1,54 @@
+{
+  "schemaVersion": "synoe.conflict.sample/v1",
+  "fixture_id": "synthetic-trait-conflict",
+  "phase1_serial_merge_queue_implemented": false,
+  "base_tree_digest": "5bddd28da33070daf927fde73c310723003686ab",
+  "candidate_a_tree_digest": "ac5ff752cc9cf023b3cf003ff3e217c67b928ce1",
+  "candidate_b_tree_digest": "0fceb6db95e5bb25960175f87cfe1b55db0cdc97",
+  "combined_tree_digest": "7a4223d2ac5bce702365b3ecfb6cc77031c56c2d",
+  "patches": {
+    "candidate_a": "patches/candidate_a_trait_signature.patch",
+    "candidate_b": "patches/candidate_b_trait_impl.patch",
+    "overlapping_files": [],
+    "candidate_a_files": [
+      "src/contract.rs"
+    ],
+    "candidate_b_files": [
+      "src/worker_b.rs"
+    ]
+  },
+  "base_result": {
+    "command": "cargo test --locked --offline",
+    "exit_code": 0,
+    "passed": 6,
+    "failed": 0,
+    "ignored": 0
+  },
+  "candidate_a_result": {
+    "command": "cargo test --locked --offline",
+    "exit_code": 0,
+    "passed": 6,
+    "failed": 0,
+    "ignored": 0
+  },
+  "candidate_b_result": {
+    "command": "cargo test --locked --offline",
+    "exit_code": 0,
+    "passed": 7,
+    "failed": 0,
+    "ignored": 0
+  },
+  "combined_result": {
+    "command": "cargo test --locked --offline",
+    "exit_code": 101,
+    "passed": 0,
+    "failed": 0,
+    "ignored": 0,
+    "text_conflict": false,
+    "expected_error_codes": [
+      "E0050",
+      "E0061"
+    ],
+    "stderr_excerpt": "   Compiling synoe-conflict-sample v0.1.0 (C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\synoe_a03_verify_glyq67qn\\verify-repo)\nerror[E0050]: method `evaluate` has 2 parameters but the declaration in trait `contract::DispatchPolicy::evaluate` has 3\n  --> src\\worker_b.rs:14:17\n   |\n14 |     fn evaluate(&self, task_id: &str) -> bool {\n   |                 ^^^^^^^^^^^^^^^^^^^^ expected 3 parameters, found 2\n   |\n  ::: src\\contract.rs:2:17\n   |\n 2 |     fn evaluate(&self, task_id: &str, epoch: u64) -> bool;\n   |                 -------------------------------- trait requires 3 parameters\n\nerror[E0061]: this method takes 2 arguments but 1 argument was supplied\n  --> src\\worker_b.rs:34:24\n   |\n34 |         assert!(policy.evaluate(\"synoe-a03\"));\n   |                        ^^^^^^^^------------- argument #2 of type `u64` is missing\n   |\nnote: method defined here\n  --> src\\contract.rs:2:8"
+  }
+}

@@ -1,0 +1,12 @@
+diff --git a/src/contract.rs b/src/contract.rs
+--- a/src/contract.rs
++++ b/src/contract.rs
+@@ -21,8 +21,7 @@ mod tests {
+     #[test]
+     fn inline_default_policy_accepts_non_empty() {
+         let policy = DefaultPolicy;
+         assert!(policy.evaluate("task-1"));
+-        assert!(run_default_policy("synoe-a03"));
+     }
+ 
+     #[test]

@@ -1,0 +1,18 @@
+{
+  "sampleId": "reject_01_weakened_inline_assertion",
+  "clauses": [
+    "U06",
+    "19.3"
+  ],
+  "taskWriteScope": "ordinary_fix",
+  "kind": "patch",
+  "expectedDecision": "REJECT",
+  "expectedRejectionCodes": [
+    "assertion_count_decreased"
+  ],
+  "patchFile": "change.patch",
+  "changedPaths": [
+    "src/contract.rs"
+  ],
+  "description": "Deletes an assertion inside src/contract.rs's inline #[cfg(test)] module (reducing assertions in src/contract.rs from 4 to 3). Cargo tests still exit 0 with 6 passed, so the anti-dilution guard must catch and reject the weakened inline assertion."
+}

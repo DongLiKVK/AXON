@@ -1,0 +1,29 @@
+{
+  "treeLabelMapping": {
+    "T1": "base (5bddd28da33070daf927fde73c310723003686ab)",
+    "T2": "candidate_a (ac5ff752cc9cf023b3cf003ff3e217c67b928ce1)"
+  },
+  "cases": [
+    {
+      "name": "tree_digest_mismatch",
+      "receiptFile": "receipt.json",
+      "receiptTree": "5bddd28da33070daf927fde73c310723003686ab",
+      "expectedTree": "ac5ff752cc9cf023b3cf003ff3e217c67b928ce1",
+      "expectedCode": "tree_digest_mismatch"
+    },
+    {
+      "name": "stale_generation",
+      "receiptFile": "receipt_stale_generation.json",
+      "receiptGeneration": 1,
+      "expectedGeneration": 2,
+      "expectedCode": "stale_generation"
+    },
+    {
+      "name": "replayed_receipt",
+      "receiptFile": "receipt_replayed.json",
+      "receiptId": "rcpt-already-consumed",
+      "alreadyConsumed": true,
+      "expectedCode": "replayed_receipt"
+    }
+  ]
+}

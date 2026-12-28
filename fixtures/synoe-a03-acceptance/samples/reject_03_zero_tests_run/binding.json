@@ -1,0 +1,16 @@
+{
+  "runId": "run-synoe-a03-baseline-001",
+  "taskId": "synoe-a03-phase0d",
+  "attemptId": "attempt-001",
+  "baseHead": "64c3fba16336aad0b892a4268ebb3afaa1a393b5",
+  "expectedTreeDigest": "5bddd28da33070daf927fde73c310723003686ab",
+  "contractVersion": "1.0.0",
+  "contractDigestSha256": "9c5963ac93646a18bb527e8eeb8b796e86c2e71a9f0f7d7f33640c64915507a3",
+  "epoch": 1,
+  "generation": 1,
+  "verifierId": "independent-verifier-a03",
+  "authorId": "dev-author-a03",
+  "allowedOfflineVerifyCommands": [
+    "cargo test --locked --offline"
+  ]
+}
