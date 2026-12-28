@@ -5,6 +5,7 @@ mod cargo_tools;
 pub mod emergency_stop;
 pub mod platform;
 pub mod probe;
+pub mod process_tree;
 pub mod workspace_exec;
 pub use emergency_stop::{
     EmergencyStopOutcome, EmergencyStopState, assign_process_to_job, create_named_managed_job,
@@ -13,6 +14,13 @@ pub use emergency_stop::{
 pub use probe::{
     SandboxCleanupState, SandboxProbeReport, evaluate_probe_outcome, probe_native_sandbox_cached,
     probe_native_sandbox_fresh, reset_sandbox_probe_cache,
+};
+pub use process_tree::{
+    AdmissionCloseReason, AdmissionState, EnvironmentPolicy, LaunchFaultInjection, ManagedChild,
+    ManagedProcessTree, ManagedSpawnSpec, ProcessOwnershipClass, ProcessTreeError,
+    ProcessTreeLimits, ProcessWaitEvidence, SharedServiceLease, TreeReapReceipt,
+    UNVERIFIED_PLATFORMS, current_process_handle_count, is_pid_alive_with_create_time,
+    tick_count_ms, unbiased_interrupt_time_100ns, wait_pid_exit_verified,
 };
 pub use workspace_exec::{
     WorkspaceExecError, WorkspaceExecLimits, WorkspaceExecProfile, WorkspaceExecResult,
