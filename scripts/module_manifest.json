@@ -85,13 +85,14 @@
       "crate": "axon-core",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-core --lib",
-      "file_count": 11,
-      "prod_lines": 4868,
+      "file_count": 14,
+      "prod_lines": 7539,
       "protected_tests": [
         "crates/axon-core/tests/kernel_tests.rs",
         "crates/axon-core/tests/mutation_kill_s2.rs",
         "crates/axon-core/tests/spec_conformance.rs",
-        "crates/axon-core/tests/state_machine_props.rs"
+        "crates/axon-core/tests/state_machine_props.rs",
+        "crates/axon-core/tests/synoe_phase1_contract.rs"
       ],
       "scan_root": "crates"
     },
@@ -208,10 +209,11 @@
         "axon-store"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool-scheduler --lib",
-      "file_count": 25,
-      "prod_lines": 14719,
+      "file_count": 27,
+      "prod_lines": 16189,
       "protected_tests": [
-        "crates/axon-pool-scheduler/tests/failure_domain_and_health.rs"
+        "crates/axon-pool-scheduler/tests/failure_domain_and_health.rs",
+        "crates/axon-pool-scheduler/tests/synoe_phase05_miton.rs"
       ],
       "scan_root": "crates"
     },
@@ -225,8 +227,8 @@
         "axon-store"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool-transport --lib",
-      "file_count": 25,
-      "prod_lines": 11109,
+      "file_count": 26,
+      "prod_lines": 12237,
       "protected_tests": [],
       "scan_root": "crates"
     },
@@ -283,13 +285,14 @@
       "crate": "axon-sandbox",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib",
-      "file_count": 8,
-      "prod_lines": 3890,
+      "file_count": 10,
+      "prod_lines": 5217,
       "protected_tests": [
         "crates/axon-sandbox/tests/cargo_native.rs",
         "crates/axon-sandbox/tests/emergency_stop_v022.rs",
         "crates/axon-sandbox/tests/lpac_contract_boundaries.rs",
         "crates/axon-sandbox/tests/lpac_large_repo_acl.rs",
+        "crates/axon-sandbox/tests/managed_process_tree_os.rs",
         "crates/axon-sandbox/tests/native_probe_v3.rs",
         "crates/axon-sandbox/tests/swarm_job.rs",
         "crates/axon-sandbox/tests/workspace_exec_kernel_redteam.rs"
@@ -316,8 +319,8 @@
         "axon-core"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-store --lib",
-      "file_count": 19,
-      "prod_lines": 8911,
+      "file_count": 24,
+      "prod_lines": 11882,
       "protected_tests": [
         "crates/axon-store/tests/dispatch_split_brain_guard.rs",
         "crates/axon-store/tests/e_line_replay_projection.rs",
@@ -329,6 +332,7 @@
         "crates/axon-store/tests/protocol_model_check.rs",
         "crates/axon-store/tests/scheduler_and_recovery_v015.rs",
         "crates/axon-store/tests/store_props.rs",
+        "crates/axon-store/tests/synoe_control_plane.rs",
         "crates/axon-store/tests/unified_spine.rs"
       ],
       "scan_root": "crates"
@@ -342,8 +346,8 @@
         "axon-store"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-swarm --lib",
-      "file_count": 17,
-      "prod_lines": 7714,
+      "file_count": 20,
+      "prod_lines": 9634,
       "protected_tests": [
         "crates/axon-swarm/tests/c_line_concurrency_bench.rs",
         "crates/axon-swarm/tests/c_line_fault_recovery.rs",
@@ -354,6 +358,7 @@
         "crates/axon-swarm/tests/hardening_v3_dag_acceptance.rs",
         "crates/axon-swarm/tests/swarm_guard_v012.rs",
         "crates/axon-swarm/tests/swarm_tests.rs",
+        "crates/axon-swarm/tests/synoe_phase1_e2e.rs",
         "crates/axon-swarm/tests/verification_evidence.rs",
         "crates/axon-swarm/tests/worktree_conflict_cache_v3.rs"
       ],
@@ -2515,10 +2520,14 @@
       "crate": "axon-core",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-core --lib error",
-      "invariants": [],
+      "invariants": [
+        "test_guard"
+      ],
       "path": "crates/axon-core/src/error.rs",
       "prod_lines": 151,
-      "protected_tests": [],
+      "protected_tests": [
+        "crates/axon-core/tests/synoe_phase1_contract.rs"
+      ],
       "role": "pure_core",
       "summary": "Typed errors for deterministic kernel validation and state transitions."
     },
@@ -2561,7 +2570,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 1171,
+      "budget_headroom": 1150,
       "crate": "axon-core",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-core --lib",
@@ -2571,7 +2580,7 @@
         "protocol_model_check"
       ],
       "path": "crates/axon-core/src/lib.rs",
-      "prod_lines": 29,
+      "prod_lines": 50,
       "protected_tests": [],
       "role": "pure_core",
       "summary": "Deterministic, zero-IO kernel for AXON."
@@ -2589,7 +2598,8 @@
       "path": "crates/axon-core/src/path.rs",
       "prod_lines": 182,
       "protected_tests": [
-        "crates/axon-core/tests/spec_conformance.rs"
+        "crates/axon-core/tests/spec_conformance.rs",
+        "crates/axon-core/tests/synoe_phase1_contract.rs"
       ],
       "role": "pure_core",
       "summary": "Pure, zero-IO repository-relative path normalization and overlap validation."
@@ -2613,6 +2623,7 @@
         "crates/axon-core/tests/mutation_kill_s2.rs",
         "crates/axon-core/tests/spec_conformance.rs",
         "crates/axon-core/tests/state_machine_props.rs",
+        "crates/axon-core/tests/synoe_phase1_contract.rs",
         "scripts/self-repair/trial.mjs"
       ],
       "role": "pure_core",
@@ -2660,6 +2671,45 @@
       "protected_tests": [],
       "role": "pure_core",
       "summary": "Delivery-phase and budget-lifecycle command planning for [`KernelState`]."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 438,
+      "crate": "axon-core",
+      "deps": [],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-core --lib synoe_budget",
+      "invariants": [],
+      "path": "crates/axon-core/src/synoe_budget.rs",
+      "prod_lines": 762,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "Per-request spend permit and free-endpoint fault budget ledger (V1.1.2 \u00a76.5\u20136.7, U01, L05)."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 373,
+      "crate": "axon-core",
+      "deps": [],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-core --lib synoe_protocol",
+      "invariants": [],
+      "path": "crates/axon-core/src/synoe_protocol.rs",
+      "prod_lines": 827,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "Synoe v1 protocol envelope validation, content references, and zero-call routing"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 139,
+      "crate": "axon-core",
+      "deps": [],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-core --lib synoe_state",
+      "invariants": [],
+      "path": "crates/axon-core/src/synoe_state.rs",
+      "prod_lines": 1061,
+      "protected_tests": [],
+      "role": "pure_core",
+      "summary": "Synoe Phase 1 managed task control state machine, monotonic destination policy,"
     },
     {
       "budget_ceiling": 1200,
@@ -3480,7 +3530,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 1160,
+      "budget_headroom": 1147,
       "crate": "axon-pool-scheduler",
       "deps": [
         "axon-core",
@@ -3494,7 +3544,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool-scheduler --lib",
       "invariants": [],
       "path": "crates/axon-pool-scheduler/src/lib.rs",
-      "prod_lines": 40,
+      "prod_lines": 53,
       "protected_tests": [],
       "role": "pure_core",
       "summary": "Cost-capped multi-slot scheduler, writer policy engine, batch applier, endpoint admin, and Mission orchestrator for `axo"
@@ -3972,6 +4022,56 @@
     },
     {
       "budget_ceiling": 1200,
+      "budget_headroom": 379,
+      "crate": "axon-pool-scheduler",
+      "deps": [
+        "axon-core",
+        "axon-pool-transport",
+        "axon-pool-worktree",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool-scheduler --lib synoe_admission",
+      "invariants": [
+        "test_guard"
+      ],
+      "path": "crates/axon-pool-scheduler/src/synoe_admission.rs",
+      "prod_lines": 821,
+      "protected_tests": [
+        "crates/axon-pool-scheduler/tests/synoe_phase05_miton.rs"
+      ],
+      "role": "pure_core",
+      "summary": "Miton 0.5A/0.5B admission controller combining `FreeFaultBudgetLedger`,"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 564,
+      "crate": "axon-pool-scheduler",
+      "deps": [
+        "axon-core",
+        "axon-pool-transport",
+        "axon-pool-worktree",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool-scheduler --lib synoe_quota_domain",
+      "invariants": [
+        "test_guard"
+      ],
+      "path": "crates/axon-pool-scheduler/src/synoe_quota_domain.rs",
+      "prod_lines": 636,
+      "protected_tests": [
+        "crates/axon-pool-scheduler/tests/synoe_phase05_miton.rs"
+      ],
+      "role": "pure_core",
+      "summary": "Shared quota-domain 429 cooldowns, per-endpoint 502 circuit breaker, concurrency"
+    },
+    {
+      "budget_ceiling": 1200,
       "budget_headroom": 1060,
       "crate": "axon-pool-transport",
       "deps": [
@@ -4314,7 +4414,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 1046,
+      "budget_headroom": 1038,
       "crate": "axon-pool-transport",
       "deps": [
         "axon-core",
@@ -4326,7 +4426,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-pool-transport --lib",
       "invariants": [],
       "path": "crates/axon-pool-transport/src/lib.rs",
-      "prod_lines": 154,
+      "prod_lines": 162,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Protocol transport, configuration, secret store, host guard, CLI driver, and SQLite WAL ledger for `axon-pool`."
@@ -4425,6 +4525,25 @@
       "protected_tests": [],
       "role": "pure_core",
       "summary": "Rolling per-`(slot_id, task_profile)` capability profiles over dispatch ledger rows."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 80,
+      "crate": "axon-pool-transport",
+      "deps": [
+        "axon-core",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-pool-transport --lib synoe_egress",
+      "invariants": [],
+      "path": "crates/axon-pool-transport/src/synoe_egress.rs",
+      "prod_lines": 1120,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Controlled egress gate, billing-class credential isolation, pre-send intent"
     },
     {
       "budget_ceiling": 1200,
@@ -5173,13 +5292,13 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 766,
+      "budget_headroom": 758,
       "crate": "axon-sandbox",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib",
       "invariants": [],
       "path": "crates/axon-sandbox/src/lib.rs",
-      "prod_lines": 434,
+      "prod_lines": 442,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "Process isolation for Windows test snapshots. No host path is granted new permissions."
@@ -5190,10 +5309,14 @@
       "crate": "axon-sandbox",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib platform",
-      "invariants": [],
+      "invariants": [
+        "test_guard"
+      ],
       "path": "crates/axon-sandbox/src/platform.rs",
       "prod_lines": 47,
-      "protected_tests": [],
+      "protected_tests": [
+        "crates/axon-sandbox/tests/managed_process_tree_os.rs"
+      ],
       "role": "io_shell",
       "summary": "Read-only host observations. Never create profiles, spawn tools, start services or change ACLs."
     },
@@ -5210,10 +5333,37 @@
       "prod_lines": 137,
       "protected_tests": [
         "crates/axon-sandbox/tests/cargo_native.rs",
+        "crates/axon-sandbox/tests/managed_process_tree_os.rs",
         "crates/axon-sandbox/tests/native_probe_v3.rs"
       ],
       "role": "io_shell",
       "summary": "Rust module probe"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 609,
+      "crate": "axon-sandbox",
+      "deps": [],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib mod",
+      "invariants": [],
+      "path": "crates/axon-sandbox/src/process_tree/mod.rs",
+      "prod_lines": 591,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Controlled Windows Job Object process-tree controller and admission state machine."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 472,
+      "crate": "axon-sandbox",
+      "deps": [],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-sandbox --lib win_job",
+      "invariants": [],
+      "path": "crates/axon-sandbox/src/process_tree/win_job.rs",
+      "prod_lines": 728,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Pure Windows Job Object, handle-inheritance, and suspended-launch FFI primitives."
     },
     {
       "budget_ceiling": 1200,
@@ -5231,6 +5381,7 @@
         "crates/axon-sandbox/tests/emergency_stop_v022.rs",
         "crates/axon-sandbox/tests/lpac_contract_boundaries.rs",
         "crates/axon-sandbox/tests/lpac_large_repo_acl.rs",
+        "crates/axon-sandbox/tests/managed_process_tree_os.rs",
         "crates/axon-sandbox/tests/native_probe_v3.rs",
         "crates/axon-sandbox/tests/swarm_job.rs",
         "crates/axon-sandbox/tests/workspace_exec_kernel_redteam.rs"
@@ -5389,14 +5540,15 @@
       "protected_tests": [
         "crates/axon-store/tests/fault_recovery_boundaries.rs",
         "crates/axon-store/tests/mutation_kill_s2.rs",
-        "crates/axon-store/tests/persistence_and_crash.rs"
+        "crates/axon-store/tests/persistence_and_crash.rs",
+        "crates/axon-store/tests/synoe_control_plane.rs"
       ],
       "role": "io_shell",
       "summary": "Typed errors for `axon-store`."
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 1163,
+      "budget_headroom": 1150,
       "crate": "axon-store",
       "deps": [
         "axon-core"
@@ -5404,7 +5556,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-store --lib",
       "invariants": [],
       "path": "crates/axon-store/src/lib.rs",
-      "prod_lines": 37,
+      "prod_lines": 50,
       "protected_tests": [],
       "role": "io_shell",
       "summary": "SQLite WAL persistence layer for AXON."
@@ -5648,7 +5800,8 @@
         "crates/axon-store/tests/persistence_and_crash.rs",
         "crates/axon-store/tests/protocol_model_check.rs",
         "crates/axon-store/tests/scheduler_and_recovery_v015.rs",
-        "crates/axon-store/tests/store_props.rs"
+        "crates/axon-store/tests/store_props.rs",
+        "crates/axon-store/tests/synoe_control_plane.rs"
       ],
       "role": "io_shell",
       "summary": "Lease reclamation, crash-recovery diagnostics, and unknown-cost reconciliation for `SqliteStore`."
@@ -5668,6 +5821,7 @@
       "prod_lines": 422,
       "protected_tests": [
         "crates/axon-store/tests/idempotency_correlation_v012.rs",
+        "crates/axon-store/tests/synoe_control_plane.rs",
         "crates/axon-store/tests/unified_spine.rs"
       ],
       "role": "io_shell",
@@ -5713,10 +5867,86 @@
         "crates/axon-store/tests/persistence_and_crash.rs",
         "crates/axon-store/tests/scheduler_and_recovery_v015.rs",
         "crates/axon-store/tests/store_props.rs",
+        "crates/axon-store/tests/synoe_control_plane.rs",
         "crates/axon-store/tests/unified_spine.rs"
       ],
       "role": "io_shell",
       "summary": "Atomic SQLite WAL store supporting idempotent command execution, crash hooks, and read-only replay."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 179,
+      "crate": "axon-store",
+      "deps": [
+        "axon-core"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-store --lib synoe_control",
+      "invariants": [],
+      "path": "crates/axon-store/src/synoe_control.rs",
+      "prod_lines": 1021,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Synoe control-plane SQLite WAL persistence, idempotent envelope execution,"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 711,
+      "crate": "axon-store",
+      "deps": [
+        "axon-core"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-store --lib synoe_cursor",
+      "invariants": [],
+      "path": "crates/axon-store/src/synoe_cursor.rs",
+      "prod_lines": 489,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "In-memory-first `StopGate`, persistent event records, subscriber cursors,"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 799,
+      "crate": "axon-store",
+      "deps": [
+        "axon-core"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-store --lib synoe_dispatch",
+      "invariants": [],
+      "path": "crates/axon-store/src/synoe_dispatch.rs",
+      "prod_lines": 401,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Transactional command handlers for Synoe v1 control-plane envelopes."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 977,
+      "crate": "axon-store",
+      "deps": [
+        "axon-core"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-store --lib synoe_overhead",
+      "invariants": [],
+      "path": "crates/axon-store/src/synoe_overhead.rs",
+      "prod_lines": 223,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "L07 lightweight-path overhead telemetry record validation and persistence helpers."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 376,
+      "crate": "axon-store",
+      "deps": [
+        "axon-core"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-store --lib synoe_schema",
+      "invariants": [],
+      "path": "crates/axon-store/src/synoe_schema.rs",
+      "prod_lines": 824,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Synoe control-plane SQLite schema, error types, result structs, enum codecs,"
     },
     {
       "budget_ceiling": 1200,
@@ -5776,6 +6006,7 @@
         "crates/axon-swarm/tests/dag_delivery_v018.rs",
         "crates/axon-swarm/tests/dag_scale.rs",
         "crates/axon-swarm/tests/hardening_v3_dag_acceptance.rs",
+        "crates/axon-swarm/tests/synoe_phase1_e2e.rs",
         "crates/axon-swarm/tests/verification_evidence.rs"
       ],
       "role": "pure_core",
@@ -5848,7 +6079,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 1167,
+      "budget_headroom": 1147,
       "crate": "axon-swarm",
       "deps": [
         "axon-bench",
@@ -5859,7 +6090,7 @@
       "fast_verify_cmd": "cargo test --locked --offline -p axon-swarm --lib",
       "invariants": [],
       "path": "crates/axon-swarm/src/lib.rs",
-      "prod_lines": 33,
+      "prod_lines": 53,
       "protected_tests": [],
       "role": "pure_core",
       "summary": "Concurrent multi-worker DAG orchestration, file-ownership enforcement,"
@@ -5908,6 +6139,7 @@
         "crates/axon-swarm/tests/dag_delivery_v018.rs",
         "crates/axon-swarm/tests/dag_scale.rs",
         "crates/axon-swarm/tests/hardening_v3_dag_acceptance.rs",
+        "crates/axon-swarm/tests/synoe_phase1_e2e.rs",
         "crates/axon-swarm/tests/verification_evidence.rs"
       ],
       "role": "io_shell",
@@ -5974,6 +6206,7 @@
         "crates/axon-swarm/tests/hardening_v3_dag_acceptance.rs",
         "crates/axon-swarm/tests/swarm_guard_v012.rs",
         "crates/axon-swarm/tests/swarm_tests.rs",
+        "crates/axon-swarm/tests/synoe_phase1_e2e.rs",
         "crates/axon-swarm/tests/verification_evidence.rs",
         "crates/axon-swarm/tests/worktree_conflict_cache_v3.rs"
       ],
@@ -6002,7 +6235,8 @@
         "crates/axon-swarm/tests/dag_scale.rs",
         "crates/axon-swarm/tests/e_line_dispatch_policy.rs",
         "crates/axon-swarm/tests/swarm_guard_v012.rs",
-        "crates/axon-swarm/tests/swarm_tests.rs"
+        "crates/axon-swarm/tests/swarm_tests.rs",
+        "crates/axon-swarm/tests/synoe_phase1_e2e.rs"
       ],
       "role": "io_shell",
       "summary": "Execute a single concurrent wave of isolated worktree workers against `repo_dir`,"
@@ -6067,6 +6301,72 @@
     },
     {
       "budget_ceiling": 1200,
+      "budget_headroom": 535,
+      "crate": "axon-swarm",
+      "deps": [
+        "axon-bench",
+        "axon-core",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-swarm --lib synoe_acceptance",
+      "invariants": [
+        "test_guard"
+      ],
+      "path": "crates/axon-swarm/src/synoe_acceptance.rs",
+      "prod_lines": 665,
+      "protected_tests": [
+        "crates/axon-swarm/tests/synoe_phase1_e2e.rs"
+      ],
+      "role": "pure_core",
+      "summary": "Independent acceptance verification, diff auditing, and cheat rejection"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 295,
+      "crate": "axon-swarm",
+      "deps": [
+        "axon-bench",
+        "axon-core",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-swarm --lib synoe_integration",
+      "invariants": [
+        "test_guard"
+      ],
+      "path": "crates/axon-swarm/src/synoe_integration.rs",
+      "prod_lines": 905,
+      "protected_tests": [
+        "crates/axon-swarm/tests/synoe_phase1_e2e.rs"
+      ],
+      "role": "io_shell",
+      "summary": "Bounded build slots, isolated multi-writer DAG execution, serial temp integration"
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 870,
+      "crate": "axon-swarm",
+      "deps": [
+        "axon-bench",
+        "axon-core",
+        "axon-security",
+        "axon-store"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-swarm --lib synoe_rework",
+      "invariants": [
+        "test_guard"
+      ],
+      "path": "crates/axon-swarm/src/synoe_rework.rs",
+      "prod_lines": 330,
+      "protected_tests": [
+        "crates/axon-swarm/tests/synoe_phase1_e2e.rs"
+      ],
+      "role": "pure_core",
+      "summary": "Cross-task failure attribution, joint rework evidence, and hard auto-rework caps"
+    },
+    {
+      "budget_ceiling": 1200,
       "budget_headroom": 340,
       "crate": "axon-swarm",
       "deps": [
@@ -6085,7 +6385,8 @@
         "crates/axon-swarm/tests/c_line_fault_recovery.rs",
         "crates/axon-swarm/tests/dag_delivery_v018.rs",
         "crates/axon-swarm/tests/e_line_dispatch_policy.rs",
-        "crates/axon-swarm/tests/swarm_guard_v012.rs"
+        "crates/axon-swarm/tests/swarm_guard_v012.rs",
+        "crates/axon-swarm/tests/synoe_phase1_e2e.rs"
       ],
       "role": "io_shell",
       "summary": "Parallel Git worktree isolation, atomic CAS merge, patch preservation,"
