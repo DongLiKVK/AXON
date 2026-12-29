@@ -4,6 +4,80 @@ mod cli_readonly_exec;
 mod openai_exec;
 
 impl PoolScheduler {
+    // Checked MCP pins a single free slot. This prevents cross-slot rewrites and
+    // hidden failover attempts between the phase's budget checks.
+    pub fn exact_free_slot(&self, req: &DispatchRequest, writer: bool) -> Option<String> {
+        let model = req.model.as_deref()?;
+        if model.is_empty()
+            || model.eq_ignore_ascii_case("auto")
+            || model.trim() != model
+            || req.max_cost_tier != CostTier::FreePool
+        {
+            return None;
+        }
+        let health = self.ledger.lock().ok()?.load_slot_health().ok()?;
+        let now = wall_now_ms();
+        for ep in &self.config.endpoints {
+            if (!writer || ep.writer_capable())
+                && Self::exact_http_model(ep, model)
+                && self
+                    .skip_reason_for(ep, CostTier::FreePool, req, &health, now)
+                    .is_none()
+                && self.guards[&ep.id].limiter.in_flight() < ep.max_concurrency
+            {
+                return Some(ep.id.clone());
+            }
+        }
+        let allowed = &self.config.policy.cli_allowed_models;
+        if !self.cli_driver.is_available()
+            || (!allowed.is_empty() && !allowed.iter().any(|m| m == model))
+        {
+            return None;
+        }
+        let probes = self.cli_probes.lock().ok()?.probes.clone();
+        for acc in &self.config.cli_accounts {
+            if Self::exact_cli_model(acc, &probes, model, writer)
+                && self
+                    .cli_skip_reason_for(acc, req, &health, &probes, now)
+                    .is_none()
+                && self.cli_guards[&acc.account].limiter.in_flight()
+                    < self.effective_cli_concurrency(&acc.account, &health)
+            {
+                return Some(format!("cli:{}", acc.account));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn exact_http_model(ep: &EndpointConfig, model: &str) -> bool {
+        if ep.allowed_models.is_empty() {
+            ep.model == model
+        } else {
+            ep.allowed_models.iter().any(|m| m == model)
+        }
+    }
+
+    pub(crate) fn exact_cli_model(
+        acc: &CliAccountConfig,
+        probes: &BTreeMap<String, CliAccountProbe>,
+        model: &str,
+        writer: bool,
+    ) -> bool {
+        let Some(probe) = probes.get(&acc.account) else {
+            return false;
+        };
+        probe.ok
+            && probe.signed_in
+            && matches!(
+                probe.budget_state,
+                CliBudgetState::Normal | CliBudgetState::Conserve
+            )
+            && probe.models.iter().any(|m| m == model)
+            && !model.eq_ignore_ascii_case("auto")
+            && axon_pool_transport::cli_driver::validate_cli_model(model).is_ok()
+            && pick_effective_cli_model(model, &probe.models, probe.budget_state, writer) == model
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_cli_failure(
         &self,
@@ -368,5 +442,54 @@ impl PoolScheduler {
             return Some("circuit_open".into());
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod exact_model_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cli_requires_positive_inventory_and_never_downgrades_under_conserve() {
+        let acc: CliAccountConfig = serde_json::from_value(json!({
+            "account":"isolated", "model":"gemini-test-high"
+        }))
+        .unwrap();
+        let mut probes = BTreeMap::new();
+        let high = "gemini-test-high";
+        assert!(!PoolScheduler::exact_cli_model(&acc, &probes, high, false));
+        let probe = CliAccountProbe {
+            account: acc.account.clone(),
+            ok: true,
+            signed_in: true,
+            budget_state: CliBudgetState::Normal,
+            min_remaining: None,
+            remaining: BTreeMap::new(),
+            reset_at: BTreeMap::new(),
+            models: vec![high.into(), "gemini-test-low".into()],
+            error: None,
+            stage: None,
+        };
+        probes.insert(acc.account.clone(), probe);
+        for writer in [false, true] {
+            assert!(PoolScheduler::exact_cli_model(&acc, &probes, high, writer));
+            assert!(!PoolScheduler::exact_cli_model(
+                &acc,
+                &probes,
+                "gemini-missing",
+                writer
+            ));
+        }
+        probes.get_mut(&acc.account).unwrap().budget_state = CliBudgetState::Conserve;
+        for writer in [false, true] {
+            assert!(!PoolScheduler::exact_cli_model(&acc, &probes, high, writer));
+            assert!(PoolScheduler::exact_cli_model(
+                &acc,
+                &probes,
+                "gemini-test-low",
+                writer
+            ));
+        }
     }
 }

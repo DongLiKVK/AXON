@@ -145,6 +145,7 @@ impl<'a> RouteMetaRef<'a> {
 }
 
 pub(super) struct WriterDispatchContext<'a> {
+    pub(super) phase_token_limit: Option<u64>,
     pub(super) req: &'a WriterDispatchRequest,
     pub(super) worktree_path: &'a Path,
     pub(super) base_head: &'a str,
@@ -231,7 +232,34 @@ impl PoolScheduler {
         cancel: &AtomicBool,
         observer: Option<DispatchLiveCallback>,
     ) -> Result<DispatchReceipt, PoolError> {
+        self.dispatch_writer_with_phase_limit(
+            req,
+            worktree_path,
+            base_head,
+            worktree_ms,
+            permits,
+            queue_wait_ms,
+            cancel,
+            observer,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_writer_with_phase_limit(
+        &self,
+        req: &WriterDispatchRequest,
+        worktree_path: &Path,
+        base_head: &str,
+        worktree_ms: u64,
+        permits: WriterPermits<'_>,
+        queue_wait_ms: u64,
+        cancel: &AtomicBool,
+        observer: Option<DispatchLiveCallback>,
+        phase_token_limit: Option<u64>,
+    ) -> Result<DispatchReceipt, PoolError> {
         let ctx = WriterDispatchContext {
+            phase_token_limit,
             req,
             worktree_path,
             base_head,
@@ -293,6 +321,9 @@ impl PoolScheduler {
                 Some(CandidateOutcome::Completed(receipt)) => {
                     drop(permits);
                     return Ok(*receipt);
+                }
+                Some(CandidateOutcome::Continue(err)) if ctx.phase_token_limit.is_some() => {
+                    return Err(err);
                 }
                 Some(CandidateOutcome::Continue(err)) => {
                     if ctx

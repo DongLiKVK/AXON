@@ -151,6 +151,8 @@ fn dispatch_tool_spec() -> Value {
             "isolation": { "type": "string", "enum": ["worktree"], "default": "worktree" },
             "keepWorktree": { "type": "boolean", "default": true },
             "model": { "type": "string" },
+            "phaseTokenLimit": { "type": "integer", "minimum": 1 },
+            "exactModel": { "type": "string", "description": "Require model equality and pin one matching free slot before dispatch." },
             "family": { "type": "string" },
             "slotId": { "type": "string", "minLength": 1, "description": "Optional exact endpoint or CLI slot ID pin; never overrides maxCostTier." },
             "maxTokens": { "type": "integer", "minimum": 1 },
@@ -455,7 +457,21 @@ pub(super) fn tool_job_status(args: &Value, state: &DaemonState) -> Result<Value
             .ok_or_else(|| format!("unknown jobId `{job_id}`"))?;
         JobSnapshot::from_job(job)
     };
-    let job_json = snapshot_job_for_json(state, snap);
+    let mut job_json = snapshot_job_for_json(state, snap);
+    // Failed attempts (including empty/truncated output) may have no result.
+    // Use the job-scoped ledger, never add the final receipt to its own total.
+    if matches!(
+        job_json["status"].as_str(),
+        Some("completed" | "failed" | "cancelled")
+    ) && let Ok(cost) = state
+        .scheduler()
+        .summarize_logical_task_cost(&format!("ltask_{job_id}"))
+        && cost.total_attempts > 0
+        && (cost.total_attempts > 1 || !job_json["result"]["usage"].is_object())
+        && cost.total_tokens > 0
+    {
+        job_json["usage"] = json!({"totalTokens": cost.total_tokens, "usageKnown": true});
+    }
     Ok(json!({
         "ok": true,
         "job": job_json,

@@ -18,19 +18,21 @@ mod phase_receipt;
 pub(super) use phase_loop::run_loop_with_mode;
 #[cfg(test)]
 pub(in crate::harness) use phase_plan::parse_generated_plan;
+pub(super) use phase_plan::validate_model_hint;
 #[cfg(test)]
 use phase_plan::validate_plan;
-use phase_plan::{ValidatedPlan, truncate_context, validate_model_hint, validate_plan_with_mode};
+use phase_plan::{ValidatedPlan, truncate_context, validate_plan_with_mode};
 pub(in crate::harness) use phase_plan::{
     parse_generated_plan_with_mode, parse_plan, parse_request, planner_prompt,
 };
 #[allow(dead_code)]
 #[cfg(test)]
 pub(in crate::harness) use phase_receipt::apply_compact_receipt_to_assembly;
+pub(super) use phase_receipt::extract_receipt_tokens;
 use phase_receipt::{
     ReceiptState, TaskProvenance, build_dispatch_hints, compact_dependency_receipt,
-    compose_prompt_with_budget, evaluate_heterogeneous_review, extract_provenance,
-    extract_receipt_tokens, inspect_receipt, normalize_file_path,
+    compose_prompt_with_budget, evaluate_heterogeneous_review, extract_provenance, inspect_receipt,
+    normalize_file_path,
 };
 
 #[cfg(test)]
@@ -130,6 +132,7 @@ pub(super) struct PhaseGoal {
 /// Optional exclusion hints forwarded to the dispatcher for heterogeneous review scheduling.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct DispatchHints {
+    pub(super) remaining_tokens: Option<u64>,
     pub(super) exclude_slots: Vec<String>,
     pub(super) exclude_models: Vec<String>,
     pub(super) exclude_families: Vec<String>,
@@ -286,6 +289,7 @@ pub(super) struct PhaseReport {
     max_total_tokens: Option<u64>,
     #[serde(default)]
     total_tokens_used: u64,
+    usage_complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     termination_reason: Option<&'static str>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -316,8 +320,22 @@ struct PhaseRunState {
     outcomes: Vec<Option<TaskOutcome>>,
     provenances: Vec<Option<TaskProvenance>>,
     total_tokens_used: u64,
+    usage_complete: bool,
     termination_reason: Option<&'static str>,
     any_review_degraded: bool,
+}
+
+impl PhaseRunState {
+    fn budget_stop(&self, limit: Option<u64>) -> Option<&'static str> {
+        let cap = limit?;
+        if self.total_tokens_used >= cap {
+            Some("budget_token_limit_exceeded")
+        } else if !self.usage_complete {
+            Some("budget_usage_unknown")
+        } else {
+            None
+        }
+    }
 }
 
 struct TaskAttemptResult {
@@ -369,6 +387,29 @@ pub(super) fn run_phase_with_hints(
     writer_enabled: bool,
     native_writer: bool,
     raw_plan: Value,
+    execute: impl FnMut(
+        &PhaseTask,
+        u8,
+        &str,
+        &DispatchHints,
+    ) -> std::result::Result<Value, AttemptError>,
+) -> Result<PhaseReport> {
+    run_metered_phase(
+        root,
+        writer_enabled,
+        native_writer,
+        raw_plan,
+        Some(0),
+        execute,
+    )
+}
+
+pub(super) fn run_metered_phase(
+    root: &Path,
+    writer_enabled: bool,
+    native_writer: bool,
+    raw_plan: Value,
+    planner_tokens: Option<u64>,
     mut execute: impl FnMut(
         &PhaseTask,
         u8,
@@ -381,7 +422,8 @@ pub(super) fn run_phase_with_hints(
     let mut state = PhaseRunState {
         outcomes: vec![None; validated.plan.tasks.len()],
         provenances: vec![None; validated.plan.tasks.len()],
-        total_tokens_used: 0,
+        total_tokens_used: planner_tokens.unwrap_or_default(),
+        usage_complete: planner_tokens.is_some(),
         termination_reason: None,
         any_review_degraded: false,
     };
@@ -393,18 +435,9 @@ pub(super) fn run_phase_with_hints(
 
     for &index in &validated.order {
         let task = &validated.plan.tasks[index];
-        if state.termination_reason.is_some()
-            || validated
-                .plan
-                .max_total_tokens
-                .is_some_and(|limit| state.total_tokens_used >= limit)
-        {
-            state.termination_reason = Some("budget_token_limit_exceeded");
-            state.outcomes[index] = Some(skipped_task_outcome(
-                task,
-                "stopped",
-                "budget_token_limit_exceeded",
-            ));
+        if let Some(reason) = state.budget_stop(validated.plan.max_total_tokens) {
+            state.termination_reason = Some(reason);
+            state.outcomes[index] = Some(skipped_task_outcome(task, "stopped", reason));
             continue;
         }
 
@@ -463,7 +496,7 @@ where
     F: FnMut(&PhaseTask, u8, &str, &DispatchHints) -> std::result::Result<Value, AttemptError>,
 {
     let task = &ctx.validated.plan.tasks[index];
-    let hints = build_dispatch_hints(
+    let mut hints = build_dispatch_hints(
         task,
         &ctx.validated.review_targets[index],
         &state.provenances,
@@ -479,16 +512,10 @@ where
     };
 
     for attempt in 1..=max_attempts {
-        if attempt > 1
-            && ctx
-                .validated
-                .plan
-                .max_total_tokens
-                .is_some_and(|limit| state.total_tokens_used >= limit)
-        {
-            state.termination_reason = Some("budget_token_limit_exceeded");
+        if let Some(reason) = state.budget_stop(ctx.validated.plan.max_total_tokens) {
+            state.termination_reason = Some(reason);
             res.status = "stopped";
-            res.error = Some("budget_token_limit_exceeded".into());
+            res.error = Some(reason.into());
             break;
         }
         let prompt = match compose_prompt_with_budget(
@@ -504,9 +531,38 @@ where
                 break;
             }
         };
+        hints.remaining_tokens = ctx
+            .validated
+            .plan
+            .max_total_tokens
+            .map(|cap| cap.saturating_sub(state.total_tokens_used));
         res.attempts = attempt;
         let outcome = execute(task, attempt, &prompt, &hints);
-        if apply_attempt_result(task, outcome, &mut res, &mut state.total_tokens_used) {
+        let tokens = outcome.as_ref().ok().and_then(extract_receipt_tokens);
+        if let Some(n) = tokens {
+            state.total_tokens_used = state.total_tokens_used.saturating_add(n);
+        } else {
+            // A multi-turn writer may know the cost of only its earlier calls.
+            if let Ok(receipt) = &outcome
+                && let Some(partial) = receipt["usage"]["totalTokens"].as_u64()
+            {
+                state.total_tokens_used = state.total_tokens_used.saturating_add(partial);
+            }
+            state.usage_complete = false;
+        }
+        let done = apply_attempt_result(task, outcome, &mut res);
+        if let Some(reason) = state.budget_stop(ctx.validated.plan.max_total_tokens)
+            && (res.status != "completed"
+                || !state.usage_complete
+                || ctx
+                    .validated
+                    .plan
+                    .max_total_tokens
+                    .is_some_and(|l| state.total_tokens_used > l))
+        {
+            state.termination_reason = Some(reason);
+        }
+        if done {
             break;
         }
     }
@@ -517,35 +573,29 @@ fn apply_attempt_result(
     task: &PhaseTask,
     outcome: std::result::Result<Value, AttemptError>,
     res: &mut TaskAttemptResult,
-    total_tokens_used: &mut u64,
 ) -> bool {
     match outcome {
-        Ok(mut receipt) => {
-            if let Some(tokens) = extract_receipt_tokens(&receipt) {
-                *total_tokens_used = total_tokens_used.saturating_add(tokens);
+        Ok(mut receipt) => match inspect_receipt(task, &mut receipt) {
+            ReceiptState::Completed(output) => {
+                res.output = output;
+                res.receipt = Some(receipt);
+                res.status = "completed";
+                res.error = None;
+                true
             }
-            match inspect_receipt(task, &mut receipt) {
-                ReceiptState::Completed(output) => {
-                    res.output = output;
-                    res.receipt = Some(receipt);
-                    res.status = "completed";
-                    res.error = None;
-                    true
-                }
-                ReceiptState::Retryable(error) => {
-                    res.attempt_errors.push(error.clone());
-                    res.error = Some(error);
-                    res.receipt = Some(receipt);
-                    false
-                }
-                ReceiptState::Fatal(error) => {
-                    res.attempt_errors.push(error.clone());
-                    res.error = Some(error);
-                    res.receipt = None;
-                    true
-                }
+            ReceiptState::Retryable(error) => {
+                res.attempt_errors.push(error.clone());
+                res.error = Some(error);
+                res.receipt = Some(receipt);
+                false
             }
-        }
+            ReceiptState::Fatal(error) => {
+                res.attempt_errors.push(error.clone());
+                res.error = Some(error);
+                res.receipt = None;
+                true
+            }
+        },
         Err(AttemptError::Retryable(error)) => {
             res.attempt_errors.push(error.clone());
             res.error = Some(error);
@@ -667,6 +717,7 @@ fn build_phase_report(validated: ValidatedPlan, mut state: PhaseRunState) -> Res
         stop_conditions: validated.plan.stop_conditions,
         max_total_tokens: validated.plan.max_total_tokens,
         total_tokens_used: state.total_tokens_used,
+        usage_complete: state.usage_complete,
         termination_reason: state.termination_reason,
         independent_review_degraded: state.any_review_degraded,
         plan,

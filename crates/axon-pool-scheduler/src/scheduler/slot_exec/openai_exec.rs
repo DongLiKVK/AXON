@@ -56,6 +56,14 @@ impl PoolScheduler {
         route_meta: Option<(&str, &str, &str)>,
         observer: Option<&DispatchLiveCallback>,
     ) -> Result<Option<DispatchReceipt>, PoolError> {
+        if req.slot_id.is_some()
+            && let Some(model) = req.model.as_deref()
+            && !Self::exact_http_model(ep, model)
+        {
+            return Err(PoolError::InvalidRequest(
+                "pinned model unavailable on selected slot".into(),
+            ));
+        }
         let queue_t0 = Instant::now();
         let _slot_notify = SlotNotifyGuard(self);
         let guards = &self.guards[&ep.id];

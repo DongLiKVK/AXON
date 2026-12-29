@@ -28,6 +28,8 @@ pub(super) fn daemon_status_output_schema() -> Value {
                     "summary": {
                         "type": "object",
                         "properties": {
+                            "exactModelLock": { "type":"boolean" },
+                            "modelAvailable": { "type":"boolean" },
                             "readyForDispatch": { "type": "boolean" },
                             "writerEnabled": { "type": "boolean" },
                             "freeReadonlyIdle": { "type": "integer" },
@@ -66,6 +68,7 @@ pub(super) fn status_tool_spec() -> Value {
             "type": "object",
             "properties": {
                 "workspaceKey": { "type": "string", "description": "Optional workspace root path." },
+                "checkModel": { "type":"string" },
                 "verbose": {
                     "type": "boolean",
                     "default": false,
@@ -437,8 +440,9 @@ pub(super) fn tool_status(args: &Value, state: &DaemonState) -> Result<Value, St
     };
     let max_queue_depth = sched.config().policy.max_queue_depth;
     let ready = free_read > 0 || free_write > 0;
-    let summary = json!({
+    let mut summary = json!({
         "readyForDispatch": ready,
+        "exactModelLock": true,
         "writerEnabled": state.writer_enabled,
         "freeReadonlyIdle": free_read,
         "freeWriterIdle": free_write,
@@ -459,6 +463,12 @@ pub(super) fn tool_status(args: &Value, state: &DaemonState) -> Result<Value, St
         "hostPressureState": pool.host_guard.as_ref().map(|h| h.state.as_str()),
         "hostPressureReason": pool.host_guard.as_ref().and_then(|h| h.reason.as_deref()),
     });
+    if let Some(model) = args.get("checkModel").and_then(Value::as_str) {
+        let mut req =
+            axon_pool_scheduler::scheduler::DispatchRequest::simple("check", CostTier::FreePool);
+        req.model = Some(model.to_owned());
+        summary["modelAvailable"] = json!(sched.exact_free_slot(&req, false).is_some());
+    }
     let (ready_slots, degraded_slots, active_jobs) =
         build_compact_status_sections(state, &pool, now_ms);
     let mut pool_obj = json!({

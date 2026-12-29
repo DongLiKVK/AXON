@@ -107,12 +107,14 @@ impl Role {
 }
 
 struct ActiveJob {
+    expected_model: Option<String>,
     role: Role,
     owned_files: Vec<String>,
     evidence_lines: Option<HashSet<String>>,
 }
 
 pub(super) struct Pool {
+    lan: Option<super::placement::Inventory>,
     root: PathBuf,
     port: Option<u16>,
     native: Option<NativePool>,
@@ -172,6 +174,7 @@ impl Pool {
     ) -> Self {
         Self {
             root,
+            lan: None,
             native: if worker { None } else { native },
             port: if worker { None } else { port },
             allow_writer,
@@ -180,11 +183,20 @@ impl Pool {
         }
     }
 
+    pub(super) fn enable_lan(&mut self, path: &Path) -> Result<(), String> {
+        self.lan = Some(super::placement::Inventory::load(&self.root, path)?);
+        Ok(())
+    }
+
     pub(super) fn execute(&mut self, name: &str, args: Value) -> Result<String, String> {
         match name {
             "axon_scan" => {
                 let Scan { query, files } = parse(args)?;
                 scan::scan(&self.root, &query, &files)
+            }
+            "axon_status" if self.lan.is_some() => {
+                let result = self.lan.as_ref().ok_or("inventory missing")?.status(args)?;
+                Ok(result.to_string())
             }
             "axon_status" if args == json!({}) => {
                 if let Some(pool) = &self.native {
@@ -221,8 +233,10 @@ impl Pool {
         };
         let ready = summary["readyForDispatch"] == true && (read > 0 || write > 0);
         Ok(
-            json!({"mode":"free_pool","readyForDispatch":ready,"freeReadonlyIdle":read,
-            "freeWriterIdle":write,"writerEnabled":self.allow_writer,"localScan":true}),
+            json!({"mode":"free_pool","readyForDispatch":ready,"exactModelLock":summary["exactModelLock"]==true,"freeReadonlyIdle":read,
+            "freeWriterIdle":write,"writerEnabled":self.allow_writer,"localScan":true,
+            "placementVerified":false,"placementMode":"slot_only",
+            "freeRoutes":super::placement::public_slots(&response["pool"]["readySlots"],self.allow_writer)}),
         )
     }
 
@@ -361,9 +375,19 @@ impl Pool {
         let mut args = json!({"workspaceKey":self.root,"prompt":prompt,"role":"readonly",
             "maxCostTier":"free_pool","async":true,"selfContained":true,"enableTools":false});
         if let Some(model) = task.model.as_deref().filter(|m| !m.trim().is_empty()) {
+            if health["exactModelLock"] != true {
+                return Err("pool cannot enforce an exact model before dispatch".into());
+            }
             args["model"] = json!(model);
+            args["exactModel"] = json!(model);
         }
         if writer {
+            if let Some(remaining) = hints.remaining_tokens {
+                if health["exactModelLock"] != true {
+                    return Err("pool cannot enforce writer phase budget".into());
+                }
+                args["phaseTokenLimit"] = json!(remaining);
+            }
             args["role"] = json!("writer");
             args["ownedFiles"] = json!(owned);
             args["isolation"] = json!("worktree");
@@ -371,24 +395,17 @@ impl Pool {
             args["enableTools"] = json!(true);
             args["selfContained"] = json!(false);
         }
-        let has_exclusions = !hints.exclude_slots.is_empty()
-            || !hints.exclude_models.is_empty()
-            || !hints.exclude_families.is_empty();
-        let mut constrained_args = args.clone();
         if !hints.exclude_slots.is_empty() {
-            constrained_args["excludeSlots"] = json!(hints.exclude_slots);
+            args["excludeSlots"] = json!(hints.exclude_slots);
         }
         if !hints.exclude_models.is_empty() {
-            constrained_args["excludeModels"] = json!(hints.exclude_models);
+            args["excludeModels"] = json!(hints.exclude_models);
         }
         if !hints.exclude_families.is_empty() {
-            constrained_args["excludeFamilies"] = json!(hints.exclude_families);
+            args["excludeFamilies"] = json!(hints.exclude_families);
         }
-        let receipt = match transport::call(port, "axon_dispatch", constrained_args) {
-            Ok(r) => r,
-            Err(_) if has_exclusions && !writer => transport::call(port, "axon_dispatch", args)?,
-            Err(e) => return Err(e),
-        };
+        // A transport error may follow acceptance. Never replay without constraints.
+        let receipt = transport::call(port, "axon_dispatch", args)?;
         let id = receipt["jobId"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -400,6 +417,7 @@ impl Pool {
         self.jobs.insert(
             id.to_owned(),
             ActiveJob {
+                expected_model: task.model.clone(),
                 role: task.role,
                 owned_files: owned,
                 evidence_lines,
@@ -410,22 +428,19 @@ impl Pool {
 
     fn dispatch_with_hints(
         &mut self,
-        task: Task,
+        mut task: Task,
         hints: &phase::DispatchHints,
     ) -> Result<String, String> {
+        if let Some(model) = task.model.as_mut() {
+            *model = phase::validate_model_hint(model, "model")?;
+        }
         let (writer, native_writer, owned) = self.validate_dispatch_task(&task)?;
         let native_writer_owned = native_writer.then_some(owned.as_slice());
         let (prompt, evidence_lines) =
             self.build_dispatch_prompt(&task, writer, native_writer_owned)?;
         if let Some(pool) = &mut self.native {
             return pool
-                .submit_with_exclusions(
-                    prompt,
-                    evidence_lines,
-                    owned,
-                    &hints.exclude_models,
-                    &hints.exclude_families,
-                )
+                .submit_with_exclusions(prompt, evidence_lines, owned, task.model.as_deref(), hints)
                 .map(|receipt| receipt.to_string());
         }
         self.dispatch_to_external_pool(&task, hints, writer, prompt, owned, evidence_lines)
@@ -456,7 +471,7 @@ impl Pool {
                     "{label} timed out while polling job `{job_id}`. The job may still be active. Poll axon_job_status with this jobId."
                 )));
             }
-            let receipt = self.poll(job_id).map_err(|error| {
+            let receipt = self.poll_inner(job_id, true).map_err(|error| {
                 if self.native.is_some() {
                     phase::AttemptError::Retryable(error)
                 } else {
@@ -502,70 +517,73 @@ impl Pool {
         &mut self,
         root: &Path,
         writer_enabled: bool,
-        native_writer_enabled: bool,
         goal: &phase::PhaseGoal,
-    ) -> Result<(phase::PhasePlan, String), String> {
+    ) -> Result<Value, String> {
         let prompt = phase::planner_prompt(root, goal, writer_enabled)
             .map_err(|error| format!("cannot build phase plan prompt: {error}"))?;
-        let submitted = self.dispatch(Task {
+        // Check both known constraints before any planning spend. Revalidate
+        // each assignment in the dispatcher because capacity can change.
+        for model in [
+            goal.planner_model.as_deref(),
+            goal.worker_model
+                .as_deref()
+                .filter(|m| goal.lock_worker_model && Some(*m) != goal.planner_model.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        {
+            let available = if let Some(native) = &self.native {
+                native.has_idle_model(model)
+            } else if let Some(port) = self.port {
+                let status = transport::call(
+                    port,
+                    "axon_status",
+                    json!({"workspaceKey": self.root, "checkModel":model}),
+                )?;
+                let summary = &status["pool"]["summary"];
+                summary["exactModelLock"] == true && summary["modelAvailable"] == true
+            } else {
+                false
+            };
+            if !available {
+                return Ok(
+                    json!({"status":"failed","error":format!("no exact free slot for {model}"),
+                    "usage":{"totalTokens":0}}),
+                );
+            }
+        }
+        let task = Task {
             prompt,
             role: Role::Readonly,
             owned_files: Vec::new(),
             query: String::new(),
             files: Vec::new(),
             model: goal.planner_model.clone(),
-        })?;
-        let submitted: Value = serde_json::from_str(&submitted)
-            .map_err(|_| "planner returned an invalid dispatch receipt".to_string())?;
-        let job_id = submitted
-            .get("jobId")
-            .and_then(Value::as_str)
-            .filter(|id| !id.trim().is_empty())
-            .ok_or_else(|| "planner dispatch receipt is missing jobId".to_string())?
-            .to_owned();
-        let deadline = Instant::now() + PHASE_TASK_TIMEOUT;
-        let output = loop {
-            if Instant::now() >= deadline {
-                return Err(format!(
-                    "phase planner timed out while polling job `{job_id}`. Poll axon_job_status with this jobId."
-                ));
-            }
-            let receipt: Value = serde_json::from_str(&self.poll(&job_id)?)
-                .map_err(|_| "planner returned an invalid job status receipt".to_string())?;
-            if matches!(
-                receipt.get("status").and_then(Value::as_str),
-                Some("running" | "queued" | "pending")
-            ) {
-                thread::sleep(PHASE_POLL_INTERVAL);
-                continue;
-            }
-            if receipt.get("status") != Some(&Value::String("completed".into())) {
-                return Err("phase planner did not complete successfully".into());
-            }
-            break receipt
-                .get("output")
-                .and_then(Value::as_str)
-                .filter(|text| !text.trim().is_empty())
-                .ok_or_else(|| "phase planner returned empty output".to_string())?
-                .to_owned();
         };
-        let plan = phase::parse_generated_plan_with_mode(
-            root,
-            writer_enabled,
-            native_writer_enabled,
-            goal,
-            &output,
-        )?;
-        Ok((plan, job_id))
+        Ok(self
+            .dispatch_and_poll(task, &phase::DispatchHints::default(), "phase planner")
+            .unwrap_or_else(|err| {
+                let (phase::AttemptError::Fatal(reason) | phase::AttemptError::Retryable(reason)) =
+                    err;
+                json!({"status":"failed", "error":reason})
+            }))
     }
 
     fn phase(&mut self, args: Value) -> Result<String, String> {
         let root = self.root.clone();
         let writer_enabled =
             self.allow_writer || self.native.as_ref().is_some_and(NativePool::writer_enabled);
+        if args.get("frozenContext").is_some() {
+            return super::frozen::run(&root, self.native.as_ref(), self.lan.as_ref(), args)
+                .map(|report| report.to_string());
+        }
+        if self.lan.is_some() {
+            return Err("checked LAN requires a bound frozen phase".into());
+        }
         let request = phase::parse_request(args)?;
         let native_writer_enabled = self.native.as_ref().is_some_and(NativePool::writer_enabled);
-        let (plan, planning_mode, planner_job_id) = match request {
+        let (plan, planner) = match request {
             phase::PhaseRequest::Loop(loop_req) => {
                 return self.run_phase_loop(
                     &root,
@@ -574,20 +592,55 @@ impl Pool {
                     &loop_req,
                 );
             }
-            phase::PhaseRequest::Plan(plan) => (plan, "provided", None),
+            phase::PhaseRequest::Plan(plan) => (plan, None),
             phase::PhaseRequest::Goal(goal) => {
-                let (plan, job_id) =
-                    self.run_phase_planner(&root, writer_enabled, native_writer_enabled, &goal)?;
-                (plan, "axon", Some(job_id))
+                let receipt = self.run_phase_planner(&root, writer_enabled, &goal)?;
+                let tokens = phase::extract_receipt_tokens(&receipt);
+                let parsed = if receipt["status"] == "completed" {
+                    phase::parse_generated_plan_with_mode(
+                        &root,
+                        writer_enabled,
+                        native_writer_enabled,
+                        &goal,
+                        receipt["output"].as_str().unwrap_or_default(),
+                    )
+                } else {
+                    Err(receipt["error"]
+                        .as_str()
+                        .unwrap_or("phase planner failed")
+                        .to_owned())
+                };
+                match parsed {
+                    Ok(plan) => (plan, Some(receipt)),
+                    Err(error) => {
+                        let over = goal
+                            .max_total_tokens
+                            .zip(tokens)
+                            .is_some_and(|(cap, n)| n >= cap);
+                        return Ok(json!({
+                            "status": if over {"stopped"} else {"failed"},
+                            "terminationReason": if over {"budget_token_limit_exceeded"} else {"planner_failed"},
+                            "error":error,"verified":false,"costTier":"free_pool","planningMode":"axon",
+                            "plannerJobId":receipt["jobId"],"plannerModel":receipt["model"],
+                            "plannerTokensUsed":tokens,"totalTokensUsed":tokens.unwrap_or_default(),
+                            "usageComplete":tokens.is_some(),"maxTotalTokens":goal.max_total_tokens,
+                            "tasks":[],"plan":[]
+                        }).to_string());
+                    }
+                }
             }
         };
+        let planner_tokens = planner
+            .as_ref()
+            .map_or(Some(0), phase::extract_receipt_tokens);
         let raw_plan =
             serde_json::to_value(plan).map_err(|_| "cannot encode phase plan".to_string())?;
-        let report = phase::run_phase_with_hints(
+        let report = phase::run_metered_phase(
             &root,
             writer_enabled,
             native_writer_enabled,
             raw_plan,
+            planner_tokens,
             |task, _attempt, prompt, hints| {
                 self.dispatch_and_poll(
                     task_from_phase(task, prompt),
@@ -598,26 +651,17 @@ impl Pool {
         )?;
         let mut report =
             serde_json::to_value(report).map_err(|_| "cannot encode phase report".to_string())?;
-        report["planningMode"] = json!(planning_mode);
-        if let Some(planner_job_id) = planner_job_id {
-            report["plannerJobId"] = json!(planner_job_id);
+        report["planningMode"] = json!(if planner.is_some() {
+            "axon"
+        } else {
+            "provided"
+        });
+        if let Some(receipt) = planner {
+            report["plannerJobId"] = receipt["jobId"].clone();
+            report["plannerModel"] = receipt["model"].clone();
+            report["plannerTokensUsed"] = json!(planner_tokens);
         }
         serde_json::to_string(&report).map_err(|_| "cannot encode phase report".into())
-    }
-
-    fn record_failed_active(
-        &mut self,
-        id: &str,
-        role: Role,
-        owned_files: Vec<String>,
-        status: TerminalStatus,
-        reason: &str,
-    ) {
-        self.jobs.remove(id);
-        self.terminal.insert(
-            TerminalRecord::failed(id, status, role, owned_files, reason.to_owned()),
-            Instant::now(),
-        );
     }
 
     fn finalize_completed_job(
@@ -699,8 +743,19 @@ impl Pool {
     }
 
     fn poll(&mut self, id: &str) -> Result<String, String> {
+        self.poll_inner(id, false)
+    }
+
+    fn poll_inner(&mut self, id: &str, for_phase: bool) -> Result<String, String> {
         if let Some(pool) = &mut self.native {
-            return pool.poll(id).map(|receipt| receipt.to_string());
+            let receipt = pool.poll(id)?;
+            if !for_phase && receipt["status"] == "failed" {
+                return Err(receipt["error"]
+                    .as_str()
+                    .unwrap_or("native job failed")
+                    .to_owned());
+            }
+            return Ok(receipt.to_string());
         }
         if !self.jobs.contains_key(id) {
             return self
@@ -714,58 +769,76 @@ impl Pool {
         if job["jobId"] != id {
             return Err("Mismatched job receipt".into());
         }
-        let role = self.jobs[id].role;
-        match job["status"].as_str() {
-            Some("running" | "queued" | "pending") => {
-                return Ok(
-                    json!({"jobId":id,"status":job["status"],"receiptState":"active"}).to_string(),
-                );
+        let status = job["status"].as_str().ok_or("Invalid job status")?;
+        match status {
+            "running" | "queued" | "pending" => {
+                return Ok(json!({"jobId":id,"status":status,"receiptState":"active"}).to_string());
             }
-            Some("completed") => (),
-            Some("failed") => {
-                let msg = "Axon job did not complete. Check the pool before retrying.";
-                let owned = self.jobs[id].owned_files.clone();
-                self.record_failed_active(id, role, owned, TerminalStatus::Failed, msg);
-                return Err(msg.into());
-            }
-            Some("cancelled" | "canceled") => {
-                let msg = "Axon job did not complete (cancelled). Check the pool before retrying.";
-                let owned = self.jobs[id].owned_files.clone();
-                self.record_failed_active(id, role, owned, TerminalStatus::Cancelled, msg);
-                return Err(msg.into());
-            }
-            Some("timeout" | "timed_out") => {
-                let msg = "Axon job did not complete (timeout). Check the pool before retrying.";
-                let owned = self.jobs[id].owned_files.clone();
-                self.record_failed_active(id, role, owned, TerminalStatus::Timeout, msg);
-                return Err(msg.into());
-            }
+            "completed" | "failed" | "cancelled" | "canceled" | "timeout" | "timed_out" => {}
             _ => return Err("Invalid job status".into()),
         }
-        let active = self
-            .jobs
-            .remove(id)
-            .ok_or("Unknown job in this session: jobId was never submitted in this session.")?;
-        match self.finalize_completed_job(port, id, &active, job) {
-            Ok((json_str, record)) => {
+        let active = self.jobs.remove(id).ok_or("Unknown job in this session")?;
+        let result = &job["result"];
+        let mismatch = result["failureReason"] == "model_mismatch"
+            || active.expected_model.as_deref().is_some_and(|expected| {
+                (status == "completed" || result.get("model").is_some())
+                    && result["model"].as_str() != Some(expected)
+            });
+        let usage =
+            sanitize_usage(job.get("usage")).or_else(|| sanitize_usage(result.get("usage")));
+        let outcome = if mismatch {
+            Err("model mismatch in terminal receipt".to_owned())
+        } else if status == "completed" {
+            self.finalize_completed_job(port, id, &active, job)
+        } else {
+            Err(terminal_failure_message(status).to_owned())
+        };
+        match outcome {
+            Ok((json_str, mut record)) => {
+                let mut report: Value =
+                    serde_json::from_str(&json_str).map_err(|_| "invalid report")?;
+                if let Some(usage) = usage {
+                    record.usage = Some(usage.clone());
+                    report["usage"] = usage;
+                }
                 self.terminal.insert(record, Instant::now());
-                Ok(json_str)
+                Ok(report.to_string())
             }
             Err(err) => {
-                let status = classify_error_status(&err);
-                self.terminal.insert(
-                    TerminalRecord::failed(
-                        id,
-                        status,
-                        active.role,
-                        active.owned_files,
-                        err.clone(),
-                    ),
-                    Instant::now(),
+                let terminal = match status {
+                    "cancelled" | "canceled" => TerminalStatus::Cancelled,
+                    "timeout" | "timed_out" => TerminalStatus::Timeout,
+                    _ => classify_error_status(&err),
+                };
+                let mut record = TerminalRecord::failed(
+                    id,
+                    terminal,
+                    active.role,
+                    active.owned_files,
+                    err.clone(),
                 );
+                record.usage = usage.clone();
+                self.terminal.insert(record, Instant::now());
+                if for_phase {
+                    return Ok(json!({"status":"failed","jobId":id,"verified":false,
+                        "usage":usage,"error":err,"modelMismatch":mismatch})
+                    .to_string());
+                }
                 Err(err)
             }
         }
+    }
+}
+
+fn terminal_failure_message(status: &str) -> &'static str {
+    match status {
+        "cancelled" | "canceled" => {
+            "Axon job did not complete (cancelled). Check the pool before retrying."
+        }
+        "timeout" | "timed_out" => {
+            "Axon job did not complete (timeout). Check the pool before retrying."
+        }
+        _ => "Axon job did not complete. Check the pool before retrying.",
     }
 }
 
@@ -773,6 +846,22 @@ impl Pool {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn terminal_failure_messages_preserve_public_wording_and_aliases() {
+        for (status, suffix) in [
+            ("failed", ""),
+            ("cancelled", " (cancelled)"),
+            ("canceled", " (cancelled)"),
+            ("timeout", " (timeout)"),
+            ("timed_out", " (timeout)"),
+        ] {
+            assert_eq!(
+                terminal_failure_message(status),
+                format!("Axon job did not complete{suffix}. Check the pool before retrying.")
+            );
+        }
+    }
 
     fn make_record(id: &str, status: TerminalStatus, finished_at: Instant) -> TerminalRecord {
         TerminalRecord {

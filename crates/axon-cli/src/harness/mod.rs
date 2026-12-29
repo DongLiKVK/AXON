@@ -1,9 +1,11 @@
 //! MCP stdio entry point. The host selects the root and the pool, never the model.
 mod board;
+mod frozen;
 mod layout;
 mod native;
 mod native_writer;
 mod phase;
+mod placement;
 mod policy;
 pub(super) use board::Topology;
 mod pool;
@@ -27,6 +29,10 @@ pub(super) struct Options {
     /// Connect to a trusted external Axon pool on 127.0.0.1.
     #[arg(long)]
     pool_port: Option<NonZeroU16>,
+    /// Operator inventory outside the workspace. Enables direct LAN planning and
+    /// isolated writing for explicitly pinned frozen phases only.
+    #[arg(long, conflicts_with_all=["worker","free_model","config","pool_port"])]
+    checked_lan: Option<PathBuf>,
     /// Add a trusted local, free, read-only model slot as PORT/MODEL (repeat up to eight times).
     #[arg(long, value_name="PORT/MODEL", conflicts_with_all=["pool_port","worker","allow_writer"])]
     free_model: Vec<String>,
@@ -66,7 +72,10 @@ impl Options {
             && !self.instructions
             && !self.hook
             && !self.is_worker()
-            && (self.pool_port.is_some() || !self.free_model.is_empty() || self.board_dir.is_some())
+            && (self.checked_lan.is_some()
+                || self.pool_port.is_some()
+                || !self.free_model.is_empty()
+                || self.board_dir.is_some())
     }
 
     pub(super) fn run(self) -> io::Result<()> {
@@ -137,7 +146,25 @@ impl Options {
             }}}));
             return Ok(());
         }
-        let mut catalog = policy::tools((self.allow_writer || self.native_writer) && !worker);
+        let lan_enabled = self.checked_lan.is_some();
+        if lan_enabled && worker {
+            return Err(io::Error::other(
+                "checked LAN requires an authorized writer host",
+            ));
+        }
+        let mut catalog =
+            policy::tools((lan_enabled || self.allow_writer || self.native_writer) && !worker);
+        if lan_enabled {
+            catalog["tools"]
+                .as_array_mut()
+                .ok_or_else(|| io::Error::other("tool catalog missing"))?
+                .retain(|t| {
+                    matches!(
+                        t["name"].as_str(),
+                        Some("axon_status" | "axon_scan" | "axon_phase")
+                    )
+                });
+        }
         if worker {
             catalog["tools"]
                 .as_array_mut()
@@ -158,6 +185,9 @@ impl Options {
                 native,
             ),
         };
+        if let Some(path) = self.checked_lan {
+            session.pool.enable_lan(&path).map_err(io::Error::other)?;
+        }
         session.serve(io::stdin().lock(), io::stdout().lock())
     }
 }

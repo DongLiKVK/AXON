@@ -85,7 +85,7 @@ pub(in crate::harness) struct TerminalRecord {
 }
 
 impl TerminalRecord {
-    pub(super) fn failed(
+    pub(in crate::harness) fn failed(
         job_id: &str,
         status: TerminalStatus,
         role: Role,
@@ -152,14 +152,16 @@ pub(in crate::harness) fn classify_error_status(message: &str) -> TerminalStatus
 
 pub(in crate::harness) fn sanitize_usage(usage: Option<&Value>) -> Option<Value> {
     let obj = usage?.as_object()?;
-    let prompt_tokens = obj.get("promptTokens").cloned().unwrap_or(Value::Null);
-    let cached_prompt_tokens = obj
-        .get("cachedPromptTokens")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let completion_tokens = obj.get("completionTokens").cloned().unwrap_or(Value::Null);
-    let total_tokens = obj.get("totalTokens").cloned().unwrap_or(Value::Null);
-    let usage_known = obj.get("usageKnown").cloned().unwrap_or(Value::Null);
+    let count = |key: &str, alt: &str| {
+        obj.get(key)
+            .and_then(Value::as_u64)
+            .or_else(|| obj.get(alt).and_then(Value::as_u64))
+    };
+    let prompt_tokens = count("promptTokens", "prompt_tokens");
+    let cached_prompt_tokens = count("cachedPromptTokens", "cached_tokens");
+    let completion_tokens = count("completionTokens", "completion_tokens");
+    let total_tokens = count("totalTokens", "total_tokens");
+    let usage_known = obj.get("usageKnown").and_then(Value::as_bool);
     Some(json!({
         "promptTokens": prompt_tokens,
         "cachedPromptTokens": cached_prompt_tokens,

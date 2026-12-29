@@ -227,6 +227,36 @@ pub fn run_http_tool_writer(
     cfg: &HttpWriterConfig,
     cancel: &AtomicBool,
 ) -> Result<HttpWriterOutcome, HttpWriterError> {
+    run_http_tool_writer_with_limits(
+        base_url,
+        key_opt,
+        extra_headers,
+        model,
+        prompt,
+        worktree_path,
+        owned_files,
+        cfg,
+        cancel,
+        None,
+        false,
+    )
+}
+
+/// Enforce a checked phase's remaining allowance between provider turns.
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+pub fn run_http_tool_writer_with_limits(
+    base_url: &str,
+    key_opt: Option<&str>,
+    extra_headers: &BTreeMap<String, String>,
+    model: &str,
+    prompt: &str,
+    worktree_path: &Path,
+    owned_files: &[String],
+    cfg: &HttpWriterConfig,
+    cancel: &AtomicBool,
+    token_limit: Option<u64>,
+    exact_model: bool,
+) -> Result<HttpWriterOutcome, HttpWriterError> {
     let mut state = WriterState::new();
     let mut session = prepare_writer_session(prompt, worktree_path, owned_files, cfg, &mut state)?;
     let mut nudged_no_edits = false;
@@ -234,7 +264,16 @@ pub fn run_http_tool_writer(
     let mut loop_guard = crate::http_writer_loop::WriterLoopGuard::new();
     let mut doom_guard = guard::WriterDoomGuard::new();
 
+    let mut spent = 0u64;
     for turn in 1..=session.max_turns {
+        if token_limit.is_some_and(|cap| spent >= cap) {
+            return Err(build_writer_error(
+                &state,
+                PoolError::InvalidRequest("phase token limit reached".into()),
+                "phase_token_limit",
+                None,
+            ));
+        }
         let step = run_single_writer_turn(
             base_url,
             key_opt,
@@ -247,6 +286,15 @@ pub fn run_http_tool_writer(
             &mut last_model,
         )?;
 
+        check_phase_turn(
+            &mut state,
+            &step,
+            model,
+            exact_model,
+            token_limit,
+            &mut spent,
+        )?;
+
         if !step.tool_calls.is_empty() {
             let obs =
                 process_writer_tool_calls(&step.tool_calls, cfg, cancel, &mut session, &mut state)?;
@@ -257,25 +305,7 @@ pub fn run_http_tool_writer(
                 && state.verify_passed
                 && !state.dirty_since_last_verify
             {
-                return Ok(HttpWriterOutcome {
-                    text: format!(
-                        "Applied {} edit(s) and verified passing in {} turn(s).",
-                        state.edits_applied, state.turns_used
-                    ),
-                    model: last_model,
-                    finish_reason: "verified_fast_finish".to_string(),
-                    usage: state.total_usage.clone(),
-                    turns_used: state.turns_used,
-                    edits_applied: state.edits_applied,
-                    verify_runs: state.verify_runs,
-                    verify_passed: state.verify_passed,
-                    latency_ms: state.t0.elapsed().as_millis() as u64,
-                    verify_ms: state.verify_ms,
-                    redaction_hits: state.redaction_hits,
-                    redaction_categories: state.redaction_categories.clone(),
-                    prefix_hash: session.prefix_hash.clone(),
-                    prefix_bytes: session.prefix_bytes,
-                });
+                return Ok(verified_outcome(&state, &session, last_model));
             }
             match guard::eval_turn_guards(
                 &mut doom_guard,
@@ -333,6 +363,73 @@ pub fn run_http_tool_writer(
         "max_turns_exceeded",
         sig,
     ))
+}
+
+#[allow(clippy::result_large_err)]
+fn check_phase_turn(
+    state: &mut WriterState,
+    step: &ToolCallResult,
+    model: &str,
+    exact_model: bool,
+    token_limit: Option<u64>,
+    spent: &mut u64,
+) -> Result<(), HttpWriterError> {
+    if exact_model && step.model != model {
+        return Err(build_writer_error(
+            state,
+            PoolError::InvalidResponse("writer response model mismatch".into()),
+            "model_mismatch",
+            None,
+        ));
+    }
+    if token_limit.is_some() {
+        let tokens = step.usage.total_tokens.or_else(|| {
+            Some(
+                step.usage
+                    .prompt_tokens?
+                    .saturating_add(step.usage.completion_tokens?),
+            )
+        });
+        let Some(n) = tokens.filter(|_| step.usage.usage_known) else {
+            state.total_usage.usage_known = false;
+            return Err(build_writer_error(
+                state,
+                PoolError::InvalidResponse("writer token usage missing".into()),
+                "unknown_usage",
+                None,
+            ));
+        };
+        *spent = spent.saturating_add(n);
+        state.total_usage.total_tokens = Some(*spent);
+    }
+
+    Ok(())
+}
+
+fn verified_outcome(
+    state: &WriterState,
+    session: &PreparedSession<'_>,
+    last_model: String,
+) -> HttpWriterOutcome {
+    HttpWriterOutcome {
+        text: format!(
+            "Applied {} edit(s) and verified passing in {} turn(s).",
+            state.edits_applied, state.turns_used
+        ),
+        model: last_model,
+        finish_reason: "verified_fast_finish".to_string(),
+        usage: state.total_usage.clone(),
+        turns_used: state.turns_used,
+        edits_applied: state.edits_applied,
+        verify_runs: state.verify_runs,
+        verify_passed: state.verify_passed,
+        latency_ms: state.t0.elapsed().as_millis() as u64,
+        verify_ms: state.verify_ms,
+        redaction_hits: state.redaction_hits,
+        redaction_categories: state.redaction_categories.clone(),
+        prefix_hash: session.prefix_hash.clone(),
+        prefix_bytes: session.prefix_bytes,
+    }
 }
 
 fn build_writer_error(

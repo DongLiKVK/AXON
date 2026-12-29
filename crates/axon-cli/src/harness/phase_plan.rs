@@ -74,8 +74,11 @@ pub(in crate::harness) fn parse_request(raw: Value) -> Result<PhaseRequest> {
     Ok(request)
 }
 
-pub(super) fn validate_model_hint(raw: &str, label: &str) -> Result<String> {
+pub(in crate::harness) fn validate_model_hint(raw: &str, label: &str) -> Result<String> {
     let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Err(format!("{label} must name a concrete model"));
+    }
     if trimmed.is_empty() || trimmed.len() > 128 {
         return Err(format!("{label} must be 1 to 128 ASCII characters"));
     }

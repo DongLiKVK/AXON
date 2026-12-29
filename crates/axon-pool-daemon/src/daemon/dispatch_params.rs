@@ -232,7 +232,32 @@ pub(super) fn parse_common_dispatch_args(
         .unwrap_or("readonly")
         .to_ascii_lowercase();
     let requested_tier = parse_requested_tier(args, state)?;
-    let slot_id = parse_optional_trimmed(args, "slotId");
+    let mut slot_id = parse_optional_trimmed(args, "slotId");
+    if let Some(expected) = args.get("exactModel") {
+        let model = expected.as_str().ok_or("invalid exactModel")?;
+        if args.get("model").and_then(Value::as_str) != Some(model)
+            || requested_tier != CostTier::FreePool
+            || parse_race_count(args)? != 1
+            || parse_hedge_after_ms(args)?.is_some()
+            || args.get("outputSchema").is_some()
+            || args.get("enableReadonlyTools").and_then(Value::as_bool) == Some(true)
+        {
+            return Err("exactModel requires a matching single free_pool dispatch".into());
+        }
+        let mut req =
+            axon_pool_scheduler::scheduler::DispatchRequest::simple(&prompt, requested_tier);
+        req.model = Some(model.to_owned());
+        req.slot_id = slot_id;
+        req.family = parse_optional_trimmed(args, "family");
+        req.exclude_slots = parse_string_array(args, "excludeSlots");
+        req.exclude_models = parse_string_array(args, "excludeModels");
+        req.exclude_families = parse_string_array(args, "excludeFamilies");
+        let slot = state
+            .scheduler()
+            .exact_free_slot(&req, role == "writer")
+            .ok_or("no matching free slot for exactModel")?;
+        slot_id = Some(slot);
+    }
     let workspace_root = args
         .get("workspaceKey")
         .and_then(Value::as_str)

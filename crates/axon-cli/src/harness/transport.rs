@@ -1,4 +1,4 @@
-//! Private Axon loopback RPC. No arbitrary URL, redirects or replay of a failed dispatch.
+//! Loopback RPC and pinned direct model transport without redirects or retries.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -75,10 +75,16 @@ pub(super) fn complete(port: u16, model: &str, prompt: &str) -> Result<Value, St
     }))
     .map_err(|_| "invalid model request")?;
     let data = post(port, "/v1/chat/completions", None, &body)?;
-    completion_text(&data)
+    let mut result = if data.get("model").is_some_and(|m| m.as_str() != Some(model)) {
+        json!({"status":"failed","modelMismatch":true,"error":"native response model mismatch"})
+    } else {
+        completion_text(&data).unwrap_or_else(|reason| json!({"status":"failed","error":reason}))
+    };
+    result["usage"] = completion_usage(&data);
+    Ok(result)
 }
 
-fn completion_text(data: &Value) -> Result<Value, String> {
+pub(super) fn completion_text(data: &Value) -> Result<Value, String> {
     let choice = &data["choices"][0];
     let message = &choice["message"];
     if !data["error"].is_null()
@@ -95,13 +101,17 @@ fn completion_text(data: &Value) -> Result<Value, String> {
         .as_str()
         .filter(|s| !s.trim().is_empty() && s.len() <= 65536)
         .ok_or("Expected 1 to 65536 bytes of model output.")?;
+    Ok(json!({"output":text, "usage": completion_usage(data)}))
+}
+
+fn completion_usage(data: &Value) -> Value {
     let usage = &data["usage"];
-    Ok(json!({"output":text, "usage":{
+    json!({
         "promptTokens":usage["prompt_tokens"].as_u64(),
         "completionTokens":usage["completion_tokens"].as_u64(),
         "totalTokens":usage["total_tokens"].as_u64(),
         "costKnown":false
-    }}))
+    })
 }
 
 // A per-read socket timeout alone lets a slow trickle pin a slot indefinitely.
@@ -122,15 +132,63 @@ impl Read for Response {
 }
 
 fn post(port: u16, path: &str, auth: Option<String>, body: &[u8]) -> Result<Value, String> {
+    post_bounded(port, path, auth, body, None)
+}
+
+pub(super) fn post_bounded(
+    port: u16,
+    path: &str,
+    auth: Option<String>,
+    body: &[u8],
+    bound: Option<Duration>,
+) -> Result<Value, String> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, IO_TIMEOUT)
-        .map_err(|e| format!("connect 127.0.0.1:{port}: {e}"))?;
+    exchange(addr, path, auth, body, bound, || {})
+}
+
+// Only trusted host inventory can construct a direct route. Do not pass the pool
+// token or read proxy settings. No redirects, DNS, failover or automatic retries.
+pub(super) fn local_model(
+    addr: SocketAddr,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+    on_sent: impl FnOnce(),
+) -> Result<Value, String> {
+    if !matches!(
+        (path, body.is_empty()),
+        ("/api/tags" | "/api/ps", true) | ("/api/chat", false)
+    ) {
+        return Err("invalid direct request".into());
+    }
+    exchange(addr, path, None, body, Some(timeout), on_sent)
+        .map_err(|_| "LAN request unavailable or invalid".into())
+}
+
+fn exchange(
+    addr: SocketAddr,
+    path: &str,
+    auth: Option<String>,
+    body: &[u8],
+    bound: Option<Duration>,
+    on_sent: impl FnOnce(),
+) -> Result<Value, String> {
+    let timeout = bound.unwrap_or(IO_TIMEOUT);
+    let deadline = Instant::now() + timeout;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect {addr}: {e}"))?;
     stream
-        .set_write_timeout(Some(IO_TIMEOUT))
+        .set_write_timeout(Some(bound.map_or(IO_TIMEOUT, |_| {
+            deadline.saturating_duration_since(Instant::now())
+        })))
         .map_err(|e| format!("set write timeout: {e}"))?;
 
+    if stream.peer_addr().ok() != Some(addr) {
+        return Err("transport peer mismatch".into());
+    }
+    let method = if body.is_empty() { "GET" } else { "POST" };
     let mut req = format!(
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
     if let Some(header) = auth {
@@ -142,9 +200,12 @@ fn post(port: u16, path: &str, auth: Option<String>, body: &[u8]) -> Result<Valu
         .and_then(|()| stream.write_all(body))
         .map_err(|e| format!("write request: {e}"))?;
 
+    // The OS accepted the full request on the checked peer. It may still
+    // disconnect without a trustworthy response or consumption receipt.
+    on_sent();
     let response = Response {
         stream,
-        deadline: Instant::now() + IO_TIMEOUT,
+        deadline: bound.map_or_else(|| Instant::now() + IO_TIMEOUT, |_| deadline),
     };
     let mut reader = BufReader::new(response).take(MAX_HEADER_BYTES as u64);
     let mut status_line = String::new();

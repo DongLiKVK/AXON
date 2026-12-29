@@ -10,7 +10,9 @@ use crate::scheduler_writer_policy::{
 };
 use axon_pool_transport::ledger::{DispatchFinish, StageTimings};
 use axon_pool_transport::write_receipt_reconcile::{WriteReceiptVerdict, is_receipt_loss_error};
-use axon_pool_worktree::http_writer::{HttpWriterError, HttpWriterOutcome, run_http_tool_writer};
+use axon_pool_worktree::http_writer::{
+    HttpWriterError, HttpWriterOutcome, run_http_tool_writer_with_limits,
+};
 use axon_pool_worktree::retry_support::{WriterFailureDiag, write_writer_failure_diag};
 
 #[allow(clippy::too_many_arguments)]
@@ -223,6 +225,14 @@ impl PoolScheduler {
         route: RouteMetaRef<'_>,
         attempt_idx: &mut usize,
     ) -> Result<Option<CandidateOutcome>, PoolError> {
+        if ctx.req.slot_id.is_some()
+            && let Some(model) = ctx.req.model.as_deref()
+            && !Self::exact_http_model(ep, model)
+        {
+            return Err(PoolError::InvalidRequest(
+                "pinned model unavailable on selected slot".into(),
+            ));
+        }
         let _slot_notify = SlotNotifyGuard(self);
         let guards = &self.guards[&ep.id];
         let Ok(slot_permit) = guards.limiter.try_acquire() else {
@@ -350,7 +360,7 @@ impl PoolScheduler {
         hw_cfg.reference_files_max_bytes = ref_max_bytes;
         hw_cfg.read_delta_enabled = active_profile.read_delta_enabled;
         hw_cfg.reasoning_effort = ep.reasoning_effort.clone();
-        let call = run_http_tool_writer(
+        let call = run_http_tool_writer_with_limits(
             &ep.base_url,
             key_opt.as_deref(),
             &ep.headers,
@@ -360,6 +370,8 @@ impl PoolScheduler {
             &ctx.req.owned_files,
             &hw_cfg,
             ctx.cancel,
+            ctx.phase_token_limit,
+            ctx.req.slot_id.is_some() && ctx.req.model.is_some(),
         );
         drop(key_opt);
         call.map_err(Box::new)

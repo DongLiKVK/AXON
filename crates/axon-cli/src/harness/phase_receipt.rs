@@ -46,6 +46,9 @@ pub(super) enum ReceiptState {
 }
 
 pub(super) fn inspect_receipt(task: &PhaseTask, receipt: &mut Value) -> ReceiptState {
+    if receipt["modelMismatch"] == true {
+        return ReceiptState::Fatal("model mismatch in terminal receipt".into());
+    }
     let receipt_bytes = serde_json::to_vec(receipt).map_or(usize::MAX, |bytes| bytes.len());
     if receipt_bytes > MAX_RECEIPT_BYTES {
         return ReceiptState::Fatal("executor receipt exceeds 128 KiB".into());
@@ -249,8 +252,11 @@ pub(super) fn compact_dependency_receipt(receipt: &Value) -> Value {
     Value::Object(compact)
 }
 
-pub(super) fn extract_receipt_tokens(receipt: &Value) -> Option<u64> {
+pub(in crate::harness) fn extract_receipt_tokens(receipt: &Value) -> Option<u64> {
     let usage = receipt.get("usage")?.as_object()?;
+    if usage.get("usageKnown").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
     if let Some(total) = usage
         .get("totalTokens")
         .or_else(|| usage.get("total_tokens"))

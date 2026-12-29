@@ -60,6 +60,7 @@ struct ReadonlyExecOptions {
 }
 
 struct WriterRunCtx {
+    phase_token_limit: Option<u64>,
     writer_req: WriterDispatchRequest,
     repo_root: PathBuf,
     keep_worktree: bool,
@@ -681,6 +682,13 @@ fn dispatch_writer(
         None,
         context_pack_bytes,
         (common.swarm_id, common.parent_job_id),
+        args.get("phaseTokenLimit")
+            .map(|v| {
+                v.as_u64()
+                    .filter(|n| *n > 0)
+                    .ok_or("invalid phaseTokenLimit")
+            })
+            .transpose()?,
         common.is_async,
     )
 }
@@ -698,6 +706,7 @@ fn launch_single_writer(
     retry_from_worktree: Option<PathBuf>,
     context_pack_bytes: Option<usize>,
     swarm_links: (Option<String>, Option<String>),
+    phase_token_limit: Option<u64>,
     is_async: bool,
 ) -> Result<Value, String> {
     let enqueued_at_ms = wall_now_ms();
@@ -735,6 +744,7 @@ fn launch_single_writer(
     };
     let state_bg = Arc::clone(state);
     let run_ctx = WriterRunCtx {
+        phase_token_limit,
         writer_req,
         repo_root,
         keep_worktree,
@@ -810,6 +820,7 @@ pub(super) fn dispatch_writer_from_retry(
         Some(failed_wt),
         None,
         (None, None),
+        None,
         is_async,
     )
 }
@@ -931,7 +942,7 @@ fn execute_writer_job(
         }
     };
     let observer = make_live_observer(state, job_id);
-    let call = sched.dispatch_writer_with_permits_and_observer(
+    let call = sched.dispatch_writer_with_phase_limit(
         &ctx.writer_req,
         wt.worktree_path(),
         wt.base_head(),
@@ -940,6 +951,7 @@ fn execute_writer_job(
         queue_wait_ms,
         &ctx.cancel,
         Some(observer),
+        ctx.phase_token_limit,
     );
     let receipt = match call {
         Ok(_) if ctx.cancel.load(Ordering::Acquire) => {

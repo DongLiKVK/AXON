@@ -664,3 +664,71 @@ fn lock_worker_model_false_preserves_legacy_prompt_and_per_task_overrides() {
         assert_eq!(plan.tasks[1].model.as_deref(), Some("custom-worker"));
     }
 }
+
+#[test]
+fn planner_and_failed_attempts_share_the_retry_budget() {
+    let root = tempfile::tempdir().unwrap();
+    for (cap, expected_attempts, expected_total) in [(60, 0, 60), (80, 1, 80), (95, 2, 90)] {
+        let mut calls = 0;
+        let report = run_metered_phase(
+            root.path(),
+            false,
+            false,
+            json!({
+                "maxTotalTokens":cap,"maxRetries":1,"tasks":[readonly("one", &[])]
+            }),
+            Some(60),
+            |_, attempt, _, _| {
+                calls += 1;
+                Ok(if attempt == 1 {
+                    json!({"status":"failed","usage":{"prompt_tokens":12,"completion_tokens":8}})
+                } else {
+                    json!({"status":"completed","output":"done","usage":{"totalTokens":10}})
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, expected_attempts);
+        assert_eq!(report.total_tokens_used, expected_total);
+        assert!(report.usage_complete);
+        assert_eq!(
+            report.status,
+            if calls == 2 { "completed" } else { "stopped" }
+        );
+    }
+}
+
+#[test]
+fn missing_usage_blocks_budgeted_retry_and_totals_saturate() {
+    let root = tempfile::tempdir().unwrap();
+    for (usage, reason) in [
+        (
+            json!({"usageKnown":false,"totalTokens":7}),
+            "budget_usage_unknown",
+        ),
+        (
+            json!({"total_tokens":u64::MAX}),
+            "budget_token_limit_exceeded",
+        ),
+    ] {
+        let report = run_metered_phase(
+            root.path(),
+            false,
+            false,
+            json!({
+                "maxTotalTokens":90,"maxRetries":2,"tasks":[readonly("one", &[])]
+            }),
+            Some(60),
+            |_, attempt, _, _| {
+                assert_eq!(attempt, 1);
+                Ok(json!({"status":"failed","usage":usage}))
+            },
+        )
+        .unwrap();
+        assert_eq!(report.termination_reason, Some(reason));
+        assert_eq!(
+            report.total_tokens_used,
+            if report.usage_complete { u64::MAX } else { 67 }
+        );
+    }
+}

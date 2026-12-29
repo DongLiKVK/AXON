@@ -326,7 +326,32 @@ impl Baseline {
         Ok(())
     }
 
-    fn authorize(&self, owned: &[String]) -> Result<()> {
+    pub(super) fn head(&self) -> &str {
+        &self.head
+    }
+
+    pub(super) fn journal(&self, key: &str) -> PathBuf {
+        self.common.join(format!("axon-frozen-{key}"))
+    }
+
+    pub(super) fn recheck_candidate(&self, path: &Path, names: &[String]) -> Result<()> {
+        let root = canonical(path)?;
+        if root == self.root || git_path(&root)? != path.to_str().ok_or("invalid candidate path")? {
+            return Err("invalid candidate root".into());
+        }
+        self.candidate(&root)?;
+        validate(&root, names)?;
+        let (tracked, new) = changes(&root)?;
+        if tracked_diff(&root)? != tracked
+            || tracked.into_iter().chain(new).collect::<BTreeSet<_>>()
+                != names.iter().cloned().collect()
+        {
+            return Err("candidate diff changed".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn authorize(&self, owned: &[String]) -> Result<()> {
         self.clean()?;
         validate(&self.root, owned)?;
         for name in owned {

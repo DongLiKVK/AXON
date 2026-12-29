@@ -48,6 +48,14 @@ impl PoolScheduler {
         route: RouteMetaRef<'_>,
         attempt_idx: &mut usize,
     ) -> Result<Option<CandidateOutcome>, PoolError> {
+        if ctx.req.slot_id.is_some()
+            && let Some(model) = ctx.req.model.as_deref()
+            && !Self::exact_cli_model(acc, probes_snapshot, model, true)
+        {
+            return Err(PoolError::InvalidRequest(
+                "pinned model unavailable on selected slot".into(),
+            ));
+        }
         let hg = self.host_guard_status();
         if needs_local_cli_permit
             && self.cli_global_limiter.in_flight() >= hg.effective_cli_concurrency

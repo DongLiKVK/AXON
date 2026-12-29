@@ -83,6 +83,24 @@ impl NativePool {
         self.baseline.is_some()
     }
 
+    pub(super) fn has_idle_model(&self, model: &str) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.model == model && s.active.is_none())
+    }
+
+    // The stdio owner holds the pool for the entire synchronous phase. Never race a
+    // pending job, use an ambiguous endpoint or fall back to another slot.
+    pub(super) fn frozen_lane(&self, model: &str) -> Result<(&Baseline, u16), String> {
+        let base = self.baseline.as_ref().ok_or("native writer required")?;
+        let mut matches = self.slots.iter().filter(|s| s.model == model);
+        let slot = matches.next().ok_or("exact native model unavailable")?;
+        if matches.next().is_some() || self.slots.iter().any(|s| s.active.is_some()) {
+            return Err("ambiguous or busy native lane".into());
+        }
+        Ok((base, slot.port))
+    }
+
     pub(super) fn status(&self) -> Value {
         let free_idle = self.slots.iter().filter(|s| s.active.is_none()).count();
         json!({
@@ -91,6 +109,8 @@ impl NativePool {
             "freeReadonlyIdle": free_idle,
             "configuredSlots": self.slots.len(),
             "reachability": "unchecked",
+            "placementVerified":false, "placementMode":"loopback_only",
+            "freeRoutes":self.slots.iter().enumerate().map(|(i,s)|json!({"slot":i+1,"model":super::placement::public_model(&s.model).then_some(&s.model),"idle":s.active.is_none(),"placementVerified":false})).collect::<Vec<_>>(),
             "freeWriterIdle": if self.writer_enabled() { free_idle } else { 0 },
             "writerEnabled": self.writer_enabled(),
             "localScan": true,
@@ -104,7 +124,7 @@ impl NativePool {
         evidence_lines: Option<HashSet<String>>,
         owned: Vec<String>,
     ) -> Result<Value, String> {
-        self.submit_with_exclusions(prompt, evidence_lines, owned, &[], &[])
+        self.submit_with_exclusions(prompt, evidence_lines, owned, None, &Default::default())
     }
 
     pub(super) fn submit_with_exclusions(
@@ -112,8 +132,8 @@ impl NativePool {
         mut prompt: String,
         evidence_lines: Option<HashSet<String>>,
         owned: Vec<String>,
-        exclude_models: &[String],
-        exclude_families: &[String],
+        required: Option<&str>,
+        hints: &super::phase::DispatchHints,
     ) -> Result<Value, String> {
         if prompt.trim().is_empty() {
             return Err("prompt must not be empty".to_string());
@@ -123,14 +143,24 @@ impl NativePool {
             .map(|offset| (self.next + offset) % count)
             .find(|&i| {
                 self.slots[i].active.is_none()
-                    && !model_is_excluded(&self.slots[i].model, exclude_models, exclude_families)
+                    && required.is_none_or(|model| self.slots[i].model == model)
+                    && !hints
+                        .exclude_slots
+                        .iter()
+                        .any(|slot| slot == &format!("native:{}", self.slots[i].port))
+                    && !model_is_excluded(
+                        &self.slots[i].model,
+                        &hints.exclude_models,
+                        &hints.exclude_families,
+                    )
             })
-            .or_else(|| {
-                (0..count)
-                    .map(|offset| (self.next + offset) % count)
-                    .find(|&i| self.slots[i].active.is_none())
-            })
-            .ok_or_else(|| "no idle native slot available".to_string())?;
+            .ok_or_else(|| {
+                if required.is_some() {
+                    "no matching native model available".to_string()
+                } else {
+                    "no idle native slot available".to_string()
+                }
+            })?;
         let plan = if owned.is_empty() {
             None
         } else {
@@ -166,14 +196,18 @@ impl NativePool {
         let handle = thread::Builder::new()
             .name(format!("axon-native-{port}"))
             .spawn(move || {
-                let response = super::transport::complete(port, &thread_model, &prompt);
-                match plan {
-                    None => response,
-                    Some((base, files)) => {
-                        let data = response.map_err(|_| "native writer completion failed")?;
-                        base.deliver(&files, data["output"].as_str().ok_or("missing output")?)
-                    }
+                let data = super::transport::complete(port, &thread_model, &prompt)?;
+                if data["status"] == "failed" {
+                    return Ok(data);
                 }
+                let Some((base, files)) = plan else {
+                    return Ok(data);
+                };
+                let mut report = base
+                    .deliver(&files, data["output"].as_str().ok_or("missing output")?)
+                    .unwrap_or_else(|error| json!({"status":"failed","error":error}));
+                report["usage"] = data["usage"].clone();
+                Ok(report)
             })
             .map_err(|err| format!("failed to spawn native worker thread: {err}"))?;
 
@@ -229,30 +263,38 @@ impl NativePool {
         {
             Ok(payload) => payload,
             Err(err) => {
-                self.terminal.insert(
-                    TerminalRecord {
-                        job_id: job.id,
-                        status: classify_error_status(&err),
-                        role,
-                        finished_at: Instant::now(),
-                        output_bytes: None,
-                        output_chars: None,
-                        truncated: None,
-                        reason: Some(err.clone()),
-                        model: Some(model),
-                        usage: None,
-                        worktree_path: None,
-                        owned_files: job.owned,
-                        changed_files: None,
-                        base_head: None,
-                        review_count: 0,
-                    },
-                    Instant::now(),
+                let mut record = TerminalRecord::failed(
+                    id,
+                    classify_error_status(&err),
+                    role,
+                    job.owned,
+                    err.clone(),
                 );
+                record.model = Some(model);
+                self.terminal.insert(record, Instant::now());
                 return Err(err);
             }
         };
 
+        if payload["status"] == "failed" {
+            let mut report = payload;
+            report["jobId"] = json!(job.id);
+            report["verified"] = json!(false);
+            let mut record = TerminalRecord::failed(
+                id,
+                TerminalStatus::Failed,
+                role,
+                job.owned,
+                report["error"]
+                    .as_str()
+                    .unwrap_or("native completion failed")
+                    .to_owned(),
+            );
+            record.usage = sanitize_usage(report.get("usage"));
+            record.model = Some(model);
+            self.terminal.insert(record, Instant::now());
+            return Ok(report);
+        }
         if !job.owned.is_empty() {
             let mut report = payload;
             report["jobId"] = json!(job.id);
@@ -278,7 +320,7 @@ impl NativePool {
                 truncated: Some(false),
                 reason: None,
                 model: Some(model),
-                usage: None,
+                usage: sanitize_usage(report.get("usage")),
                 worktree_path: report
                     .get("worktreePath")
                     .and_then(Value::as_str)
@@ -308,26 +350,15 @@ impl NativePool {
             }) {
             Ok(out) => out,
             Err(err) => {
-                self.terminal.insert(
-                    TerminalRecord {
-                        job_id: job.id,
-                        status: TerminalStatus::Failed,
-                        role,
-                        finished_at: Instant::now(),
-                        output_bytes: None,
-                        output_chars: None,
-                        truncated: None,
-                        reason: Some(err.clone()),
-                        model: Some(model),
-                        usage: None,
-                        worktree_path: None,
-                        owned_files: Vec::new(),
-                        changed_files: None,
-                        base_head: None,
-                        review_count: 0,
-                    },
-                    Instant::now(),
+                let mut record = TerminalRecord::failed(
+                    id,
+                    TerminalStatus::Failed,
+                    role,
+                    job.owned,
+                    err.clone(),
                 );
+                record.model = Some(model);
+                self.terminal.insert(record, Instant::now());
                 return Err(err);
             }
         };
