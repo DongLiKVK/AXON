@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "contract_version": "v1.1.2",
+  "protocol_version": 1,
+  "legacy_stage_max_bytes": 6144,
+  "schema_digest_status": "single_side_pending_alignment",
+  "legacy_stage_max_bytes_scope": "serialized_utf8_envelope_bytes_aligned_with_axon_cli_harness_pool_6144",
+  "files": {
+    "valid_envelopes.json": {
+      "sha256": "3c13f4dbc4f3aa1c8987fb156c5c868db15f19000104aea5e59a46eb2c00d68c",
+      "byte_len": 9461
+    },
+    "invalid_envelopes.json": {
+      "sha256": "c34a77031038df7e5f4b2ae371ea393b529f4dd766950670af389bf006e175d6",
+      "byte_len": 11507
+    },
+    "managed-v1-stop.json": {
+      "sha256": "fbb868978e74d2fffe8daf4b5e29f0d1614fe1620287410e398e851d58fcdee8",
+      "byte_len": 180,
+      "eol": "none"
+    }
+  }
+}

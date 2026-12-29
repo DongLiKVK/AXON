@@ -11,6 +11,8 @@ pub mod scheduler;
 pub mod schema;
 pub mod slot_ledger;
 pub mod store;
+pub mod synoe_control;
+pub mod synoe_cursor;
 pub mod worktree_git;
 
 pub use error::StoreError;
@@ -34,4 +36,15 @@ pub use slot_ledger::{StoredSlotLedgerPage, StoredSlotUsageSummary, StoredSlotUs
 pub use store::{
     CommandOutcome, CrashHook, CrashStage, NoopHook, ReplayTableChecks, ReplayVerification,
     SqliteStore, StoredBudgetRow, StoredTaskRow,
+};
+pub use synoe_control::{
+    CommandApplyStatus, ComponentDecision, MAX_OVERHEAD_ID_BYTES, MAX_OVERHEAD_REASON_BYTES,
+    MAX_OVERHEAD_REF_BYTES, OverheadRecord, RecoveredIntentOutcome, RecoveryReport,
+    ReplayConsistencyReport, StageDurationsMs, SynoeCommandResult, SynoeControlStore,
+    SynoeStoreError,
+};
+pub use synoe_cursor::{
+    CatchUpOutcome, CursorConfig, CursorError, DEFAULT_RETENTION_WINDOW,
+    DEFAULT_SUBSCRIBER_CHANNEL_CAPACITY, EventNotifier, EventRecord, PendingStopCommand, StopGate,
+    StopStage, SubscriberCursor, SubscriberHandle,
 };

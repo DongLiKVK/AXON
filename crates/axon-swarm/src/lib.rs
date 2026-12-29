@@ -9,6 +9,9 @@ mod guard;
 pub use guard::validate_candidate_path;
 pub mod orchestrator;
 pub mod spin_breaker;
+pub mod synoe_acceptance;
+pub mod synoe_integration;
+pub mod synoe_rework;
 pub mod worktree;
 pub mod worktree_conflict_cache;
 
@@ -24,6 +27,23 @@ pub use orchestrator::{
     DagWorkerOutcome, DagWorkerStatus, SwarmControl, SwarmDagReport, SwarmDemoReport, WaveReport,
     WorkerOutcomeSummary, WorkerSpec, run_concurrent_demo, run_controlled_dag, run_swarm_dag,
     run_swarm_wave,
+};
+pub use synoe_acceptance::{
+    AcceptanceContract, AcceptanceVerdict, AcceptedEvidence, DiffAuditReport,
+    IMMUTABLE_JUDGE_PATHS, IndependentAcceptor, SynoeAcceptanceRejection,
+    TrustedVerificationOutput, audit_unified_diff, compute_tree_sha256,
+};
+pub use synoe_integration::{
+    ArtifactExportOutcome, ArtifactManifest, BuildSlotGuard, BuildSlotKind, BuildSlotPool,
+    ControlledEditOutcome, ControlledEditRecord, ControlledUndoOutcome,
+    DEFAULT_MIN_FREE_DISK_BYTES, DriftRequeueEvent, IntegrationError, IsolatedWriterJob,
+    IsolatedWriterOutput, IsolatedWriterTask, SerialIntegrator, TempIntegrationContext,
+    TempIntegrationOutcome, apply_controlled_edit, export_verified_artifact,
+    run_isolated_writer_dag, undo_controlled_edit,
+};
+pub use synoe_rework::{
+    FailureAttribution, JointReworkTask, ReworkAction, ReworkCoordinator, ReworkEvidence,
+    ReworkHistoryEntry, TaskEvidenceSnapshot,
 };
 pub use worktree::{
     HeadIdentity, SwarmMergeOutcome, SwarmWorktreeOwnership, WorkspaceIdentity,

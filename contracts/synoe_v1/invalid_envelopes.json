@@ -1,0 +1,411 @@
+{
+  "contract_version": "v1.1.2",
+  "protocol_version": 1,
+  "reference_now_ms": 1767000000000,
+  "cases": [
+    {
+      "name": "protocol_version_2",
+      "min_generation": 1,
+      "expected_error": "unsupported_protocol_version",
+      "envelope": {
+        "protocol_version": 2,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "submit_task",
+        "payload": {}
+      }
+    },
+    {
+      "name": "protocol_version_0",
+      "min_generation": 1,
+      "expected_error": "unsupported_protocol_version",
+      "envelope": {
+        "protocol_version": 0,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "submit_task",
+        "payload": {}
+      }
+    },
+    {
+      "name": "generation_zero",
+      "min_generation": 1,
+      "expected_error": "invalid_generation",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 0,
+        "kind": "submit_task",
+        "payload": {}
+      }
+    },
+    {
+      "name": "stale_generation_below_min",
+      "min_generation": 5,
+      "expected_error": "invalid_generation",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 4,
+        "kind": "submit_task",
+        "payload": {}
+      }
+    },
+    {
+      "name": "payload_not_object",
+      "min_generation": 1,
+      "expected_error": "not_an_object",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "submit_task",
+        "payload": ["not", "an", "object"]
+      }
+    },
+    {
+      "name": "empty_task_id",
+      "min_generation": 1,
+      "expected_error": "invalid_identifier",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "submit_task",
+        "payload": {}
+      }
+    },
+    {
+      "name": "whitespace_edge_command_id",
+      "min_generation": 1,
+      "expected_error": "invalid_identifier",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": " cmd-1 ",
+        "generation": 1,
+        "kind": "submit_task",
+        "payload": {}
+      }
+    },
+    {
+      "name": "unknown_top_level_field",
+      "min_generation": 1,
+      "expected_error": "unknown_top_level_field",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "submit_task",
+        "sneaky_extra": true,
+        "payload": {}
+      }
+    },
+    {
+      "name": "forbidden_bypass_policy",
+      "min_generation": 1,
+      "expected_error": "forbidden_payload_field",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "submit_task",
+        "payload": { "bypass_policy": true }
+      }
+    },
+    {
+      "name": "forbidden_allow_paid_fallback_nested",
+      "min_generation": 1,
+      "expected_error": "forbidden_payload_field",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "reserve_request",
+        "payload": { "options": [{ "allow_paid_fallback": true }] }
+      }
+    },
+    {
+      "name": "forbidden_skip_verification",
+      "min_generation": 1,
+      "expected_error": "forbidden_payload_field",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "record_acceptance",
+        "payload": { "skip_verification": true }
+      }
+    },
+    {
+      "name": "forbidden_force_merge",
+      "min_generation": 1,
+      "expected_error": "forbidden_payload_field",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "export_artifact",
+        "payload": { "force_merge": true }
+      }
+    },
+    {
+      "name": "forbidden_raw_api_key",
+      "min_generation": 1,
+      "expected_error": "forbidden_payload_field",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "reserve_request",
+        "payload": { "raw_api_key": "fake-redacted-placeholder" }
+      }
+    },
+    {
+      "name": "forbidden_disable_sandbox",
+      "min_generation": 1,
+      "expected_error": "forbidden_payload_field",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "submit_task",
+        "payload": { "disable_sandbox": true }
+      }
+    },
+    {
+      "name": "forbidden_arbitrary_file_path",
+      "min_generation": 1,
+      "expected_error": "forbidden_payload_field",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "export_artifact",
+        "payload": { "arbitrary_file_path": "/etc/passwd" }
+      }
+    },
+    {
+      "name": "forbidden_relax_delivered",
+      "min_generation": 1,
+      "expected_error": "forbidden_payload_field",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "export_artifact",
+        "payload": { "relax_delivered": true }
+      }
+    },
+    {
+      "name": "forbidden_auto_merge",
+      "min_generation": 1,
+      "expected_error": "forbidden_payload_field",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "schedule_dag",
+        "payload": { "auto_merge": true }
+      }
+    },
+    {
+      "name": "forbidden_elevate_cost_tier",
+      "min_generation": 1,
+      "expected_error": "forbidden_payload_field",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "reserve_request",
+        "payload": { "elevate_cost_tier": "paid" }
+      }
+    },
+    {
+      "name": "expired_content_ref",
+      "min_generation": 1,
+      "expected_error": "expired_content_ref",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "record_acceptance",
+        "payload": {},
+        "content_refs": [
+          {
+            "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "byte_len": 128,
+            "project_id": "proj-synoe",
+            "purpose": "receipt",
+            "expires_at_ms": 1766999999999
+          }
+        ]
+      }
+    },
+    {
+      "name": "arbitrary_path_in_content_ref_digest",
+      "min_generation": 1,
+      "expected_error": "invalid_content_ref",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "record_acceptance",
+        "payload": {},
+        "content_refs": [
+          {
+            "digest": "../../secrets.toml",
+            "byte_len": 128,
+            "project_id": "proj-synoe",
+            "purpose": "receipt",
+            "expires_at_ms": 4102444800000
+          }
+        ]
+      }
+    },
+    {
+      "name": "backslash_traversal_in_content_ref_purpose",
+      "min_generation": 1,
+      "expected_error": "invalid_content_ref",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "record_acceptance",
+        "payload": {},
+        "content_refs": [
+          {
+            "digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "byte_len": 128,
+            "project_id": "proj-synoe",
+            "purpose": "..\\outside\\secret",
+            "expires_at_ms": 4102444800000
+          }
+        ]
+      }
+    },
+    {
+      "name": "oversized_payload_over_6144_bytes",
+      "min_generation": 1,
+      "expected_error": "payload_too_large",
+      "envelope": {
+        "protocol_version": 1,
+        "project_id": "proj-synoe",
+        "session_id": "sess-001",
+        "goal_id": "goal-1",
+        "task_id": "task-1",
+        "attempt_id": "att-1",
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "submit_task",
+        "payload": {
+          "blob": "OVER_LIMIT_MARKER"
+        }
+      }
+    }
+  ]
+}

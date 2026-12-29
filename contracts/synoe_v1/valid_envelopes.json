@@ -1,0 +1,320 @@
+{
+  "contract_version": "v1.1.2",
+  "protocol_version": 1,
+  "reference_now_ms": 1767000000000,
+  "envelopes": [
+    {
+      "protocol_version": 1,
+      "project_id": "proj-synoe",
+      "session_id": "sess-001",
+      "goal_id": "goal-phase1",
+      "task_id": "task-submit-01",
+      "attempt_id": "att-001",
+      "command_id": "cmd-001",
+      "generation": 1,
+      "kind": "submit_task",
+      "run_id": "run-001",
+      "policy_version": 1,
+      "contract_version": "v1.1.2",
+      "ts_ms": 1767000000000,
+      "payload": {
+        "title": "Fix greeting copy",
+        "delivery_contract": "artifact_only",
+        "owned_files": ["crates/axon-core/src/synoe_protocol.rs"]
+      }
+    },
+    {
+      "protocol_version": 1,
+      "project_id": "proj-synoe",
+      "session_id": "sess-001",
+      "goal_id": "goal-phase1",
+      "task_id": "task-budget-01",
+      "attempt_id": "att-001",
+      "command_id": "cmd-002",
+      "generation": 1,
+      "kind": "reserve_request",
+      "request_id": "req-001",
+      "reservation_id": "res-001",
+      "policy_version": 1,
+      "ts_ms": 1767000000001,
+      "payload": {
+        "model": "free-model-a",
+        "destination": "free_pool_a",
+        "reserved_tokens": 60000,
+        "max_output_tokens": 4096,
+        "max_reasoning_tokens": 4096,
+        "is_free_verified_no_billing": true
+      }
+    },
+    {
+      "protocol_version": 1,
+      "project_id": "proj-synoe",
+      "session_id": "sess-001",
+      "goal_id": "goal-phase1",
+      "task_id": "task-intent-01",
+      "attempt_id": "att-001",
+      "command_id": "cmd-003",
+      "generation": 2,
+      "kind": "record_intent",
+      "op_id": "op-001",
+      "policy_version": 1,
+      "ts_ms": 1767000000002,
+      "payload": {
+        "intent_kind": "file_write",
+        "target_ref": "crates/axon-core/src/example.rs",
+        "digest_before": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    {
+      "protocol_version": 1,
+      "project_id": "proj-synoe",
+      "session_id": "sess-001",
+      "goal_id": "goal-phase1",
+      "task_id": "task-intent-01",
+      "attempt_id": "att-001",
+      "command_id": "cmd-004",
+      "generation": 2,
+      "kind": "reconcile_intent",
+      "op_id": "op-001",
+      "ts_ms": 1767000000003,
+      "payload": {
+        "observation": "not_written",
+        "evidence": "hash matches pre-write snapshot"
+      }
+    },
+    {
+      "protocol_version": 1,
+      "project_id": "proj-synoe",
+      "session_id": "sess-001",
+      "goal_id": "goal-phase1",
+      "task_id": "task-ctrl-01",
+      "attempt_id": "att-001",
+      "command_id": "cmd-005",
+      "generation": 3,
+      "kind": "stop_execution",
+      "ts_ms": 1767000000004,
+      "payload": {
+        "reason": "user_shutdown",
+        "close_outbound_immediately": true
+      }
+    },
+    {
+      "protocol_version": 1,
+      "project_id": "proj-synoe",
+      "session_id": "sess-001",
+      "goal_id": "goal-phase1",
+      "task_id": "task-ctrl-01",
+      "attempt_id": "att-001",
+      "command_id": "cmd-006",
+      "generation": 3,
+      "kind": "pause_task",
+      "ts_ms": 1767000000005,
+      "payload": {
+        "reason": "user_pause"
+      }
+    },
+    {
+      "protocol_version": 1,
+      "project_id": "proj-synoe",
+      "session_id": "sess-001",
+      "goal_id": "goal-phase1",
+      "task_id": "task-ctrl-01",
+      "attempt_id": "att-002",
+      "command_id": "cmd-007",
+      "generation": 4,
+      "kind": "resume_task",
+      "ts_ms": 1767000000006,
+      "payload": {
+        "explicit_user_confirmation": true,
+        "clear_user_pause": true
+      }
+    },
+    {
+      "protocol_version": 1,
+      "project_id": "proj-synoe",
+      "session_id": "sess-001",
+      "goal_id": "goal-phase1",
+      "task_id": "task-accept-01",
+      "attempt_id": "att-001",
+      "command_id": "cmd-008",
+      "generation": 4,
+      "kind": "record_acceptance",
+      "contract_version": "v1.1.2",
+      "candidate_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "event_seq": 12,
+      "ts_ms": 1767000000007,
+      "payload": {
+        "milestone": "acceptance_passed",
+        "verifier_id": "independent-verifier-1"
+      },
+      "content_refs": [
+        {
+          "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "byte_len": 2048,
+          "project_id": "proj-synoe",
+          "purpose": "acceptance_receipt",
+          "expires_at_ms": 4102444800000
+        }
+      ]
+    },
+    {
+      "protocol_version": 1,
+      "project_id": "proj-synoe",
+      "session_id": "sess-001",
+      "goal_id": "goal-phase1",
+      "task_id": "task-export-01",
+      "attempt_id": "att-001",
+      "command_id": "cmd-009",
+      "generation": 4,
+      "kind": "export_artifact",
+      "contract_version": "v1.1.2",
+      "candidate_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "ts_ms": 1767000000008,
+      "payload": {
+        "delivery_contract": "artifact_only",
+        "artifact_path": "artifacts/task-export-01.patch",
+        "artifact_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "expected_target_head": "64c3fba16336aad0b892a4268ebb3afaa1a393b5"
+      }
+    },
+    {
+      "protocol_version": 1,
+      "project_id": "proj-synoe",
+      "session_id": "sess-001",
+      "goal_id": "goal-phase1",
+      "task_id": "task-usage-01",
+      "attempt_id": "att-001",
+      "command_id": "cmd-010",
+      "generation": 4,
+      "kind": "reconcile_usage",
+      "request_id": "req-001",
+      "reservation_id": "res-001",
+      "ts_ms": 1767000000009,
+      "payload": {
+        "receipt_id": "rcpt-001",
+        "actual_tokens": 10000,
+        "source": "authoritative_provider_receipt"
+      }
+    },
+    {
+      "protocol_version": 1,
+      "project_id": "proj-synoe",
+      "session_id": "sess-001",
+      "goal_id": "goal-phase1",
+      "task_id": "task-dag-01",
+      "attempt_id": "att-001",
+      "command_id": "cmd-011",
+      "generation": 4,
+      "kind": "schedule_dag",
+      "ts_ms": 1767000000010,
+      "payload": {
+        "nodes": ["task-a", "task-b"],
+        "edges": [["task-a", "task-b"]],
+        "max_parallel_writers": 2
+      }
+    },
+    {
+      "protocol_version": 1,
+      "project_id": "proj-synoe",
+      "session_id": "sess-001",
+      "goal_id": "goal-phase1",
+      "task_id": "task-rework-01",
+      "attempt_id": "att-002",
+      "command_id": "cmd-012",
+      "generation": 4,
+      "kind": "rework_attribution",
+      "ts_ms": 1767000000011,
+      "payload": {
+        "origin_task_id": "task-a",
+        "fault_layer": "verification",
+        "rework_index": 1
+      }
+    }
+  ],
+  "l01_routing_cases": [
+    {
+      "name": "instant_chat_read_only",
+      "expected_path": "instant_chat",
+      "expected_stop_before_write": false,
+      "input": {
+        "is_read_only": true,
+        "user_present": true,
+        "reversible": true,
+        "explicit_target": true,
+        "requires_unattended": false,
+        "multi_module": false,
+        "touches_shared_interface": false,
+        "touches_permission": false,
+        "touches_credentials": false,
+        "touches_dependencies": false,
+        "touches_build_config": false,
+        "touches_db_migration": false,
+        "touches_baseline_tests": false,
+        "has_parallel_writer": false
+      }
+    },
+    {
+      "name": "lightweight_dev_single_copy_change",
+      "expected_path": "lightweight_dev",
+      "expected_stop_before_write": false,
+      "input": {
+        "is_read_only": false,
+        "user_present": true,
+        "reversible": true,
+        "explicit_target": true,
+        "requires_unattended": false,
+        "multi_module": false,
+        "touches_shared_interface": false,
+        "touches_permission": false,
+        "touches_credentials": false,
+        "touches_dependencies": false,
+        "touches_build_config": false,
+        "touches_db_migration": false,
+        "touches_baseline_tests": false,
+        "has_parallel_writer": false
+      }
+    },
+    {
+      "name": "collaborative_dev_shared_interface",
+      "expected_path": "collaborative_dev",
+      "expected_stop_before_write": true,
+      "input": {
+        "is_read_only": false,
+        "user_present": true,
+        "reversible": true,
+        "explicit_target": true,
+        "requires_unattended": false,
+        "multi_module": true,
+        "touches_shared_interface": true,
+        "touches_permission": false,
+        "touches_credentials": false,
+        "touches_dependencies": false,
+        "touches_build_config": false,
+        "touches_db_migration": false,
+        "touches_baseline_tests": false,
+        "has_parallel_writer": true
+      }
+    },
+    {
+      "name": "long_running_autonomous_unattended",
+      "expected_path": "long_running_autonomous",
+      "expected_stop_before_write": false,
+      "input": {
+        "is_read_only": false,
+        "user_present": true,
+        "reversible": true,
+        "explicit_target": true,
+        "requires_unattended": true,
+        "multi_module": true,
+        "touches_shared_interface": false,
+        "touches_permission": false,
+        "touches_credentials": false,
+        "touches_dependencies": false,
+        "touches_build_config": false,
+        "touches_db_migration": false,
+        "touches_baseline_tests": false,
+        "has_parallel_writer": false
+      }
+    }
+  ]
+}

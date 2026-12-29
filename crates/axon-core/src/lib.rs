@@ -10,6 +10,9 @@ pub mod events;
 mod kani_proofs;
 pub mod path;
 pub mod state;
+pub mod synoe_budget;
+pub mod synoe_protocol;
+pub mod synoe_state;
 pub mod types;
 
 pub use budget::{BudgetAccount, BudgetUnitSpec, Reservation, ReservationStatus, sha256_hex};
@@ -19,6 +22,24 @@ pub use path::{MAX_OWNED_FILES, normalize_owned_path, paths_overlap, validate_ow
 pub use state::{
     ApplyOutcome, AttemptRecord, CheckpointData, KernelState, TaskRecord, TransitionOutput,
     replay_events,
+};
+pub use synoe_budget::{
+    FreeFaultBudgetLedger, FreeFaultSubLimit, LedgerRequestRecord, LedgerRequestState,
+    ReconcileOutcome, SpendPermit, SynoeBudgetError, TokenCapBucket,
+};
+pub use synoe_protocol::{
+    ALLOWED_ENVELOPE_KINDS, CommandAuthorization, ContentRef, EscalationTrigger, ExecutionPath,
+    FORBIDDEN_PAYLOAD_FIELDS, InteractiveEditResult, LEGACY_STAGE_MAX_BYTES, ManagedCommandKind,
+    ManagedScope, PUBLIC_COMMAND_KIND_ALIASES, PayloadSizeScope, RouteDecision, RouteInput,
+    SYNOE_CONTRACT_VERSION, SYNOE_PROTOCOL_VERSION, SynoeEnvelope, SynoeProtocolError,
+    authorize_envelope, check_legacy_stage_utf8_limit, classify_execution_path,
+    is_valid_sha256_hex,
+};
+pub use synoe_state::{
+    BlockReason, ControlPriority, ControlState, DeliveryContract, DestinationPolicy, IntentKind,
+    IntentStatus, MAX_AUTO_ATTEMPTS, MAX_AUTO_REWORKS, ManagedTaskRecord, ManagedTaskStateMachine,
+    MilestoneEvidence, MilestoneStage, OperationIntent, SynoeStateError, SynoeTerminalState,
+    VerificationObservation, is_legal_control_transition,
 };
 pub use types::{
     AttemptId, BudgetUnit, DeliveryStatus, EventId, ExecutionStatus, FourState, MergeStatus,

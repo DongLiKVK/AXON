@@ -15,6 +15,7 @@ pub mod prefill_heartbeat;
 pub mod retry_after;
 pub mod secrets;
 pub mod slot_profile;
+pub mod synoe_egress;
 pub mod write_receipt_reconcile;
 
 pub use adaptive_admission::{
@@ -70,6 +71,13 @@ pub use secrets::{
 pub use slot_profile::{
     DEFAULT_COMPACT_MAX_PROFILES, DEFAULT_PROFILE_MAX_ROWS, DEFAULT_PROFILE_WINDOW_MS,
     SlotCapabilityProfile, aggregate_slot_profiles, truncate_profiles_to_budget,
+};
+pub use synoe_egress::{
+    AccountBillingClass, ControlledEgressGate, ControlledHttpError, ControlledHttpResponse,
+    CredentialDomain, CredentialHandle, EgressEndpointSpec, EgressSendIntent, EgressSendLease,
+    InFlightRecord, IsolatedCredentialDomain, StopCloseReceipt, SynoeEgressError,
+    ZeroByteReconnectEvent, send_controlled_http_once,
+    send_controlled_http_with_zero_byte_reconnect,
 };
 pub use write_receipt_reconcile::{
     WriteReceiptReconciliation, WriteReceiptVerdict, is_receipt_loss_error,

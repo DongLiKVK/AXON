@@ -8,6 +8,8 @@ pub mod mission_exec;
 pub mod scheduler;
 mod scheduler_writer;
 pub mod scheduler_writer_policy;
+pub mod synoe_admission;
+pub mod synoe_quota_domain;
 
 pub use apply_batch::{
     BatchAppliedItem, BatchApplyItemInput, BatchApplyReport, BatchRejectedItem,
@@ -37,4 +39,15 @@ pub use scheduler::{
     PoolScheduler, PoolSchedulingMode, PoolStatusReport, ReadonlyPermit, WriterDispatchRequest,
     WriterPermits, is_domain_protocol_failure_error, is_model_allowed_on_endpoint,
     is_pinned_to_endpoint, parse_lan_health_body, resolve_endpoint_model, wall_now_ms,
+};
+pub use synoe_admission::{
+    AdmissionAction, EndpointCandidate, LockedModelBlockedInfo, MitonDispatchOutcome,
+    MitonDispatchRequest, ModelSelectionPolicy, SynoeMitonController, SynoeMitonError,
+};
+pub use synoe_quota_domain::{
+    AcquiredSlot, DEFAULT_429_BASE_BACKOFF_MS, DEFAULT_429_MAX_BACKOFF_MS, DEFAULT_502_OPEN_MS,
+    DEFAULT_502_THRESHOLD, DEFAULT_502_WINDOW_MS, DEFAULT_GLOBAL_BACKGROUND_CONCURRENCY,
+    DEFAULT_MAX_PENDING_QUEUE, DEFAULT_PER_DOMAIN_CONCURRENCY, DomainCooldownSnapshot,
+    DomainRejection, EndpointCircuitSnapshot, EndpointCircuitState, PendingRequest,
+    QuotaDomainConfig, QuotaDomainController, RequestPriority,
 };
