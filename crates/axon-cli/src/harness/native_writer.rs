@@ -2,7 +2,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -11,6 +11,7 @@ use std::{
 use uuid::Uuid;
 
 const PREPARE_SUFFIX: &str = "\nReturn ONLY JSON {\"files\":[{\"path\":\"relative/path\",\"content\":\"complete new text\"}]}. No commands, markdown or extra fields. Only changed files from ownedFiles: ";
+const PREPARE_REPLACE_SUFFIX: &str = "\nReturn ONLY JSON {\"edits\":[{\"path\":\"relative/path\",\"old\":\"exact unique existing snippet\",\"new\":\"replacement text\"}]}. Each old snippet must match verbatim and uniquely in the target file, and old must differ from new. No commands, markdown or extra fields. Only changed files from ownedFiles: ";
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -34,6 +35,39 @@ struct Edit {
     content: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplaceReply {
+    edits: Vec<ReplaceEdit>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplaceEdit {
+    path: String,
+    old: String,
+    new: String,
+}
+
+pub(super) fn strip_optional_json_fence(text: &str) -> &str {
+    let trimmed = text.trim();
+    let Some(after_open) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let Some(nl) = after_open.find('\n') else {
+        return trimmed;
+    };
+    let lang = after_open[..nl].trim();
+    if !lang.is_empty() && !lang.eq_ignore_ascii_case("json") {
+        return trimmed;
+    }
+    let body = &after_open[nl + 1..];
+    let Some(inner) = body.strip_suffix("```") else {
+        return trimmed;
+    };
+    inner.trim()
+}
+
 fn parse(text: &str) -> Result<Vec<Edit>> {
     // Serde structs alone also accept positional arrays. Require named fields,
     // then deserialize directly from the wire to catch duplicate JSON keys.
@@ -53,6 +87,56 @@ fn parse(text: &str) -> Result<Vec<Edit>> {
         return Err("expected nonblank text files".into());
     }
     Ok(reply.files)
+}
+
+fn parse_replacements(text: &str) -> Result<Vec<ReplaceEdit>> {
+    let clean = strip_optional_json_fence(text);
+    let shape: Value = serde_json::from_str(clean).map_err(|_| "invalid writer JSON")?;
+    if !shape.is_object() {
+        return Err("invalid writer JSON".into());
+    }
+    if !shape["edits"]
+        .as_array()
+        .is_some_and(|a| (1..=32).contains(&a.len()) && a.iter().all(Value::is_object))
+    {
+        return Err("expected nonempty edits array of objects".into());
+    }
+    let reply: ReplaceReply =
+        serde_json::from_str(clean).map_err(|_| "invalid writer edit fields")?;
+    for edit in &reply.edits {
+        if edit.old.is_empty() {
+            return Err("writer edit old snippet must be nonempty".into());
+        }
+        if edit.old == edit.new {
+            return Err("writer edit no-op".into());
+        }
+        if edit.old.contains('\0') || edit.new.contains('\0') {
+            return Err("writer edit contains null byte".into());
+        }
+    }
+    Ok(reply.edits)
+}
+
+fn apply_single_replacement(content: &str, old: &str, new: &str) -> Result<String> {
+    match content.matches(old).count() {
+        1 => return Ok(content.replacen(old, new, 1)),
+        n if n > 1 => return Err("replacement target ambiguous".into()),
+        _ => {}
+    }
+    if content.contains("\r\n") && old.contains('\n') && !old.contains("\r\n") {
+        let old_crlf = old.replace('\n', "\r\n");
+        let new_crlf = if new.contains('\n') && !new.contains("\r\n") {
+            new.replace('\n', "\r\n")
+        } else {
+            new.to_owned()
+        };
+        match content.matches(&old_crlf).count() {
+            1 => return Ok(content.replacen(&old_crlf, &new_crlf, 1)),
+            n if n > 1 => return Err("replacement target ambiguous".into()),
+            _ => {}
+        }
+    }
+    Err("replacement target not found".into())
 }
 
 pub(super) fn overlaps(a: &str, b: &str) -> bool {
@@ -385,6 +469,18 @@ impl Baseline {
         Ok(())
     }
 
+    #[allow(dead_code)]
+    pub(super) fn prepare_replace_suffix_len(owned: &[String]) -> usize {
+        PREPARE_REPLACE_SUFFIX.len() + json!(owned).to_string().len()
+    }
+
+    pub(super) fn prepare_replace(&self, owned: &[String], prompt: &mut String) -> Result<()> {
+        self.authorize(owned)?;
+        prompt.push_str(PREPARE_REPLACE_SUFFIX);
+        prompt.push_str(&json!(owned).to_string());
+        Ok(())
+    }
+
     fn candidate(&self, root: &Path) -> Result<Baseline> {
         let other = Self::capture(root)?;
         if other.root != root
@@ -442,6 +538,105 @@ impl Baseline {
                 }
                 .map_err(|_| "open candidate failed")?;
                 file.write_all(edit.content.as_bytes())
+                    .and_then(|_| file.sync_all())
+                    .map_err(|_| "write candidate failed")?;
+            }
+            self.clean()?;
+            self.candidate(&root)?;
+            validate(&root, &names)?;
+            let (tracked, new) = changes(&root)?;
+            if tracked_diff(&root)? != tracked {
+                return Err("no change or unexpected tracked changes".into());
+            }
+            let actual: BTreeSet<_> = tracked.into_iter().chain(new).collect();
+            if actual != names.into_iter().collect() {
+                return Err("no change or unexpected worktree changes".into());
+            }
+            Ok(
+                json!({"status":"completed", "role":"writer", "verified":false,
+                "isolation":"worktree", "keepWorktree":true, "worktreePath":path,
+                "changedFiles":actual, "baseHead":self.head, "output":"Candidate retained for independent review; not applied."}),
+            )
+        })();
+        if result.is_err() {
+            // Never recursively delete an unrecognized directory or prune other registrations.
+            if self.candidate(&root).is_ok() {
+                let _ = git(
+                    &self.root,
+                    "worktree remove",
+                    &["worktree", "remove", "--force", &path],
+                );
+            }
+            let _ = fs::remove_dir(parent);
+        }
+        result
+    }
+
+    pub(super) fn deliver_replacements(&self, owned: &[String], text: &str) -> Result<Value> {
+        let edits = parse_replacements(text)?;
+        if edits.iter().any(|e| !owned.contains(&e.path)) {
+            return Err("writer output outside ownedFiles".into());
+        }
+        let mut unique = BTreeSet::new();
+        for edit in &edits {
+            unique.insert(edit.path.clone());
+        }
+        let names: Vec<String> = unique.into_iter().collect();
+        self.authorize(owned)?;
+        validate(&self.root, &names)?;
+        let temp = canonical(&std::env::temp_dir())?;
+        if temp.starts_with(&self.root) || temp.starts_with(&self.common) {
+            return Err("temporary location inside workspace".into());
+        }
+        let parent = temp.join(format!("axon-{}", Uuid::new_v4()));
+        let root = parent.join("candidate");
+        let path = git_path(&root)?;
+        #[cfg(unix)]
+        let reserved = std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+            .create(&parent);
+        #[cfg(not(unix))]
+        let reserved = fs::create_dir(&parent);
+        reserved.map_err(|_| "cannot reserve worktree directory")?;
+        let result = (|| {
+            git(
+                &self.root,
+                "worktree add",
+                &["worktree", "add", "--detach", "--quiet", &path, &self.head],
+            )?;
+            let tree = self.candidate(&root)?;
+            tree.authorize(owned)?;
+            let mut originals: BTreeMap<String, String> = BTreeMap::new();
+            let mut buffers: BTreeMap<String, String> = BTreeMap::new();
+            for edit in &edits {
+                check(&root, &edit.path)?;
+                if !buffers.contains_key(&edit.path) {
+                    let target = root.join(&edit.path);
+                    let raw = fs::read_to_string(&target)
+                        .map_err(|_| "cannot read replacement target")?;
+                    originals.insert(edit.path.clone(), raw.clone());
+                    buffers.insert(edit.path.clone(), raw);
+                }
+                let current = buffers
+                    .get(&edit.path)
+                    .ok_or("cannot read replacement target")?;
+                let next = apply_single_replacement(current, &edit.old, &edit.new)?;
+                buffers.insert(edit.path.clone(), next);
+            }
+            for (rel, updated) in &buffers {
+                if updated.trim().is_empty() || updated.contains('\0') {
+                    return Err("expected nonblank text files".into());
+                }
+                if originals.get(rel).is_some_and(|orig| orig == updated) {
+                    return Err("writer edit no-op".into());
+                }
+                check(&root, rel)?;
+                let target = root.join(rel);
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(target)
+                    .map_err(|_| "open candidate failed")?;
+                file.write_all(updated.as_bytes())
                     .and_then(|_| file.sync_all())
                     .map_err(|_| "write candidate failed")?;
             }

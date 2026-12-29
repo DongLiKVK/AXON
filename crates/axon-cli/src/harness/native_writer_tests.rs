@@ -304,3 +304,91 @@ fn loopback_denies_mixed_reply_then_retains_real_candidate() {
     git(root, "cleanup", &["worktree", "remove", "--force", path]).unwrap();
     fs::remove_dir(tree.parent().unwrap()).unwrap();
 }
+
+#[test]
+fn deliver_replacements_unique_crlf_sequential_and_rejections() {
+    let dir = fixture();
+    let root = dir.path();
+    fs::write(root.join("src.rs"), b"fn a() {\r\n    let x = 1;\r\n    let y = 1;\r\n}\r\n")
+        .unwrap();
+    git(root, "add", &["add", "src.rs"]).unwrap();
+    git(
+        root,
+        "commit",
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "add crlf src.rs",
+        ],
+    )
+    .unwrap();
+    let base = Baseline::capture(root).unwrap();
+    let owned = ["src.rs".to_owned(), "a.rs".to_owned()];
+    let list = || git(root, "list", &["worktree", "list", "--porcelain"]).unwrap();
+    let before = list();
+
+    // Reject 0-match, ambiguous match, no-op, empty old, out-of-scope, unknown field, invalid JSON.
+    for (payload, expected_err) in [
+        ("{", "invalid writer JSON"),
+        (
+            r#"{"edits":[{"path":"src.rs","old":"missing","new":"ok"}]}"#,
+            "replacement target not found",
+        ),
+        (
+            r#"{"edits":[{"path":"src.rs","old":"= 1;","new":"= 2;"}]}"#,
+            "replacement target ambiguous",
+        ),
+        (
+            r#"{"edits":[{"path":"src.rs","old":"let x = 1;","new":"let x = 1;"}]}"#,
+            "writer edit no-op",
+        ),
+        (
+            r#"{"edits":[{"path":"src.rs","old":"","new":"x"}]}"#,
+            "writer edit old snippet must be nonempty",
+        ),
+        (
+            r#"{"edits":[{"path":"outside.rs","old":"old","new":"new"}]}"#,
+            "writer output outside ownedFiles",
+        ),
+        (
+            r#"{"edits":[{"path":"src.rs","old":"let x = 1;","new":"let x = 2;","extra":1}]}"#,
+            "invalid writer edit fields",
+        ),
+        (
+            r#"{"edits":[{"path":"src.rs","old":"let x = 1;","new":"let x = 2;"},{"path":"src.rs","old":"let x = 2;","new":"let x = 1;"}]}"#,
+            "writer edit no-op",
+        ),
+    ] {
+        let err = base.deliver_replacements(&owned, payload).unwrap_err();
+        assert_eq!(err, expected_err, "payload: {payload}");
+        assert_eq!(list(), before);
+        base.clean().unwrap();
+    }
+
+    // Success: markdown fence + CRLF adaptation + sequential multi-edit on the same file.
+    let fenced = "```json\n{\"edits\":[\
+        {\"path\":\"src.rs\",\"old\":\"fn a() {\\n    let x = 1;\",\"new\":\"fn a() {\\n    let x = 10;\"},\
+        {\"path\":\"src.rs\",\"old\":\"    let y = 1;\\n}\",\"new\":\"    let y = 20;\\n}\"}\
+    ]}\n```";
+    let receipt = base.deliver_replacements(&owned, fenced).unwrap();
+    assert_eq!(receipt["changedFiles"], json!(["src.rs"]));
+    let path = receipt["worktreePath"].as_str().unwrap();
+    let tree = Path::new(path);
+    assert_eq!(
+        fs::read(tree.join("src.rs")).unwrap(),
+        b"fn a() {\r\n    let x = 10;\r\n    let y = 20;\r\n}\r\n"
+    );
+    assert_eq!(
+        fs::read(root.join("src.rs")).unwrap(),
+        b"fn a() {\r\n    let x = 1;\r\n    let y = 1;\r\n}\r\n"
+    );
+    base.clean().unwrap();
+    git(root, "cleanup", &["worktree", "remove", "--force", path]).unwrap();
+    fs::remove_dir(tree.parent().unwrap()).unwrap();
+    assert_eq!(list(), before);
+}
