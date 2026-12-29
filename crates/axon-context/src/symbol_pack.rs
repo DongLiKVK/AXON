@@ -497,6 +497,18 @@ fn truncate_utf8_with_marker(s: &str, max_bytes: usize) -> String {
         return s.to_string();
     }
     let marker = "\n...[truncated]";
+    if max_bytes < marker.len() {
+        let mut out = String::with_capacity(max_bytes);
+        for (i, c) in s.chars().enumerate() {
+            if i >= s.len() { break; }
+            let byte_len = c.len_utf8();
+            if out.len() + byte_len > max_bytes {
+                break;
+            }
+            out.push(c);
+        }
+        return out;
+    }
     let mut cut = max_bytes.saturating_sub(marker.len()).min(s.len());
     while cut > 0 && !s.is_char_boundary(cut) {
         cut -= 1;
@@ -618,4 +630,18 @@ fn redact_prefixed_token(
     }
     out.push_str(&line[pos..]);
     (out, hits)
+}
+
+#[cfg(test)]
+mod r9_public_reg {
+    use super::*;
+    #[test]
+    fn truncate_utf8_with_marker_enforces_small_max_bytes_budget() {
+        let s1 = truncate_utf8_with_marker("hello world 1234567890", 8);
+        assert!(s1.len() <= 8);
+        assert_eq!(truncate_utf8_with_marker("中文超长内容测试", 0), "");
+        assert_eq!(truncate_utf8_with_marker("short", 5), "short");
+        let s4 = truncate_utf8_with_marker("hello world 1234567890abcdef", 20);
+        assert!(s4.len() <= 20 && s4.ends_with("\n...[truncated]"));
+    }
 }

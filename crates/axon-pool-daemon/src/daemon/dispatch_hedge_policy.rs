@@ -124,9 +124,24 @@ pub(super) fn pick_hedge_target(
 
 /// Return `true` when `slot_id` identifies a CLI account slot (`cli:<account>`).
 pub(super) fn is_cli_slot_id(slot_id: Option<&str>) -> bool {
-    slot_id
-        .map(str::trim)
-        .is_some_and(|s| s.len() > 4 && s[..4].eq_ignore_ascii_case("cli:"))
+    match slot_id {
+        None => false,
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.len() <= 4 {
+                return false;
+            }
+            if !trimmed.is_char_boundary(4) {
+                return false;
+            }
+            let prefix = &trimmed[..4];
+            let remainder = &trimmed[4..];
+            if remainder.is_empty() {
+                return false;
+            }
+            prefix.eq_ignore_ascii_case("cli:")
+        }
+    }
 }
 
 /// Return `true` when the primary execution leg belongs to the CLI lane.
@@ -196,6 +211,19 @@ pub(super) fn cli_eligible_for_hedge_or_race(
         && matches!(acc.driver_state, "ready" | "conserve" | "unprobed")
         && !demoted_or_unhealthy
         && acc.in_flight < acc.max_concurrency
+}
+
+#[test]
+fn non_cli_unicode_slot_preserves_hedge_policy() {
+    let slot = Some("本地模型");
+    assert!(!is_cli_lane(slot, Some("http")));
+    let profile = PolicyProfile {
+        hedge_enabled_for_cli: false,
+        ..PolicyProfile::default()
+    };
+    assert!(hedge_allowed_for_primary(&profile, slot, Some("http")));
+    assert!(!hedge_allowed_for_primary(&profile, slot, Some("cli")));
+    assert!(!hedge_allowed_for_primary(&profile, Some("CLI:本地"), None));
 }
 
 #[cfg(test)]
