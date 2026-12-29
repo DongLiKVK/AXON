@@ -770,19 +770,7 @@ fn usage(v: &Value) -> Option<u64> {
     }
 }
 
-pub(super) fn run(
-    root: &Path,
-    native: Option<&NativePool>,
-    lan: Option<&Inventory>,
-    mut args: Value,
-) -> Result<Value> {
-    if args.to_string().len() > 128 * 1024 {
-        return Err("oversized frozen request".into());
-    }
-    let mut raw = args
-        .as_object_mut()
-        .and_then(|o| o.remove("frozenContext"))
-        .ok_or("missing frozenContext")?;
+fn parse_pin(raw: &Value) -> Result<Pin> {
     if !raw.is_object()
         || raw.get("placementSha256").is_some_and(|v| !v.is_string())
         || raw
@@ -829,6 +817,23 @@ pub(super) fn run(
             return Err("invalid frozen stage token limits".into());
         }
     }
+    Ok(pin)
+}
+
+pub(super) fn run(
+    root: &Path,
+    native: Option<&NativePool>,
+    lan: Option<&Inventory>,
+    mut args: Value,
+) -> Result<Value> {
+    if args.to_string().len() > 128 * 1024 {
+        return Err("oversized frozen request".into());
+    }
+    let mut raw = args
+        .as_object_mut()
+        .and_then(|o| o.remove("frozenContext"))
+        .ok_or("missing frozenContext")?;
+    let pin = parse_pin(&raw)?;
     raw.as_object_mut()
         .ok_or("invalid context")?
         .remove("resumeReceiptSha256");
