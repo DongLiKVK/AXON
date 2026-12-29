@@ -159,7 +159,7 @@
     },
     "crates/axon-cli/src/harness/native.rs": {
       "count": 1,
-      "max_lines": 182
+      "max_lines": 179
     },
     "crates/axon-cli/src/pool_cmd.rs": {
       "count": 1,
