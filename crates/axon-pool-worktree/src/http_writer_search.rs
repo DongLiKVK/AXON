@@ -223,7 +223,7 @@ struct SearchContext<'a> {
     matches: Vec<Value>,
 }
 
-fn parse_optional_string<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+pub(super) fn parse_optional_string<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
@@ -231,7 +231,7 @@ fn parse_optional_string<'a>(args: &'a Value, key: &str) -> Result<Option<&'a st
     }
 }
 
-fn parse_bounded_limit(
+pub(super) fn parse_bounded_limit(
     args: &Value,
     primary_key: &str,
     fallback_key: &str,
@@ -256,13 +256,13 @@ fn normalize_prefix(raw: &str) -> String {
     norm
 }
 
-fn is_skipped_dir_name(name: &str) -> bool {
+pub(super) fn is_skipped_dir_name(name: &str) -> bool {
     SKIPPED_DIRS
         .iter()
         .any(|skip| name.eq_ignore_ascii_case(skip))
 }
 
-fn resolve_search_scope(
+pub(super) fn resolve_search_scope(
     canon_wt: &Path,
     raw_path: Option<&str>,
 ) -> Result<(String, PathBuf), String> {
@@ -318,7 +318,7 @@ fn resolve_search_scope(
     Ok((norm, canon_target))
 }
 
-fn sorted_dir_entries(dir: &Path) -> Vec<(String, PathBuf)> {
+pub(super) fn sorted_dir_entries(dir: &Path) -> Vec<(String, PathBuf)> {
     let Ok(read_dir) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -333,7 +333,7 @@ fn sorted_dir_entries(dir: &Path) -> Vec<(String, PathBuf)> {
     items
 }
 
-fn rel_posix_path(canon_wt: &Path, canon_file: &Path) -> Option<String> {
+pub(super) fn rel_posix_path(canon_wt: &Path, canon_file: &Path) -> Option<String> {
     let rel = canon_file.strip_prefix(canon_wt).ok()?;
     let mut parts = Vec::new();
     for comp in rel.components() {

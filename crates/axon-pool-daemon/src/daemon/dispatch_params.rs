@@ -54,6 +54,7 @@ pub(super) struct WriterTaskConfig {
     pub(super) verify_command: Option<String>,
     pub(super) max_turns: Option<usize>,
     pub(super) overlay_uncommitted: bool,
+    pub(super) best_of_n: usize,
 }
 
 pub(super) fn parse_swarm_links(
@@ -392,6 +393,7 @@ pub(super) fn parse_writer_task_config(
         axon_pool_worktree::file_budget::validate_referee_protection(&owned_files)
             .map_err(|e| e.to_string())?;
     }
+    let best_of_n = parse_best_of_n(args, verify_command.as_deref(), common.race)?;
     Ok(WriterTaskConfig {
         repo_root,
         owned_files,
@@ -401,7 +403,40 @@ pub(super) fn parse_writer_task_config(
         verify_command,
         max_turns: common.max_turns,
         overlay_uncommitted,
+        best_of_n,
     })
+}
+
+fn parse_best_of_n(
+    args: &Value,
+    verify_command: Option<&str>,
+    race: usize,
+) -> Result<usize, String> {
+    let n = match args.get("bestOfN") {
+        None | Some(Value::Null) => 1usize,
+        Some(v) => v
+            .as_u64()
+            .and_then(|x| usize::try_from(x).ok())
+            .ok_or_else(|| "invalid bestOfN: expected integer in 1..=3".to_string())?,
+    };
+    if !(1..=axon_pool_scheduler::HARD_MAX_WRITER_BEST_OF_N).contains(&n) {
+        return Err(format!(
+            "invalid bestOfN: expected integer in 1..={}",
+            axon_pool_scheduler::HARD_MAX_WRITER_BEST_OF_N
+        ));
+    }
+    if n > 1 {
+        if verify_command.is_none_or(|s| s.trim().is_empty()) {
+            return Err("bestOfN > 1 requires verifyCommand".to_string());
+        }
+        if race > 1 {
+            return Err("bestOfN > 1 cannot be combined with race > 1".to_string());
+        }
+        if args.get("exactModel").is_some() {
+            return Err("bestOfN > 1 cannot be combined with exactModel".to_string());
+        }
+    }
+    Ok(n)
 }
 
 #[cfg(test)]
@@ -459,5 +494,27 @@ mod tests {
             Some(TaskCapabilityTier::Deep)
         );
         assert!(parse_min_capability(&json!({"minCapability": "ultra"})).is_err());
+    }
+
+    #[test]
+    fn parse_best_of_n_validates_bounds_and_verify_requirement() {
+        assert_eq!(parse_best_of_n(&json!({}), None, 1).unwrap(), 1);
+        assert_eq!(parse_best_of_n(&json!({"bestOfN": 1}), None, 1).unwrap(), 1);
+        assert_eq!(
+            parse_best_of_n(&json!({"bestOfN": 3}), Some("cargo test"), 1).unwrap(),
+            3
+        );
+        assert!(parse_best_of_n(&json!({"bestOfN": 0}), Some("cargo test"), 1).is_err());
+        assert!(parse_best_of_n(&json!({"bestOfN": 4}), Some("cargo test"), 1).is_err());
+        assert!(parse_best_of_n(&json!({"bestOfN": 2}), None, 1).is_err());
+        assert!(parse_best_of_n(&json!({"bestOfN": 2}), Some("cargo test"), 2).is_err());
+        assert!(
+            parse_best_of_n(
+                &json!({"bestOfN": 2, "exactModel": "m"}),
+                Some("cargo test"),
+                1
+            )
+            .is_err()
+        );
     }
 }

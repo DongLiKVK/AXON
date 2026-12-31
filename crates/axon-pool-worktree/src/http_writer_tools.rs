@@ -112,6 +112,8 @@ pub fn build_writer_tools(has_verify: bool) -> Vec<Value> {
         }),
         super::search::search_text_tool_schema(),
         super::search::list_files_tool_schema(),
+        super::symbols::file_outline_tool_schema(),
+        super::symbols::find_symbol_tool_schema(),
     ];
 
     if has_verify {
@@ -283,6 +285,20 @@ pub(super) fn dispatch_tool_call(
             &mut state.redaction_categories,
         )),
         "list_files" => Ok(super::search::handle_list_files(canon_wt, &args)),
+        "file_outline" => Ok(super::symbols::handle_file_outline(
+            canon_wt,
+            &args,
+            super::effective_readonly_tool_secret_policy(cfg.outbound_secret_policy),
+            &mut state.redaction_hits,
+            &mut state.redaction_categories,
+        )),
+        "find_symbol" => Ok(super::symbols::handle_find_symbol(
+            canon_wt,
+            &args,
+            super::effective_readonly_tool_secret_policy(cfg.outbound_secret_policy),
+            &mut state.redaction_hits,
+            &mut state.redaction_categories,
+        )),
         "run_verify" => {
             handle_run_verify_tool(canon_wt, verify_cmd_opt, cfg, deadline, cancel, state)
         }

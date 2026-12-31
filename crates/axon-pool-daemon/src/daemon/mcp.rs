@@ -181,6 +181,7 @@ fn dispatch_tool_spec() -> Value {
             "contextSymbols": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "description": "Optional Rust symbol names to auto-pack in the background (definition, caller signatures, minimal tests) into the prompt." },
             "contextBudgetBytes": { "type": "integer", "minimum": 256, "maximum": 65536, "default": 16384, "description": "Optional byte budget cap for auto-packed contextSymbols." },
             "race": { "type": "integer", "minimum": 1, "maximum": 3, "default": 1, "description": "Free-pool-only multi-family concurrent racing count (1..=3). Hard-rejected for any paid maxCostTier." },
+            "bestOfN": { "type": "integer", "minimum": 1, "maximum": 3, "default": 1, "description": "Bounded parallel writer Best-of-N (1..=3, requires verifyCommand; first verified worktree wins and cancels/cleans losers)." },
             "hedgeAfterMs": { "type": "integer", "minimum": 0, "maximum": 300000, "description": "Optional tail-latency speculative hedging threshold in ms (0 disables; 50..=300000 enables early isolated hedge copy on an idle alternate slot; free_pool writers default to adaptive 90000ms)." },
             "swarmId": { "type": "string", "minLength": 1, "description": "Optional swarm identifier linking child jobs to a parent lifecycle; retired swarms are rejected." },
             "parentJobId": { "type": "string", "minLength": 1, "description": "Optional parent job ID whose cancellation or archival cascade-retires associated swarms." }

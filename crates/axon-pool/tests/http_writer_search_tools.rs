@@ -219,7 +219,14 @@ fn build_writer_tools_registers_search_text_and_list_files() {
         .collect();
     assert_eq!(
         names_without,
-        vec!["read_file", "edit_file", "search_text", "list_files"]
+        vec![
+            "read_file",
+            "edit_file",
+            "search_text",
+            "list_files",
+            "file_outline",
+            "find_symbol"
+        ]
     );
     assert_eq!(
         without[2]["function"]["parameters"]["required"],
@@ -246,6 +253,8 @@ fn build_writer_tools_registers_search_text_and_list_files() {
             "edit_file",
             "search_text",
             "list_files",
+            "file_outline",
+            "find_symbol",
             "run_verify"
         ]
     );

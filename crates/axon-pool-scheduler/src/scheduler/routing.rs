@@ -686,7 +686,7 @@ impl PoolScheduler {
     }
 
     /// Estimate writer admission capacity across HTTP endpoints and CLI accounts.
-    pub(super) fn evaluate_writer_admission_capacity(
+    pub(crate) fn evaluate_writer_admission_capacity(
         &self,
         req: &WriterDispatchRequest,
         now_ms: u64,
@@ -794,11 +794,11 @@ impl PoolScheduler {
     }
 }
 
-pub(super) struct WriterAdmissionCapacity {
-    pub(super) possible_healthy: usize,
-    pub(super) possible_total: usize,
-    pub(super) effective_free_healthy: usize,
-    pub(super) effective_free_total: usize,
+pub(crate) struct WriterAdmissionCapacity {
+    pub(crate) possible_healthy: usize,
+    pub(crate) possible_total: usize,
+    pub(crate) effective_free_healthy: usize,
+    pub(crate) effective_free_total: usize,
 }
 
 fn build_bon_candidate_request(

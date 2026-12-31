@@ -285,6 +285,7 @@ pub struct WriterDispatchRequest {
     pub task_profile_key: Option<String>,
     pub task_kind: Option<String>,
     pub min_capability: Option<crate::scheduler::TaskCapabilityTier>,
+    pub best_of_n: usize,
 }
 
 /// Admission and slot-selection plan for bounded same-tier Best-of-N execution.

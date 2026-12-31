@@ -40,6 +40,9 @@ pub use scheduler::{
     WriterPermits, is_domain_protocol_failure_error, is_model_allowed_on_endpoint,
     is_pinned_to_endpoint, parse_lan_health_body, resolve_endpoint_model, wall_now_ms,
 };
+pub use scheduler_writer::bon::{
+    HARD_MAX_WRITER_BEST_OF_N, WriterBestOfNAttempt, WriterBestOfNPlan, WriterBestOfNResult,
+};
 pub use synoe_admission::{
     AdmissionAction, EndpointCandidate, LockedModelBlockedInfo, MitonDispatchOutcome,
     MitonDispatchRequest, ModelSelectionPolicy, SynoeMitonController, SynoeMitonError,

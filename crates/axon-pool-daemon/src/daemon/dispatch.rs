@@ -26,6 +26,8 @@ mod dispatch_hedge_policy;
 mod dispatch_model_compat;
 #[path = "dispatch_params.rs"]
 mod dispatch_params;
+#[path = "dispatch_writer_bon.rs"]
+mod dispatch_writer_bon;
 #[path = "dispatch_queue.rs"]
 mod dispatch_queue;
 #[path = "dispatch_race.rs"]
@@ -587,6 +589,7 @@ fn build_writer_dispatch_request(
         task_profile_key: Some(task_profile.to_string()),
         task_kind: common.task_kind.clone(),
         min_capability: common.min_capability,
+        best_of_n: cfg.best_of_n,
     }
 }
 
@@ -620,6 +623,9 @@ fn dispatch_writer(
     let job_id = common.job_id.clone();
     let writer_req = build_writer_dispatch_request(&common, &cfg, effective_prompt);
     let has_swarm_link = common.swarm_id.is_some() || common.parent_job_id.is_some();
+    if !has_swarm_link && let Some(res) = dispatch_writer_bon::maybe_dispatch_writer_bon(state, &job_id, &writer_req, &cfg, common.is_async, context_pack_bytes) {
+        return res;
+    }
     if common.race > 1 && !has_swarm_link {
         let targets = dispatch_race::select_race_targets(
             state,
@@ -803,6 +809,7 @@ pub(super) fn dispatch_writer_from_retry(
         task_profile_key: Some(task_profile.to_string()),
         task_kind: meta.task_kind.clone(),
         min_capability: meta.min_capability,
+        best_of_n: 1,
     };
     let repo_root = meta.repo_root.clone();
     let keep_wt = meta.keep_worktree;

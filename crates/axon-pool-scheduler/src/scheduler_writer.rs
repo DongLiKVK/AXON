@@ -1,5 +1,7 @@
 //! Unified constrained writer dispatch across HTTP tool-calling endpoints and CLI accounts.
 
+#[path = "scheduler_writer_bon.rs"]
+pub mod bon;
 #[path = "scheduler_writer_cli.rs"]
 mod cli_exec;
 #[path = "scheduler_writer_http.rs"]
@@ -70,6 +72,7 @@ impl WriterDispatchRequest {
             task_profile_key: None,
             task_kind: None,
             min_capability: None,
+            best_of_n: 1,
         }
     }
 
@@ -97,7 +100,7 @@ impl WriterDispatchRequest {
             task_profile_key: self.task_profile_key.clone(),
             task_kind: self.task_kind.clone(),
             min_capability: self.min_capability,
-            best_of_n: 1,
+            best_of_n: self.best_of_n.max(1),
         }
     }
 

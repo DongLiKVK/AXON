@@ -7,6 +7,8 @@
 pub mod guard;
 #[path = "http_writer_search.rs"]
 pub mod search;
+#[path = "http_writer_symbols.rs"]
+pub mod symbols;
 #[path = "http_writer_tools.rs"]
 mod tools;
 #[path = "http_writer_verify.rs"]
@@ -76,7 +78,7 @@ const FROZEN_WRITER_SYSTEM_PROMPT: &str = "\
 You are a constrained code writer operating inside an isolated Git worktree.\n\
 Follow these rules strictly:\n\
 1. Edit ONLY files listed in ownedFiles using edit_file.\n\
-2. Use read_file, search_text, or list_files ONLY when the needed context is not already shown in the initial snapshots or verification snippets.\n\
+2. Use file_outline, find_symbol, read_file, search_text, or list_files ONLY when the needed context is not already shown in the initial snapshots or verification snippets.\n\
 3. Prefer edit_file(mode=\"replace\") or edit_file(mode=\"multi_replace\") for multiple atomic replacements in one file; use mode=\"write\" only for new files or existing files with <= 300 lines.\n\
 4. Never write lazy placeholders (// ..., /* ... */, # ..., or ... unchanged).\n\
 5. Never fabricate test or verification results; call run_verify when available after editing.\n\
@@ -1189,15 +1191,17 @@ mod tests {
     #[test]
     fn build_writer_tools_toggles_run_verify() {
         let without = build_writer_tools(false);
-        assert_eq!(without.len(), 4);
+        assert_eq!(without.len(), 6);
         assert_eq!(without[0]["function"]["name"], "read_file");
         assert_eq!(without[1]["function"]["name"], "edit_file");
         assert_eq!(without[2]["function"]["name"], "search_text");
         assert_eq!(without[3]["function"]["name"], "list_files");
+        assert_eq!(without[4]["function"]["name"], "file_outline");
+        assert_eq!(without[5]["function"]["name"], "find_symbol");
 
         let with = build_writer_tools(true);
-        assert_eq!(with.len(), 5);
-        assert_eq!(with[4]["function"]["name"], "run_verify");
+        assert_eq!(with.len(), 7);
+        assert_eq!(with[6]["function"]["name"], "run_verify");
     }
 
     #[test]
