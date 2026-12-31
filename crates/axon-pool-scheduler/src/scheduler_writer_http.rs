@@ -360,10 +360,26 @@ impl PoolScheduler {
         hw_cfg.reference_files_max_bytes = ref_max_bytes;
         hw_cfg.read_delta_enabled = active_profile.read_delta_enabled;
         hw_cfg.reasoning_effort = ep.reasoning_effort.clone();
+        let mut req_headers = ep.headers.clone();
+        if !req_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("x-axon-affinity"))
+        {
+            let (prefix_hash, _) =
+                axon_pool_worktree::http_writer::frozen_writer_prefix_digest();
+            let raw_aff = format!(
+                "{}|{}|{}",
+                ctx.base_head,
+                prefix_hash,
+                ctx.req.effective_task_profile_key()
+            );
+            let aff = &axon_core::sha256_hex(raw_aff.as_bytes())[..16];
+            req_headers.insert("X-Axon-Affinity".to_string(), aff.to_string());
+        }
         let call = run_http_tool_writer_with_limits(
             &ep.base_url,
             key_opt.as_deref(),
-            &ep.headers,
+            &req_headers,
             model,
             &ctx.req.prompt,
             ctx.worktree_path,

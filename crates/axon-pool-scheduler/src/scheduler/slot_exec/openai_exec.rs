@@ -19,6 +19,26 @@ struct OpenAiExecMeta<'a> {
     route_event_tag: &'a str,
 }
 
+fn endpoint_with_affinity(ep: &EndpointConfig, meta: &OpenAiExecMeta<'_>) -> EndpointConfig {
+    let mut out = ep.clone();
+    if !out
+        .headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("x-axon-affinity"))
+    {
+        let raw_aff = format!(
+            "{}|{}|{}",
+            meta.prefix_hash.as_deref().unwrap_or(""),
+            meta.profile_key,
+            meta.logical_task_id.unwrap_or(meta.model)
+        );
+        let aff = &axon_core::sha256_hex(raw_aff.as_bytes())[..16];
+        out.headers
+            .insert("X-Axon-Affinity".to_string(), aff.to_string());
+    }
+    out
+}
+
 fn scan_openai_messages_l0(
     messages: &[axon_provider::ChatMessage],
     policy: axon_security::l0_redact::OutboundSecretPolicy,
@@ -116,8 +136,9 @@ impl PoolScheduler {
         Self::emit_openai_live_events(ep, meta.model, observer);
 
         let llm_t0 = Instant::now();
+        let ep_with_aff = endpoint_with_affinity(ep, &meta);
         let call = axon_pool_transport::prefill_heartbeat::call_openai_with_observer(
-            ep,
+            &ep_with_aff,
             api_key.as_deref(),
             meta.model,
             &outgoing_messages,

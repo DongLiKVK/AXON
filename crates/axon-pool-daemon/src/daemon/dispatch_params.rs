@@ -55,6 +55,7 @@ pub(super) struct WriterTaskConfig {
     pub(super) max_turns: Option<usize>,
     pub(super) overlay_uncommitted: bool,
     pub(super) best_of_n: usize,
+    pub(super) bon_strategy: axon_pool_scheduler::WriterBonStrategy,
 }
 
 pub(super) fn parse_swarm_links(
@@ -394,6 +395,7 @@ pub(super) fn parse_writer_task_config(
             .map_err(|e| e.to_string())?;
     }
     let best_of_n = parse_best_of_n(args, verify_command.as_deref(), common.race)?;
+    let bon_strategy = parse_bon_strategy(args)?;
     Ok(WriterTaskConfig {
         repo_root,
         owned_files,
@@ -404,7 +406,18 @@ pub(super) fn parse_writer_task_config(
         max_turns: common.max_turns,
         overlay_uncommitted,
         best_of_n,
+        bon_strategy,
     })
+}
+
+fn parse_bon_strategy(args: &Value) -> Result<axon_pool_scheduler::WriterBonStrategy, String> {
+    match args.get("bonStrategy") {
+        None | Some(Value::Null) => Ok(axon_pool_scheduler::WriterBonStrategy::FirstPass),
+        Some(v) => v
+            .as_str()
+            .and_then(axon_pool_scheduler::WriterBonStrategy::parse)
+            .ok_or_else(|| "invalid bonStrategy: expected first_pass|verify_and_judge".to_string()),
+    }
 }
 
 fn parse_best_of_n(
@@ -516,5 +529,14 @@ mod tests {
             )
             .is_err()
         );
+        assert_eq!(
+            parse_bon_strategy(&json!({})).unwrap(),
+            axon_pool_scheduler::WriterBonStrategy::FirstPass
+        );
+        assert_eq!(
+            parse_bon_strategy(&json!({"bonStrategy": "verify_and_judge"})).unwrap(),
+            axon_pool_scheduler::WriterBonStrategy::VerifyAndJudge
+        );
+        assert!(parse_bon_strategy(&json!({"bonStrategy": "bogus"})).is_err());
     }
 }

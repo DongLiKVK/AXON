@@ -1,8 +1,11 @@
 //! Bounded parallel `writer` Best-of-N (`N <= 3`) with isolated per-candidate worktrees
 //! and strict `run_verify` winner selection + loser cancellation/cleanup.
 
+#[path = "scheduler_writer_bon_judge.rs"]
+pub mod judge;
+
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -15,8 +18,11 @@ use axon_pool_transport::PoolError;
 use axon_pool_transport::config::CostTier;
 use axon_pool_worktree::worktree::{IsolatedWorktree, WorktreeChangeReport};
 
+pub use judge::{BonPairRecord, WriterBonStrategy};
+
 /// Hard upper bound on parallel writer Best-of-N candidates.
 pub const HARD_MAX_WRITER_BEST_OF_N: usize = 3;
+const MAX_JUDGE_PASSING: usize = 2;
 
 /// Admission plan for bounded parallel writer Best-of-N execution.
 #[derive(Debug, Clone, Serialize)]
@@ -50,6 +56,7 @@ pub struct WriterBestOfNResult {
     pub winner_report: Option<WorktreeChangeReport>,
     pub winner_worktree: Option<IsolatedWorktree>,
     pub attempts: Vec<WriterBestOfNAttempt>,
+    pub bon_pair: Option<BonPairRecord>,
 }
 
 type CandThreadOut = (
@@ -241,12 +248,21 @@ impl PoolScheduler {
         }
 
         let group_cancel = AtomicBool::new(cancel.load(Ordering::Acquire));
-        let winner_claimed = AtomicBool::new(false);
+        let verified_count = AtomicUsize::new(0);
         let require_verify = plan.requested_n > 1
             && req
                 .verify_command
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty());
+        let strategy = if plan.effective_n >= 2 {
+            req.bon_strategy
+        } else {
+            WriterBonStrategy::FirstPass
+        };
+        let max_passing = match strategy {
+            WriterBonStrategy::FirstPass => 1,
+            WriterBonStrategy::VerifyAndJudge => MAX_JUDGE_PASSING.min(plan.effective_n),
+        };
         let multi = plan.effective_n >= 2;
         let run_root = repo_root.to_path_buf();
         let wt_base = worktree_base_dir.to_path_buf();
@@ -258,7 +274,7 @@ impl PoolScheduler {
                 let rr = &run_root;
                 let wb = &wt_base;
                 let gc = &group_cancel;
-                let wc = &winner_claimed;
+                let vc = &verified_count;
                 handles.push(scope.spawn(move || {
                     self.run_writer_bon_candidate(
                         cand_req,
@@ -267,8 +283,9 @@ impl PoolScheduler {
                         wb,
                         overlay_uncommitted,
                         require_verify,
+                        max_passing,
                         gc,
-                        wc,
+                        vc,
                     )
                 }));
             }
@@ -293,17 +310,16 @@ impl PoolScheduler {
         });
 
         let mut attempts = Vec::with_capacity(outcomes.len());
-        let mut winner_receipt = None;
-        let mut winner_report = None;
-        let mut winner_worktree = None;
+        let mut passed: Vec<(DispatchReceipt, WorktreeChangeReport, IsolatedWorktree)> = Vec::new();
         for (att, maybe_win) in outcomes {
-            if let Some((r, rep, wt)) = maybe_win {
-                winner_receipt = Some(r);
-                winner_report = Some(rep);
-                winner_worktree = Some(wt);
+            if let Some(triple) = maybe_win {
+                passed.push(triple);
             }
             attempts.push(att);
         }
+
+        let (winner_receipt, winner_report, winner_worktree, bon_pair) = self
+            .select_bon_winner(req, strategy, passed, &mut attempts, cancel);
 
         Ok(WriterBestOfNResult {
             plan,
@@ -311,7 +327,73 @@ impl PoolScheduler {
             winner_report,
             winner_worktree,
             attempts,
+            bon_pair,
         })
+    }
+
+    fn select_bon_winner(
+        &self,
+        req: &WriterDispatchRequest,
+        strategy: WriterBonStrategy,
+        mut passed: Vec<(DispatchReceipt, WorktreeChangeReport, IsolatedWorktree)>,
+        attempts: &mut [WriterBestOfNAttempt],
+        cancel: &AtomicBool,
+    ) -> (
+        Option<DispatchReceipt>,
+        Option<WorktreeChangeReport>,
+        Option<IsolatedWorktree>,
+        Option<BonPairRecord>,
+    ) {
+        if passed.is_empty() {
+            return (None, None, None, None);
+        }
+        if passed.len() == 1 {
+            let (win_r, win_rep, mut win_wt) = passed.remove(0);
+            let _ = win_wt.mark_retained_completed();
+            let diff_lines = judge::count_diff_changed_lines(&judge::redacted_worktree_diff(&win_wt));
+            let reason = if strategy == WriterBonStrategy::VerifyAndJudge {
+                "single_verified_candidate"
+            } else {
+                "first_pass_verified"
+            };
+            let bon_pair = attempts
+                .iter()
+                .find(|a| a.request_id != win_r.request_id)
+                .map(|loser| judge::build_bon_pair_from_attempt(strategy, &win_r, diff_lines, loser, reason.to_string()));
+            return (Some(win_r), Some(win_rep), Some(win_wt), bon_pair);
+        }
+
+        let (r_b, rep_b, wt_b) = passed.remove(1);
+        let (r_a, rep_a, wt_a) = passed.remove(0);
+        for (_, _, extra_wt) in passed {
+            extra_wt.cleanup();
+        }
+        let diff_a = judge::redacted_worktree_diff(&wt_a);
+        let diff_b = judge::redacted_worktree_diff(&wt_b);
+        let (pick_b, reason) =
+            judge::judge_two_verified_candidates(self, req, &r_a, &diff_a, &r_b, &diff_b, cancel);
+        let (win_r, win_rep, mut win_wt, win_lines, lose_r, lose_wt) = if pick_b {
+            (r_b, rep_b, wt_b, judge::count_diff_changed_lines(&diff_b), r_a, wt_a)
+        } else {
+            (r_a, rep_a, wt_a, judge::count_diff_changed_lines(&diff_a), r_b, wt_b)
+        };
+        lose_wt.cleanup();
+        let _ = win_wt.mark_retained_completed();
+        for att in attempts.iter_mut() {
+            if att.request_id == win_r.request_id {
+                att.won = true;
+                att.worktree_retained = true;
+                att.error = None;
+            } else if att.request_id == lose_r.request_id {
+                att.won = false;
+                att.worktree_retained = false;
+                att.error = Some("lost_s_star_judge".to_string());
+            }
+        }
+        let bon_pair = Some(judge::build_bon_pair_from_verified(
+            strategy, &win_r, win_lines, &lose_r, reason,
+        ));
+        (Some(win_r), Some(win_rep), Some(win_wt), bon_pair)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -323,8 +405,9 @@ impl PoolScheduler {
         worktree_base_dir: &Path,
         overlay_uncommitted: bool,
         require_verify: bool,
+        max_passing: usize,
         group_cancel: &AtomicBool,
-        winner_claimed: &AtomicBool,
+        verified_count: &AtomicUsize,
     ) -> CandThreadOut {
         let req_id = cand_req.request_id.clone();
         if group_cancel.load(Ordering::Acquire) {
@@ -392,8 +475,9 @@ impl PoolScheduler {
             wt,
             &cand_req.owned_files,
             require_verify,
+            max_passing,
             group_cancel,
-            winner_claimed,
+            verified_count,
         )
     }
 }
@@ -403,11 +487,12 @@ fn finalize_writer_bon_candidate(
     req_id: String,
     slot_id: Option<String>,
     receipt: DispatchReceipt,
-    mut wt: IsolatedWorktree,
+    wt: IsolatedWorktree,
     owned_files: &[String],
     require_verify: bool,
+    max_passing: usize,
     group_cancel: &AtomicBool,
-    winner_claimed: &AtomicBool,
+    verified_count: &AtomicUsize,
 ) -> CandThreadOut {
     let verify_ok = if require_verify {
         receipt.verify_passed == Some(true)
@@ -435,20 +520,19 @@ fn finalize_writer_bon_candidate(
             return (failed_attempt(req_id, slot_id, vp, e.to_string()), None);
         }
     };
-    if winner_claimed
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        group_cancel.store(true, Ordering::Release);
-        let _ = wt.mark_retained_completed();
+    let slot_num = verified_count.fetch_add(1, Ordering::AcqRel) + 1;
+    if slot_num <= max_passing {
+        if slot_num >= max_passing {
+            group_cancel.store(true, Ordering::Release);
+        }
         let attempt = WriterBestOfNAttempt {
             request_id: req_id,
             slot_id,
-            won: true,
+            won: slot_num == 1 && max_passing == 1,
             cancelled: false,
             verify_passed: receipt.verify_passed,
             error: None,
-            worktree_retained: true,
+            worktree_retained: slot_num == 1 && max_passing == 1,
         };
         (attempt, Some((receipt, report, wt)))
     } else {

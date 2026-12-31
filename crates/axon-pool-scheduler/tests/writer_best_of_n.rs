@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 use axon_pool_scheduler::{
-    HARD_MAX_WRITER_BEST_OF_N, PoolScheduler, WriterDispatchRequest, wall_now_ms,
+    HARD_MAX_WRITER_BEST_OF_N, PoolScheduler, WriterBonStrategy, WriterDispatchRequest,
+    wall_now_ms,
 };
 use axon_pool_transport::config::{CostTier, EndpointConfig, PoolConfig};
 use axon_pool_transport::ledger::PoolLedger;
@@ -446,4 +447,142 @@ fn live_e2e_symbol_nav_and_writer_best_of_n() {
     if let Some(wt) = bon.winner_worktree {
         wt.cleanup();
     }
+
+    // --- E2E-3: 3B V2 verify_and_judge (S* judge + bon_pair) with live qwen4-35b-a3b ---
+    let repo3 = TempDir::new().unwrap();
+    let wt_base3 = TempDir::new().unwrap();
+    init_git_repo(
+        repo3.path(),
+        &[
+            ("math.mjs", "export function double(x) { return x + 1; }\n"),
+            (
+                "math.test.mjs",
+                "import test from 'node:test';\nimport assert from 'node:assert/strict';\n\
+                 import { double } from './math.mjs';\n\
+                 test('double', () => { assert.equal(double(5), 10); assert.equal(double(-2), -4); });\n",
+            ),
+        ],
+    );
+    let mut jreq = WriterDispatchRequest::simple(
+        "live_bon_judge",
+        "Fix double(x) in math.mjs so it returns x * 2 and call run_verify.",
+        vec!["math.mjs".into()],
+        CostTier::FreePool,
+    );
+    jreq.best_of_n = 2;
+    jreq.bon_strategy = WriterBonStrategy::VerifyAndJudge;
+    jreq.verify_command = Some("node --test math.test.mjs".into());
+    jreq.max_turns = Some(5);
+    let jbon = sched
+        .dispatch_writer_best_of_n(&jreq, repo3.path(), wt_base3.path(), false, &cancel)
+        .expect("live E2E-3 failed");
+    println!(
+        "LIVE E2E-3 (verify_and_judge): effective_n={} bon_pair={}",
+        jbon.plan.effective_n,
+        serde_json::to_string(&jbon.bon_pair).unwrap()
+    );
+    assert_eq!(jbon.plan.effective_n, 2);
+    assert_eq!(jbon.winner_receipt.as_ref().unwrap().verify_passed, Some(true));
+    assert!(jbon.bon_pair.is_some());
+    let rem3: Vec<_> = fs::read_dir(wt_base3.path()).unwrap().flatten().collect();
+    assert_eq!(rem3.len(), 1, "only judged winner worktree may remain");
+    if let Some(wt) = jbon.winner_worktree {
+        wt.cleanup();
+    }
+}
+
+#[test]
+fn dispatch_writer_best_of_n_verify_and_judge_compares_two_passing_diffs_and_cleans_loser() {
+    let repo = TempDir::new().unwrap();
+    let wt_base = TempDir::new().unwrap();
+    init_git_repo(
+        repo.path(),
+        &[
+            ("math.mjs", "export function absVal(x) { return x; }\n"),
+            (
+                "math.test.mjs",
+                "import test from 'node:test';\nimport assert from 'node:assert/strict';\n\
+                 import { absVal } from './math.mjs';\n\
+                 test('absVal', () => { assert.equal(absVal(-5), 5); assert.equal(absVal(3), 3); });\n",
+            ),
+        ],
+    );
+
+    let seq = Arc::new(AtomicUsize::new(0));
+    let seq_h = Arc::clone(&seq);
+    let url = spawn_mock_server(move |body| {
+        let has_tools = body.get("tools").is_some();
+        if !has_tools {
+            // S* judge call (readonly without tools) -> pick B!
+            return done_resp("m", "{\"winner\":\"B\",\"reason\":\"shorter and clearer\"}");
+        }
+        let msgs = body["messages"].as_array().unwrap();
+        if msgs.iter().any(|m| m["role"] == "tool") {
+            return done_resp("m", "verified");
+        }
+        let idx = seq_h.fetch_add(1, Ordering::SeqCst);
+        let content = if idx == 0 {
+            "export function absVal(x) {\n  if (x < 0) {\n    return -x;\n  }\n  return x;\n}\n"
+        } else {
+            "export function absVal(x) { return x < 0 ? -x : x; }\n"
+        };
+        json!({
+            "model": "m",
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "tc_edit",
+                            "type": "function",
+                            "function": {
+                                "name": "edit_file",
+                                "arguments": json!({"path":"math.mjs","mode":"write","content":content}).to_string()
+                            }
+                        },
+                        {
+                            "id": "tc_ver",
+                            "type": "function",
+                            "function": { "name": "run_verify", "arguments": "{}" }
+                        }
+                    ]
+                }
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 10 }
+        })
+    });
+
+    let sched = make_scheduler(vec![make_endpoint("ep-judge", &url, "m", 4)], 3);
+    let mut req = WriterDispatchRequest::simple(
+        "bon_judge_test",
+        "Fix absVal(x) in math.mjs so node --test passes.",
+        vec!["math.mjs".into()],
+        CostTier::FreePool,
+    );
+    req.best_of_n = 2;
+    req.bon_strategy = WriterBonStrategy::VerifyAndJudge;
+    req.verify_command = Some("node --test math.test.mjs".into());
+    req.max_turns = Some(3);
+
+    let cancel = AtomicBool::new(false);
+    let res = sched
+        .dispatch_writer_best_of_n(&req, repo.path(), wt_base.path(), false, &cancel)
+        .unwrap();
+
+    assert_eq!(res.plan.effective_n, 2);
+    assert_eq!(res.winner_receipt.as_ref().unwrap().verify_passed, Some(true));
+    let pair = res.bon_pair.expect("expected bon_pair metadata");
+    assert_eq!(pair.strategy, "verify_and_judge");
+    assert_eq!(pair.loser_verify_passed, Some(true));
+    assert!(pair.judge_reason.contains("s_star_judge") || pair.judge_reason.contains("tiebreak"));
+    assert_eq!(res.attempts.iter().filter(|a| a.won).count(), 1);
+    assert_eq!(
+        res.attempts.iter().filter(|a| a.worktree_retained).count(),
+        1
+    );
+    let remaining: Vec<_> = fs::read_dir(wt_base.path()).unwrap().flatten().collect();
+    assert_eq!(remaining.len(), 1, "loser passing worktree must be cleaned up");
+    res.winner_worktree.unwrap().cleanup();
 }

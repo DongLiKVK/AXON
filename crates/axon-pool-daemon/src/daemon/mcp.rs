@@ -134,7 +134,7 @@ fn daemon_job_snapshot_output_schema() -> Value {
 }
 
 fn dispatch_tool_spec() -> Value {
-    let input_schema = json!({
+    let mut input_schema = json!({
         "type": "object",
         "properties": {
             "workspaceKey": { "type": "string" },
@@ -181,13 +181,22 @@ fn dispatch_tool_spec() -> Value {
             "contextSymbols": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "description": "Optional Rust symbol names to auto-pack in the background (definition, caller signatures, minimal tests) into the prompt." },
             "contextBudgetBytes": { "type": "integer", "minimum": 256, "maximum": 65536, "default": 16384, "description": "Optional byte budget cap for auto-packed contextSymbols." },
             "race": { "type": "integer", "minimum": 1, "maximum": 3, "default": 1, "description": "Free-pool-only multi-family concurrent racing count (1..=3). Hard-rejected for any paid maxCostTier." },
-            "bestOfN": { "type": "integer", "minimum": 1, "maximum": 3, "default": 1, "description": "Bounded parallel writer Best-of-N (1..=3, requires verifyCommand; first verified worktree wins and cancels/cleans losers)." },
             "hedgeAfterMs": { "type": "integer", "minimum": 0, "maximum": 300000, "description": "Optional tail-latency speculative hedging threshold in ms (0 disables; 50..=300000 enables early isolated hedge copy on an idle alternate slot; free_pool writers default to adaptive 90000ms)." },
             "swarmId": { "type": "string", "minLength": 1, "description": "Optional swarm identifier linking child jobs to a parent lifecycle; retired swarms are rejected." },
             "parentJobId": { "type": "string", "minLength": 1, "description": "Optional parent job ID whose cancellation or archival cascade-retires associated swarms." }
         },
         "required": ["prompt"]
     });
+    if let Some(props) = input_schema["properties"].as_object_mut() {
+        props.insert(
+            "bestOfN".to_string(),
+            json!({ "type": "integer", "minimum": 1, "maximum": 3, "default": 1, "description": "Bounded parallel writer Best-of-N (1..=3, requires verifyCommand; first verified worktree wins and cancels/cleans losers)." }),
+        );
+        props.insert(
+            "bonStrategy".to_string(),
+            json!({ "type": "string", "enum": ["first_pass", "verify_and_judge"], "default": "first_pass", "description": "Writer Best-of-N selection strategy (default first_pass; verify_and_judge runs S* comparative review when >=2 candidates pass verifyCommand)." }),
+        );
+    }
     json!({
         "name": "axon_dispatch",
         "description": "Offload multi-file investigation, independent review, or parallel analysis to free_pool (role='readonly', default async=true) to save lead quota. Note: role='readonly' slots (especially CLI readonly slots) have NO disk/file-reading tools by default; pass referenceFiles (supports path:start-end line slices) or contextSymbols, OR set enableReadonlyTools=true with workspaceKey for zero-worktree readonly explorer mode (read_file + search_text + list_files only). Optional taskKind/minCapability guide capability-tier routing, and readonly outputSchema enforces JSON validation with 1x automatic slot-rotation retry. Use role='writer' with isolation='worktree', keepWorktree=true, disjoint ownedFiles, precise contextSymbols, and a minimal single-crate verifyCommand only when writerEnabled is true (never auto-merges). Free-pool writers enable adaptive tail-latency hedging by default (override via hedgeAfterMs, 0 disables). Never send secrets, forbid worker recursion, and never exceed free_pool without explicit user approval.",

@@ -169,7 +169,11 @@ fn execute_writer_bon_job(
                     "bestOfNEffective": bon.plan.effective_n,
                     "bestOfNReason": bon.plan.reason,
                     "bestOfNAttempts": bon.attempts,
+                    "bonStrategy": ctx.writer_req.bon_strategy.as_str(),
                 });
+                if let Some(ref pair) = bon.bon_pair {
+                    obj["bonPair"] = json!(pair);
+                }
                 if let Some(vp) = receipt.verify_passed {
                     obj["verifyPassed"] = json!(vp);
                 }

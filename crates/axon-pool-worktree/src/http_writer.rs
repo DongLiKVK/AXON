@@ -3,6 +3,8 @@
 //! Provides strict path confinement, `ownedFiles` scope enforcement, lazy-placeholder rejection,
 //! L0 secret scanning/redaction, and bounded verification command execution.
 
+#[path = "http_writer_fold.rs"]
+pub mod fold;
 #[path = "http_writer_guard.rs"]
 pub mod guard;
 #[path = "http_writer_search.rs"]
@@ -277,7 +279,7 @@ pub fn run_http_tool_writer_with_limits(
             ));
         }
         let step = run_single_writer_turn(
-            base_url,
+            turn, base_url,
             key_opt,
             extra_headers,
             model,
@@ -588,6 +590,7 @@ fn prepare_writer_session<'a>(
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::result_large_err)]
 fn run_single_writer_turn(
+    turn: usize,
     base_url: &str,
     key_opt: Option<&str>,
     extra_headers: &BTreeMap<String, String>,
@@ -598,6 +601,7 @@ fn run_single_writer_turn(
     state: &mut WriterState,
     last_model: &mut String,
 ) -> Result<ToolCallResult, HttpWriterError> {
+    let _ = fold::fold_stale_tool_outputs(&mut session.messages, turn);
     if cancel.load(Ordering::Acquire) {
         return Err(build_writer_error(
             state,

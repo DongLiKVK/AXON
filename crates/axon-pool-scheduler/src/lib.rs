@@ -41,7 +41,8 @@ pub use scheduler::{
     is_pinned_to_endpoint, parse_lan_health_body, resolve_endpoint_model, wall_now_ms,
 };
 pub use scheduler_writer::bon::{
-    HARD_MAX_WRITER_BEST_OF_N, WriterBestOfNAttempt, WriterBestOfNPlan, WriterBestOfNResult,
+    BonPairRecord, HARD_MAX_WRITER_BEST_OF_N, WriterBestOfNAttempt, WriterBestOfNPlan,
+    WriterBestOfNResult, WriterBonStrategy,
 };
 pub use synoe_admission::{
     AdmissionAction, EndpointCandidate, LockedModelBlockedInfo, MitonDispatchOutcome,

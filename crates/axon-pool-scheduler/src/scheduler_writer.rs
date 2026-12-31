@@ -73,6 +73,7 @@ impl WriterDispatchRequest {
             task_kind: None,
             min_capability: None,
             best_of_n: 1,
+            bon_strategy: bon::WriterBonStrategy::FirstPass,
         }
     }
 

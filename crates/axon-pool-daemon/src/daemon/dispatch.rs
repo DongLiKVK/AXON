@@ -590,6 +590,7 @@ fn build_writer_dispatch_request(
         task_kind: common.task_kind.clone(),
         min_capability: common.min_capability,
         best_of_n: cfg.best_of_n,
+        bon_strategy: cfg.bon_strategy,
     }
 }
 
@@ -810,6 +811,7 @@ pub(super) fn dispatch_writer_from_retry(
         task_kind: meta.task_kind.clone(),
         min_capability: meta.min_capability,
         best_of_n: 1,
+        bon_strategy: axon_pool_scheduler::WriterBonStrategy::FirstPass,
     };
     let repo_root = meta.repo_root.clone();
     let keep_wt = meta.keep_worktree;
