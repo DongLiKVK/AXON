@@ -99,8 +99,11 @@ def publish(root, session, ident, stage, job, detail):
     save(path, events)
 
 
-def route(config, task):
+def route(config, task, req=None):
     if config.get('localOnly') is True and not config.get('alias'):
+        return True
+    if (isinstance(req, dict) and req.get('action') == 'cargo-check'
+            and config.get('remoteCargoRoute') is not True):
         return True
     env = os.environ.copy()
     env.update(SYNOE_LAB_ALIAS=config['alias'], SYNOE_LAB_HASH=config['manifest'])
@@ -150,7 +153,7 @@ def process(root, req, task, config, phase, verify, drive):
         save(path, state)
         passed = False
         try:
-            passed = route(config, task)
+            passed = route(config, task, req)
         finally:
             if not passed:
                 state['retry'] = time.time() + 30
