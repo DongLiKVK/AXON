@@ -230,7 +230,12 @@ def _plan(proc, lab, model, limit, brief, cargo_spec=None, config=None):
     def tool(name, **arguments):
         result = request('tools/call', {'name': name, 'arguments': arguments})
         if result.get('isError'):
-            raise RuntimeError('MCP tool failed: ' + name)
+            detail = ''
+            try:
+                detail = ': ' + str(result['content'][0]['text'])[:200]
+            except (KeyError, IndexError, TypeError):
+                pass
+            raise RuntimeError('MCP tool failed: ' + name + detail)
         data = result.get('structuredContent')
         if data is None:
             try:
@@ -260,7 +265,7 @@ def _plan(proc, lab, model, limit, brief, cargo_spec=None, config=None):
             tasks=[{
                 'taskId': 'direct-writer', 'role': 'writer', 'model': model,
                 'costTier': 'free_pool', 'maxRetries': 0,
-                'files': context_files, 'ownedFiles': writable_files, 'prompt': prompt,
+                'files': [], 'ownedFiles': writable_files, 'prompt': prompt,
             }],
         )
     return tool('axon_phase', mode='plan', maxCostTier='free_pool', maxRetries=0,

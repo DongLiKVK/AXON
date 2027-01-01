@@ -259,6 +259,8 @@ def classify_failure(folder, exc, budget=0, prior=0):
     if any(k in msg for k in ('Forbidden writable', 'Unsafe', 'Protected directory',
                               'allowedRepoRoots', 'Reparse point')):
         return 'boundary_rejected', f'[boundary_rejected] {_scrub(msg)}'
+    if 'MCP tool failed:' in msg:
+        return 'dispatch_failed', f'[dispatch_failed] {_scrub(msg)}'
     if 'Invalid review data' in msg or 'Review binding' in msg:
         return 'verify_rejected', '[verify_rejected] Candidate violated ownership or receipt integrity'
     clean = _scrub(msg) or type(exc).__name__
