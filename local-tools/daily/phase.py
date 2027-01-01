@@ -183,17 +183,32 @@ def _resolve_context(lab, brief, cargo_spec, config):
     return context_files, writable_files, criteria, goal
 
 
-def _direct_prompt(brief, context_files, writable_files, criteria):
-    header = (
-        f"Read API.md (full specification) and context files ({', '.join(context_files)}).\n"
-        f"Create or update ONLY {', '.join(writable_files)} using file tools only "
-        f"(do NOT run shell/cargo/python test commands; do NOT delegate).\n"
-        f"Acceptance criteria: {'; '.join(criteria)}\n\nTask details:\n"
+def _pack_direct_dispatch(tool_fn, brief, context_files, writable_files, criteria):
+    short_prompt = (
+        f"Create or update ONLY {', '.join(writable_files)} per the attached API.md specification.\n"
+        f"All required specification details are attached in Selected source excerpts below — "
+        f"write {', '.join(writable_files)} directly in your first tool call without extra read-only "
+        f"exploration turns, do NOT run shell/cargo/python test commands, and do NOT delegate.\n"
+        f"Acceptance criteria: {'; '.join(criteria)}"
     )
-    budget_bytes = 3500 - len(header.encode('utf-8'))
-    encoded = brief.encode('utf-8')
-    clipped = encoded[:max(400, budget_bytes)].decode('utf-8', errors='ignore')
-    return header + clipped
+    ordered = []
+    for rel in ('API.md', *writable_files, *context_files):
+        if rel in context_files and rel not in ordered:
+            ordered.append(rel)
+    cap = max(800, 5000 - len(short_prompt.encode('utf-8')))
+    packed, used_bytes = [], 0
+    for rel in ordered:
+        trial = [*packed, rel]
+        scan_res = tool_fn('axon_scan', files=trial)
+        size = len(json.dumps(scan_res, ensure_ascii=False).encode('utf-8'))
+        if not scan_res.get('truncated') and size <= cap:
+            packed, used_bytes = trial, size
+    if 'API.md' in packed:
+        return short_prompt, packed
+    header = short_prompt + '\n\nAPI.md excerpt (read API.md if truncated):\n'
+    rem = max(400, 5250 - used_bytes - len(header.encode('utf-8')))
+    clipped = brief.encode('utf-8')[:rem].decode('utf-8', errors='ignore')
+    return header + clipped, packed
 
 
 def _plan(proc, lab, model, limit, brief, cargo_spec=None, config=None):
@@ -256,18 +271,20 @@ def _plan(proc, lab, model, limit, brief, cargo_spec=None, config=None):
         raise RuntimeError('Dispatch readiness or exact model lock unavailable')
 
     context_files, writable_files, criteria, goal = _resolve_context(lab, brief, cargo_spec, config)
-    tool('axon_scan', files=context_files)
     if should_skip_planner(cargo_spec):
-        prompt = _direct_prompt(brief, context_files, writable_files, criteria)
+        prompt, packed_files = _pack_direct_dispatch(
+            tool, brief, context_files, writable_files, criteria
+        )
         return tool(
-            'axon_phase', maxCostTier='free_pool', maxRetries=0, maxTotalTokens=limit,
+            'axon_phase', maxCostTier='free_pool', maxRetries=1, maxTotalTokens=limit,
             stopConditions=['Stop after updating ' + ', '.join(writable_files)],
             tasks=[{
                 'taskId': 'direct-writer', 'role': 'writer', 'model': model,
-                'costTier': 'free_pool', 'maxRetries': 0,
-                'files': [], 'ownedFiles': writable_files, 'prompt': prompt,
+                'costTier': 'free_pool', 'maxRetries': 1,
+                'files': packed_files, 'ownedFiles': writable_files, 'prompt': prompt,
             }],
         )
+    tool('axon_scan', files=context_files)
     return tool('axon_phase', mode='plan', maxCostTier='free_pool', maxRetries=0,
                 maxTasks=1, maxTotalTokens=limit, contextFiles=context_files,
                 writableFiles=writable_files, goal=goal, acceptanceCriteria=criteria,
