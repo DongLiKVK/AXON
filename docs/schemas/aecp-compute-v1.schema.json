@@ -1,0 +1,1162 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axon.local/schemas/aecp-compute-v1.schema.json",
+  "title": "AECP V1.0 / V1.0.1 / R2 / R3 Compute Plane Contract Schema",
+  "description": "Backwards-compatible V1.0.1-R3 extension of the AECP JSON Schema. Adds receipt_binding_mismatch (409), mandatory SMS identity rules (work_id, attempt_id, input_version, model_version, chunk_range, input_digest), multi-chunk sha256-chunk-map-v1 (chunk_digests, batch_digest_algo), optional target_store, ReceiptAuditRecord, CaseContextRequest, and upgraded LedgerCaseEvidence tracking fields. Retains all V1.0, V1.0.1, and R2 definitions and fixtures verbatim. Offline simulation != real GPU verification.",
+  "x-aecp-contract-version": "v1.0.1-r3",
+  "x-aecp-compatible-with": ["v1.0", "v1.0.1", "v1.0.1-r2"],
+  "x-aecp-headers": {
+    "X-Axon-Compute-Contract": "v1.0",
+    "X-Axon-Compute-Contract-Minor": "1.0.1"
+  },
+  "type": "object",
+  "oneOf": [
+    { "$ref": "#/$defs/ComputeRequest" },
+    { "$ref": "#/$defs/ComputeJobRecord" },
+    { "$ref": "#/$defs/ComputeLease" },
+    { "$ref": "#/$defs/ComputeReceiptRequest" },
+    { "$ref": "#/$defs/ComputeReceiptRecord" },
+    { "$ref": "#/$defs/ReceiptSubmitResponse" },
+    { "$ref": "#/$defs/JobSubmitResponse" },
+    { "$ref": "#/$defs/JobQueryResponse" },
+    { "$ref": "#/$defs/CancelJobRequest" },
+    { "$ref": "#/$defs/CancelJobResponse" },
+    { "$ref": "#/$defs/LeaseHeartbeatRequest" },
+    { "$ref": "#/$defs/LeaseHeartbeatResponse" },
+    { "$ref": "#/$defs/LeaseReleaseRequest" },
+    { "$ref": "#/$defs/PreemptAckRequest" },
+    { "$ref": "#/$defs/WorkerStopEvidence" },
+    { "$ref": "#/$defs/DeviceVerificationRecord" },
+    { "$ref": "#/$defs/GpuRecoveryRequest" },
+    { "$ref": "#/$defs/GpuRecoveryRecord" },
+    { "$ref": "#/$defs/TimelineEventRecord" },
+    { "$ref": "#/$defs/ReceiptAuditRecord" },
+    { "$ref": "#/$defs/CaseContextRequest" },
+    { "$ref": "#/$defs/LedgerCaseEvidence" },
+    { "$ref": "#/$defs/NodeRecord" },
+    { "$ref": "#/$defs/GpuRecord" },
+    { "$ref": "#/$defs/SchedulePreviewResponse" },
+    { "$ref": "#/$defs/PowerAdvisory" },
+    { "$ref": "#/$defs/ErrorResponse" }
+  ],
+  "$defs": {
+    "CallerSystem": {
+      "type": "string",
+      "enum": ["synoe", "sms", "scm", "axon_internal"],
+      "description": "V1.0. Synoe=AI engineering dev/verify; SMS=Synoe Memory System; SCM=Synoe Code Model; AxonInternal=scheduler control plane."
+    },
+    "ResourceState": {
+      "type": "string",
+      "enum": [
+        "OFFLINE",
+        "UNKNOWN",
+        "DISCOVERED",
+        "INITIALIZING",
+        "IDLE",
+        "RESERVED",
+        "LOADING",
+        "RUNNING",
+        "DRAINING",
+        "PREEMPTING",
+        "COOLING",
+        "MAINTENANCE",
+        "ERROR",
+        "QUARANTINED",
+        "DISABLED"
+      ],
+      "description": "V1.0. Frozen 15-state lifecycle for AECP nodes and GPUs."
+    },
+    "ModelState": {
+      "type": "string",
+      "enum": ["UNLOADED", "LOADING", "READY", "BUSY", "DRAINING", "UNLOADING", "ERROR"],
+      "description": "V1.0. Lifecycle state of a model resident on or managed for a GPU."
+    },
+    "LeaseState": {
+      "type": "string",
+      "enum": ["RESERVED", "ACTIVE", "PREEMPT_REQUESTED", "RELEASING", "RELEASED", "EXPIRED", "REVOKED"],
+      "description": "V1.0. Lifecycle state of a compute resource lease."
+    },
+    "ComputeJobState": {
+      "type": "string",
+      "enum": [
+        "QUEUED",
+        "RESERVING",
+        "LOADING",
+        "RUNNING",
+        "PAUSED",
+        "AWAITING_RECOVERY",
+        "COMPLETED",
+        "FAILED",
+        "CANCELLED",
+        "UNKNOWN_OUTCOME"
+      ],
+      "description": "V1.0. Lifecycle state of a queued or executing compute job."
+    },
+    "ReceiptVerdict": {
+      "type": "string",
+      "enum": ["ACCEPTED"],
+      "x-aecp-since": "v1.0.1",
+      "description": "V1.0.1 addition. Immutable acceptance verdict persisted by Axon for a compute execution receipt."
+    },
+    "DeviceReleaseStatus": {
+      "type": "string",
+      "enum": [
+        "VERIFIED_RELEASED",
+        "MISSING_EVIDENCE",
+        "STALE_EVIDENCE",
+        "CONFLICT_EVIDENCE",
+        "UNVERIFIED_REAL_GPU_PROBE_PENDING"
+      ],
+      "x-aecp-since": "v1.0.1-r2",
+      "description": "V1.0.1-R2 addition. Authoritative default-deny device release verification verdict."
+    },
+    "WaitReason": {
+      "type": "string",
+      "enum": [
+        "insufficient_vram",
+        "no_compatible_gpu",
+        "model_not_loaded",
+        "node_unavailable",
+        "resource_reserved",
+        "lower_priority",
+        "permission_denied",
+        "insufficient_storage"
+      ],
+      "description": "V1.0. Canonical 8 wait reasons explaining why a job or candidate was not immediately scheduled."
+    },
+    "WorkloadKind": {
+      "type": "string",
+      "enum": [
+        "llm_inference",
+        "code_generation",
+        "code_review",
+        "tool_calling",
+        "model_routing",
+        "multi_agent_execution",
+        "sft_training",
+        "qlora_training",
+        "lora_training",
+        "distillation",
+        "model_pruning",
+        "quantization",
+        "model_evaluation",
+        "embedding",
+        "reranking",
+        "document_processing",
+        "knowledge_indexing",
+        "memory_consolidation",
+        "semantic_deduplication",
+        "compilation",
+        "unit_test",
+        "integration_test",
+        "static_analysis",
+        "data_processing",
+        "gpu_kernel_benchmark",
+        "dataset_preparation",
+        "historical_indexing",
+        "cache_warmup",
+        "offline_analysis",
+        "research_experiment"
+      ],
+      "description": "V1.0. All 30 frozen workloads across 5 categories."
+    },
+    "ComputePriority": {
+      "type": "string",
+      "enum": ["P0", "P1", "P2", "P3", "P4", "P5"],
+      "description": "V1.0. P0 is highest (never preemptible, control plane only). P5 is lowest opportunistic. In V1.0.1 SMS is forbidden from requesting P0 or P1."
+    },
+    "SchedulingMode": {
+      "type": "string",
+      "enum": [
+        "auto_balanced",
+        "dev_first",
+        "training_first",
+        "knowledge_build",
+        "energy_saving",
+        "manual_reservation"
+      ],
+      "description": "V1.0. Six global scheduling modes."
+    },
+    "ScoringWeights": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "completion_time",
+        "model_residency",
+        "vram_headroom",
+        "historical_perf",
+        "node_health",
+        "energy_cost",
+        "network_cost"
+      ],
+      "properties": {
+        "completion_time": { "type": "integer", "minimum": 0, "maximum": 100, "default": 30 },
+        "model_residency": { "type": "integer", "minimum": 0, "maximum": 100, "default": 20 },
+        "vram_headroom": { "type": "integer", "minimum": 0, "maximum": 100, "default": 15 },
+        "historical_perf": { "type": "integer", "minimum": 0, "maximum": 100, "default": 10 },
+        "node_health": { "type": "integer", "minimum": 0, "maximum": 100, "default": 10 },
+        "energy_cost": { "type": "integer", "minimum": 0, "maximum": 100, "default": 10 },
+        "network_cost": { "type": "integer", "minimum": 0, "maximum": 100, "default": 5 }
+      }
+    },
+    "PowerAction": {
+      "type": "string",
+      "enum": ["wake_node", "drain_for_sleep", "idle_power_off", "keep_warm"]
+    },
+    "ErrorCode": {
+      "type": "string",
+      "enum": [
+        "invalid_request",
+        "unauthorized",
+        "permission_denied",
+        "priority_escalation_denied",
+        "node_not_found",
+        "gpu_not_found",
+        "lease_not_found",
+        "job_not_found",
+        "invalid_state_transition",
+        "quarantine_requires_verification",
+        "fencing_token_stale",
+        "idempotency_conflict",
+        "receipt_binding_mismatch",
+        "resource_busy",
+        "not_preemptible",
+        "lease_expired",
+        "payload_too_large",
+        "insufficient_vram",
+        "no_compatible_gpu",
+        "budget_exceeded",
+        "storage_insufficient",
+        "service_unavailable",
+        "internal_error"
+      ],
+      "description": "V1.0 codes plus V1.0.1 additions: job_not_found (HTTP 404) and service_unavailable (HTTP 503). R2 uses quarantine_requires_verification (HTTP 409) for missing, stale, conflicting, or unverified real-GPU-probe release/recovery evidence.",
+      "x-aecp-added-in-v1-0-1": ["job_not_found", "service_unavailable"]
+    },
+    "LosslessU64": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615,
+      "x-aecp-since": "v1.0.1",
+      "description": "Lossless unsigned 64-bit integer. Clients (especially JS/Python/JSON parsers) MUST preserve exact precision beyond IEEE 754 Number.MAX_SAFE_INTEGER (2^53 - 1 = 9007199254740991), e.g., 9007199254740993. SQLite storage caps signed i64 fencing floors at 2^63 - 1 (9223372036854775807)."
+    },
+    "Sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "WorkerStopEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1-r2",
+      "description": "V1.0.1-R2 addition. Worker-supplied stop attestation submitted on /release or /preempt-ack. Required under default-deny release verification; client claim alone cannot override server device verifier.",
+      "required": ["worker_stopped"],
+      "properties": {
+        "worker_stopped": { "type": "boolean" },
+        "stopped_at_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "last_valid_exec_at_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "worker_ack_at_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "evidence_id": { "type": ["string", "null"] },
+        "evidence_timestamp_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "checkpoint_ref": { "type": ["string", "null"] },
+        "source": { "type": ["string", "null"] }
+      }
+    },
+    "DeviceVerificationRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1-r2",
+      "description": "V1.0.1-R2 addition. Immutable server-side device verification audit record produced by SimulatedOfflineDeviceVerifier or RealGpuProbeStubVerifier.",
+      "required": [
+        "verification_id",
+        "gpu_uuids",
+        "verifier_mode",
+        "status",
+        "verified",
+        "worker_stop_confirmed",
+        "device_free_confirmed",
+        "verified_at_ms"
+      ],
+      "properties": {
+        "verification_id": { "type": "string", "minLength": 1 },
+        "lease_id": { "type": ["string", "null"] },
+        "job_id": { "type": ["string", "null"] },
+        "node_id": { "type": ["string", "null"] },
+        "gpu_uuids": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "verifier_mode": { "type": "string", "minLength": 1 },
+        "status": { "$ref": "#/$defs/DeviceReleaseStatus" },
+        "verified": { "type": "boolean" },
+        "worker_stop_confirmed": { "type": "boolean" },
+        "device_free_confirmed": { "type": "boolean" },
+        "client_claimed_verified": { "type": ["boolean", "null"], "description": "Audit-only copy of deprecated client boolean claim; NEVER authoritative." },
+        "evidence_id": { "type": ["string", "null"] },
+        "failure_reason": { "type": ["string", "null"] },
+        "conflict_detail": { "type": ["string", "null"] },
+        "verified_at_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "GpuRecoveryRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1-r2",
+      "description": "V1.0.1-R2 addition. Admin-only request body for POST /v1/compute/gpus/{gpu_uuid}/verify-recover (alias /recover).",
+      "required": ["verified", "reason"],
+      "properties": {
+        "verified": { "type": "boolean" },
+        "reason": { "type": "string", "minLength": 1 },
+        "operator": { "type": ["string", "null"] },
+        "verifier_mode": { "type": ["string", "null"], "enum": ["simulated", "real_gpu_probe_stub", null] }
+      }
+    },
+    "GpuRecoveryRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1-r2",
+      "description": "V1.0.1-R2 addition. Persisted GPU-level recovery audit record. Recovery is isolated to the target GPU and never mutates the parent NodeRecord or sibling GPUs.",
+      "required": [
+        "recovery_id",
+        "gpu_uuid",
+        "node_id",
+        "from_state",
+        "to_state",
+        "verified",
+        "idempotent_noop",
+        "reason",
+        "verification_id",
+        "stale_leases_revoked",
+        "verified_at_ms"
+      ],
+      "properties": {
+        "recovery_id": { "type": "string", "minLength": 1 },
+        "gpu_uuid": { "type": "string", "minLength": 1 },
+        "node_id": { "type": "string", "minLength": 1 },
+        "from_state": { "$ref": "#/$defs/ResourceState" },
+        "to_state": { "$ref": "#/$defs/ResourceState" },
+        "verified": { "type": "boolean" },
+        "idempotent_noop": { "type": "boolean" },
+        "operator": { "type": ["string", "null"] },
+        "reason": { "type": "string", "minLength": 1 },
+        "verification_id": { "type": "string", "minLength": 1 },
+        "stale_leases_revoked": { "type": "array", "items": { "type": "string" } },
+        "verified_at_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "TimelineEventRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1-r2",
+      "description": "V1.0.1-R2 addition. Persisted authoritative virtual/wall-clock timeline event recorded by Axon for drain latency and quarantine audits.",
+      "required": ["event_id", "event_type", "timestamp_ms", "detail"],
+      "properties": {
+        "event_id": { "type": "integer", "minimum": 0 },
+        "event_type": { "type": "string", "minLength": 1 },
+        "timestamp_ms": { "type": "integer", "minimum": 0 },
+        "case_id": { "type": ["string", "null"], "x-aecp-since": "v1.0.1-r3" },
+        "job_id": { "type": ["string", "null"] },
+        "lease_id": { "type": ["string", "null"] },
+        "gpu_uuid": { "type": ["string", "null"] },
+        "node_id": { "type": ["string", "null"] },
+        "detail": { "type": "object" }
+      }
+    },
+    "ReceiptAuditRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1-r3",
+      "description": "V1.0.1-R3 addition. Redacted acceptance/rejection audit record for every receipt submission. Reason MUST NOT leak raw business content.",
+      "required": [
+        "audit_id",
+        "receipt_id",
+        "job_id",
+        "lease_id",
+        "attempt_id",
+        "chunk_id",
+        "verdict",
+        "reason",
+        "timestamp_ms"
+      ],
+      "properties": {
+        "audit_id": { "type": "string", "minLength": 1 },
+        "receipt_id": { "type": "string", "minLength": 1 },
+        "job_id": { "type": "string", "minLength": 1 },
+        "lease_id": { "type": "string", "minLength": 1 },
+        "attempt_id": { "type": "string", "minLength": 1 },
+        "work_id": { "type": ["string", "null"] },
+        "chunk_id": { "type": "string", "minLength": 1 },
+        "verdict": { "type": "string", "enum": ["ACCEPTED", "REJECTED"] },
+        "error_code": { "type": ["string", "null"] },
+        "reason": { "type": "string" },
+        "timestamp_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "CaseContextRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1-r3",
+      "description": "V1.0.1-R3 addition. Test-control request body for POST /v1/compute/_test/case-context so ledger snapshots and timeline events carry authoritative case attribution.",
+      "required": ["round_id", "case_id", "seed"],
+      "properties": {
+        "round_id": { "type": "string", "minLength": 1 },
+        "case_id": { "type": "string", "minLength": 1 },
+        "seed": { "type": "integer", "minimum": 0 },
+        "contract_manifest_sha256": { "type": ["string", "null"] }
+      }
+    },
+    "LedgerCaseEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1-r2",
+      "description": "V1.0.1-R2 addition. Per-case independent ledger snapshot exported before tearing down an isolated compat-server instance.",
+      "required": [
+        "run_id",
+        "round_id",
+        "case_id",
+        "instance_id",
+        "seed",
+        "jobs",
+        "leases",
+        "receipts",
+        "resource_claims_count",
+        "device_verifications",
+        "gpu_recoveries",
+        "idempotency_hit_count",
+        "receipt_accepted_count",
+        "receipt_rejected_count",
+        "vram_reconciliation",
+        "timeline_events",
+        "invariants"
+      ],
+      "properties": {
+        "run_id": { "type": "string", "minLength": 1 },
+        "round_id": { "type": "string", "minLength": 1 },
+        "case_id": { "type": "string", "minLength": 1 },
+        "instance_id": { "type": "string", "minLength": 1 },
+        "seed": { "type": "integer", "minimum": 0 },
+        "job_id": { "type": ["string", "null"] },
+        "lease_id": { "type": ["string", "null"] },
+        "generation": { "oneOf": [{ "$ref": "#/$defs/LosslessU64" }, { "type": "null" }] },
+        "fencing_token": { "oneOf": [{ "$ref": "#/$defs/LosslessU64" }, { "type": "null" }] },
+        "receipt_id": { "type": ["string", "null"] },
+        "jobs": { "type": "array", "items": { "type": "object" } },
+        "leases": { "type": "array", "items": { "type": "object" } },
+        "receipts": { "type": "array", "items": { "type": "object" } },
+        "resource_claims_count": { "type": "integer", "minimum": 0 },
+        "device_verifications": { "type": "array", "items": { "$ref": "#/$defs/DeviceVerificationRecord" } },
+        "gpu_recoveries": { "type": "array", "items": { "$ref": "#/$defs/GpuRecoveryRecord" } },
+        "idempotency_hit_count": { "type": "integer", "minimum": 0 },
+        "receipt_accepted_count": { "type": "integer", "minimum": 0 },
+        "receipt_rejected_count": { "type": "integer", "minimum": 0 },
+        "vram_reconciliation": { "type": "array", "items": { "type": "object" } },
+        "timeline_events": { "type": "array", "items": { "$ref": "#/$defs/TimelineEventRecord" } },
+        "snapshot_id": { "type": ["string", "null"], "x-aecp-since": "v1.0.1-r3" },
+        "snapshot_kind": { "type": ["string", "null"], "enum": ["CASE", "ROUND_END", "PRE_RESTART", null], "x-aecp-since": "v1.0.1-r3" },
+        "event_seq": { "type": ["integer", "null"], "minimum": 0, "x-aecp-since": "v1.0.1-r3" },
+        "contract_manifest_sha256": { "type": ["string", "null"], "x-aecp-since": "v1.0.1-r3" },
+        "binary_sha256": { "type": ["string", "null"], "x-aecp-since": "v1.0.1-r3" },
+        "case_event_index": { "type": ["object", "null"], "x-aecp-since": "v1.0.1-r3" },
+        "receipt_audits": { "type": "array", "items": { "$ref": "#/$defs/ReceiptAuditRecord" }, "x-aecp-since": "v1.0.1-r3" },
+        "invariants": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["checks_executed", "status", "violations"],
+          "properties": {
+            "checks_executed": { "type": "integer", "minimum": 0 },
+            "status": { "type": "string", "enum": ["PASS", "FAIL", "UNVERIFIED"] },
+            "violations": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      }
+    },
+    "ResourceSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "min_vram_mib",
+        "preferred_vram_mib",
+        "gpu_count",
+        "cpu_cores",
+        "memory_mib",
+        "storage_mib",
+        "exclusive_gpu",
+        "allow_cpu_fallback"
+      ],
+      "properties": {
+        "min_vram_mib": { "type": "integer", "minimum": 0 },
+        "preferred_vram_mib": { "type": ["integer", "null"], "minimum": 0 },
+        "gpu_count": { "type": "integer", "minimum": 0, "maximum": 1, "description": "V1.0 supports 0 (CPU) or 1 (single GPU); multi-node distributed training is unsupported." },
+        "cpu_cores": { "type": "integer", "minimum": 0 },
+        "memory_mib": { "type": "integer", "minimum": 0 },
+        "storage_mib": { "type": "integer", "minimum": 0 },
+        "exclusive_gpu": { "type": "boolean" },
+        "allow_cpu_fallback": { "type": "boolean" }
+      }
+    },
+    "CapabilitySpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required_precision",
+        "required_backends",
+        "required_tags",
+        "required_capabilities",
+        "min_compute_capability",
+        "require_checkpoint_support"
+      ],
+      "properties": {
+        "required_precision": { "type": "array", "items": { "type": "string" } },
+        "required_backends": { "type": "array", "items": { "type": "string" } },
+        "required_tags": { "type": "array", "items": { "type": "string" } },
+        "required_capabilities": { "type": "array", "items": { "type": "string" } },
+        "min_compute_capability": { "type": ["string", "null"] },
+        "require_checkpoint_support": { "type": "boolean" }
+      }
+    },
+    "SchedulingSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode_override",
+        "preferred_node_id",
+        "allowed_node_ids",
+        "excluded_node_ids",
+        "allow_preemption",
+        "preemptible",
+        "allow_wake_advisory",
+        "max_wait_ms",
+        "ttl_ms",
+        "grace_period_ms"
+      ],
+      "properties": {
+        "mode_override": { "oneOf": [{ "$ref": "#/$defs/SchedulingMode" }, { "type": "null" }] },
+        "preferred_node_id": { "type": ["string", "null"] },
+        "allowed_node_ids": { "type": "array", "items": { "type": "string" } },
+        "excluded_node_ids": { "type": "array", "items": { "type": "string" } },
+        "allow_preemption": { "type": "boolean" },
+        "preemptible": { "type": "boolean" },
+        "allow_wake_advisory": { "type": "boolean" },
+        "max_wait_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "ttl_ms": { "type": "integer", "minimum": 1, "description": "Must be greater than zero (matches ComputeRequest::validate())." },
+        "grace_period_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "DataScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "classification",
+        "allow_remote_node",
+        "allowed_zones",
+        "content_ref_ids"
+      ],
+      "properties": {
+        "classification": { "type": "string", "minLength": 1 },
+        "allow_remote_node": { "type": "boolean" },
+        "allowed_zones": { "type": "array", "items": { "type": "string" } },
+        "content_ref_ids": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "ComputeRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "V1.0 required fields retained identically; V1.0.1 adds optional business-binding fields (work_id, attempt_id, input_version, model_version, chunk_range, input_digest, parent_job_id, checkpoint_ref).",
+      "required": [
+        "request_id",
+        "project_id",
+        "caller",
+        "workload_type",
+        "priority",
+        "resources",
+        "capabilities",
+        "scheduling",
+        "data_scope",
+        "idempotency_key",
+        "model_id",
+        "checkpoint_interval_secs",
+        "kernel_run_id"
+      ],
+      "properties": {
+        "request_id": { "type": "string", "minLength": 1 },
+        "project_id": { "type": "string", "minLength": 1 },
+        "caller": { "$ref": "#/$defs/CallerSystem" },
+        "workload_type": { "$ref": "#/$defs/WorkloadKind" },
+        "priority": { "$ref": "#/$defs/ComputePriority" },
+        "resources": { "$ref": "#/$defs/ResourceSpec" },
+        "capabilities": { "$ref": "#/$defs/CapabilitySpec" },
+        "scheduling": { "$ref": "#/$defs/SchedulingSpec" },
+        "data_scope": { "$ref": "#/$defs/DataScope" },
+        "idempotency_key": { "type": ["string", "null"] },
+        "model_id": { "type": ["string", "null"] },
+        "checkpoint_interval_secs": { "type": ["integer", "null"], "minimum": 1 },
+        "kernel_run_id": { "type": ["string", "null"] },
+        "work_id": { "type": ["string", "null"], "x-aecp-since": "v1.0.1" },
+        "attempt_id": { "type": ["string", "null"], "x-aecp-since": "v1.0.1" },
+        "input_version": { "type": ["string", "null"], "x-aecp-since": "v1.0.1" },
+        "model_version": { "type": ["string", "null"], "x-aecp-since": "v1.0.1" },
+        "chunk_range": { "type": ["string", "null"], "x-aecp-since": "v1.0.1" },
+        "input_digest": { "type": ["string", "null"], "x-aecp-since": "v1.0.1" },
+        "parent_job_id": { "type": ["string", "null"], "x-aecp-since": "v1.0.1" },
+        "checkpoint_ref": { "type": ["string", "null"], "x-aecp-since": "v1.0.1" },
+        "chunk_digests": { "type": ["object", "null"], "additionalProperties": { "$ref": "#/$defs/Sha256Hex" }, "x-aecp-since": "v1.0.1-r3" },
+        "batch_digest_algo": { "type": ["string", "null"], "enum": ["sha256-chunk-map-v1", null], "x-aecp-since": "v1.0.1-r3" },
+        "target_store": { "type": ["string", "null"], "x-aecp-since": "v1.0.1-r3" }
+      }
+    },
+    "ComputeJobRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1",
+      "description": "V1.0.1 schema definition extended in R2 with optional metadata-binding fields (input_version, model_version, chunk_range, input_digest) verified atomically during receipt acceptance.",
+      "required": [
+        "job_id",
+        "request_id",
+        "project_id",
+        "caller",
+        "workload_type",
+        "priority",
+        "state",
+        "wait_reason",
+        "lease_id",
+        "node_id",
+        "gpu_uuids",
+        "model_id",
+        "progress_pct",
+        "estimated_remaining_ms",
+        "created_at_ms",
+        "updated_at_ms",
+        "started_at_ms",
+        "completed_at_ms",
+        "error_code",
+        "error_message",
+        "kernel_run_id"
+      ],
+      "properties": {
+        "job_id": { "type": "string", "minLength": 1 },
+        "request_id": { "type": "string", "minLength": 1 },
+        "project_id": { "type": "string", "minLength": 1 },
+        "caller": { "$ref": "#/$defs/CallerSystem" },
+        "workload_type": { "$ref": "#/$defs/WorkloadKind" },
+        "priority": { "$ref": "#/$defs/ComputePriority" },
+        "state": { "$ref": "#/$defs/ComputeJobState" },
+        "wait_reason": { "oneOf": [{ "$ref": "#/$defs/WaitReason" }, { "type": "null" }] },
+        "lease_id": { "type": ["string", "null"] },
+        "node_id": { "type": ["string", "null"] },
+        "gpu_uuids": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "model_id": { "type": ["string", "null"] },
+        "progress_pct": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
+        "estimated_remaining_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "created_at_ms": { "type": "integer", "minimum": 0 },
+        "updated_at_ms": { "type": "integer", "minimum": 0 },
+        "started_at_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "completed_at_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "error_code": { "type": ["string", "null"] },
+        "error_message": { "type": ["string", "null"] },
+        "kernel_run_id": { "type": ["string", "null"] },
+        "work_id": { "type": ["string", "null"], "x-aecp-since": "v1.0.1" },
+        "attempt_id": { "type": ["string", "null"], "x-aecp-since": "v1.0.1" },
+        "requested_priority": { "$ref": "#/$defs/ComputePriority", "x-aecp-since": "v1.0.1" },
+        "effective_priority": { "$ref": "#/$defs/ComputePriority", "x-aecp-since": "v1.0.1" },
+        "checkpoint_ref": { "type": ["string", "null"], "x-aecp-since": "v1.0.1" },
+        "parent_job_id": { "type": ["string", "null"], "x-aecp-since": "v1.0.1" },
+        "latest_receipt_id": { "type": ["string", "null"], "x-aecp-since": "v1.0.1" },
+        "preempt_round": { "type": "integer", "minimum": 0, "x-aecp-since": "v1.0.1" },
+        "input_version": { "type": ["string", "null"], "x-aecp-since": "v1.0.1-r2" },
+        "model_version": { "type": ["string", "null"], "x-aecp-since": "v1.0.1-r2" },
+        "chunk_range": { "type": ["string", "null"], "x-aecp-since": "v1.0.1-r2" },
+        "input_digest": { "type": ["string", "null"], "x-aecp-since": "v1.0.1-r2" },
+        "chunk_digests": { "type": ["object", "null"], "additionalProperties": { "$ref": "#/$defs/Sha256Hex" }, "x-aecp-since": "v1.0.1-r3" },
+        "batch_digest_algo": { "type": ["string", "null"], "enum": ["sha256-chunk-map-v1", null], "x-aecp-since": "v1.0.1-r3" },
+        "target_store": { "type": ["string", "null"], "x-aecp-since": "v1.0.1-r3" },
+        "base_priority": { "$ref": "#/$defs/ComputePriority", "x-aecp-since": "v1.0" },
+        "waited_ms": { "type": "integer", "minimum": 0, "x-aecp-since": "v1.0" },
+        "aging_boost": { "type": "integer", "minimum": 0, "x-aecp-since": "v1.0" }
+      }
+    },
+    "ComputeLease": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "V1.0 required fields retained identically; V1.0.1 adds drain/preemption fields and lossless u64 fencing; R2 adds optional worker-stop and device-verification audit fields.",
+      "required": [
+        "lease_id",
+        "request_id",
+        "task_id",
+        "project_id",
+        "owner_id",
+        "caller",
+        "node_id",
+        "gpu_uuids",
+        "resource_type",
+        "cpu_cores",
+        "memory_mib",
+        "reserved_vram_mib",
+        "priority",
+        "model_id",
+        "created_at_ms",
+        "expires_at_ms",
+        "last_heartbeat_ms",
+        "grace_deadline_ms",
+        "preemptible",
+        "checkpoint_supported",
+        "generation",
+        "fencing_token",
+        "state",
+        "worker_release_acked",
+        "worker_release_ack_at_ms",
+        "release_reason",
+        "idempotency_key",
+        "kernel_run_id"
+      ],
+      "properties": {
+        "lease_id": { "type": "string", "minLength": 1 },
+        "request_id": { "type": "string", "minLength": 1 },
+        "task_id": { "type": "string", "minLength": 1, "description": "Bound Axon job_id for this lease." },
+        "project_id": { "type": "string", "minLength": 1 },
+        "owner_id": { "type": "string", "minLength": 1 },
+        "caller": { "$ref": "#/$defs/CallerSystem" },
+        "node_id": { "type": "string", "minLength": 1 },
+        "gpu_uuids": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "resource_type": { "type": "string", "enum": ["gpu", "cpu", "hybrid"] },
+        "cpu_cores": { "type": "integer", "minimum": 0 },
+        "memory_mib": { "type": "integer", "minimum": 0 },
+        "reserved_vram_mib": { "type": "integer", "minimum": 0 },
+        "priority": { "$ref": "#/$defs/ComputePriority" },
+        "model_id": { "type": ["string", "null"] },
+        "created_at_ms": { "type": "integer", "minimum": 0 },
+        "expires_at_ms": { "type": "integer", "minimum": 0 },
+        "last_heartbeat_ms": { "type": "integer", "minimum": 0 },
+        "grace_deadline_ms": { "type": "integer", "minimum": 0 },
+        "preemptible": { "type": "boolean" },
+        "checkpoint_supported": { "type": "boolean" },
+        "generation": { "$ref": "#/$defs/LosslessU64" },
+        "fencing_token": { "$ref": "#/$defs/LosslessU64", "minimum": 1 },
+        "state": { "$ref": "#/$defs/LeaseState" },
+        "worker_release_acked": { "type": "boolean" },
+        "worker_release_ack_at_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "release_reason": { "type": ["string", "null"] },
+        "idempotency_key": { "type": ["string", "null"] },
+        "kernel_run_id": { "type": ["string", "null"] },
+        "preempt_round": { "type": "integer", "minimum": 0, "x-aecp-since": "v1.0.1" },
+        "drain_requested_at_ms": { "type": ["integer", "null"], "minimum": 0, "x-aecp-since": "v1.0.1" },
+        "drain_deadline_ms": { "type": ["integer", "null"], "minimum": 0, "x-aecp-since": "v1.0.1" },
+        "checkpoint_ref": { "type": ["string", "null"], "x-aecp-since": "v1.0.1" },
+        "drain_advisory": { "type": ["string", "null"], "x-aecp-since": "v1.0.1" },
+        "worker_stop_confirmed": { "type": "boolean", "x-aecp-since": "v1.0.1-r2" },
+        "worker_stopped_new_batch_at_ms": { "type": ["integer", "null"], "minimum": 0, "x-aecp-since": "v1.0.1-r2" },
+        "last_valid_exec_at_ms": { "type": ["integer", "null"], "minimum": 0, "x-aecp-since": "v1.0.1-r2" },
+        "device_release_verified": { "type": "boolean", "x-aecp-since": "v1.0.1-r2" },
+        "device_verified_at_ms": { "type": ["integer", "null"], "minimum": 0, "x-aecp-since": "v1.0.1-r2" },
+        "device_verification_status": { "oneOf": [{ "$ref": "#/$defs/DeviceReleaseStatus" }, { "type": "null" }], "x-aecp-since": "v1.0.1-r2" },
+        "device_verification_id": { "type": ["string", "null"], "x-aecp-since": "v1.0.1-r2" },
+        "device_verification_reason": { "type": ["string", "null"], "x-aecp-since": "v1.0.1-r2" }
+      }
+    },
+    "ComputeReceiptRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1",
+      "description": "V1.0.1 addition. Request body for POST /v1/compute/jobs/{job_id}/receipts. Must carry digests/refs only and at least one of model_version or manifest_digest.",
+      "required": [
+        "job_id",
+        "lease_id",
+        "generation",
+        "fencing_token",
+        "attempt_id",
+        "receipt_id",
+        "chunk_id",
+        "input_digest",
+        "result_digest"
+      ],
+      "anyOf": [
+        { "required": ["model_version"], "properties": { "model_version": { "type": "string", "minLength": 1 } } },
+        { "required": ["manifest_digest"], "properties": { "manifest_digest": { "type": "string", "minLength": 1 } } }
+      ],
+      "properties": {
+        "job_id": { "type": "string", "minLength": 1 },
+        "lease_id": { "type": "string", "minLength": 1 },
+        "generation": { "$ref": "#/$defs/LosslessU64" },
+        "fencing_token": { "$ref": "#/$defs/LosslessU64", "minimum": 1 },
+        "attempt_id": { "type": "string", "minLength": 1 },
+        "receipt_id": { "type": "string", "minLength": 1 },
+        "chunk_id": { "type": "string", "minLength": 1 },
+        "input_digest": { "type": "string", "minLength": 1 },
+        "result_digest": { "type": "string", "minLength": 1 },
+        "input_version": { "type": ["string", "null"], "x-aecp-since": "v1.0.1-r3" },
+        "model_version": { "type": ["string", "null"] },
+        "manifest_digest": { "type": ["string", "null"] },
+        "result_ref": { "type": ["string", "null"] },
+        "checkpoint_ref": { "type": ["string", "null"] },
+        "idempotency_key": { "type": ["string", "null"] },
+        "work_id": { "type": ["string", "null"] },
+        "target_store": { "type": ["string", "null"], "x-aecp-since": "v1.0.1-r3" }
+      }
+    },
+    "ComputeReceiptRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1",
+      "description": "V1.0.1 addition. Immutable persisted receipt verdict written by Axon after atomic fencing/expiry/metadata/idempotency checks.",
+      "required": [
+        "receipt_id",
+        "job_id",
+        "lease_id",
+        "generation",
+        "fencing_token",
+        "caller",
+        "project_id",
+        "attempt_id",
+        "chunk_id",
+        "input_digest",
+        "result_digest",
+        "verdict",
+        "accepted_at_ms",
+        "payload_sha256"
+      ],
+      "properties": {
+        "receipt_id": { "type": "string", "minLength": 1 },
+        "job_id": { "type": "string", "minLength": 1 },
+        "lease_id": { "type": "string", "minLength": 1 },
+        "generation": { "$ref": "#/$defs/LosslessU64" },
+        "fencing_token": { "$ref": "#/$defs/LosslessU64", "minimum": 1 },
+        "caller": { "$ref": "#/$defs/CallerSystem" },
+        "project_id": { "type": "string", "minLength": 1 },
+        "work_id": { "type": ["string", "null"] },
+        "attempt_id": { "type": "string", "minLength": 1 },
+        "chunk_id": { "type": "string", "minLength": 1 },
+        "input_digest": { "type": "string", "minLength": 1 },
+        "result_digest": { "type": "string", "minLength": 1 },
+        "input_version": { "type": ["string", "null"], "x-aecp-since": "v1.0.1-r3" },
+        "model_version": { "type": ["string", "null"] },
+        "manifest_digest": { "type": ["string", "null"] },
+        "result_ref": { "type": ["string", "null"] },
+        "checkpoint_ref": { "type": ["string", "null"] },
+        "target_store": { "type": ["string", "null"], "x-aecp-since": "v1.0.1-r3" },
+        "verdict": { "$ref": "#/$defs/ReceiptVerdict" },
+        "accepted_at_ms": { "type": "integer", "minimum": 0 },
+        "payload_sha256": { "$ref": "#/$defs/Sha256Hex" }
+      }
+    },
+    "ReceiptSubmitResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1",
+      "required": ["ok", "receipt", "replayed"],
+      "properties": {
+        "ok": { "const": true },
+        "receipt": { "$ref": "#/$defs/ComputeReceiptRecord" },
+        "replayed": { "type": "boolean" },
+        "protocol_version": { "type": "string" }
+      }
+    },
+    "JobSubmitResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1",
+      "required": ["ok", "outcome", "job"],
+      "properties": {
+        "ok": { "const": true },
+        "outcome": { "type": "string", "enum": ["dispatched", "queued", "terminal_replay"] },
+        "job_id": { "type": "string" },
+        "job": { "$ref": "#/$defs/ComputeJobRecord" },
+        "lease": { "oneOf": [{ "$ref": "#/$defs/ComputeLease" }, { "type": "null" }] },
+        "preview": { "oneOf": [{ "$ref": "#/$defs/SchedulePreviewResponse" }, { "type": "null" }] },
+        "replayed": { "type": "boolean" },
+        "already_terminal": { "type": "boolean" },
+        "protocol_version": { "type": "string" }
+      }
+    },
+    "JobQueryResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1",
+      "required": ["ok", "job"],
+      "properties": {
+        "ok": { "const": true },
+        "visibility": { "type": "string", "enum": ["owner", "public_readonly"] },
+        "job": { "$ref": "#/$defs/ComputeJobRecord" },
+        "lease": { "oneOf": [{ "$ref": "#/$defs/ComputeLease" }, { "type": "null" }] },
+        "receipts": { "type": "array", "items": { "$ref": "#/$defs/ComputeReceiptRecord" } },
+        "receipt_count": { "type": "integer", "minimum": 0 },
+        "checkpoint_ref": { "type": ["string", "null"] },
+        "latest_receipt_id": { "type": ["string", "null"] },
+        "protocol_version": { "type": "string" }
+      }
+    },
+    "CancelJobRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1",
+      "properties": {
+        "reason": { "type": ["string", "null"] },
+        "lease_id": { "type": ["string", "null"] },
+        "generation": { "oneOf": [{ "$ref": "#/$defs/LosslessU64" }, { "type": "null" }] },
+        "fencing_token": { "oneOf": [{ "$ref": "#/$defs/LosslessU64", "minimum": 1 }, { "type": "null" }] },
+        "idempotency_key": { "type": ["string", "null"] }
+      }
+    },
+    "CancelJobResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1",
+      "required": ["ok", "job", "already_terminal"],
+      "properties": {
+        "ok": { "const": true },
+        "job": { "$ref": "#/$defs/ComputeJobRecord" },
+        "lease": { "oneOf": [{ "$ref": "#/$defs/ComputeLease" }, { "type": "null" }] },
+        "already_terminal": { "type": "boolean" },
+        "gpu_released": { "type": "boolean" },
+        "release_required": { "type": "boolean" },
+        "protocol_version": { "type": "string" }
+      }
+    },
+    "LeaseHeartbeatRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1",
+      "required": ["generation", "fencing_token"],
+      "properties": {
+        "generation": { "$ref": "#/$defs/LosslessU64" },
+        "fencing_token": { "$ref": "#/$defs/LosslessU64", "minimum": 1 },
+        "extend_ttl_ms": { "type": ["integer", "null"], "minimum": 1 },
+        "job_id": { "type": ["string", "null"] },
+        "project_id": { "type": ["string", "null"] }
+      }
+    },
+    "LeaseHeartbeatResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1",
+      "required": ["ok", "lease"],
+      "properties": {
+        "ok": { "const": true },
+        "lease": { "$ref": "#/$defs/ComputeLease" },
+        "expires_at_ms": { "type": "integer", "minimum": 0 },
+        "drain_required": { "type": "boolean" },
+        "drain_requested": { "type": "boolean" },
+        "preempt_round": { "type": "integer", "minimum": 0 },
+        "drain_deadline_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "drain_advisory": { "type": ["string", "null"] },
+        "protocol_version": { "type": "string" }
+      }
+    },
+    "LeaseReleaseRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1",
+      "description": "V1.0.1-R2 default-deny release request. Client boolean `device_release_verified` is DEPRECATED and audit-only (never authoritative). Callers MUST supply `release_evidence` (WorkerStopEvidence) or flat stop fields; missing/stale/conflicting evidence returns HTTP 409 quarantine_requires_verification and quarantines GPUs.",
+      "required": ["generation", "fencing_token"],
+      "properties": {
+        "generation": { "$ref": "#/$defs/LosslessU64" },
+        "fencing_token": { "$ref": "#/$defs/LosslessU64", "minimum": 1 },
+        "reason": { "type": ["string", "null"] },
+        "checkpoint_ref": { "type": ["string", "null"] },
+        "release_evidence": { "oneOf": [{ "$ref": "#/$defs/WorkerStopEvidence" }, { "type": "null" }], "x-aecp-since": "v1.0.1-r2" },
+        "worker_stop_confirmed": { "type": ["boolean", "null"], "x-aecp-since": "v1.0.1-r2" },
+        "stopped_at_ms": { "type": ["integer", "null"], "minimum": 0, "x-aecp-since": "v1.0.1-r2" },
+        "last_valid_exec_at_ms": { "type": ["integer", "null"], "minimum": 0, "x-aecp-since": "v1.0.1-r2" },
+        "evidence_id": { "type": ["string", "null"], "x-aecp-since": "v1.0.1-r2" },
+        "device_release_verified": { "type": ["boolean", "null"], "deprecated": true, "description": "DEPRECATED in R2. Audit-only client claim; server device verifier is authoritative." },
+        "job_id": { "type": ["string", "null"] },
+        "project_id": { "type": ["string", "null"] },
+        "idempotency_key": { "type": ["string", "null"] }
+      }
+    },
+    "PreemptAckRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-aecp-since": "v1.0.1",
+      "description": "V1.0.1-R2 default-deny preempt-ack request. Still requires preempt_round >= 1 and non-empty checkpoint_ref. Client `device_release_verified` is DEPRECATED and audit-only; server device verifier is authoritative.",
+      "required": ["generation", "fencing_token", "preempt_round", "checkpoint_ref"],
+      "properties": {
+        "generation": { "$ref": "#/$defs/LosslessU64" },
+        "fencing_token": { "$ref": "#/$defs/LosslessU64", "minimum": 1 },
+        "preempt_round": { "type": "integer", "minimum": 1 },
+        "checkpoint_ref": { "type": "string", "minLength": 1 },
+        "reason": { "type": ["string", "null"] },
+        "release_evidence": { "oneOf": [{ "$ref": "#/$defs/WorkerStopEvidence" }, { "type": "null" }], "x-aecp-since": "v1.0.1-r2" },
+        "worker_stop_confirmed": { "type": ["boolean", "null"], "x-aecp-since": "v1.0.1-r2" },
+        "stopped_at_ms": { "type": ["integer", "null"], "minimum": 0, "x-aecp-since": "v1.0.1-r2" },
+        "last_valid_exec_at_ms": { "type": ["integer", "null"], "minimum": 0, "x-aecp-since": "v1.0.1-r2" },
+        "evidence_id": { "type": ["string", "null"], "x-aecp-since": "v1.0.1-r2" },
+        "device_release_verified": { "type": ["boolean", "null"], "deprecated": true, "description": "DEPRECATED in R2. Audit-only client claim; server device verifier is authoritative." },
+        "job_id": { "type": ["string", "null"] },
+        "project_id": { "type": ["string", "null"] },
+        "idempotency_key": { "type": ["string", "null"] }
+      }
+    },
+    "NodeRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "node_id", "hostname", "node_type", "operating_system", "state", "cpu_model",
+        "cpu_cores", "cpu_threads", "cpu_usage_pct", "memory_total_mib", "memory_available_mib",
+        "network_status", "capabilities", "worker_version", "last_heartbeat_ms", "resource_owner",
+        "enabled", "maintenance_mode", "power_controllable", "idle_power_watts", "max_power_watts",
+        "endpoint_id_ref", "generation", "tags"
+      ],
+      "properties": {
+        "node_id": { "type": "string", "minLength": 1 },
+        "hostname": { "type": "string", "minLength": 1 },
+        "node_type": { "type": "string", "minLength": 1 },
+        "operating_system": { "type": "string", "minLength": 1 },
+        "state": { "$ref": "#/$defs/ResourceState" },
+        "cpu_model": { "type": "string" },
+        "cpu_cores": { "type": "integer", "minimum": 1 },
+        "cpu_threads": { "type": "integer", "minimum": 1 },
+        "cpu_usage_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+        "memory_total_mib": { "type": "integer", "minimum": 0 },
+        "memory_available_mib": { "type": "integer", "minimum": 0 },
+        "network_status": { "type": "string", "enum": ["online", "degraded", "offline", "unknown"] },
+        "capabilities": { "type": "array", "items": { "type": "string" } },
+        "worker_version": { "type": ["string", "null"] },
+        "last_heartbeat_ms": { "type": "integer", "minimum": 0 },
+        "resource_owner": { "type": ["string", "null"] },
+        "enabled": { "type": "boolean" },
+        "maintenance_mode": { "type": "boolean" },
+        "power_controllable": { "type": "boolean" },
+        "idle_power_watts": { "type": ["integer", "null"], "minimum": 0 },
+        "max_power_watts": { "type": ["integer", "null"], "minimum": 0 },
+        "endpoint_id_ref": { "type": ["string", "null"] },
+        "generation": { "type": "integer", "minimum": 0 },
+        "tags": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "GpuRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "gpu_id", "gpu_uuid", "node_id", "gpu_model", "architecture", "compute_capability",
+        "driver_version", "cuda_version", "vram_total_mib", "vram_used_mib", "vram_available_mib",
+        "reserved_vram_mib", "gpu_utilization_pct", "memory_utilization_pct", "temperature_celsius",
+        "power_draw_watts", "power_limit_watts", "supported_precision", "supported_backends",
+        "loaded_models", "active_workloads", "active_leases", "state", "generation",
+        "last_heartbeat_ms", "health_score"
+      ],
+      "properties": {
+        "gpu_id": { "type": "string", "minLength": 1 },
+        "gpu_uuid": { "type": "string", "minLength": 1 },
+        "node_id": { "type": "string", "minLength": 1 },
+        "gpu_model": { "type": "string", "minLength": 1 },
+        "architecture": { "type": "string" },
+        "compute_capability": { "type": "string" },
+        "driver_version": { "type": "string" },
+        "cuda_version": { "type": "string" },
+        "vram_total_mib": { "type": "integer", "minimum": 0 },
+        "vram_used_mib": { "type": "integer", "minimum": 0 },
+        "vram_available_mib": { "type": "integer", "minimum": 0 },
+        "reserved_vram_mib": { "type": "integer", "minimum": 0 },
+        "gpu_utilization_pct": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
+        "memory_utilization_pct": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
+        "temperature_celsius": { "type": ["integer", "null"], "minimum": 0 },
+        "power_draw_watts": { "type": ["integer", "null"], "minimum": 0 },
+        "power_limit_watts": { "type": ["integer", "null"], "minimum": 0 },
+        "supported_precision": { "type": "array", "items": { "type": "string" } },
+        "supported_backends": { "type": "array", "items": { "type": "string" } },
+        "loaded_models": { "type": "array", "items": { "type": "string" } },
+        "active_workloads": { "type": "array", "items": { "type": "string" } },
+        "active_leases": { "type": "array", "items": { "type": "string" } },
+        "state": { "$ref": "#/$defs/ResourceState" },
+        "generation": { "type": "integer", "minimum": 0 },
+        "last_heartbeat_ms": { "type": "integer", "minimum": 0 },
+        "health_score": { "type": "integer", "minimum": 0, "maximum": 100 }
+      }
+    },
+    "PowerAdvisory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "node_id", "reason", "power_controllable", "active_leases", "estimated_savings_watts", "recommended_only"],
+      "properties": {
+        "action": { "$ref": "#/$defs/PowerAction" },
+        "node_id": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string", "minLength": 1 },
+        "power_controllable": { "type": "boolean" },
+        "active_leases": { "type": "integer", "minimum": 0 },
+        "estimated_savings_watts": { "type": "integer", "minimum": 0 },
+        "recommended_only": { "const": true }
+      }
+    },
+    "PreemptionPlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["victim_lease_ids", "target_node_id", "freed_vram_mib", "grace_period_ms", "requires_checkpoint"],
+      "properties": {
+        "victim_lease_ids": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "target_node_id": { "type": "string", "minLength": 1 },
+        "freed_vram_mib": { "type": "integer", "minimum": 0 },
+        "grace_period_ms": { "type": "integer", "minimum": 0 },
+        "requires_checkpoint": { "type": "boolean" }
+      }
+    },
+    "CandidateExplanation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "node_id", "gpu_uuids", "total_score", "completion_time_score", "model_residency_score",
+        "vram_headroom_score", "historical_perf_score", "node_health_score", "energy_cost_score",
+        "network_cost_score", "reasons"
+      ],
+      "properties": {
+        "node_id": { "type": "string", "minLength": 1 },
+        "gpu_uuids": { "type": "array", "items": { "type": "string" } },
+        "total_score": { "type": "integer", "minimum": 0 },
+        "completion_time_score": { "type": "integer", "minimum": 0 },
+        "model_residency_score": { "type": "integer", "minimum": 0 },
+        "vram_headroom_score": { "type": "integer", "minimum": 0 },
+        "historical_perf_score": { "type": "integer", "minimum": 0 },
+        "node_health_score": { "type": "integer", "minimum": 0 },
+        "energy_cost_score": { "type": "integer", "minimum": 0 },
+        "network_cost_score": { "type": "integer", "minimum": 0 },
+        "reasons": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "ExcludedCandidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "gpu_uuid", "reason", "detail"],
+      "properties": {
+        "node_id": { "type": "string", "minLength": 1 },
+        "gpu_uuid": { "type": ["string", "null"] },
+        "reason": { "$ref": "#/$defs/WaitReason" },
+        "detail": { "type": "string" }
+      }
+    },
+    "SchedulePreviewResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "admitted", "mode", "side_effects", "selected_node_id", "selected_gpu_uuids",
+        "candidates", "excluded", "estimated_wait_ms", "estimated_runtime_ms",
+        "requires_model_load", "requires_preemption", "preemption_plan", "power_advisory",
+        "decision_sha256", "rejection_reason"
+      ],
+      "properties": {
+        "admitted": { "type": "boolean" },
+        "mode": { "$ref": "#/$defs/SchedulingMode" },
+        "side_effects": { "const": false },
+        "selected_node_id": { "type": ["string", "null"] },
+        "selected_gpu_uuids": { "type": "array", "items": { "type": "string" } },
+        "candidates": { "type": "array", "items": { "$ref": "#/$defs/CandidateExplanation" } },
+        "excluded": { "type": "array", "items": { "$ref": "#/$defs/ExcludedCandidate" } },
+        "estimated_wait_ms": { "type": "integer", "minimum": 0 },
+        "estimated_runtime_ms": { "type": "integer", "minimum": 0 },
+        "requires_model_load": { "type": "boolean" },
+        "requires_preemption": { "type": "boolean" },
+        "preemption_plan": { "oneOf": [{ "$ref": "#/$defs/PreemptionPlan" }, { "type": "null" }] },
+        "power_advisory": { "oneOf": [{ "$ref": "#/$defs/PowerAdvisory" }, { "type": "null" }] },
+        "decision_sha256": { "$ref": "#/$defs/Sha256Hex" },
+        "rejection_reason": { "type": ["string", "null"] }
+      }
+    },
+    "ErrorResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "code", "error"],
+      "description": "Accepts both pure Rust axon_core::compute::ErrorResponse ({ok, code, error, http_status}) and HTTP-layer envelopes from compute_api.rs::send_compute_err ({ok, code, error, request_id, retryable}).",
+      "properties": {
+        "ok": { "const": false },
+        "code": { "$ref": "#/$defs/ErrorCode" },
+        "error": { "type": "string", "minLength": 1 },
+        "http_status": { "type": "integer", "minimum": 400, "maximum": 599 },
+        "request_id": { "type": ["string", "null"] },
+        "retryable": { "type": "boolean" }
+      }
+    }
+  }
+}

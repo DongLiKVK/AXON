@@ -3,6 +3,8 @@
 //! Provides strict path confinement, `ownedFiles` scope enforcement, lazy-placeholder rejection,
 //! L0 secret scanning/redaction, and bounded verification command execution.
 
+#[path = "budget.rs"]
+mod budget;
 #[path = "http_writer_fold.rs"]
 pub mod fold;
 #[path = "http_writer_guard.rs"]
@@ -13,6 +15,8 @@ pub mod search;
 pub mod symbols;
 #[path = "http_writer_tools.rs"]
 mod tools;
+#[path = "turns.rs"]
+mod turns;
 #[path = "http_writer_verify.rs"]
 #[doc(hidden)]
 pub mod verify;
@@ -269,17 +273,13 @@ pub fn run_http_tool_writer_with_limits(
     let mut doom_guard = guard::WriterDoomGuard::new();
 
     let mut spent = 0u64;
+    let mut progress = turns::TurnWindow::new(session.max_turns);
     for turn in 1..=session.max_turns {
-        if token_limit.is_some_and(|cap| spent >= cap) {
-            return Err(build_writer_error(
-                &state,
-                PoolError::InvalidRequest("phase token limit reached".into()),
-                "phase_token_limit",
-                None,
-            ));
-        }
+        turns::admit(&mut progress, turn, &state)?;
+        budget::check(&state, token_limit, spent, false)?;
         let step = run_single_writer_turn(
-            turn, base_url,
+            turn,
+            base_url,
             key_opt,
             extra_headers,
             model,
@@ -299,6 +299,7 @@ pub fn run_http_tool_writer_with_limits(
             &mut spent,
         )?;
 
+        budget::check(&state, token_limit, spent, true)?;
         if !step.tool_calls.is_empty() {
             let obs =
                 process_writer_tool_calls(&step.tool_calls, cfg, cancel, &mut session, &mut state)?;
@@ -394,7 +395,7 @@ fn check_phase_turn(
                     .saturating_add(step.usage.completion_tokens?),
             )
         });
-        let Some(n) = tokens.filter(|_| step.usage.usage_known) else {
+        let Some(n) = tokens.filter(|&n| step.usage.usage_known && n > 0) else {
             state.total_usage.usage_known = false;
             return Err(build_writer_error(
                 state,
@@ -1184,6 +1185,24 @@ fn append_reference_snapshot_entry(
 fn append_numbered_lines(dst: &mut String, text: &str) {
     for (idx, line) in text.lines().enumerate() {
         dst.push_str(&format!("{}: {line}\n", idx + 1));
+    }
+}
+
+#[cfg(test)]
+mod landing_budget_tests {
+    use super::budget;
+
+    #[test]
+    fn rejects_over_budget_or_unknown_writer_usage() {
+        let cap = 64000;
+        let planner = 2750;
+        let writer = 96942;
+        assert!(budget::accept(cap, &[Some(planner)]));
+        assert!(!budget::accept(cap, &[Some(writer)]));
+        for charges in [[Some(planner), Some(writer)], [Some(planner), None]] {
+            assert_eq!(budget::allowance(cap, 1024, &charges, 0), None);
+            assert!(!budget::accept(cap, &charges));
+        }
     }
 }
 

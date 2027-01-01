@@ -1,5 +1,6 @@
 //! SQLite WAL persistence layer for AXON.
 
+pub mod compute;
 pub mod error;
 pub mod managed_jobs;
 pub mod mission_leases;

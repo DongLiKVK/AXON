@@ -278,30 +278,15 @@ type WorkerThread<'scope> = (
 
 const WORKTREE_OP_CHUNK_SIZE: usize = 12;
 
-fn remove_worktrees_parallel(repo: &Path, owners: Vec<SwarmWorktreeOwnership>) {
-    if owners.is_empty() {
-        return;
+fn remove_worktrees_parallel(repo: &Path, owners: Vec<SwarmWorktreeOwnership>) -> bool {
+    let mut all_removed = true;
+    for owner in owners {
+        if !matches!(remove_owned_worktree(repo, &owner, true), Ok(true)) {
+            all_removed = false;
+        }
     }
-    if owners.len() == 1 {
-        let _ = remove_owned_worktree(repo, &owners[0], true);
-        return;
-    }
-    for chunk in owners.chunks(WORKTREE_OP_CHUNK_SIZE) {
-        thread::scope(|scope| {
-            for owner in chunk {
-                if thread::Builder::new()
-                    .spawn_scoped(scope, move || {
-                        let _ = remove_owned_worktree(repo, owner, true);
-                    })
-                    .is_err()
-                {
-                    let _ = remove_owned_worktree(repo, owner, true);
-                }
-            }
-        });
-    }
+    all_removed
 }
-
 fn drain_finished_workers(
     repo: &Path,
     threads: &mut Vec<WorkerThread<'_>>,
@@ -337,7 +322,11 @@ fn drain_finished_workers(
         if to_remove.is_empty() {
             break;
         }
-        remove_worktrees_parallel(repo, to_remove);
+        if !remove_worktrees_parallel(repo, to_remove) {
+            abort_err.get_or_insert(SwarmError::Invariant(String::from(
+                "Worktree cleanup failed for one or more owners; blocking further admission",
+            )));
+        }
     }
     drained_any
 }

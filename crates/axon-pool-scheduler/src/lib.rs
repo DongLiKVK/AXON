@@ -1,6 +1,7 @@
 //! Cost-capped multi-slot scheduler, writer policy engine, batch applier, endpoint admin, and Mission orchestrator for `axon-pool`.
 
 pub mod apply_batch;
+pub mod compute;
 pub mod endpoint_admin;
 pub mod mission;
 pub mod mission_audit;

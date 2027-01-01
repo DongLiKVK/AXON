@@ -1,0 +1,1855 @@
+{
+  "schema_ref": "./aecp-compute-v1.schema.json",
+  "contract_version": "aecp-v1.0.1-r3",
+  "compatible_with": [
+    "aecp-v1.0",
+    "aecp-v1.0.1",
+    "aecp-v1.0.1-r2"
+  ],
+  "protocol_version": "v1.0.1-r3",
+  "headers": {
+    "X-Axon-Compute-Contract": "v1.0",
+    "X-Axon-Compute-Contract-Minor": "1.0.1"
+  },
+  "disclaimer": "Offline simulation != real GPU verification. Total 56GB across 7x8GB GPUs is NOT contiguous single-GPU VRAM.",
+  "fixtures": [
+    {
+      "id": "sms_embedding_request",
+      "def": "ComputeRequest",
+      "expected_http_status": 200,
+      "payload": {
+        "request_id": "sms-req-emb-0001",
+        "project_id": "sms",
+        "caller": "sms",
+        "workload_type": "embedding",
+        "priority": "P4",
+        "resources": {
+          "min_vram_mib": 2048,
+          "preferred_vram_mib": 4096,
+          "gpu_count": 1,
+          "cpu_cores": 2,
+          "memory_mib": 4096,
+          "storage_mib": 512,
+          "exclusive_gpu": false,
+          "allow_cpu_fallback": true
+        },
+        "capabilities": {
+          "required_precision": [
+            "fp16"
+          ],
+          "required_backends": [
+            "cuda"
+          ],
+          "required_tags": [],
+          "required_capabilities": [],
+          "min_compute_capability": null,
+          "require_checkpoint_support": true
+        },
+        "scheduling": {
+          "mode_override": "knowledge_build",
+          "preferred_node_id": null,
+          "allowed_node_ids": [],
+          "excluded_node_ids": [],
+          "allow_preemption": false,
+          "preemptible": true,
+          "allow_wake_advisory": false,
+          "max_wait_ms": null,
+          "ttl_ms": 300000,
+          "grace_period_ms": 15000
+        },
+        "data_scope": {
+          "classification": "internal",
+          "allow_remote_node": true,
+          "allowed_zones": [],
+          "content_ref_ids": [
+            "sms:memory-l2:batch-001"
+          ]
+        },
+        "idempotency_key": "sms-idem-emb-0001",
+        "model_id": "bge-m3-fp16",
+        "checkpoint_interval_secs": 30,
+        "kernel_run_id": null
+      }
+    },
+    {
+      "id": "sms_rerank_request",
+      "def": "ComputeRequest",
+      "expected_http_status": 200,
+      "payload": {
+        "request_id": "sms-req-rerank-0002",
+        "project_id": "sms",
+        "caller": "sms",
+        "workload_type": "reranking",
+        "priority": "P2",
+        "resources": {
+          "min_vram_mib": 2048,
+          "preferred_vram_mib": 2048,
+          "gpu_count": 1,
+          "cpu_cores": 2,
+          "memory_mib": 2048,
+          "storage_mib": 0,
+          "exclusive_gpu": false,
+          "allow_cpu_fallback": true
+        },
+        "capabilities": {
+          "required_precision": [
+            "fp16"
+          ],
+          "required_backends": [
+            "cuda"
+          ],
+          "required_tags": [],
+          "required_capabilities": [],
+          "min_compute_capability": null,
+          "require_checkpoint_support": false
+        },
+        "scheduling": {
+          "mode_override": null,
+          "preferred_node_id": "node-lan-02",
+          "allowed_node_ids": [],
+          "excluded_node_ids": [],
+          "allow_preemption": true,
+          "preemptible": true,
+          "allow_wake_advisory": false,
+          "max_wait_ms": 5000,
+          "ttl_ms": 60000,
+          "grace_period_ms": 5000
+        },
+        "data_scope": {
+          "classification": "internal",
+          "allow_remote_node": true,
+          "allowed_zones": [],
+          "content_ref_ids": [
+            "sms:query-rerank:top50"
+          ]
+        },
+        "idempotency_key": "sms-idem-rerank-0002",
+        "model_id": "bge-reranker-v2-m3",
+        "checkpoint_interval_secs": null,
+        "kernel_run_id": null
+      }
+    },
+    {
+      "id": "scm_qlora_request",
+      "def": "ComputeRequest",
+      "expected_http_status": 200,
+      "payload": {
+        "request_id": "scm-req-qlora-0001",
+        "project_id": "scm",
+        "caller": "scm",
+        "workload_type": "qlora_training",
+        "priority": "P3",
+        "resources": {
+          "min_vram_mib": 7168,
+          "preferred_vram_mib": 7680,
+          "gpu_count": 1,
+          "cpu_cores": 4,
+          "memory_mib": 16384,
+          "storage_mib": 20480,
+          "exclusive_gpu": true,
+          "allow_cpu_fallback": false
+        },
+        "capabilities": {
+          "required_precision": [
+            "fp16",
+            "int4"
+          ],
+          "required_backends": [
+            "cuda",
+            "pytorch"
+          ],
+          "required_tags": [
+            "persistent_storage"
+          ],
+          "required_capabilities": [
+            "persistent_storage"
+          ],
+          "min_compute_capability": null,
+          "require_checkpoint_support": true
+        },
+        "scheduling": {
+          "mode_override": "training_first",
+          "preferred_node_id": null,
+          "allowed_node_ids": [],
+          "excluded_node_ids": [],
+          "allow_preemption": false,
+          "preemptible": true,
+          "allow_wake_advisory": true,
+          "max_wait_ms": null,
+          "ttl_ms": 3600000,
+          "grace_period_ms": 60000
+        },
+        "data_scope": {
+          "classification": "internal",
+          "allow_remote_node": true,
+          "allowed_zones": [],
+          "content_ref_ids": [
+            "scm:qlora:code-7b-run12"
+          ]
+        },
+        "idempotency_key": "scm-idem-qlora-0001",
+        "model_id": "scm-code-base-7b-nf4",
+        "checkpoint_interval_secs": 300,
+        "kernel_run_id": null
+      }
+    },
+    {
+      "id": "scm_distillation_request",
+      "def": "ComputeRequest",
+      "expected_http_status": 200,
+      "payload": {
+        "request_id": "scm-req-distill-0002",
+        "project_id": "scm",
+        "caller": "scm",
+        "workload_type": "distillation",
+        "priority": "P3",
+        "resources": {
+          "min_vram_mib": 7680,
+          "preferred_vram_mib": 7680,
+          "gpu_count": 1,
+          "cpu_cores": 4,
+          "memory_mib": 16384,
+          "storage_mib": 20480,
+          "exclusive_gpu": true,
+          "allow_cpu_fallback": false
+        },
+        "capabilities": {
+          "required_precision": [
+            "fp16"
+          ],
+          "required_backends": [
+            "cuda",
+            "pytorch"
+          ],
+          "required_tags": [
+            "persistent_storage"
+          ],
+          "required_capabilities": [
+            "persistent_storage"
+          ],
+          "min_compute_capability": null,
+          "require_checkpoint_support": true
+        },
+        "scheduling": {
+          "mode_override": "training_first",
+          "preferred_node_id": null,
+          "allowed_node_ids": [],
+          "excluded_node_ids": [],
+          "allow_preemption": false,
+          "preemptible": true,
+          "allow_wake_advisory": true,
+          "max_wait_ms": null,
+          "ttl_ms": 3600000,
+          "grace_period_ms": 60000
+        },
+        "data_scope": {
+          "classification": "internal",
+          "allow_remote_node": true,
+          "allowed_zones": [],
+          "content_ref_ids": [
+            "scm:distill:student-1.5b"
+          ]
+        },
+        "idempotency_key": "scm-idem-distill-0002",
+        "model_id": "scm-student-1.5b",
+        "checkpoint_interval_secs": 300,
+        "kernel_run_id": null
+      }
+    },
+    {
+      "id": "synoe_codegen_request",
+      "def": "ComputeRequest",
+      "expected_http_status": 200,
+      "payload": {
+        "request_id": "synoe-req-codegen-0001",
+        "project_id": "synoe",
+        "caller": "synoe",
+        "workload_type": "code_generation",
+        "priority": "P1",
+        "resources": {
+          "min_vram_mib": 6144,
+          "preferred_vram_mib": 7168,
+          "gpu_count": 1,
+          "cpu_cores": 4,
+          "memory_mib": 8192,
+          "storage_mib": 1024,
+          "exclusive_gpu": false,
+          "allow_cpu_fallback": false
+        },
+        "capabilities": {
+          "required_precision": [
+            "fp16"
+          ],
+          "required_backends": [
+            "ollama"
+          ],
+          "required_tags": [],
+          "required_capabilities": [],
+          "min_compute_capability": null,
+          "require_checkpoint_support": false
+        },
+        "scheduling": {
+          "mode_override": "dev_first",
+          "preferred_node_id": null,
+          "allowed_node_ids": [],
+          "excluded_node_ids": [],
+          "allow_preemption": true,
+          "preemptible": false,
+          "allow_wake_advisory": true,
+          "max_wait_ms": null,
+          "ttl_ms": 180000,
+          "grace_period_ms": 10000
+        },
+        "data_scope": {
+          "classification": "internal",
+          "allow_remote_node": true,
+          "allowed_zones": [],
+          "content_ref_ids": [
+            "synoe:run-20261230:task-42"
+          ]
+        },
+        "idempotency_key": "synoe-idem-codegen-0001",
+        "model_id": "qwen2.5-coder-7b-q4",
+        "checkpoint_interval_secs": null,
+        "kernel_run_id": "run-20261230-0042"
+      }
+    },
+    {
+      "id": "preview_readonly_request",
+      "def": "ComputeRequest",
+      "expected_http_status": 200,
+      "notes": "POST /v1/compute/preview must execute read-only with zero DB writes or reservations.",
+      "payload": {
+        "request_id": "synoe-prev-0001",
+        "project_id": "synoe",
+        "caller": "synoe",
+        "workload_type": "code_review",
+        "priority": "P2",
+        "resources": {
+          "min_vram_mib": 6144,
+          "preferred_vram_mib": 6144,
+          "gpu_count": 1,
+          "cpu_cores": 2,
+          "memory_mib": 4096,
+          "storage_mib": 0,
+          "exclusive_gpu": false,
+          "allow_cpu_fallback": false
+        },
+        "capabilities": {
+          "required_precision": [
+            "fp16"
+          ],
+          "required_backends": [
+            "ollama"
+          ],
+          "required_tags": [],
+          "required_capabilities": [],
+          "min_compute_capability": null,
+          "require_checkpoint_support": false
+        },
+        "scheduling": {
+          "mode_override": "auto_balanced",
+          "preferred_node_id": null,
+          "allowed_node_ids": [],
+          "excluded_node_ids": [],
+          "allow_preemption": false,
+          "preemptible": false,
+          "allow_wake_advisory": true,
+          "max_wait_ms": null,
+          "ttl_ms": 120000,
+          "grace_period_ms": 5000
+        },
+        "data_scope": {
+          "classification": "internal",
+          "allow_remote_node": true,
+          "allowed_zones": [],
+          "content_ref_ids": [
+            "synoe:preview:pr-101"
+          ]
+        },
+        "idempotency_key": null,
+        "model_id": "qwen2.5-coder-7b-q4",
+        "checkpoint_interval_secs": null,
+        "kernel_run_id": null
+      }
+    },
+    {
+      "id": "preview_readonly_response",
+      "def": "SchedulePreviewResponse",
+      "expected_http_status": 200,
+      "payload": {
+        "admitted": true,
+        "mode": "auto_balanced",
+        "side_effects": false,
+        "selected_node_id": "node-lan-01",
+        "selected_gpu_uuids": [
+          "GPU-00000000-0000-0000-0000-000000000001"
+        ],
+        "candidates": [
+          {
+            "node_id": "node-lan-01",
+            "gpu_uuids": [
+              "GPU-00000000-0000-0000-0000-000000000001"
+            ],
+            "total_score": 88,
+            "completion_time_score": 28,
+            "model_residency_score": 20,
+            "vram_headroom_score": 12,
+            "historical_perf_score": 8,
+            "node_health_score": 10,
+            "energy_cost_score": 6,
+            "network_cost_score": 4,
+            "reasons": [
+              "model already resident on node-lan-01"
+            ]
+          }
+        ],
+        "excluded": [
+          {
+            "node_id": "node-lan-03",
+            "gpu_uuid": "GPU-00000000-0000-0000-0000-000000000003",
+            "reason": "insufficient_vram",
+            "detail": "free VRAM 1024 MiB < required 6144 MiB"
+          }
+        ],
+        "estimated_wait_ms": 0,
+        "estimated_runtime_ms": 4200,
+        "requires_model_load": false,
+        "requires_preemption": false,
+        "preemption_plan": null,
+        "power_advisory": null,
+        "decision_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "rejection_reason": null
+      }
+    },
+    {
+      "id": "preview_rejected_insufficient_storage",
+      "def": "SchedulePreviewResponse",
+      "expected_http_status": 200,
+      "notes": "Exercises WaitReason::InsufficientStorage (\"insufficient_storage\") and non-null rejection_reason.",
+      "payload": {
+        "admitted": false,
+        "mode": "training_first",
+        "side_effects": false,
+        "selected_node_id": null,
+        "selected_gpu_uuids": [],
+        "candidates": [],
+        "excluded": [
+          {
+            "node_id": "node-lan-04",
+            "gpu_uuid": "GPU-00000000-0000-0000-0000-000000000004",
+            "reason": "insufficient_storage",
+            "detail": "diskless node lacks required 20480 MiB storage"
+          }
+        ],
+        "estimated_wait_ms": 0,
+        "estimated_runtime_ms": 0,
+        "requires_model_load": false,
+        "requires_preemption": false,
+        "preemption_plan": null,
+        "power_advisory": null,
+        "decision_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "rejection_reason": "insufficient_storage"
+      }
+    },
+    {
+      "id": "valid_compute_lease",
+      "def": "ComputeLease",
+      "expected_http_status": 201,
+      "payload": {
+        "lease_id": "lease-sms-0001",
+        "request_id": "sms-req-emb-0001",
+        "task_id": "sms-task-emb-0001",
+        "project_id": "sms",
+        "owner_id": "sms-worker-1",
+        "caller": "sms",
+        "node_id": "node-lan-02",
+        "gpu_uuids": [
+          "GPU-00000000-0000-0000-0000-000000000002"
+        ],
+        "resource_type": "gpu",
+        "cpu_cores": 2,
+        "memory_mib": 4096,
+        "reserved_vram_mib": 2048,
+        "priority": "P4",
+        "model_id": "bge-m3-fp16",
+        "created_at_ms": 1798600000000,
+        "expires_at_ms": 1798600300000,
+        "last_heartbeat_ms": 1798600000000,
+        "grace_deadline_ms": 1798600315000,
+        "preemptible": true,
+        "checkpoint_supported": true,
+        "generation": 12,
+        "fencing_token": 10042,
+        "state": "ACTIVE",
+        "worker_release_acked": false,
+        "worker_release_ack_at_ms": null,
+        "release_reason": null,
+        "idempotency_key": "sms-idem-emb-0001",
+        "kernel_run_id": null
+      }
+    },
+    {
+      "id": "sample_diskless_node_record",
+      "def": "NodeRecord",
+      "expected_http_status": 200,
+      "notes": "Missing telemetry fields MUST be null rather than fabricated 0.",
+      "payload": {
+        "node_id": "node-lan-04",
+        "hostname": "lan-worker-04",
+        "node_type": "gpu_worker",
+        "operating_system": "linux",
+        "state": "IDLE",
+        "cpu_model": "Ryzen 5 5600",
+        "cpu_cores": 6,
+        "cpu_threads": 12,
+        "cpu_usage_pct": null,
+        "memory_total_mib": 32768,
+        "memory_available_mib": 28672,
+        "network_status": "online",
+        "capabilities": [
+          "local-gpu",
+          "diskless",
+          "nfs_ro"
+        ],
+        "worker_version": "0.1.0-mock",
+        "last_heartbeat_ms": 1798600000000,
+        "resource_owner": null,
+        "enabled": true,
+        "maintenance_mode": false,
+        "power_controllable": true,
+        "idle_power_watts": null,
+        "max_power_watts": null,
+        "endpoint_id_ref": "lan-node-04",
+        "generation": 4,
+        "tags": [
+          "diskless",
+          "simulated"
+        ]
+      }
+    },
+    {
+      "id": "sample_8gb_gpu_record",
+      "def": "GpuRecord",
+      "expected_http_status": 200,
+      "notes": "Single 8GB physical GPU; never treat 7x8GB as contiguous 56GB.",
+      "payload": {
+        "gpu_id": "gpu-0",
+        "gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001",
+        "node_id": "node-lan-01",
+        "gpu_model": "RTX-8GB-SIM",
+        "architecture": "ampere",
+        "compute_capability": "8.6",
+        "driver_version": "sim-550",
+        "cuda_version": "12.4",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 0,
+        "vram_available_mib": 8192,
+        "reserved_vram_mib": 0,
+        "gpu_utilization_pct": null,
+        "memory_utilization_pct": null,
+        "temperature_celsius": null,
+        "power_draw_watts": null,
+        "power_limit_watts": null,
+        "supported_precision": [
+          "fp16",
+          "int4"
+        ],
+        "supported_backends": [
+          "cuda",
+          "ollama"
+        ],
+        "loaded_models": [
+          "qwen2.5-coder-7b-q4"
+        ],
+        "active_workloads": [],
+        "active_leases": [],
+        "state": "IDLE",
+        "generation": 1,
+        "last_heartbeat_ms": 1798600000000,
+        "health_score": 100
+      }
+    },
+    {
+      "id": "sample_power_advisory",
+      "def": "PowerAdvisory",
+      "expected_http_status": 200,
+      "payload": {
+        "action": "idle_power_off",
+        "node_id": "node-lan-07",
+        "reason": "node idle for 45m with zero active or grace-period leases",
+        "power_controllable": true,
+        "active_leases": 0,
+        "estimated_savings_watts": 65,
+        "recommended_only": true
+      }
+    },
+    {
+      "id": "error_fencing_token_stale",
+      "def": "ErrorResponse",
+      "expected_http_status": 409,
+      "payload": {
+        "ok": false,
+        "code": "fencing_token_stale",
+        "error": "expected generation=13 fencing_token=10045, got generation=12 fencing_token=10042",
+        "request_id": "sms-hb-stale-01",
+        "retryable": false
+      }
+    },
+    {
+      "id": "error_invalid_state_transition",
+      "def": "ErrorResponse",
+      "expected_http_status": 409,
+      "payload": {
+        "ok": false,
+        "code": "invalid_state_transition",
+        "error": "illegal transition from QUARANTINED to IDLE; must enter INITIALIZING with verified=true",
+        "request_id": "admin-state-01",
+        "retryable": false
+      }
+    },
+    {
+      "id": "error_quarantine_requires_verification",
+      "def": "ErrorResponse",
+      "expected_http_status": 409,
+      "payload": {
+        "ok": false,
+        "code": "quarantine_requires_verification",
+        "error": "cannot recover ERROR node to INITIALIZING without verified=true",
+        "request_id": "admin-state-02",
+        "retryable": false
+      }
+    },
+    {
+      "id": "error_priority_escalation_denied",
+      "def": "ErrorResponse",
+      "expected_http_status": 403,
+      "payload": {
+        "ok": false,
+        "code": "priority_escalation_denied",
+        "error": "caller 'sms' is not permitted to request priority P0",
+        "request_id": "sms-req-p0-denied",
+        "retryable": false
+      }
+    },
+    {
+      "id": "error_idempotency_conflict",
+      "def": "ErrorResponse",
+      "expected_http_status": 409,
+      "payload": {
+        "ok": false,
+        "code": "idempotency_conflict",
+        "error": "Idempotency-Key 'sms-idem-emb-0001' already bound to a different request digest",
+        "request_id": "sms-req-emb-conflict",
+        "retryable": false
+      }
+    },
+    {
+      "id": "error_rust_domain_response",
+      "def": "ErrorResponse",
+      "expected_http_status": 409,
+      "notes": "Matches pure Rust axon_core::compute::ComputeError::to_error_response() wire JSON.",
+      "payload": {
+        "ok": false,
+        "code": "fencing_token_stale",
+        "error": "fencing token stale for lease lease-sms-0001: expected gen=13/token=10045, got gen=12/token=10042",
+        "http_status": 409
+      }
+    },
+    {
+      "id": "v101_sms_embedding_request",
+      "def": "ComputeRequest",
+      "since": "v1.0.1",
+      "expected_http_status": 201,
+      "notes": "V1.0.1 ComputeRequest with optional business-binding fields.",
+      "payload": {
+        "request_id": "sms-req-v101-0001",
+        "project_id": "sms",
+        "caller": "sms",
+        "workload_type": "embedding",
+        "priority": "P4",
+        "resources": {
+          "min_vram_mib": 2048,
+          "preferred_vram_mib": 4096,
+          "gpu_count": 1,
+          "cpu_cores": 2,
+          "memory_mib": 4096,
+          "storage_mib": 512,
+          "exclusive_gpu": false,
+          "allow_cpu_fallback": true
+        },
+        "capabilities": {
+          "required_precision": [
+            "fp16"
+          ],
+          "required_backends": [
+            "cuda"
+          ],
+          "required_tags": [],
+          "required_capabilities": [],
+          "min_compute_capability": null,
+          "require_checkpoint_support": true
+        },
+        "scheduling": {
+          "mode_override": "knowledge_build",
+          "preferred_node_id": null,
+          "allowed_node_ids": [],
+          "excluded_node_ids": [],
+          "allow_preemption": false,
+          "preemptible": true,
+          "allow_wake_advisory": false,
+          "max_wait_ms": null,
+          "ttl_ms": 300000,
+          "grace_period_ms": 15000
+        },
+        "data_scope": {
+          "classification": "internal",
+          "allow_remote_node": true,
+          "allowed_zones": [],
+          "content_ref_ids": [
+            "sms:synth:batch-v101-001"
+          ]
+        },
+        "idempotency_key": "sms-idem-v101-0001",
+        "model_id": "bge-m3-fp16",
+        "checkpoint_interval_secs": 30,
+        "kernel_run_id": null,
+        "work_id": "work-synth-0001",
+        "attempt_id": "attempt-synth-0001-a1",
+        "input_version": "in-v2",
+        "model_version": "bge-m3-fp16@2026.12",
+        "chunk_range": "0..64",
+        "input_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "parent_job_id": null,
+        "checkpoint_ref": null
+      }
+    },
+    {
+      "id": "v101_compute_job_record",
+      "def": "ComputeJobRecord",
+      "since": "v1.0.1",
+      "expected_http_status": 200,
+      "payload": {
+        "job_id": "job-synth-0001",
+        "request_id": "sms-req-v101-0001",
+        "project_id": "sms",
+        "caller": "sms",
+        "workload_type": "embedding",
+        "priority": "P4",
+        "requested_priority": "P4",
+        "effective_priority": "P4",
+        "state": "RUNNING",
+        "wait_reason": null,
+        "lease_id": "lease-synth-large-0001",
+        "node_id": "node-sim-01",
+        "gpu_uuids": [
+          "GPU-SIM-00000000-0000-0000-0000-000000000001"
+        ],
+        "model_id": "bge-m3-fp16",
+        "progress_pct": 50,
+        "estimated_remaining_ms": 15000,
+        "created_at_ms": 1798600000000,
+        "updated_at_ms": 1798600005000,
+        "started_at_ms": 1798600000100,
+        "completed_at_ms": null,
+        "error_code": null,
+        "error_message": null,
+        "kernel_run_id": null,
+        "work_id": "work-synth-0001",
+        "attempt_id": "attempt-synth-0001-a1",
+        "checkpoint_ref": "ckpt://synth/work-synth-0001/chunk-32",
+        "parent_job_id": null,
+        "latest_receipt_id": "rcpt-synth-0001",
+        "preempt_round": 0
+      }
+    },
+    {
+      "id": "v101_compute_lease_large_fencing",
+      "def": "ComputeLease",
+      "since": "v1.0.1",
+      "expected_http_status": 201,
+      "notes": "Exercises lossless u64 fencing_token > 2^53 (9007199254740993) and V1.0.1 drain fields.",
+      "payload": {
+        "lease_id": "lease-synth-large-0001",
+        "request_id": "sms-req-v101-0001",
+        "task_id": "job-synth-0001",
+        "project_id": "sms",
+        "owner_id": "sms-sim-worker-1",
+        "caller": "sms",
+        "node_id": "node-sim-01",
+        "gpu_uuids": [
+          "GPU-SIM-00000000-0000-0000-0000-000000000001"
+        ],
+        "resource_type": "gpu",
+        "cpu_cores": 2,
+        "memory_mib": 4096,
+        "reserved_vram_mib": 2048,
+        "priority": "P4",
+        "model_id": "bge-m3-fp16",
+        "created_at_ms": 1798600000000,
+        "expires_at_ms": 1798600300000,
+        "last_heartbeat_ms": 1798600005000,
+        "grace_deadline_ms": 1798600315000,
+        "preemptible": true,
+        "checkpoint_supported": true,
+        "generation": 9007199254740995,
+        "fencing_token": 9007199254740993,
+        "state": "ACTIVE",
+        "worker_release_acked": false,
+        "worker_release_ack_at_ms": null,
+        "release_reason": null,
+        "idempotency_key": "sms-idem-v101-0001",
+        "kernel_run_id": null,
+        "preempt_round": 0,
+        "drain_requested_at_ms": null,
+        "drain_deadline_ms": null,
+        "checkpoint_ref": "ckpt://synth/work-synth-0001/chunk-32",
+        "drain_advisory": null
+      }
+    },
+    {
+      "id": "v101_job_submit_dispatched_response",
+      "def": "JobSubmitResponse",
+      "since": "v1.0.1",
+      "expected_http_status": 201,
+      "payload": {
+        "ok": true,
+        "outcome": "dispatched",
+        "job": {
+          "job_id": "job-synth-0001",
+          "request_id": "sms-req-v101-0001",
+          "project_id": "sms",
+          "caller": "sms",
+          "workload_type": "embedding",
+          "priority": "P4",
+          "requested_priority": "P4",
+          "effective_priority": "P4",
+          "state": "RUNNING",
+          "wait_reason": null,
+          "lease_id": "lease-synth-large-0001",
+          "node_id": "node-sim-01",
+          "gpu_uuids": [
+            "GPU-SIM-00000000-0000-0000-0000-000000000001"
+          ],
+          "model_id": "bge-m3-fp16",
+          "progress_pct": 0,
+          "estimated_remaining_ms": 30000,
+          "created_at_ms": 1798600000000,
+          "updated_at_ms": 1798600000100,
+          "started_at_ms": 1798600000100,
+          "completed_at_ms": null,
+          "error_code": null,
+          "error_message": null,
+          "kernel_run_id": null,
+          "work_id": "work-synth-0001",
+          "attempt_id": "attempt-synth-0001-a1",
+          "checkpoint_ref": null,
+          "parent_job_id": null,
+          "latest_receipt_id": null,
+          "preempt_round": 0
+        },
+        "lease": {
+          "lease_id": "lease-synth-large-0001",
+          "request_id": "sms-req-v101-0001",
+          "task_id": "job-synth-0001",
+          "project_id": "sms",
+          "owner_id": "sms-sim-worker-1",
+          "caller": "sms",
+          "node_id": "node-sim-01",
+          "gpu_uuids": [
+            "GPU-SIM-00000000-0000-0000-0000-000000000001"
+          ],
+          "resource_type": "gpu",
+          "cpu_cores": 2,
+          "memory_mib": 4096,
+          "reserved_vram_mib": 2048,
+          "priority": "P4",
+          "model_id": "bge-m3-fp16",
+          "created_at_ms": 1798600000000,
+          "expires_at_ms": 1798600300000,
+          "last_heartbeat_ms": 1798600000000,
+          "grace_deadline_ms": 1798600315000,
+          "preemptible": true,
+          "checkpoint_supported": true,
+          "generation": 9007199254740995,
+          "fencing_token": 9007199254740993,
+          "state": "ACTIVE",
+          "worker_release_acked": false,
+          "worker_release_ack_at_ms": null,
+          "release_reason": null,
+          "idempotency_key": "sms-idem-v101-0001",
+          "kernel_run_id": null,
+          "preempt_round": 0,
+          "drain_requested_at_ms": null,
+          "drain_deadline_ms": null,
+          "checkpoint_ref": null,
+          "drain_advisory": null
+        },
+        "preview": null,
+        "replayed": false,
+        "protocol_version": "v1.0.1"
+      }
+    },
+    {
+      "id": "v101_job_submit_queued_response",
+      "def": "JobSubmitResponse",
+      "since": "v1.0.1",
+      "expected_http_status": 202,
+      "notes": "202 queued MUST have lease=null (or omitted); caller MUST NOT start compute.",
+      "payload": {
+        "ok": true,
+        "outcome": "queued",
+        "job": {
+          "job_id": "job-synth-0002",
+          "request_id": "sms-req-v101-0002",
+          "project_id": "sms",
+          "caller": "sms",
+          "workload_type": "embedding",
+          "priority": "P4",
+          "requested_priority": "P4",
+          "effective_priority": "P4",
+          "state": "QUEUED",
+          "wait_reason": "resource_reserved",
+          "lease_id": null,
+          "node_id": null,
+          "gpu_uuids": [],
+          "model_id": "bge-m3-fp16",
+          "progress_pct": null,
+          "estimated_remaining_ms": null,
+          "created_at_ms": 1798600001000,
+          "updated_at_ms": 1798600001000,
+          "started_at_ms": null,
+          "completed_at_ms": null,
+          "error_code": null,
+          "error_message": null,
+          "kernel_run_id": null,
+          "work_id": "work-synth-0002",
+          "attempt_id": "attempt-synth-0002-a1",
+          "checkpoint_ref": null,
+          "parent_job_id": null,
+          "latest_receipt_id": null,
+          "preempt_round": 0
+        },
+        "lease": null,
+        "preview": null,
+        "replayed": false,
+        "protocol_version": "v1.0.1"
+      }
+    },
+    {
+      "id": "v101_job_query_response",
+      "def": "JobQueryResponse",
+      "since": "v1.0.1",
+      "expected_http_status": 200,
+      "payload": {
+        "ok": true,
+        "job": {
+          "job_id": "job-synth-0001",
+          "request_id": "sms-req-v101-0001",
+          "project_id": "sms",
+          "caller": "sms",
+          "workload_type": "embedding",
+          "priority": "P4",
+          "requested_priority": "P4",
+          "effective_priority": "P4",
+          "state": "RUNNING",
+          "wait_reason": null,
+          "lease_id": "lease-synth-large-0001",
+          "node_id": "node-sim-01",
+          "gpu_uuids": [
+            "GPU-SIM-00000000-0000-0000-0000-000000000001"
+          ],
+          "model_id": "bge-m3-fp16",
+          "progress_pct": 50,
+          "estimated_remaining_ms": 15000,
+          "created_at_ms": 1798600000000,
+          "updated_at_ms": 1798600005000,
+          "started_at_ms": 1798600000100,
+          "completed_at_ms": null,
+          "error_code": null,
+          "error_message": null,
+          "kernel_run_id": null,
+          "work_id": "work-synth-0001",
+          "attempt_id": "attempt-synth-0001-a1",
+          "checkpoint_ref": "ckpt://synth/work-synth-0001/chunk-32",
+          "parent_job_id": null,
+          "latest_receipt_id": "rcpt-synth-0001",
+          "preempt_round": 0
+        },
+        "lease": {
+          "lease_id": "lease-synth-large-0001",
+          "request_id": "sms-req-v101-0001",
+          "task_id": "job-synth-0001",
+          "project_id": "sms",
+          "owner_id": "sms-sim-worker-1",
+          "caller": "sms",
+          "node_id": "node-sim-01",
+          "gpu_uuids": [
+            "GPU-SIM-00000000-0000-0000-0000-000000000001"
+          ],
+          "resource_type": "gpu",
+          "cpu_cores": 2,
+          "memory_mib": 4096,
+          "reserved_vram_mib": 2048,
+          "priority": "P4",
+          "model_id": "bge-m3-fp16",
+          "created_at_ms": 1798600000000,
+          "expires_at_ms": 1798600300000,
+          "last_heartbeat_ms": 1798600005000,
+          "grace_deadline_ms": 1798600315000,
+          "preemptible": true,
+          "checkpoint_supported": true,
+          "generation": 9007199254740995,
+          "fencing_token": 9007199254740993,
+          "state": "ACTIVE",
+          "worker_release_acked": false,
+          "worker_release_ack_at_ms": null,
+          "release_reason": null,
+          "idempotency_key": "sms-idem-v101-0001",
+          "kernel_run_id": null,
+          "preempt_round": 0,
+          "drain_requested_at_ms": null,
+          "drain_deadline_ms": null,
+          "checkpoint_ref": "ckpt://synth/work-synth-0001/chunk-32",
+          "drain_advisory": null
+        },
+        "receipts": [],
+        "protocol_version": "v1.0.1"
+      }
+    },
+    {
+      "id": "v101_receipt_request",
+      "def": "ComputeReceiptRequest",
+      "since": "v1.0.1",
+      "expected_http_status": 200,
+      "payload": {
+        "job_id": "job-synth-0001",
+        "lease_id": "lease-synth-large-0001",
+        "generation": 9007199254740995,
+        "fencing_token": 9007199254740993,
+        "work_id": "work-synth-0001",
+        "attempt_id": "attempt-synth-0001-a1",
+        "receipt_id": "rcpt-synth-0001",
+        "chunk_id": "chunk-000-031",
+        "input_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "result_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "model_version": "bge-m3-fp16@2026.12",
+        "manifest_digest": "3333333333333333333333333333333333333333333333333333333333333333",
+        "result_ref": "vec://synth/work-synth-0001/chunk-000-031",
+        "checkpoint_ref": "ckpt://synth/work-synth-0001/chunk-32",
+        "idempotency_key": "sms-rcpt-idem-0001"
+      }
+    },
+    {
+      "id": "v101_receipt_record",
+      "def": "ComputeReceiptRecord",
+      "since": "v1.0.1",
+      "expected_http_status": 200,
+      "payload": {
+        "receipt_id": "rcpt-synth-0001",
+        "job_id": "job-synth-0001",
+        "lease_id": "lease-synth-large-0001",
+        "generation": 9007199254740995,
+        "fencing_token": 9007199254740993,
+        "caller": "sms",
+        "project_id": "sms",
+        "work_id": "work-synth-0001",
+        "attempt_id": "attempt-synth-0001-a1",
+        "chunk_id": "chunk-000-031",
+        "input_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "result_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "model_version": "bge-m3-fp16@2026.12",
+        "manifest_digest": "3333333333333333333333333333333333333333333333333333333333333333",
+        "result_ref": "vec://synth/work-synth-0001/chunk-000-031",
+        "checkpoint_ref": "ckpt://synth/work-synth-0001/chunk-32",
+        "verdict": "ACCEPTED",
+        "accepted_at_ms": 1798600004000,
+        "payload_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+      }
+    },
+    {
+      "id": "v101_receipt_submit_response",
+      "def": "ReceiptSubmitResponse",
+      "since": "v1.0.1",
+      "expected_http_status": 200,
+      "payload": {
+        "ok": true,
+        "receipt": {
+          "receipt_id": "rcpt-synth-0001",
+          "job_id": "job-synth-0001",
+          "lease_id": "lease-synth-large-0001",
+          "generation": 9007199254740995,
+          "fencing_token": 9007199254740993,
+          "caller": "sms",
+          "project_id": "sms",
+          "work_id": "work-synth-0001",
+          "attempt_id": "attempt-synth-0001-a1",
+          "chunk_id": "chunk-000-031",
+          "input_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+          "result_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+          "model_version": "bge-m3-fp16@2026.12",
+          "manifest_digest": "3333333333333333333333333333333333333333333333333333333333333333",
+          "result_ref": "vec://synth/work-synth-0001/chunk-000-031",
+          "checkpoint_ref": "ckpt://synth/work-synth-0001/chunk-32",
+          "verdict": "ACCEPTED",
+          "accepted_at_ms": 1798600004000,
+          "payload_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "replayed": false,
+        "protocol_version": "v1.0.1"
+      }
+    },
+    {
+      "id": "v101_cancel_job_request_bound",
+      "def": "CancelJobRequest",
+      "since": "v1.0.1",
+      "expected_http_status": 200,
+      "payload": {
+        "reason": "caller_cancelled_bound_job",
+        "lease_id": "lease-synth-large-0001",
+        "generation": 9007199254740995,
+        "fencing_token": 9007199254740993,
+        "idempotency_key": "sms-cancel-idem-0001"
+      }
+    },
+    {
+      "id": "v101_cancel_job_response_releasing",
+      "def": "CancelJobResponse",
+      "since": "v1.0.1",
+      "expected_http_status": 200,
+      "notes": "Bound cancel MUST NOT report gpu_released=true until worker release/preempt-ack is verified.",
+      "payload": {
+        "ok": true,
+        "job": {
+          "job_id": "job-synth-0001",
+          "request_id": "sms-req-v101-0001",
+          "project_id": "sms",
+          "caller": "sms",
+          "workload_type": "embedding",
+          "priority": "P4",
+          "requested_priority": "P4",
+          "effective_priority": "P4",
+          "state": "CANCELLED",
+          "wait_reason": null,
+          "lease_id": "lease-synth-large-0001",
+          "node_id": "node-sim-01",
+          "gpu_uuids": [
+            "GPU-SIM-00000000-0000-0000-0000-000000000001"
+          ],
+          "model_id": "bge-m3-fp16",
+          "progress_pct": 50,
+          "estimated_remaining_ms": null,
+          "created_at_ms": 1798600000000,
+          "updated_at_ms": 1798600006000,
+          "started_at_ms": 1798600000100,
+          "completed_at_ms": 1798600006000,
+          "error_code": null,
+          "error_message": null,
+          "kernel_run_id": null,
+          "work_id": "work-synth-0001",
+          "attempt_id": "attempt-synth-0001-a1",
+          "checkpoint_ref": "ckpt://synth/work-synth-0001/chunk-32",
+          "parent_job_id": null,
+          "latest_receipt_id": "rcpt-synth-0001",
+          "preempt_round": 0
+        },
+        "lease": {
+          "lease_id": "lease-synth-large-0001",
+          "request_id": "sms-req-v101-0001",
+          "task_id": "job-synth-0001",
+          "project_id": "sms",
+          "owner_id": "sms-sim-worker-1",
+          "caller": "sms",
+          "node_id": "node-sim-01",
+          "gpu_uuids": [
+            "GPU-SIM-00000000-0000-0000-0000-000000000001"
+          ],
+          "resource_type": "gpu",
+          "cpu_cores": 2,
+          "memory_mib": 4096,
+          "reserved_vram_mib": 2048,
+          "priority": "P4",
+          "model_id": "bge-m3-fp16",
+          "created_at_ms": 1798600000000,
+          "expires_at_ms": 1798600300000,
+          "last_heartbeat_ms": 1798600005000,
+          "grace_deadline_ms": 1798600315000,
+          "preemptible": true,
+          "checkpoint_supported": true,
+          "generation": 9007199254740995,
+          "fencing_token": 9007199254740993,
+          "state": "RELEASING",
+          "worker_release_acked": false,
+          "worker_release_ack_at_ms": null,
+          "release_reason": "caller_cancelled_bound_job",
+          "idempotency_key": "sms-idem-v101-0001",
+          "kernel_run_id": null,
+          "preempt_round": 0,
+          "drain_requested_at_ms": null,
+          "drain_deadline_ms": null,
+          "checkpoint_ref": "ckpt://synth/work-synth-0001/chunk-32",
+          "drain_advisory": null
+        },
+        "already_terminal": false,
+        "gpu_released": false,
+        "release_required": true,
+        "protocol_version": "v1.0.1"
+      }
+    },
+    {
+      "id": "v101_cancel_job_response_already_terminal",
+      "def": "CancelJobResponse",
+      "since": "v1.0.1",
+      "expected_http_status": 200,
+      "payload": {
+        "ok": true,
+        "job": {
+          "job_id": "job-synth-0001",
+          "request_id": "sms-req-v101-0001",
+          "project_id": "sms",
+          "caller": "sms",
+          "workload_type": "embedding",
+          "priority": "P4",
+          "requested_priority": "P4",
+          "effective_priority": "P4",
+          "state": "CANCELLED",
+          "wait_reason": null,
+          "lease_id": "lease-synth-large-0001",
+          "node_id": "node-sim-01",
+          "gpu_uuids": [
+            "GPU-SIM-00000000-0000-0000-0000-000000000001"
+          ],
+          "model_id": "bge-m3-fp16",
+          "progress_pct": 50,
+          "estimated_remaining_ms": null,
+          "created_at_ms": 1798600000000,
+          "updated_at_ms": 1798600006000,
+          "started_at_ms": 1798600000100,
+          "completed_at_ms": 1798600006000,
+          "error_code": null,
+          "error_message": null,
+          "kernel_run_id": null,
+          "work_id": "work-synth-0001",
+          "attempt_id": "attempt-synth-0001-a1",
+          "checkpoint_ref": "ckpt://synth/work-synth-0001/chunk-32",
+          "parent_job_id": null,
+          "latest_receipt_id": "rcpt-synth-0001",
+          "preempt_round": 0
+        },
+        "lease": null,
+        "already_terminal": true,
+        "gpu_released": false,
+        "release_required": true,
+        "protocol_version": "v1.0.1"
+      }
+    },
+    {
+      "id": "v101_lease_heartbeat_request",
+      "def": "LeaseHeartbeatRequest",
+      "since": "v1.0.1",
+      "expected_http_status": 200,
+      "payload": {
+        "generation": 9007199254740995,
+        "fencing_token": 9007199254740993,
+        "extend_ttl_ms": 60000,
+        "job_id": "job-synth-0001",
+        "project_id": "sms"
+      }
+    },
+    {
+      "id": "v101_lease_heartbeat_response_draining",
+      "def": "LeaseHeartbeatResponse",
+      "since": "v1.0.1",
+      "expected_http_status": 200,
+      "payload": {
+        "ok": true,
+        "lease": {
+          "lease_id": "lease-synth-large-0001",
+          "request_id": "sms-req-v101-0001",
+          "task_id": "job-synth-0001",
+          "project_id": "sms",
+          "owner_id": "sms-sim-worker-1",
+          "caller": "sms",
+          "node_id": "node-sim-01",
+          "gpu_uuids": [
+            "GPU-SIM-00000000-0000-0000-0000-000000000001"
+          ],
+          "resource_type": "gpu",
+          "cpu_cores": 2,
+          "memory_mib": 4096,
+          "reserved_vram_mib": 2048,
+          "priority": "P4",
+          "model_id": "bge-m3-fp16",
+          "created_at_ms": 1798600000000,
+          "expires_at_ms": 1798600300000,
+          "last_heartbeat_ms": 1798600010000,
+          "grace_deadline_ms": 1798600015000,
+          "preemptible": true,
+          "checkpoint_supported": true,
+          "generation": 9007199254740996,
+          "fencing_token": 9007199254740993,
+          "state": "PREEMPT_REQUESTED",
+          "worker_release_acked": false,
+          "worker_release_ack_at_ms": null,
+          "release_reason": "higher_priority_preemption",
+          "idempotency_key": "sms-idem-v101-0001",
+          "kernel_run_id": null,
+          "preempt_round": 2,
+          "drain_requested_at_ms": 1798600010000,
+          "drain_deadline_ms": 1798600015000,
+          "checkpoint_ref": "ckpt://synth/work-synth-0001/chunk-32",
+          "drain_advisory": "stop new batches within 1s; checkpoint and preempt-ack within 5s"
+        },
+        "drain_requested": true,
+        "preempt_round": 2,
+        "drain_deadline_ms": 1798600015000,
+        "drain_advisory": "stop new batches within 1s; checkpoint and preempt-ack within 5s",
+        "protocol_version": "v1.0.1"
+      }
+    },
+    {
+      "id": "v101_lease_release_request",
+      "def": "LeaseReleaseRequest",
+      "since": "v1.0.1",
+      "expected_http_status": 200,
+      "payload": {
+        "generation": 9007199254740995,
+        "fencing_token": 9007199254740993,
+        "reason": "completed_cleanly",
+        "checkpoint_ref": "ckpt://synth/work-synth-0001/chunk-64",
+        "device_release_verified": true,
+        "job_id": "job-synth-0001",
+        "project_id": "sms",
+        "idempotency_key": "sms-rel-idem-0001"
+      }
+    },
+    {
+      "id": "v101_preempt_ack_request",
+      "def": "PreemptAckRequest",
+      "since": "v1.0.1",
+      "expected_http_status": 200,
+      "payload": {
+        "generation": 9007199254740996,
+        "fencing_token": 9007199254740993,
+        "preempt_round": 2,
+        "checkpoint_ref": "ckpt://synth/work-synth-0001/chunk-32",
+        "reason": "worker_preempt_checkpoint_ack",
+        "device_release_verified": true,
+        "job_id": "job-synth-0001",
+        "project_id": "sms",
+        "idempotency_key": "sms-pack-idem-0001"
+      }
+    },
+    {
+      "id": "v101_error_job_not_found",
+      "def": "ErrorResponse",
+      "since": "v1.0.1",
+      "expected_http_status": 404,
+      "payload": {
+        "ok": false,
+        "code": "job_not_found",
+        "error": "job not found: job-does-not-exist",
+        "request_id": "sms-query-404-01",
+        "retryable": false
+      }
+    },
+    {
+      "id": "v101_error_service_unavailable",
+      "def": "ErrorResponse",
+      "since": "v1.0.1",
+      "expected_http_status": 503,
+      "payload": {
+        "ok": false,
+        "code": "service_unavailable",
+        "error": "compute scheduler temporarily unavailable; retry with backoff and reconcile unknowns",
+        "request_id": "sms-submit-503-01",
+        "retryable": true
+      }
+    },
+    {
+      "id": "r2_release_request_with_evidence",
+      "def": "LeaseReleaseRequest",
+      "since": "v1.0.1-r2",
+      "expected_http_status": 200,
+      "notes": "Valid R2 release carrying WorkerStopEvidence.",
+      "payload": {
+        "generation": 9007199254740995,
+        "fencing_token": 9007199254740993,
+        "reason": "completed_cleanly",
+        "checkpoint_ref": "ckpt://synth/work-synth-0001/chunk-64",
+        "release_evidence": {
+          "worker_stopped": true,
+          "stopped_at_ms": 1798600010500,
+          "last_valid_exec_at_ms": 1798600010200,
+          "worker_ack_at_ms": 1798600010800,
+          "evidence_id": "ev-synth-rel-0001",
+          "evidence_timestamp_ms": 1798600010800,
+          "checkpoint_ref": "ckpt://synth/work-synth-0001/chunk-64",
+          "source": "sim_worker"
+        },
+        "job_id": "job-synth-0001",
+        "project_id": "sms"
+      }
+    },
+    {
+      "id": "r2_error_missing_release_evidence",
+      "def": "ErrorResponse",
+      "since": "v1.0.1-r2",
+      "expected_http_status": 409,
+      "notes": "Default-deny: omitting release_evidence (even with deprecated device_release_verified=true) returns 409 quarantine_requires_verification.",
+      "payload": {
+        "ok": false,
+        "code": "quarantine_requires_verification",
+        "error": "device release unverified (MISSING_EVIDENCE): missing WorkerStopEvidence; GPU quarantined",
+        "request_id": "sms-rel-missing-ev-01",
+        "retryable": false
+      }
+    },
+    {
+      "id": "r2_error_conflict_release_evidence",
+      "def": "ErrorResponse",
+      "since": "v1.0.1-r2",
+      "expected_http_status": 409,
+      "notes": "Worker claims stopped=true but device verifier observes occupied/residual VRAM -> CONFLICT_EVIDENCE.",
+      "payload": {
+        "ok": false,
+        "code": "quarantine_requires_verification",
+        "error": "device release unverified (CONFLICT_EVIDENCE): worker_stopped=true conflicts with residual_vram_mib=4096",
+        "request_id": "sms-rel-conflict-ev-01",
+        "retryable": false
+      }
+    },
+    {
+      "id": "r2_device_verification_verified",
+      "def": "DeviceVerificationRecord",
+      "since": "v1.0.1-r2",
+      "expected_http_status": 200,
+      "payload": {
+        "verification_id": "ver-synth-0001",
+        "lease_id": "lease-synth-0001",
+        "job_id": "job-synth-0001",
+        "node_id": "node-compat-01",
+        "gpu_uuids": [
+          "GPU-compat-01"
+        ],
+        "verifier_mode": "simulated",
+        "status": "VERIFIED_RELEASED",
+        "verified": true,
+        "worker_stop_confirmed": true,
+        "device_free_confirmed": true,
+        "client_claimed_verified": null,
+        "evidence_id": "ev-synth-rel-0001",
+        "failure_reason": null,
+        "conflict_detail": null,
+        "verified_at_ms": 1798600011000
+      }
+    },
+    {
+      "id": "r2_device_verification_real_gpu_stub_rejected",
+      "def": "DeviceVerificationRecord",
+      "since": "v1.0.1-r2",
+      "expected_http_status": 409,
+      "notes": "RealGpuProbeStubVerifier MUST default-deny until real hardware probes are implemented.",
+      "payload": {
+        "verification_id": "ver-synth-stub-0002",
+        "lease_id": null,
+        "job_id": null,
+        "node_id": "node-compat-01",
+        "gpu_uuids": [
+          "GPU-compat-01"
+        ],
+        "verifier_mode": "real_gpu_probe_stub",
+        "status": "UNVERIFIED_REAL_GPU_PROBE_PENDING",
+        "verified": false,
+        "worker_stop_confirmed": false,
+        "device_free_confirmed": false,
+        "client_claimed_verified": true,
+        "evidence_id": null,
+        "failure_reason": "real GPU probe verifier is not implemented in offline mode",
+        "conflict_detail": null,
+        "verified_at_ms": 1798600012000
+      }
+    },
+    {
+      "id": "r2_gpu_recovery_request",
+      "def": "GpuRecoveryRequest",
+      "since": "v1.0.1-r2",
+      "expected_http_status": 200,
+      "payload": {
+        "verified": true,
+        "reason": "operator_verified_simulated_reset",
+        "operator": "admin-verifier",
+        "verifier_mode": "simulated"
+      }
+    },
+    {
+      "id": "r2_gpu_recovery_record",
+      "def": "GpuRecoveryRecord",
+      "since": "v1.0.1-r2",
+      "expected_http_status": 200,
+      "payload": {
+        "recovery_id": "rec-synth-0001",
+        "gpu_uuid": "GPU-compat-01",
+        "node_id": "node-compat-01",
+        "from_state": "QUARANTINED",
+        "to_state": "IDLE",
+        "verified": true,
+        "idempotent_noop": false,
+        "operator": "admin-verifier",
+        "reason": "operator_verified_simulated_reset",
+        "verification_id": "ver-synth-0001",
+        "stale_leases_revoked": [
+          "lease-stale-0001"
+        ],
+        "verified_at_ms": 1798600020000
+      }
+    },
+    {
+      "id": "r2_gpu_recovery_record_idempotent_noop",
+      "def": "GpuRecoveryRecord",
+      "since": "v1.0.1-r2",
+      "expected_http_status": 200,
+      "payload": {
+        "recovery_id": "rec-synth-0002",
+        "gpu_uuid": "GPU-compat-01",
+        "node_id": "node-compat-01",
+        "from_state": "IDLE",
+        "to_state": "IDLE",
+        "verified": true,
+        "idempotent_noop": true,
+        "operator": "admin-verifier",
+        "reason": "repeat_recovery_probe",
+        "verification_id": "ver-synth-0003",
+        "stale_leases_revoked": [],
+        "verified_at_ms": 1798600021000
+      }
+    },
+    {
+      "id": "r2_timeline_event_record",
+      "def": "TimelineEventRecord",
+      "since": "v1.0.1-r2",
+      "expected_http_status": 200,
+      "payload": {
+        "event_id": 1,
+        "event_type": "WORKER_STOPPED_NEW_BATCH",
+        "timestamp_ms": 1798600010500,
+        "job_id": "job-synth-0001",
+        "lease_id": "lease-synth-0001",
+        "gpu_uuid": "GPU-compat-01",
+        "node_id": "node-compat-01",
+        "detail": {
+          "delta_from_preempt_ms": 500,
+          "evidence_id": "ev-synth-rel-0001"
+        }
+      }
+    },
+    {
+      "id": "r2_ledger_case_evidence",
+      "def": "LedgerCaseEvidence",
+      "since": "v1.0.1-r2",
+      "expected_http_status": 200,
+      "payload": {
+        "run_id": "run1-fresh",
+        "round_id": "run1-fresh",
+        "case_id": "C01",
+        "instance_id": "inst-c01-0001",
+        "seed": 10101,
+        "job_id": "job-synth-0001",
+        "lease_id": "lease-synth-0001",
+        "generation": 1,
+        "fencing_token": 1,
+        "receipt_id": "rcpt-synth-0001",
+        "jobs": [],
+        "leases": [],
+        "receipts": [],
+        "resource_claims_count": 0,
+        "device_verifications": [],
+        "gpu_recoveries": [],
+        "idempotency_hit_count": 0,
+        "receipt_accepted_count": 1,
+        "receipt_rejected_count": 0,
+        "vram_reconciliation": [],
+        "timeline_events": [],
+        "invariants": {
+          "checks_executed": 5,
+          "status": "PASS",
+          "violations": []
+        }
+      }
+    },
+    {
+      "id": "r3_sms_single_chunk_request",
+      "def": "ComputeRequest",
+      "since": "v1.0.1-r3",
+      "expected_http_status": 201,
+      "notes": "Valid R3 SMS single-chunk request with all 6 mandatory identity fields + target_store.",
+      "payload": {
+        "request_id": "sms-r3-req-single-01",
+        "project_id": "sms",
+        "caller": "sms",
+        "workload_type": "embedding",
+        "priority": "P4",
+        "resources": {
+          "min_vram_mib": 2048,
+          "preferred_vram_mib": 2048,
+          "gpu_count": 1,
+          "cpu_cores": 2,
+          "memory_mib": 2048,
+          "storage_mib": 0,
+          "exclusive_gpu": true,
+          "allow_cpu_fallback": false
+        },
+        "capabilities": {
+          "required_precision": [],
+          "required_backends": [],
+          "required_tags": [],
+          "required_capabilities": [],
+          "min_compute_capability": null,
+          "require_checkpoint_support": false
+        },
+        "scheduling": {
+          "mode_override": null,
+          "preferred_node_id": null,
+          "allowed_node_ids": [],
+          "excluded_node_ids": [],
+          "allow_preemption": false,
+          "preemptible": true,
+          "allow_wake_advisory": false,
+          "max_wait_ms": null,
+          "ttl_ms": 60000,
+          "grace_period_ms": 5000
+        },
+        "data_scope": {
+          "classification": "internal",
+          "allow_remote_node": true,
+          "allowed_zones": [],
+          "content_ref_ids": [
+            "sms:synth:r3-single"
+          ]
+        },
+        "idempotency_key": "sms-r3-idem-single-01",
+        "model_id": "bge-m3-embed",
+        "checkpoint_interval_secs": 30,
+        "kernel_run_id": null,
+        "work_id": "work-r3-single-01",
+        "attempt_id": "att-r3-single-01-a1",
+        "input_version": "in-v3",
+        "model_version": "bge-m3-embed@r3",
+        "chunk_range": "chunk-0",
+        "input_digest": "f1802a68660eb823b8bc62f2ed58d4a25000a765e564604119c59965d3921174",
+        "parent_job_id": null,
+        "checkpoint_ref": null,
+        "chunk_digests": null,
+        "batch_digest_algo": null,
+        "target_store": "vec-temp-sms-r3"
+      }
+    },
+    {
+      "id": "r3_sms_multi_chunk_request",
+      "def": "ComputeRequest",
+      "since": "v1.0.1-r3",
+      "expected_http_status": 201,
+      "notes": "Valid R3 SMS multi-chunk request with immutable chunk_digests and sha256-chunk-map-v1 batch input_digest.",
+      "payload": {
+        "request_id": "sms-r3-req-multi-01",
+        "project_id": "sms",
+        "caller": "sms",
+        "workload_type": "embedding",
+        "priority": "P4",
+        "resources": {
+          "min_vram_mib": 2048,
+          "preferred_vram_mib": 2048,
+          "gpu_count": 1,
+          "cpu_cores": 2,
+          "memory_mib": 2048,
+          "storage_mib": 0,
+          "exclusive_gpu": true,
+          "allow_cpu_fallback": false
+        },
+        "capabilities": {
+          "required_precision": [],
+          "required_backends": [],
+          "required_tags": [],
+          "required_capabilities": [],
+          "min_compute_capability": null,
+          "require_checkpoint_support": false
+        },
+        "scheduling": {
+          "mode_override": null,
+          "preferred_node_id": null,
+          "allowed_node_ids": [],
+          "excluded_node_ids": [],
+          "allow_preemption": false,
+          "preemptible": true,
+          "allow_wake_advisory": false,
+          "max_wait_ms": null,
+          "ttl_ms": 60000,
+          "grace_period_ms": 5000
+        },
+        "data_scope": {
+          "classification": "internal",
+          "allow_remote_node": true,
+          "allowed_zones": [],
+          "content_ref_ids": [
+            "sms:synth:r3-multi"
+          ]
+        },
+        "idempotency_key": "sms-r3-idem-multi-01",
+        "model_id": "bge-m3-embed",
+        "checkpoint_interval_secs": 30,
+        "kernel_run_id": null,
+        "work_id": "work-r3-multi-01",
+        "attempt_id": "att-r3-multi-01-a1",
+        "input_version": "in-v3",
+        "model_version": "bge-m3-embed@r3",
+        "chunk_range": "chunk-0..chunk-2",
+        "input_digest": "50b981447ddb2bc16ed85eaf8fee16276a52beba2dff9243327e605351af87ba",
+        "parent_job_id": null,
+        "checkpoint_ref": null,
+        "chunk_digests": {
+          "chunk-0": "aa505a03b3384bea355d69cad8b8c58e1603115692cb94162240ab75c262df3f",
+          "chunk-1": "262a595b4762478dc741f0cab3aa9d79e935ade32eb5cd6d7f5090442dccde9c",
+          "chunk-2": "b830052b1017cb290e1f5cf538baf76f554e4a970cd5a7f73650785d93f392b2"
+        },
+        "batch_digest_algo": "sha256-chunk-map-v1",
+        "target_store": "vec-temp-sms-r3"
+      }
+    },
+    {
+      "id": "r3_error_missing_identity",
+      "def": "ErrorResponse",
+      "since": "v1.0.1-r3",
+      "expected_http_status": 400,
+      "payload": {
+        "ok": false,
+        "code": "invalid_request",
+        "error": "missing required SMS field `attempt_id`",
+        "request_id": "sms-r3-bad-01",
+        "retryable": false
+      }
+    },
+    {
+      "id": "r3_error_receipt_binding_mismatch",
+      "def": "ErrorResponse",
+      "since": "v1.0.1-r3",
+      "expected_http_status": 409,
+      "payload": {
+        "ok": false,
+        "code": "receipt_binding_mismatch",
+        "error": "receipt binding mismatch for field `attempt_id`: expected att-r3-single-01-a1",
+        "request_id": "sms-r3-rcpt-bad-01",
+        "retryable": false
+      }
+    },
+    {
+      "id": "r3_error_duplicate_chunk_conflict",
+      "def": "ErrorResponse",
+      "since": "v1.0.1-r3",
+      "expected_http_status": 409,
+      "payload": {
+        "ok": false,
+        "code": "idempotency_conflict",
+        "error": "chunk `chunk-0` for job `job-1` already accepted under a different receipt_id",
+        "request_id": "sms-r3-dup-chunk-01",
+        "retryable": false
+      }
+    },
+    {
+      "id": "r3_receipt_audit_accepted",
+      "def": "ReceiptAuditRecord",
+      "since": "v1.0.1-r3",
+      "expected_http_status": 200,
+      "payload": {
+        "audit_id": "aud-r3-0001",
+        "receipt_id": "rcpt-r3-0001",
+        "job_id": "job-r3-0001",
+        "lease_id": "lease-r3-0001",
+        "attempt_id": "att-r3-single-01-a1",
+        "work_id": "work-r3-single-01",
+        "chunk_id": "chunk-0",
+        "verdict": "ACCEPTED",
+        "error_code": null,
+        "reason": "receipt validated and persisted",
+        "timestamp_ms": 1798600005000
+      }
+    },
+    {
+      "id": "r3_receipt_audit_rejected",
+      "def": "ReceiptAuditRecord",
+      "since": "v1.0.1-r3",
+      "expected_http_status": 409,
+      "payload": {
+        "audit_id": "aud-r3-0002",
+        "receipt_id": "rcpt-r3-bad-0002",
+        "job_id": "job-r3-0001",
+        "lease_id": "lease-r3-0001",
+        "attempt_id": "wrong-attempt",
+        "work_id": "work-r3-single-01",
+        "chunk_id": "chunk-0",
+        "verdict": "REJECTED",
+        "error_code": "receipt_binding_mismatch",
+        "reason": "attempt_id mismatch against registered job",
+        "timestamp_ms": 1798600006000
+      }
+    },
+    {
+      "id": "r3_case_context_request",
+      "def": "CaseContextRequest",
+      "since": "v1.0.1-r3",
+      "expected_http_status": 200,
+      "payload": {
+        "round_id": "run1-fresh",
+        "case_id": "C31",
+        "seed": 10101,
+        "contract_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    {
+      "id": "r3_ledger_case_evidence",
+      "def": "LedgerCaseEvidence",
+      "since": "v1.0.1-r3",
+      "expected_http_status": 200,
+      "payload": {
+        "run_id": "run1-fresh-c31-10101",
+        "round_id": "run1-fresh",
+        "case_id": "C31",
+        "instance_id": "inst-c31-0001",
+        "seed": 10101,
+        "snapshot_id": "snap-0001",
+        "snapshot_kind": "CASE",
+        "event_seq": 12,
+        "contract_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "binary_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "case_event_index": {
+          "C31": [
+            1,
+            2,
+            3
+          ]
+        },
+        "job_id": "job-r3-0001",
+        "lease_id": "lease-r3-0001",
+        "generation": 1,
+        "fencing_token": 1,
+        "receipt_id": "rcpt-r3-0001",
+        "jobs": [],
+        "leases": [],
+        "receipts": [],
+        "receipt_audits": [],
+        "resource_claims_count": 0,
+        "device_verifications": [],
+        "gpu_recoveries": [],
+        "idempotency_hit_count": 0,
+        "receipt_accepted_count": 1,
+        "receipt_rejected_count": 0,
+        "vram_reconciliation": [],
+        "timeline_events": [],
+        "invariants": {
+          "checks_executed": 9,
+          "status": "PASS",
+          "violations": []
+        }
+      }
+    }
+  ]
+}

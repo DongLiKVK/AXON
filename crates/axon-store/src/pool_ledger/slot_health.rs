@@ -9,6 +9,9 @@ use crate::store::SqliteStore;
 use super::{StoredSlotHealth, read_only_err};
 
 impl SqliteStore {
+    /// Record a successful slot event. The conflict update is guarded in SQL so an out-of-order
+    /// success that is strictly older than a stored `last_failed_at_ms` or `last_ok_at_ms` cannot
+    /// clear newer state; a newer (or equal-timestamp) success still resets streak and cooldown.
     pub fn record_slot_ok(&self, slot_id: &str, now_ms: u64) -> Result<(), StoreError> {
         if self.read_only {
             return Err(read_only_err());
@@ -25,12 +28,20 @@ impl SqliteStore {
                 last_error_code = NULL,
                 last_ok_at_ms = excluded.last_ok_at_ms,
                 cooldown_reason = NULL,
-                hard_failure_streak = 0",
+                hard_failure_streak = 0
+             WHERE (slot_health.last_failed_at_ms IS NULL
+                    OR slot_health.last_failed_at_ms <= excluded.last_ok_at_ms)
+               AND (slot_health.last_ok_at_ms IS NULL
+                    OR slot_health.last_ok_at_ms <= excluded.last_ok_at_ms)",
             params![slot_id, now_ms as i64],
         )?;
         Ok(())
     }
 
+    /// Record a regular slot failure. The conflict update is guarded in SQL so an out-of-order
+    /// failure strictly older than a stored `last_ok_at_ms` or `last_failed_at_ms` leaves the row
+    /// intact; the stored consecutive-failure count is returned in both cases. The increment
+    /// saturates at `u32::MAX`, matching the previous `saturating_add(1)` semantics.
     pub fn record_slot_failure(
         &self,
         slot_id: &str,
@@ -41,26 +52,39 @@ impl SqliteStore {
         if self.read_only {
             return Err(read_only_err());
         }
-        let prev: Option<u32> = self
+        self.conn.execute(
+            "INSERT INTO slot_health (slot_id, consecutive_failures, cooldown_until_ms, last_error_code, last_failed_at_ms)
+             VALUES (?1, 1, ?2, ?3, ?4)
+             ON CONFLICT(slot_id) DO UPDATE SET
+                consecutive_failures = MIN(COALESCE(slot_health.consecutive_failures, 0) + 1, 4294967295),
+                cooldown_until_ms = excluded.cooldown_until_ms,
+                last_error_code = excluded.last_error_code,
+                last_failed_at_ms = excluded.last_failed_at_ms
+             WHERE (slot_health.last_ok_at_ms IS NULL
+                    OR slot_health.last_ok_at_ms <= excluded.last_failed_at_ms)
+               AND (slot_health.last_failed_at_ms IS NULL
+                    OR slot_health.last_failed_at_ms <= excluded.last_failed_at_ms)",
+            params![
+                slot_id,
+                cooldown_until_ms as i64,
+                error_code,
+                now_ms as i64,
+            ],
+        )?;
+        // A stale failure is rejected by the guard above, so read back the stored count instead of
+        // recomputing it: the read yields the incremented value when applied and the untouched
+        // value when skipped. 4294967295 above is u32::MAX.
+        let stored: i64 = self
             .conn
             .query_row(
                 "SELECT consecutive_failures FROM slot_health WHERE slot_id = ?1",
                 params![slot_id],
-                |row| row.get(0),
+                |row| row.get::<_, Option<i64>>(0),
             )
-            .optional()?;
-        let next = prev.unwrap_or(0).saturating_add(1);
-        self.conn.execute(
-            "INSERT INTO slot_health (slot_id, consecutive_failures, cooldown_until_ms, last_error_code, last_failed_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(slot_id) DO UPDATE SET
-                consecutive_failures = excluded.consecutive_failures,
-                cooldown_until_ms = excluded.cooldown_until_ms,
-                last_error_code = excluded.last_error_code,
-                last_failed_at_ms = excluded.last_failed_at_ms",
-            params![slot_id, next, cooldown_until_ms as i64, error_code, now_ms as i64],
-        )?;
-        Ok(next)
+            .optional()?
+            .flatten()
+            .unwrap_or(0);
+        Ok(stored.clamp(0, i64::from(u32::MAX)) as u32)
     }
 
     /// Increment hard-failure streak (and consecutive failures); apply a 15-minute cooldown
@@ -260,5 +284,78 @@ impl SqliteStore {
             map.insert(item.slot_id.clone(), item);
         }
         Ok(map)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_health_events_do_not_override_newer_state() -> Result<(), StoreError> {
+        let store = SqliteStore::open(":memory:")?;
+        store.record_slot_ok("slot-1", 1_000)?;
+        assert_eq!(
+            store.record_slot_failure("slot-1", "rate_limited", 5_000, 2_000)?,
+            1
+        );
+        assert_eq!(
+            store.record_slot_failure("slot-1", "rate_limited", 6_000, 3_000)?,
+            2
+        );
+
+        // Stale success (1_500 < last_failed_at_ms 3_000) must not clear newer failure state.
+        store.record_slot_ok("slot-1", 1_500)?;
+        let health = store.load_slot_health()?;
+        let slot = health.get("slot-1").expect("slot-1 row");
+        assert_eq!(slot.consecutive_failures, 2);
+        assert_eq!(slot.cooldown_until_ms, 6_000);
+        assert_eq!(slot.last_error_code.as_deref(), Some("rate_limited"));
+        assert_eq!(slot.last_ok_at_ms, Some(1_000));
+        assert_eq!(slot.last_failed_at_ms, Some(3_000));
+
+        // Stale failure (2_500 < last_failed_at_ms 3_000) leaves the row intact, returns stored count.
+        assert_eq!(
+            store.record_slot_failure("slot-1", "timeout", 9_000, 2_500)?,
+            2
+        );
+        let health = store.load_slot_health()?;
+        let slot = health.get("slot-1").expect("slot-1 row");
+        assert_eq!(slot.consecutive_failures, 2);
+        assert_eq!(slot.cooldown_until_ms, 6_000);
+        assert_eq!(slot.last_error_code.as_deref(), Some("rate_limited"));
+        assert_eq!(slot.last_failed_at_ms, Some(3_000));
+
+        // A strictly newer success resets the streak and cooldown.
+        store.record_slot_ok("slot-1", 4_000)?;
+        let health = store.load_slot_health()?;
+        let slot = health.get("slot-1").expect("slot-1 row");
+        assert_eq!(slot.consecutive_failures, 0);
+        assert_eq!(slot.cooldown_until_ms, 0);
+        assert_eq!(slot.last_error_code, None);
+        assert_eq!(slot.cooldown_reason, None);
+        assert_eq!(slot.hard_failure_streak, 0);
+        assert_eq!(slot.last_ok_at_ms, Some(4_000));
+        Ok(())
+    }
+
+    #[test]
+    fn equal_timestamp_health_events_keep_previous_behavior() -> Result<(), StoreError> {
+        let store = SqliteStore::open(":memory:")?;
+        store.record_slot_ok("slot-2", 1_000)?;
+        // A failure at exactly last_ok_at_ms still applies.
+        assert_eq!(
+            store.record_slot_failure("slot-2", "timeout", 5_000, 1_000)?,
+            1
+        );
+        // A success at exactly last_failed_at_ms still resets.
+        store.record_slot_ok("slot-2", 1_000)?;
+        let health = store.load_slot_health()?;
+        let slot = health.get("slot-2").expect("slot-2 row");
+        assert_eq!(slot.consecutive_failures, 0);
+        assert_eq!(slot.cooldown_until_ms, 0);
+        assert_eq!(slot.last_error_code, None);
+        assert_eq!(slot.last_ok_at_ms, Some(1_000));
+        Ok(())
     }
 }

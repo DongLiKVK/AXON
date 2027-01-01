@@ -4,6 +4,7 @@
 //! caller. This crate performs no filesystem, network, clock, or process IO.
 
 pub mod budget;
+pub mod compute;
 pub mod error;
 pub mod events;
 #[cfg(kani)]

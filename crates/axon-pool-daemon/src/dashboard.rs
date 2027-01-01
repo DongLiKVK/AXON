@@ -9,6 +9,8 @@ use std::fmt::Write as _;
 
 #[path = "dashboard_power.rs"]
 mod dashboard_power;
+#[path = "dashboard_compute.rs"]
+mod dashboard_compute;
 
 /// Escape an arbitrary string for safe embedding inside a JS double-quoted string
 /// literal within a `<script>` block.
@@ -41,6 +43,9 @@ pub fn render_dashboard_html(port: u16, ui_token: &str) -> String {
         .replace("__AXON_UI_TOKEN__", &escaped_token)
         .replace("__AXON_POWER_CSS__", dashboard_power::POWER_CSS)
         .replace("__AXON_POWER_JS__", dashboard_power::POWER_JS)
+        .replace("__AXON_COMPUTE_CSS__", dashboard_compute::COMPUTE_CSS)
+        .replace("__AXON_COMPUTE_HTML__", dashboard_compute::COMPUTE_HTML)
+        .replace("__AXON_COMPUTE_JS__", dashboard_compute::COMPUTE_JS)
 }
 
 const DASHBOARD_TEMPLATE: &str = r####"<!DOCTYPE html>
@@ -164,6 +169,7 @@ details summary{cursor:pointer;color:var(--txt);margin-bottom:6px}
 footer{margin-top:26px;padding-top:14px;border-top:1px solid var(--bdr);text-align:center;font-size:12px;color:var(--mut)}
 @media (max-width:720px){.trow-hd,.lrow-hd{grid-template-columns:1fr auto}}
 __AXON_POWER_CSS__
+__AXON_COMPUTE_CSS__
 </style>
 </head>
 <body>
@@ -184,6 +190,7 @@ __AXON_POWER_CSS__
     </div>
   </header>
   <div id="errBanner" class="banner"></div>
+__AXON_COMPUTE_HTML__
   <section><div class="sec-hd"><h2>任务编排 (Missions)</h2><div class="chips"><span id="missionSsePill" class="pill">SSE 连接中</span><span id="missionCount" class="meta"></span></div></div><div id="missionHost"></div></section>
   <section><div class="sec-hd"><h2>正在执行与排队中的子代理</h2><span id="activeCount" class="meta"></span></div><div id="activeHost"></div></section>
   <section><div class="sec-hd"><h2>算力池槽位状态</h2><div class="ctrl-row"><div id="usageWinTabs" class="chips"></div><span id="slotMeta" class="meta"></span><button id="addEpBtn" class="active" type="button">+ 添加中转站 API</button></div></div><div id="epEditorHost"></div><div id="slotLedgerHost"></div><div id="slotHost"></div></section>
@@ -1076,6 +1083,7 @@ async function pollNow(){
 }
 function schedulePoll(){if(pollTimer){clearInterval(pollTimer);pollTimer=null;}if(!paused)pollTimer=setInterval(pollNow,document.hidden?5000:1500);}
 __AXON_POWER_JS__
+__AXON_COMPUTE_JS__
 $("pauseBtn").onclick=()=>{paused=!paused;$("pauseBtn").textContent=paused?"恢复刷新":"暂停自动刷新";schedulePoll();schedulePowerPoll();};
 $("refreshBtn").onclick=()=>{pollNow();pollPowerStatus(true);};
 $("themeBtn").onclick=toggleTheme;

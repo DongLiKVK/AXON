@@ -1,6 +1,8 @@
 //! Parallel Git worktree isolation, atomic CAS merge, patch preservation,
 //! and non-destructive targeted rollback.
 
+mod gate;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -137,6 +139,7 @@ pub fn create_owned_worktree(
     run_id: &str,
     task_id: &str,
 ) -> Result<SwarmWorktreeOwnership, SwarmError> {
+    let _gate_guard = gate::enter(repo_dir)?;
     create_worktree(repo_dir, wt_dir, branch, base_commit)?;
     let ws = capture_workspace_identity(wt_dir)?;
     let branch_ref = if branch.starts_with("refs/heads/") {
@@ -174,6 +177,7 @@ pub fn remove_owned_worktree(
     owner: &SwarmWorktreeOwnership,
     allow_force_self: bool,
 ) -> Result<bool, SwarmError> {
+    let _gate_guard = gate::enter(repo_dir)?;
     let wt_norm = normalize_fs_path(&owner.worktree_root);
     let repo_norm = normalize_fs_path(repo_dir);
     if wt_norm == repo_norm {

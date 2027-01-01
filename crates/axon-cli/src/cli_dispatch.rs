@@ -11,8 +11,8 @@ use axon_security::Level;
 use crate::governed;
 use crate::{
     BenchAction, Commands, InspectFormatArg, RouteAction, RouteRunArgs, RouteStrategyArg,
-    SwarmAction, context_cmd, daemon_cmd, emergency_stop_cmd, pool_cmd, print_json, recovery,
-    sandbox_cmd,
+    SwarmAction, compute_cmd, context_cmd, daemon_cmd, emergency_stop_cmd, pool_cmd, print_json,
+    recovery, sandbox_cmd,
 };
 
 pub(crate) fn dispatch(command: Commands, min_security: Level) -> ExitCode {
@@ -98,6 +98,7 @@ pub(crate) fn dispatch(command: Commands, min_security: Level) -> ExitCode {
         Commands::Replay { db, run_id, json } => dispatch_replay(db, run_id, json),
         Commands::Bench { action } => dispatch_bench(action),
         Commands::Route { action } => dispatch_route(action),
+        Commands::Compute { action } => compute_cmd::dispatch(action),
         Commands::Pool { action } => dispatch_bool_result("axon pool error", pool_cmd::run(action)),
         Commands::Daemon { action } => {
             dispatch_bool_result("axon daemon error", daemon_cmd::run(action))

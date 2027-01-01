@@ -3,6 +3,9 @@
 //! When `--json` is passed, stdout contains strictly one JSON value and diagnostics go to stderr.
 
 mod cli_dispatch;
+mod compute_cmd;
+mod compute_compat_server;
+mod compute_mock_http;
 mod context_cmd;
 mod daemon_cmd;
 mod emergency_stop_cmd;
@@ -164,6 +167,11 @@ enum Commands {
     Route {
         #[command(subcommand)]
         action: RouteAction,
+    },
+    /// AECP V1.0 offline compute simulation and loopback Mock Compute Provider.
+    Compute {
+        #[command(subcommand)]
+        action: compute_cmd::ComputeAction,
     },
     /// Pure-Rust compute pool configuration, status, legacy import, and dispatch.
     Pool {
@@ -386,6 +394,11 @@ impl Commands {
             | Route {
                 action: RouteAction::Compare { .. } | RouteAction::InspectPool { .. },
             } => Operation::ReadOnly,
+            Compute { action } => match action {
+                compute_cmd::ComputeAction::Sim { .. } => Operation::ReadOnly,
+                compute_cmd::ComputeAction::MockServer { .. }
+                | compute_cmd::ComputeAction::CompatServer { .. } => Operation::TrustedTool,
+            },
             Recover {
                 reverify_merge: Some(_),
                 ..

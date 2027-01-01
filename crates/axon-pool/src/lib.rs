@@ -90,7 +90,7 @@ pub use axon_pool_scheduler::{
     should_run_review_audit, start_mission, steer_mission, undo_mission, wall_now_ms,
 };
 pub use axon_pool_scheduler::{
-    apply_batch, endpoint_admin, mission, mission_audit, mission_exec, scheduler,
+    apply_batch, compute, endpoint_admin, mission, mission_audit, mission_exec, scheduler,
     scheduler_writer_policy,
 };
 

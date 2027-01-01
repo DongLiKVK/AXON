@@ -16,6 +16,8 @@ use super::jobs_api::{
 };
 use super::mcp::handle_mcp_request;
 use super::slot_ledger_api::try_handle_slot_ledger_route;
+#[path = "compute_api.rs"]
+mod compute_api;
 #[path = "local_power_api.rs"]
 mod local_power_api;
 #[path = "policy_profile_api.rs"]
@@ -81,6 +83,15 @@ fn try_handle_subrouters(
         || super::openai_gateway::try_handle_openai_route(
             &req.method,
             route_path,
+            &req.headers,
+            &req.body,
+            stream,
+            state,
+        )
+        || compute_api::try_handle_compute_route(
+            &req.method,
+            route_path,
+            &req.path,
             &req.headers,
             &req.body,
             stream,

@@ -31,6 +31,9 @@ use axon_pool_transport::PoolError;
 use axon_pool_worktree::worktree::paths_overlap;
 
 mod client;
+mod compute_api_state;
+pub use compute_api_state::ComputeDaemonOptions;
+use compute_api_state::{ComputeBarrier, ComputeCaseContext, ComputeTestControl};
 mod dispatch;
 mod http_api;
 mod jobs_api;
@@ -204,6 +207,13 @@ impl DaemonHandle {
         }
     }
 
+    /// Block until the daemon stops (e.g. via `POST /shutdown`) without triggering stop.
+    pub fn wait(mut self) {
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+
     fn trigger_stop(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.job_events.notify_all();
@@ -261,6 +271,14 @@ struct DaemonState {
     #[allow(dead_code)]
     merge_queues: Arc<axon_pool_worktree::merge_queue::RepoMergeQueueRegistry>,
     missions: Arc<axon_pool_scheduler::mission::MissionManager>,
+    compute: Arc<axon_pool_scheduler::compute::ComputeOrchestrator>,
+    compute_db_path: Option<PathBuf>,
+    compute_test_control: Arc<ComputeTestControl>,
+    compute_barrier: Arc<ComputeBarrier>,
+    compute_case_context: Arc<ComputeCaseContext>,
+    compute_test_control_enabled: bool,
+    compute_run_id: String,
+    compute_instance_id: String,
     policy_profile: Arc<axon_pool_transport::policy_profile::PolicyProfileStore>,
     startup_reaped_worktrees: usize,
     shutdown: Arc<AtomicBool>,
@@ -326,6 +344,14 @@ struct DaemonJob {
 impl DaemonState {
     fn scheduler(&self) -> Arc<PoolScheduler> {
         Arc::clone(&self.scheduler.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(super) fn compute_now_ms(&self) -> u64 {
+        if self.compute_test_control_enabled {
+            self.compute_test_control.now_ms()
+        } else {
+            wall_now_ms()
+        }
     }
 
     fn active_default_hedge_ms(&self) -> Option<u64> {
@@ -442,6 +468,39 @@ pub fn spawn_daemon_with_hooks(
     spawn_daemon_with_hardening(opts, scheduler, hooks, DaemonHardeningConfig::default())
 }
 
+/// Spawn the daemon with explicit R2 [`ComputeDaemonOptions`] (loopback-only).
+pub fn spawn_daemon_with_compute_options(
+    opts: DaemonOptions,
+    scheduler: Arc<PoolScheduler>,
+    compute_opts: ComputeDaemonOptions,
+) -> Result<DaemonHandle, PoolError> {
+    spawn_daemon_inner(
+        opts,
+        scheduler,
+        axon_pool_transport::context_pack::DaemonHooks::default(),
+        DaemonHardeningConfig::default(),
+        compute_opts,
+    )
+}
+
+/// Spawn the daemon with explicit AECP test-control flag and optional `run_id` (loopback-only).
+pub fn spawn_daemon_with_compute_test_control(
+    opts: DaemonOptions,
+    scheduler: Arc<PoolScheduler>,
+    enable_compute_test_control: bool,
+    compute_run_id: Option<String>,
+) -> Result<DaemonHandle, PoolError> {
+    spawn_daemon_with_compute_options(
+        opts,
+        scheduler,
+        ComputeDaemonOptions {
+            enable_test_control: enable_compute_test_control,
+            run_id: compute_run_id,
+            ..ComputeDaemonOptions::default()
+        },
+    )
+}
+
 /// Spawn the daemon on a background thread with explicit context-pack hooks and hardening policy.
 pub fn spawn_daemon_with_hardening(
     opts: DaemonOptions,
@@ -449,8 +508,19 @@ pub fn spawn_daemon_with_hardening(
     hooks: axon_pool_transport::context_pack::DaemonHooks,
     hardening: DaemonHardeningConfig,
 ) -> Result<DaemonHandle, PoolError> {
+    spawn_daemon_inner(opts, scheduler, hooks, hardening, ComputeDaemonOptions::default())
+}
+
+fn spawn_daemon_inner(
+    opts: DaemonOptions,
+    scheduler: Arc<PoolScheduler>,
+    hooks: axon_pool_transport::context_pack::DaemonHooks,
+    hardening: DaemonHardeningConfig,
+    compute_opts: ComputeDaemonOptions,
+) -> Result<DaemonHandle, PoolError> {
     let probe_on_start = opts.probe_on_start;
-    let (listener, meta, state) = prepare_daemon(opts, scheduler, hooks, hardening)?;
+    let (listener, meta, state) =
+        prepare_daemon_inner(opts, scheduler, hooks, hardening, compute_opts)?;
     let addr = listener.local_addr()?;
     let meta_path = runtime_meta_path(&state.state_dir, addr.port());
     let control_token = meta.control_token.clone();
@@ -500,6 +570,39 @@ pub fn serve_daemon_with_hooks(
     serve_daemon_with_hardening(opts, scheduler, hooks, DaemonHardeningConfig::default())
 }
 
+/// Serve the daemon synchronously with explicit R2 [`ComputeDaemonOptions`] (loopback-only).
+pub fn serve_daemon_with_compute_options(
+    opts: DaemonOptions,
+    scheduler: Arc<PoolScheduler>,
+    compute_opts: ComputeDaemonOptions,
+) -> Result<(), PoolError> {
+    serve_daemon_inner(
+        opts,
+        scheduler,
+        axon_pool_transport::context_pack::DaemonHooks::default(),
+        DaemonHardeningConfig::default(),
+        compute_opts,
+    )
+}
+
+/// Serve the daemon synchronously with explicit AECP test-control flag and optional `run_id` (loopback-only).
+pub fn serve_daemon_with_compute_test_control(
+    opts: DaemonOptions,
+    scheduler: Arc<PoolScheduler>,
+    enable_compute_test_control: bool,
+    compute_run_id: Option<String>,
+) -> Result<(), PoolError> {
+    serve_daemon_with_compute_options(
+        opts,
+        scheduler,
+        ComputeDaemonOptions {
+            enable_test_control: enable_compute_test_control,
+            run_id: compute_run_id,
+            ..ComputeDaemonOptions::default()
+        },
+    )
+}
+
 /// Serve the daemon synchronously on the current thread with explicit hooks and hardening policy.
 pub fn serve_daemon_with_hardening(
     opts: DaemonOptions,
@@ -507,8 +610,19 @@ pub fn serve_daemon_with_hardening(
     hooks: axon_pool_transport::context_pack::DaemonHooks,
     hardening: DaemonHardeningConfig,
 ) -> Result<(), PoolError> {
+    serve_daemon_inner(opts, scheduler, hooks, hardening, ComputeDaemonOptions::default())
+}
+
+fn serve_daemon_inner(
+    opts: DaemonOptions,
+    scheduler: Arc<PoolScheduler>,
+    hooks: axon_pool_transport::context_pack::DaemonHooks,
+    hardening: DaemonHardeningConfig,
+    compute_opts: ComputeDaemonOptions,
+) -> Result<(), PoolError> {
     let probe_on_start = opts.probe_on_start;
-    let (listener, meta, state) = prepare_daemon(opts.clone(), scheduler, hooks, hardening)?;
+    let (listener, meta, state) =
+        prepare_daemon_inner(opts.clone(), scheduler, hooks, hardening, compute_opts)?;
     let meta_path = runtime_meta_path(&opts.state_dir, meta.port);
     if probe_on_start {
         spawn_startup_probe(&state);
@@ -609,11 +723,118 @@ fn build_daemon_cache_pool(
     ))
 }
 
+#[cfg(test)]
 fn prepare_daemon(
     opts: DaemonOptions,
     scheduler: Arc<PoolScheduler>,
     hooks: axon_pool_transport::context_pack::DaemonHooks,
     hardening: DaemonHardeningConfig,
+) -> Result<(TcpListener, DaemonRuntimeMeta, Arc<DaemonState>), PoolError> {
+    prepare_daemon_inner(opts, scheduler, hooks, hardening, ComputeDaemonOptions::default())
+}
+
+fn init_compute_test_control(
+    db_path: &Path,
+    state_dir: &Path,
+    enable_compute_test_control: bool,
+) -> (Arc<ComputeTestControl>, u64) {
+    let clock_path = (enable_compute_test_control && db_path != Path::new(":memory:")).then(|| {
+        db_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(state_dir)
+            .join("aecp-virtual-clock.ms")
+    });
+    let ctrl = Arc::new(ComputeTestControl::load(clock_path));
+    let initial_now = if enable_compute_test_control { ctrl.now_ms() } else { wall_now_ms() };
+    (ctrl, initial_now)
+}
+
+fn resolve_compute_opts(
+    compute_opts: ComputeDaemonOptions,
+) -> Result<(bool, String, String, axon_pool_scheduler::compute::VerifierMode, Arc<ComputeCaseContext>), PoolError> {
+    let verifier_mode = match compute_opts.verifier_mode.as_deref() {
+        Some(raw) => axon_pool_scheduler::compute::parse_verifier_mode(raw)
+            .map_err(|e| PoolError::Daemon(e.to_string()))?,
+        None => axon_pool_scheduler::compute::VerifierMode::Simulated,
+    };
+    let case_ctx = Arc::new(ComputeCaseContext::new(
+        compute_opts.seed,
+        compute_opts.contract_manifest_sha256,
+        compute_opts.binary_sha256,
+    ));
+    let run_id = compute_opts.run_id.unwrap_or_else(|| "default".to_string());
+    let instance_id = compute_opts
+        .instance_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("inst-{}", &Uuid::new_v4().simple().to_string()[..8]));
+    Ok((compute_opts.enable_test_control, run_id, instance_id, verifier_mode, case_ctx))
+}
+
+fn hydrate_compute_active_context(
+    compute: &axon_pool_scheduler::compute::ComputeOrchestrator,
+    case_ctx: &ComputeCaseContext,
+    explicit_run_id: Option<&str>,
+    fallback_run_id: &str,
+    now_ms: u64,
+) {
+    if let Ok((existing_run, existing_round, existing_case)) = compute.get_active_context() {
+        let run_to_persist = explicit_run_id
+            .or_else(|| existing_run.is_none().then_some(fallback_run_id));
+        if let Some(rid) = run_to_persist {
+            let _ = compute.merge_active_context(Some(rid), None, None, now_ms);
+        }
+        case_ctx.hydrate_persisted(existing_round, existing_case);
+    }
+}
+
+struct ComputeRuntimeBoot {
+    test_control_enabled: bool,
+    run_id: String,
+    instance_id: String,
+    case_context: Arc<ComputeCaseContext>,
+    test_control: Arc<ComputeTestControl>,
+    orchestrator: Arc<axon_pool_scheduler::compute::ComputeOrchestrator>,
+    db_path: Option<PathBuf>,
+}
+
+fn init_compute_runtime(
+    db_path: &Path,
+    state_dir: &Path,
+    compute_opts: ComputeDaemonOptions,
+) -> Result<ComputeRuntimeBoot, PoolError> {
+    let explicit_run_id = compute_opts.run_id.clone();
+    let (test_control_enabled, run_id, instance_id, verifier_mode, case_context) =
+        resolve_compute_opts(compute_opts)?;
+    let (test_control, initial_now_ms) =
+        init_compute_test_control(db_path, state_dir, test_control_enabled);
+    let (orchestrator, compute_db_path) =
+        open_compute_orchestrator(db_path, state_dir, initial_now_ms)?;
+    orchestrator.set_verifier_mode(verifier_mode);
+    hydrate_compute_active_context(
+        &orchestrator,
+        &case_context,
+        explicit_run_id.as_deref(),
+        &run_id,
+        initial_now_ms,
+    );
+    Ok(ComputeRuntimeBoot {
+        test_control_enabled,
+        run_id,
+        instance_id,
+        case_context,
+        test_control,
+        orchestrator,
+        db_path: compute_db_path,
+    })
+}
+
+fn prepare_daemon_inner(
+    opts: DaemonOptions,
+    scheduler: Arc<PoolScheduler>,
+    hooks: axon_pool_transport::context_pack::DaemonHooks,
+    hardening: DaemonHardeningConfig,
+    compute_opts: ComputeDaemonOptions,
 ) -> Result<(TcpListener, DaemonRuntimeMeta, Arc<DaemonState>), PoolError> {
     validate_loopback_host(&opts.host)?;
     fs::create_dir_all(&opts.state_dir)?;
@@ -666,6 +887,7 @@ fn prepare_daemon(
     );
     let secret_store = Arc::clone(scheduler.secret_store());
 
+    let cboot = init_compute_runtime(&opts.db_path, &opts.state_dir, compute_opts)?;
     let policy_profile = Arc::clone(scheduler.policy_profile_store());
     let state = Arc::new(DaemonState {
         scheduler: RwLock::new(scheduler),
@@ -687,6 +909,14 @@ fn prepare_daemon(
         worktree_pool,
         merge_queues,
         missions: Arc::new(axon_pool_scheduler::mission::MissionManager::new()),
+        compute: cboot.orchestrator,
+        compute_db_path: cboot.db_path,
+        compute_test_control: cboot.test_control,
+        compute_barrier: Arc::new(ComputeBarrier::default()),
+        compute_case_context: cboot.case_context,
+        compute_test_control_enabled: cboot.test_control_enabled,
+        compute_run_id: cboot.run_id,
+        compute_instance_id: cboot.instance_id,
         policy_profile,
         startup_reaped_worktrees,
         shutdown: Arc::new(AtomicBool::new(false)),
@@ -751,6 +981,30 @@ fn wait_for_graceful_drain(state: &DaemonState) {
             .drain_cv
             .wait_timeout(g, rem.min(Duration::from_millis(50)));
     }
+}
+
+fn open_compute_orchestrator(
+    db_path: &Path,
+    state_dir: &Path,
+    initial_now_ms: u64,
+) -> Result<(Arc<axon_pool_scheduler::compute::ComputeOrchestrator>, Option<PathBuf>), PoolError> {
+    let (store, path) = if db_path == Path::new(":memory:") {
+        (axon_store::compute::ComputeStore::open_in_memory(), None)
+    } else {
+        let p = db_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(state_dir)
+            .join("aecp-compute.sqlite");
+        (axon_store::compute::ComputeStore::open(&p), Some(p))
+    };
+    let store = store.map_err(|e| PoolError::Daemon(format!("failed to open AECP store: {e}")))?;
+    let orch = axon_pool_scheduler::compute::ComputeOrchestrator::new_at(
+        store,
+        axon_pool_scheduler::compute::OrchestratorConfig::default(),
+        initial_now_ms,
+    );
+    Ok((Arc::new(orch), path))
 }
 
 fn validate_loopback_host(raw: &str) -> Result<(), PoolError> {
