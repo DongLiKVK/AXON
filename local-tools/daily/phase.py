@@ -1,19 +1,33 @@
-"""Private Windows host adapter for one local MCP planning session."""
+"""Private Windows host adapter for one local MCP planning or direct-writer session."""
 
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 
 
 _VERSION = '2024-11-05'
 _REL_PART = re.compile(r'[A-Za-z0-9_.-]{1,80}')
-_FORBIDDEN_WRITABLE = frozenset({'Cargo.toml', 'Cargo.lock', 'API.md', 'build.rs'})
+_FORBIDDEN_WRITABLE = frozenset({
+    'Cargo.toml', 'Cargo.lock', 'pyproject.toml', 'API.md', 'build.rs',
+})
 
 
-def _safe_rel(rel):
+def _load_sibling(name):
+    path = Path(__file__).resolve().with_name(name + '.py')
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _safe_rel(rel, allow_tests=False):
     if (not isinstance(rel, str) or not rel or '\\' in rel or ':' in rel
             or rel.startswith('/') or rel.endswith('/')):
         raise ValueError('Unsafe relative path')
@@ -22,14 +36,58 @@ def _safe_rel(rel):
         if (not _REL_PART.fullmatch(part) or part in ('.', '..')
                 or part.endswith(('.', ' '))):
             raise ValueError('Invalid path segment')
-    if parts[0] in ('.git', '.cargo', 'tests', 'target'):
+    blocked = ('.git', '.cargo', 'target') if allow_tests else ('.git', '.cargo', 'tests', 'target')
+    if parts[0] in blocked:
         raise ValueError('Protected directory in relative path')
     return rel
 
 
-def validate_cargo_spec(spec):
+def should_skip_planner(cargo_spec):
+    if not isinstance(cargo_spec, dict):
+        return False
+    if 'skipPlanner' in cargo_spec:
+        return bool(cargo_spec['skipPlanner'])
+    if cargo_spec.get('usePlanner') is True:
+        return False
+    writable = cargo_spec.get('writableFiles')
+    return isinstance(writable, list) and 1 <= len(writable) <= 2
+
+
+def validate_cargo_spec(spec, config=None):
     if not isinstance(spec, dict):
         raise ValueError('Missing cargo specification')
+    allow_w_tests = spec.get('allowWritableTests') is True
+    writable = spec.get('writableFiles')
+    if (not isinstance(writable, list) or not 1 <= len(writable) <= 8
+            or len(set(writable)) != len(writable)):
+        raise ValueError('Invalid writableFiles list')
+    clean_writable = []
+    for rel in writable:
+        _safe_rel(rel, allow_tests=allow_w_tests)
+        if rel in _FORBIDDEN_WRITABLE:
+            raise ValueError('Forbidden writable file: ' + rel)
+        clean_writable.append(rel)
+
+    gate_label = 'Python unittest' if spec.get('kind') == 'python' else 'Cargo check/clippy/test'
+    criteria = spec.get('acceptanceCriteria', [
+        f"Update {', '.join(clean_writable)} per API.md using file tools only ({gate_label} runs externally)"
+    ])
+    if (not isinstance(criteria, list) or not criteria
+            or not all(isinstance(c, str) and c.strip() for c in criteria)):
+        raise ValueError('Invalid acceptanceCriteria')
+
+    if spec.get('sourceRepo'):
+        _load_sibling('specs').validate_source_repo(spec, config)
+        blind = set((spec.get('acceptanceTests') or {}).keys())
+        ctx = spec.get('contextFiles') or []
+        if not isinstance(ctx, list) or len(ctx) > 9:
+            raise ValueError('Invalid contextFiles list')
+        for rel in ctx:
+            _safe_rel(rel, allow_tests=True)
+            if rel in blind or rel == 'API.md':
+                raise ValueError('Forbidden contextFile: ' + rel)
+        return {}, clean_writable, list(criteria)
+
     templates = spec.get('templateFiles')
     if (not isinstance(templates, dict) or 'Cargo.toml' not in templates
             or 'API.md' in templates):
@@ -38,36 +96,55 @@ def validate_cargo_spec(spec):
     for rel, content in templates.items():
         if not isinstance(rel, str) or not isinstance(content, str) or '\0' in content:
             raise ValueError('Invalid template entry')
-        if rel != 'Cargo.toml' and not rel.startswith('tests/'):
-            _safe_rel(rel)
-        elif rel.startswith('tests/'):
+        if rel.startswith('tests/'):
             raise ValueError('Do not place acceptance tests in worker templateFiles')
+        if rel != 'Cargo.toml':
+            _safe_rel(rel)
         clean_templates[rel] = content
-    writable = spec.get('writableFiles')
-    if (not isinstance(writable, list) or not 1 <= len(writable) <= 8
-            or len(set(writable)) != len(writable)):
-        raise ValueError('Invalid writableFiles list')
-    clean_writable = []
-    for rel in writable:
-        _safe_rel(rel)
-        if rel in _FORBIDDEN_WRITABLE:
-            raise ValueError('Forbidden writable file: ' + rel)
-        clean_writable.append(rel)
-    criteria = spec.get('acceptanceCriteria', [
-        'Update ' + ', '.join(clean_writable)
-        + ' per API.md using file tools only (Cargo check/clippy/test runs externally)'
-    ])
-    if (not isinstance(criteria, list) or not criteria
-            or not all(isinstance(c, str) and c.strip() for c in criteria)):
-        raise ValueError('Invalid acceptanceCriteria')
     return clean_templates, clean_writable, list(criteria)
 
 
-def _repository(lab, brief, env, cargo_spec=None):
+def _init_source_repo_lab(lab, brief, env, cargo_spec, config):
+    source_repo = _load_sibling('specs').validate_source_repo(cargo_spec, config)
+    _, writable, _ = validate_cargo_spec(cargo_spec, config)
+    clone_env = dict(env, GIT_ALLOW_PROTOCOL='file')
+    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    subprocess.run(['git', '-c', 'core.autocrlf=false', 'clone', '--quiet', '--no-hardlinks', str(source_repo), str(lab)],
+                   env=clone_env, creationflags=flags, check=True,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    hooks = (lab / '.git' / 'disabled-hooks').as_posix()
+    git = ['git', '-c', 'core.hooksPath=' + hooks, '-c', 'core.autocrlf=false',
+           '-c', 'user.name=Local Writer', '-c', 'user.email=writer@localhost']
+    base_commit = subprocess.check_output([*git, 'rev-parse', 'HEAD'], cwd=lab, env=env,
+                                          creationflags=flags, text=True).strip()
+    (lab.parent / 'source_base.json').write_text(
+        json.dumps({'sourceRepo': str(source_repo), 'baseCommit': base_commit}), encoding='utf-8'
+    )
+    (lab / 'API.md').write_bytes(brief.encode('utf-8'))
+    staged = ['API.md']
+    seed_files = cargo_spec.get('seedFiles') or {}
+    for rel, text in sorted(seed_files.items()):
+        if rel in writable and isinstance(text, str):
+            dest = lab / Path(*rel.split('/'))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(text.encode('utf-8'))
+            staged.append(rel)
+    for args in (['config', '--local', 'core.hooksPath', hooks],
+                 ['config', '--local', 'core.autocrlf', 'false'],
+                 ['add', '-f', '--', *staged],
+                 ['commit', '--allow-empty', '-m', 'Initial brief']):
+        subprocess.run(git + args, creationflags=flags, cwd=lab, env=env, check=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _repository(lab, brief, env, cargo_spec=None, config=None):
+    if cargo_spec is not None and cargo_spec.get('sourceRepo'):
+        _init_source_repo_lab(lab, brief, env, cargo_spec, config)
+        return
     lab.mkdir()
     files = {'API.md': brief}
     if cargo_spec is not None:
-        templates, _, _ = validate_cargo_spec(cargo_spec)
+        templates, _, _ = validate_cargo_spec(cargo_spec, config)
         files.update(templates)
     for rel, text in sorted(files.items()):
         dest = lab / Path(*rel.split('/'))
@@ -76,18 +153,50 @@ def _repository(lab, brief, env, cargo_spec=None):
     hooks = (lab / '.git' / 'disabled-hooks').as_posix()
     git = ['git', '-c', 'core.hooksPath=' + hooks, '-c', 'core.autocrlf=false',
            '-c', 'user.name=Local Writer', '-c', 'user.email=writer@localhost']
-    add_paths = sorted(files.keys())
     for args in (['init', '--template='],
                  ['config', '--local', 'core.hooksPath', hooks],
                  ['config', '--local', 'core.autocrlf', 'false'],
-                 ['add', '--', *add_paths],
+                 ['add', '--', *sorted(files.keys())],
                  ['commit', '-m', 'Initial brief']):
         subprocess.run(git + args, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                        cwd=lab, env=env, check=True, stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def _plan(proc, model, limit, brief, cargo_spec=None):
+def _resolve_context(lab, brief, cargo_spec, config):
+    if cargo_spec is None:
+        return (['API.md'], ['report.json'], ['Complete report.json per API.md'],
+                brief + ' One isolated writer tool task, own report.json only. No recursion.')
+    templates, writable_files, criteria = validate_cargo_spec(cargo_spec, config)
+    if cargo_spec.get('sourceRepo'):
+        candidates = ['API.md', *(cargo_spec.get('contextFiles') or []), *writable_files]
+    else:
+        candidates = ['API.md', *sorted(templates.keys())]
+    context_files = []
+    for rel in candidates:
+        if rel not in context_files and (lab / Path(*rel.split('/'))).is_file():
+            context_files.append(rel)
+        if len(context_files) >= 10:
+            break
+    goal = (brief + ' One isolated writer tool task, own '
+            + ', '.join(writable_files) + ' only. No recursion.')
+    return context_files, writable_files, criteria, goal
+
+
+def _direct_prompt(brief, context_files, writable_files, criteria):
+    header = (
+        f"Read API.md (full specification) and context files ({', '.join(context_files)}).\n"
+        f"Create or update ONLY {', '.join(writable_files)} using file tools only "
+        f"(do NOT run shell/cargo/python test commands; do NOT delegate).\n"
+        f"Acceptance criteria: {'; '.join(criteria)}\n\nTask details:\n"
+    )
+    budget_bytes = 3500 - len(header.encode('utf-8'))
+    encoded = brief.encode('utf-8')
+    clipped = encoded[:max(400, budget_bytes)].decode('utf-8', errors='ignore')
+    return header + clipped
+
+
+def _plan(proc, lab, model, limit, brief, cargo_spec=None, config=None):
     sequence = 0
 
     def send(message):
@@ -104,12 +213,12 @@ def _plan(proc, model, limit, brief, cargo_spec=None):
                 raise RuntimeError('Invalid MCP message')
             if 'method' in reply:
                 if 'id' in reply:
-                    response = {'id': reply['id']}
+                    resp = {'id': reply['id']}
                     if reply['method'] == 'ping':
-                        response['result'] = {}
+                        resp['result'] = {}
                     else:
-                        response['error'] = {'code': -32601, 'message': 'Method not found'}
-                    send(response)
+                        resp['error'] = {'code': -32601, 'message': 'Method not found'}
+                    send(resp)
                 continue
             if reply.get('id') != sequence or 'error' in reply:
                 raise RuntimeError('MCP request failed: ' + method)
@@ -140,48 +249,46 @@ def _plan(proc, model, limit, brief, cargo_spec=None):
     status = tool('axon_status')
     if status.get('readyForDispatch') is not True or status.get('exactModelLock') is not True:
         raise RuntimeError('Dispatch readiness or exact model lock unavailable')
-    if cargo_spec is None:
-        context_files = ['API.md']
-        writable_files = ['report.json']
-        criteria = ['Complete report.json per API.md']
-        goal = brief + ' One isolated writer tool task, own report.json only. No recursion.'
-    else:
-        templates, writable_files, criteria = validate_cargo_spec(cargo_spec)
-        context_files = ['API.md', *sorted(templates.keys())]
-        goal = (brief + ' One isolated writer tool task, own '
-                + ', '.join(writable_files) + ' only. No recursion.')
+
+    context_files, writable_files, criteria, goal = _resolve_context(lab, brief, cargo_spec, config)
     tool('axon_scan', files=context_files)
+    if should_skip_planner(cargo_spec):
+        prompt = _direct_prompt(brief, context_files, writable_files, criteria)
+        return tool(
+            'axon_phase', maxCostTier='free_pool', maxRetries=0, maxTotalTokens=limit,
+            stopConditions=['Stop after updating ' + ', '.join(writable_files)],
+            tasks=[{
+                'taskId': 'direct-writer', 'role': 'writer', 'model': model,
+                'costTier': 'free_pool', 'maxRetries': 0,
+                'files': context_files, 'ownedFiles': writable_files, 'prompt': prompt,
+            }],
+        )
     return tool('axon_phase', mode='plan', maxCostTier='free_pool', maxRetries=0,
                 maxTasks=1, maxTotalTokens=limit, contextFiles=context_files,
                 writableFiles=writable_files, goal=goal, acceptanceCriteria=criteria,
                 plannerModel=model, workerModel=model, lockWorkerModel=True)
 
 
-def run(folder, binary, model, limit, brief, cargo_spec=None):
+def run(folder, binary, model, limit, brief, cargo_spec=None, config=None):
     folder = folder.resolve()
-    import importlib.util
-    gate_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'gate.py')
-    spec = importlib.util.spec_from_file_location('gate', gate_path)
-    if spec is None or spec.loader is None:
-        raise ImportError(gate_path)
-    gate = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(gate)
-    gate.verify(binary, model)
+    _load_sibling('gate').verify(binary, model)
     (folder / 'board').mkdir()
     lab = folder / 'lab'
     env = {key: os.environ[key] for key in ('PATH', 'SystemRoot', 'WINDIR', 'COMSPEC',
-           'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA') if key in os.environ}
+           'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'HOME')
+           if key in os.environ}
     env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
                GIT_TERMINAL_PROMPT='0', GIT_ALLOW_PROTOCOL='')
-    _repository(lab, brief, env, cargo_spec=cargo_spec)
+    _repository(lab, brief, env, cargo_spec=cargo_spec, config=config)
     command = [str(binary.resolve()), 'mcp', '--allow-writer', '--workspace', str(lab),
                '--pool-port', '4771', '--board-dir', str(folder / 'board')]
+    t0 = time.monotonic()
     with subprocess.Popen(command, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), cwd=lab,
                           env=env, text=True, encoding='utf-8',
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:
         try:
-            result = _plan(proc, model, limit, brief, cargo_spec=cargo_spec)
+            result = _plan(proc, lab, model, limit, brief, cargo_spec=cargo_spec, config=config)
         finally:
             try:
                 proc.stdin.close()
@@ -189,7 +296,7 @@ def run(folder, binary, model, limit, brief, cargo_spec=None):
             except (OSError, subprocess.TimeoutExpired):
                 if proc.poll() is None:
                     proc.kill()
-
+    result['dispatchElapsedMs'] = max(0, int(round((time.monotonic() - t0) * 1000)))
     tmp = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=folder, delete=False)
     try:
         with tmp:

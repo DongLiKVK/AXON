@@ -1,6 +1,7 @@
 """Trusted local review bridge. The private roots have a single writer."""
 
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -32,12 +33,16 @@ _SAFE_ENV_KEYS = (
     'TEMP', 'TMP', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA',
     'HOMEDRIVE', 'HOMEPATH', 'HOME', 'RUSTUP_HOME', 'CARGO_HOME',
 )
-_SENSITIVE_MARKERS = (
-    '仅供验收', '仅用于验收', '验收专用', '验收保留', '保留段落',
-    '独立盲验', '盲验材料', '盲验', '盲测答案', '私有答案',
-    '参考答案', '标准答案', '隐藏用例', '不要复制', '禁止复制',
-    'do not copy', 'acceptance-only', 'blind-test', 'private answer',
-)
+
+
+def _load_specs():
+    path = Path(__file__).resolve().with_name('specs.py')
+    spec = importlib.util.spec_from_file_location('specs', path)
+    if spec is None or spec.loader is None:
+        raise ImportError(str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _require(condition):
@@ -85,7 +90,8 @@ def _path(value):
 
 def _check(path, directory):
     info = path.lstat()
-    _require(not (getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+    _require(not stat.S_ISLNK(info.st_mode))
+    _require(not (getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)))
     if directory:
         _require(stat.S_ISDIR(info.st_mode))
     else:
@@ -167,7 +173,7 @@ def _git(root, *args):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
     env.update(GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0',
                GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
-    command = ['git', '-C', str(root), '-c', 'core.fsmonitor=false',
+    command = ['git', '-C', str(root), '-c', 'core.fsmonitor=false', '-c', 'core.autocrlf=false',
                '-c', 'core.hooksPath=' + os.devnull, '-c', 'core.untrackedCache=false',
                '-c', 'diff.ignoreSubmodules=none', *args]
     return subprocess.run(command, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), env=env,
@@ -204,29 +210,32 @@ def _report(folder, receipt, worktrees_root=None):
 
 def _cargo_files(folder, receipt, cargo_spec, worktrees_root=None):
     _require(isinstance(cargo_spec, dict))
-    templates = cargo_spec.get('templateFiles')
+    is_repo = bool(cargo_spec.get('sourceRepo'))
     writable = cargo_spec.get('writableFiles')
-    _require(isinstance(templates, dict) and 'Cargo.toml' in templates)
     _require(isinstance(writable, list) and 1 <= len(writable) <= 8)
     writable_set = {_rel_posix(p) for p in writable}
-    _require(not (writable_set & {'Cargo.toml', 'Cargo.lock', 'API.md', 'build.rs'}))
-    _require(all(not p.startswith('tests/') for p in writable_set))
+    _require(not (writable_set & {'Cargo.toml', 'Cargo.lock', 'pyproject.toml', 'API.md', 'build.rs'}))
+    if cargo_spec.get('allowWritableTests') is not True:
+        _require(all(not p.startswith('tests/') for p in writable_set))
     base, work = _worktree(folder, receipt, worktrees_root)
     lab = _directory(folder / 'lab')
-    work_toml = _read(work / 'Cargo.toml').replace(b'\r\n', b'\n')
-    lab_toml = _read(lab / 'Cargo.toml').replace(b'\r\n', b'\n')
-    _require(work_toml == lab_toml)
-    manifest_text = work_toml.decode('utf-8')
-    _require('[build]' not in manifest_text and 'build =' not in manifest_text)
+    if not is_repo:
+        templates = cargo_spec.get('templateFiles')
+        _require(isinstance(templates, dict) and 'Cargo.toml' in templates)
+        work_toml = _read(work / 'Cargo.toml').replace(b'\r\n', b'\n')
+        lab_toml = _read(lab / 'Cargo.toml').replace(b'\r\n', b'\n')
+        _require(work_toml == lab_toml)
+        manifest_text = work_toml.decode('utf-8')
+        _require('[build]' not in manifest_text and 'build =' not in manifest_text)
     raw_status = _git(work, 'status', '--porcelain=v1', '-z', '--untracked-files=all',
                       '--ignore-submodules=none')
     if raw_status:
-        entries = [item for item in raw_status.split(b'\0') if item]
-        for raw_entry in entries:
+        for raw_entry in (item for item in raw_status.split(b'\0') if item):
             _require(len(raw_entry) > 3 and raw_entry[2:3] == b' ')
             code = raw_entry[:2].decode('ascii')
             rel = raw_entry[3:].decode('utf-8')
             _require(code in (' M', 'M ', 'MM', 'A ', '??') and rel in writable_set)
+    is_rust = cargo_spec.get('kind', 'cargo') == 'cargo'
     allow_includes = cargo_spec.get('allowIncludeMacros') is True
     collected = {}
     for rel in sorted(writable_set):
@@ -237,123 +246,70 @@ def _cargo_files(folder, receipt, cargo_spec, worktrees_root=None):
         data = _read(source)
         _require(b'\0' not in data)
         text = data.decode('utf-8').replace('\r\n', '\n')
-        if not allow_includes:
+        if is_rust and not allow_includes:
             _require(_FORBIDDEN_RUST.search(text) is None)
         collected[rel] = text
     return base, collected
 
 
 def _sanitize_log(raw_text, crate_dir):
-    cleaned_lines = []
-    crate_str = str(crate_dir)
-    for raw_line in raw_text.splitlines():
-        line = raw_line.replace(crate_str, '<crate>').strip()
-        if not line:
-            continue
-        lower = line.lower()
-        if any(marker.lower() in lower for marker in _SENSITIVE_MARKERS):
-            continue
-        if '--> tests/' in line or '--> tests\\' in line:
-            continue
-        line = re.sub(r'tests[/\\][^\s:]+', '<test-gate>', line)
-        line = re.sub(r'--test\s+\S+', '--test <test-gate>', line)
-        if (line.startswith('error') or line.startswith('--> src/')
-                or line.startswith('--> src\\')
-                or (line.startswith('test ') and line.endswith('FAILED'))
-                or 'panicked at' in line or 'assertion' in line):
-            cleaned_lines.append(line[:200])
-        if len(cleaned_lines) >= 6:
-            break
-    if not cleaned_lines:
-        return '离线受限 Cargo 校验返回非零退出码'
-    return ' / '.join(cleaned_lines)
-
-
-def _write_public_review(folder, task, attempt, job, writable, failed_step, summary):
-    scope = ', '.join(f'`{p}`' for p in writable)
-    lines = [
-        f'# Lydi 代码候选复核退回报告（第{attempt}轮复核）',
-        '',
-        f'- 任务单号：`{task}`',
-        f'- 作业编号：`{job}`',
-        '',
-    ]
-    if failed_step == 'ok':
-        lines.extend([
-            '## 1.0 通过受限 Cargo 门禁校验',
-            '',
-            f'- 涉及范围：{scope}',
-            '- 实际结果：测试通过，无异常',
-        ])
-    else:
-        clean_summary = summary.replace('。', ' ').replace('；', ' ').replace(';', ' ')
-        lines.extend([
-            f'## 1.1 P1 代码候选未通过受限 Cargo {failed_step} 门禁',
-            '',
-            '- 优先级：P1',
-            f'- 涉及范围：{scope}',
-            f'- 触发步骤：执行离线双线程受限 cargo {failed_step} 门禁校验',
-            f'- 实际结果：门禁步骤 {failed_step} 执行失败，公开诊断摘要为 {clean_summary}',
-            '- 预期结果：仅在允许的可写源码文件内修复编译、Clippy 警告与失败断言',
-            '- 验收条件：cargo check、cargo clippy -D warnings 与 cargo test 全部零错误通过',
-        ])
-    _atomic(folder / 'public_review.md', ('\n'.join(lines) + '\n').encode('utf-8'))
+    return _load_specs().sanitize_gate_log(raw_text, crate_dir)
 
 
 def _evaluate_cargo(folder, task, attempt, job, candidate_files, cargo_spec,
-                    locks_dir, host_name):
+                    locks_dir, host_name, config=None):
     _require(_HOST.fullmatch(_text(host_name)))
     cache_path = folder / 'cargo_eval.json'
     cached_raw = _optional(cache_path)
     if cached_raw is not None:
         cached = _decode(cached_raw)
-        actual = cached.get('actual')
-        oracle = cached.get('oracle')
+        actual, oracle = cached.get('actual'), cached.get('oracle')
         _require(isinstance(actual, dict) and isinstance(oracle, dict)
                  and actual.get('id') == job and oracle.get('id') == job)
         return _encode(actual), _encode(oracle)
 
-    templates = cargo_spec['templateFiles']
     acceptance = cargo_spec.get('acceptanceTests') or {}
     _require(isinstance(acceptance, dict))
     for rel, content in acceptance.items():
         _rel_posix(rel)
         _require(type(content) is str and '\0' not in content)
 
+    specs_mod = _load_specs()
+    kind = cargo_spec.get('kind', 'cargo')
     locks_path = _directory(locks_dir, create=True)
-    guard_py = Path(__file__).resolve().with_name('guard.py')
     runner = cargo_spec.get('runnerCommand')
-    steps = cargo_spec.get('steps') or [
-        ['check', '--offline', '--jobs', '2'],
-        ['clippy', '--all-targets', '--offline', '--jobs', '2', '--', '-D', 'warnings'],
-        ['test', '--offline', '--jobs', '2', '--', '--test-threads', '2'],
-    ]
-    crate_tmp = tempfile.TemporaryDirectory(prefix='synoe-cv1-crate-')
+    if kind == 'python':
+        guard_script = Path(__file__).resolve().with_name('pyguard.py')
+        steps = cargo_spec.get('testSteps') or [['unittest', *sorted(acceptance.keys())]]
+    else:
+        guard_script = Path(__file__).resolve().with_name('guard.py')
+        steps = cargo_spec.get('steps') or [
+            ['check', '--offline', '--jobs', '2'],
+            ['clippy', '--all-targets', '--offline', '--jobs', '2', '--', '-D', 'warnings'],
+            ['test', '--offline', '--jobs', '2', '--', '--test-threads', '2'],
+        ]
+
+    crate_tmp = tempfile.TemporaryDirectory(prefix='synoe-cv1-eval-')
     target_tmp = tempfile.TemporaryDirectory(prefix='synoe-cv1-target-')
     try:
-        crate_dir = Path(crate_tmp.name)
+        crate_dir = Path(crate_tmp.name) / 'work'
+        crate_dir.mkdir()
         target_dir = Path(target_tmp.name)
-        merged = dict(templates)
-        merged.update(candidate_files)
-        merged.update(acceptance)
-        for rel, text in sorted(merged.items()):
-            dest = crate_dir / Path(*rel.split('/'))
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(text.encode('utf-8'))
-
+        base_commit = specs_mod.materialize_eval_tree(
+            folder, crate_dir, cargo_spec, candidate_files, acceptance, config
+        )
         env = {k: os.environ[k] for k in _SAFE_ENV_KEYS if k in os.environ}
         env['CARGO_TARGET_DIR'] = str(target_dir)
         started = time.monotonic()
-        failed_step = 'ok'
-        summary = 'verified'
+        failed_step, summary = 'ok', 'verified'
         for step_args in steps:
             _require(isinstance(step_args, list) and step_args)
             step_name = str(step_args[0])
-            log_file = crate_dir / f'cargo-{step_name}.log'
+            log_file = Path(crate_tmp.name) / f'gate-{step_name}.log'
             if runner is not None:
                 cmd = [*runner, str(locks_path), str(crate_dir), str(log_file), *step_args]
             else:
-                cmd = [sys.executable, '-I', '-B', str(guard_py),
+                cmd = [sys.executable, '-I', '-B', str(guard_script),
                        str(locks_path), str(crate_dir), str(log_file), *step_args]
             proc = subprocess.run(cmd, cwd=Path(__file__).resolve().parent, env=env,
                                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
@@ -362,23 +318,30 @@ def _evaluate_cargo(folder, task, attempt, job, candidate_files, cargo_spec,
             if proc.returncode != 0:
                 failed_step = step_name
                 raw_log = log_file.read_text(encoding='utf-8', errors='replace') if log_file.is_file() else ''
-                summary = _sanitize_log(raw_log, crate_dir)
+                summary = specs_mod.sanitize_gate_log(raw_log, crate_dir)
                 break
-        elapsed = max(0, int(round(time.monotonic() - started)))
+        gate_ms = max(0, int(round((time.monotonic() - started) * 1000)))
+        elapsed = max(0, int(round(gate_ms / 1000.0)))
     finally:
         target_tmp.cleanup()
         crate_tmp.cleanup()
         shutil.rmtree(target_dir, ignore_errors=True)
-        shutil.rmtree(crate_dir, ignore_errors=True)
+        shutil.rmtree(crate_dir.parent, ignore_errors=True)
 
     state = 'passed' if failed_step == 'ok' else 'failed'
     actual = dict(id=job, host=host_name, state=state, seconds=elapsed)
     oracle = dict(id=job, host=host_name, state='passed', seconds=elapsed)
-    _write_public_review(folder, task, attempt, job, sorted(candidate_files.keys()),
-                         failed_step, summary)
-    _atomic(cache_path, _encode(dict(actual=actual, oracle=oracle,
-                                     failedStep=failed_step, summary=summary,
-                                     files=candidate_files)))
+    _atomic(
+        folder / 'public_review.md',
+        specs_mod.build_public_review_bytes(
+            task, attempt, job, sorted(candidate_files.keys()), failed_step, summary, kind=kind
+        ),
+    )
+    payload = dict(actual=actual, oracle=oracle, failedStep=failed_step,
+                   summary=summary, files=candidate_files, gateMs=gate_ms)
+    if base_commit is not None:
+        payload['baseCommit'] = base_commit
+    _atomic(cache_path, _encode(payload))
     return _encode(actual), _encode(oracle)
 
 
@@ -439,7 +402,7 @@ def _publish(review, record, report, oracle):
 
 def bind(folder, review, session, task, attempt, prior, budget, model, oracle,
          *, policy='mapping-v1', cargo_spec=None, locks_dir=None,
-         host_name='local-guard', worktrees_root=None):
+         host_name='local-guard', worktrees_root=None, config=None):
     folder = _directory(folder)
     _component(task)
     _text(session)
@@ -449,8 +412,13 @@ def bind(folder, review, session, task, attempt, prior, budget, model, oracle,
     _number(budget, 1)
     _require(policy in _POLICIES)
     phase = _decode(_read(folder / 'phase.json'))
+    p_mode = phase.get('planningMode')
     _require(phase.get('costTier') == 'free_pool' and phase.get('status') == 'completed'
-             and phase.get('usageComplete') is True and phase.get('plannerModel') == model)
+             and phase.get('usageComplete') is True)
+    if p_mode == 'provided':
+        _require(phase.get('plannerModel') in (None, '', model))
+    else:
+        _require(phase.get('plannerModel') == model)
     tokens = phase.get('totalTokensUsed')
     _number(tokens, 1)
     used = prior + tokens
@@ -474,7 +442,7 @@ def bind(folder, review, session, task, attempt, prior, budget, model, oracle,
         base, candidate_files = _cargo_files(folder, receipt, cargo_spec, worktrees_root)
         candidate_bytes, oracle_bytes = _evaluate_cargo(
             folder, task, attempt, job, candidate_files, cargo_spec,
-            locks_dir, host_name,
+            locks_dir, host_name, config=config,
         )
     record = dict(task=task, attempt=attempt, job=job, base=base, model=model,
                   policy=policy, sha256=hashlib.sha256(candidate_bytes).hexdigest(),

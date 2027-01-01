@@ -9,6 +9,8 @@
   "locks": null,
   "soma": null,
   "ortu": null,
+  "specsDir": null,
+  "allowedRepoRoots": null,
   "brief": null,
   "oracle": null,
   "cargo": null,
