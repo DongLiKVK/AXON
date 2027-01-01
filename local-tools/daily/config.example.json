@@ -8,6 +8,9 @@
   "machineDir": null,
   "locks": null,
   "soma": null,
+  "ortu": null,
   "brief": null,
-  "oracle": null
+  "oracle": null,
+  "cargo": null,
+  "cargoSpecs": null
 }

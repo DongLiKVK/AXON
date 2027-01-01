@@ -13,6 +13,7 @@ import uuid
 
 HERE = Path(__file__).resolve().parent
 NAME = re.compile(r's-([A-Za-z0-9_-]{1,100})--([0-9a-f-]{36})\.json')
+SPEC = re.compile(r'[A-Za-z0-9_-]{1,64}')
 
 
 def sibling(name):
@@ -68,9 +69,18 @@ def request(path):
     if str(uid) != ident:
         return None
     req = load(path)
-    if req != {'session': session, 'id': ident, 'action': 'contract-check'}:
+    if not isinstance(req, dict):
         return None
-    return req, 'daily-' + uid.hex
+    if req == {'session': session, 'id': ident, 'action': 'contract-check'}:
+        return req, 'daily-' + uid.hex
+    if (req.get('session') == session and req.get('id') == ident
+            and req.get('action') == 'cargo-check'
+            and set(req.keys()) <= {'session', 'id', 'action', 'spec'}):
+        if 'spec' in req and (not isinstance(req['spec'], str)
+                              or not SPEC.fullmatch(req['spec'])):
+            return None
+        return req, 'daily-' + uid.hex
+    return None
 
 
 def publish(root, session, ident, stage, job, detail):
@@ -90,6 +100,8 @@ def publish(root, session, ident, stage, job, detail):
 
 
 def route(config, task):
+    if config.get('localOnly') is True and not config.get('alias'):
+        return True
     env = os.environ.copy()
     env.update(SYNOE_LAB_ALIAS=config['alias'], SYNOE_LAB_HASH=config['manifest'])
     result = subprocess.run([sys.executable, '-I', str(HERE / 'route.py'),
@@ -134,7 +146,6 @@ def process(root, req, task, config, phase, verify, drive):
     if state['stage'] == 'queued':
         if time.time() < state.get('retry', 0):
             return
-        # Reserve the retry window before starting the child, even across a crash.
         state['retry'] = time.time() + 30
         save(path, state)
         passed = False
