@@ -13,6 +13,9 @@ pub mod path;
 pub mod state;
 pub mod synoe_budget;
 pub mod synoe_protocol;
+
+/// Native wire protocol support.
+pub mod native_wire;
 pub mod synoe_state;
 pub mod types;
 

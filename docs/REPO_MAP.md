@@ -9,9 +9,9 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | Crate | Root | Files | ProdL | Deps | Verify |
 | --- | --- | ---: | ---: | --- | --- |
 | `axon-bench` | `crates` | 7 | 2485 | security | `-p axon-bench --lib` |
-| `axon-cli` | `crates` | 75 | 36397 | bench, context, core, pool, provider, router, security, store, swarm | `-p axon-cli --lib` |
+| `axon-cli` | `crates` | 77 | 36654 | bench, context, core, pool, provider, router, security, store, swarm | `-p axon-cli --lib` |
 | `axon-context` | `crates` | 12 | 4157 | bench | `-p axon-context --lib` |
-| `axon-core` | `crates` | 23 | 10530 | - | `-p axon-core --lib` |
+| `axon-core` | `crates` | 24 | 10672 | - | `-p axon-core --lib` |
 | `axon-monty` | `crates` | 3 | 841 | security | `-p axon-monty --lib` |
 | `axon-pool` | `crates` | 1 | 105 | pool-daemon, pool-scheduler, pool-transport, pool-worktree, store | `-p axon-pool --lib` |
 | `axon-pool-daemon` | `crates` | 40 | 18864 | core, pool-scheduler, pool-transport, pool-worktree, provider, router, security, store | `-p axon-pool-daemon --lib` |
@@ -85,7 +85,7 @@ Verify: `cargo test --locked --offline -p <crate> --lib` (`acf` adds `--manifest
 | `crates/axon-pool-worktree/src/test_guard.rs` | 385 | `io_shell` | referee_protected, test_guard |
 | `crates/axon-store/src/mission_leases.rs` | 351 | `io_shell` | protocol_model_check, test_guard |
 | `crates/axon-core/src/path.rs` | 182 | `pure_core` | kani, test_guard |
-| `crates/axon-core/src/lib.rs` | 51 | `pure_core` | kani, lean4, protocol_model_check |
+| `crates/axon-core/src/lib.rs` | 54 | `pure_core` | kani, lean4, protocol_model_check |
 
 ## Referee Read-Only Blacklist & Entrypoints
 Exact protected paths:

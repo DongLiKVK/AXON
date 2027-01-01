@@ -1,5 +1,6 @@
 [package]
 name = "axon-cli"
+default-run = "axon"
 description = "AXON Rust CLI for offline Git demo, read-only replay verification, and benchmark self-checks."
 version.workspace = true
 edition.workspace = true

@@ -29,8 +29,8 @@
         "axon-swarm"
       ],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib",
-      "file_count": 75,
-      "prod_lines": 36397,
+      "file_count": 77,
+      "prod_lines": 36654,
       "protected_tests": [
         "crates/axon-cli/tests/build_identity.rs",
         "crates/axon-cli/tests/c_line_double_recovery.rs",
@@ -87,12 +87,14 @@
       "crate": "axon-core",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-core --lib",
-      "file_count": 23,
-      "prod_lines": 10530,
+      "file_count": 24,
+      "prod_lines": 10672,
       "protected_tests": [
         "crates/axon-core/tests/compute_domain.rs",
         "crates/axon-core/tests/kernel_tests.rs",
         "crates/axon-core/tests/mutation_kill_s2.rs",
+        "crates/axon-core/tests/native_contract.rs",
+        "crates/axon-core/tests/profile_lock.rs",
         "crates/axon-core/tests/spec_conformance.rs",
         "crates/axon-core/tests/state_machine_props.rs",
         "crates/axon-core/tests/synoe_phase1_contract.rs"
@@ -511,6 +513,29 @@
       "protected_tests": [],
       "role": "cli_entry",
       "summary": "Benchmark self-check CLI handler."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 1060,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib axon-ticket",
+      "invariants": [],
+      "path": "crates/axon-cli/src/bin/axon-ticket.rs",
+      "prod_lines": 140,
+      "protected_tests": [],
+      "role": "cli_entry",
+      "summary": "Rust module axon-ticket"
     },
     {
       "budget_ceiling": 1200,
@@ -1730,6 +1755,29 @@
     },
     {
       "budget_ceiling": 1200,
+      "budget_headroom": 1083,
+      "crate": "axon-cli",
+      "deps": [
+        "axon-bench",
+        "axon-context",
+        "axon-core",
+        "axon-pool",
+        "axon-provider",
+        "axon-router",
+        "axon-security",
+        "axon-store",
+        "axon-swarm"
+      ],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-cli --lib native_ticket",
+      "invariants": [],
+      "path": "crates/axon-cli/src/native_ticket.rs",
+      "prod_lines": 117,
+      "protected_tests": [],
+      "role": "io_shell",
+      "summary": "Rust module native_ticket"
+    },
+    {
+      "budget_ceiling": 1200,
       "budget_headroom": 755,
       "crate": "axon-cli",
       "deps": [
@@ -2645,6 +2693,7 @@
       "prod_lines": 471,
       "protected_tests": [
         "crates/axon-core/tests/kernel_tests.rs",
+        "crates/axon-core/tests/native_contract.rs",
         "crates/axon-core/tests/spec_conformance.rs",
         "crates/axon-core/tests/state_machine_props.rs",
         "scripts/self-repair/trial.mjs"
@@ -2712,6 +2761,8 @@
       "prod_lines": 352,
       "protected_tests": [
         "crates/axon-core/tests/compute_domain.rs",
+        "crates/axon-core/tests/native_contract.rs",
+        "crates/axon-core/tests/profile_lock.rs",
         "crates/axon-core/tests/synoe_phase1_contract.rs"
       ],
       "role": "pure_core",
@@ -2856,7 +2907,7 @@
     },
     {
       "budget_ceiling": 1200,
-      "budget_headroom": 1149,
+      "budget_headroom": 1146,
       "crate": "axon-core",
       "deps": [],
       "fast_verify_cmd": "cargo test --locked --offline -p axon-core --lib",
@@ -2866,10 +2917,27 @@
         "protocol_model_check"
       ],
       "path": "crates/axon-core/src/lib.rs",
-      "prod_lines": 51,
+      "prod_lines": 54,
       "protected_tests": [],
       "role": "pure_core",
       "summary": "Deterministic, zero-IO kernel for AXON."
+    },
+    {
+      "budget_ceiling": 1200,
+      "budget_headroom": 1061,
+      "crate": "axon-core",
+      "deps": [],
+      "fast_verify_cmd": "cargo test --locked --offline -p axon-core --lib native_wire",
+      "invariants": [
+        "test_guard"
+      ],
+      "path": "crates/axon-core/src/native_wire.rs",
+      "prod_lines": 139,
+      "protected_tests": [
+        "crates/axon-core/tests/native_contract.rs"
+      ],
+      "role": "pure_core",
+      "summary": "Rust module native_wire"
     },
     {
       "budget_ceiling": 1200,
@@ -2884,6 +2952,7 @@
       "path": "crates/axon-core/src/path.rs",
       "prod_lines": 182,
       "protected_tests": [
+        "crates/axon-core/tests/native_contract.rs",
         "crates/axon-core/tests/spec_conformance.rs",
         "crates/axon-core/tests/synoe_phase1_contract.rs"
       ],
