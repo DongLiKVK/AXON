@@ -832,16 +832,35 @@ fn journal_blocks_binding_mismatch_corruption_and_handles_confirmed_failure() {
     let src_file = jdir.join("phase-01.receipt.json");
     let dst_file = jdir.join("phase-02.receipt.json");
     fs::copy(&src_file, &dst_file).expect("copy receipt");
-    let bad_id = journal.begin_attempt(&sample_binding("phase-02"), &sample_recon("phase-02", "a1"), false);
-    assert!(matches!(bad_id, Err(RecoveryBlock::BindingMismatch { mismatched_fields }) if mismatched_fields == vec!["phaseId"]));
+    let bad_id = journal.begin_attempt(
+        &sample_binding("phase-02"),
+        &sample_recon("phase-02", "a1"),
+        false,
+    );
+    assert!(
+        matches!(bad_id, Err(RecoveryBlock::BindingMismatch { mismatched_fields }) if mismatched_fields == vec!["phaseId"])
+    );
 
-    fs::write(jdir.join("phase-corrupt.receipt.json"), b"{\"schemaVersion\":1,").expect("write truncated");
-    let bad_c = journal.begin_attempt(&sample_binding("phase-corrupt"), &sample_recon("phase-corrupt", "a1"), false);
+    fs::write(
+        jdir.join("phase-corrupt.receipt.json"),
+        b"{\"schemaVersion\":1,",
+    )
+    .expect("write truncated");
+    let bad_c = journal.begin_attempt(
+        &sample_binding("phase-corrupt"),
+        &sample_recon("phase-corrupt", "a1"),
+        false,
+    );
     assert!(matches!(bad_c, Err(RecoveryBlock::CorruptReceipt { .. })));
 
-    let tampered = fs::read_to_string(&src_file).expect("read receipt").replace("src/a.rs", "src/evil.rs");
+    let tampered = fs::read_to_string(&src_file)
+        .expect("read receipt")
+        .replace("src/a.rs", "src/evil.rs");
     fs::write(jdir.join("phase-tampered.receipt.json"), tampered).expect("write tampered");
-    assert!(matches!(journal.read_receipt("phase-tampered"), Err(RecoveryBlock::CorruptReceipt { .. })));
+    assert!(matches!(
+        journal.read_receipt("phase-tampered"),
+        Err(RecoveryBlock::CorruptReceipt { .. })
+    ));
 
     let failed_binding = sample_binding("phase-failed");
     let failed_rec = PersistedPhaseReceipt {
@@ -855,8 +874,16 @@ fn journal_blocks_binding_mismatch_corruption_and_handles_confirmed_failure() {
     };
     journal.record_terminal(failed_rec).expect("record failed");
     let f2 = sample_recon("phase-failed", "f2");
-    assert!(matches!(journal.begin_attempt(&failed_binding, &f2, false), Ok(RecoveryAction::ReplayTerminal(_))));
-    assert_eq!(journal.begin_attempt(&failed_binding, &f2, true).expect("retry confirmed failure"), RecoveryAction::ProceedFresh);
+    assert!(matches!(
+        journal.begin_attempt(&failed_binding, &f2, false),
+        Ok(RecoveryAction::ReplayTerminal(_))
+    ));
+    assert_eq!(
+        journal
+            .begin_attempt(&failed_binding, &f2, true)
+            .expect("retry confirmed failure"),
+        RecoveryAction::ProceedFresh
+    );
 }
 
 #[test]
@@ -1012,4 +1039,142 @@ fn non_200_usage_inspection_guards_zero_nonzero_conflicts_and_secrets() {
     assert!(!encoded.contains("tok_429_hidden_xyz"));
     assert_eq!(err.usage_state, UsageState::Unknown);
     assert!(!err.retryable);
+}
+
+fn send_raw_429(raw: String, timeout: Duration) -> PlannerFaultDiagnostic {
+    let srv = StubServer::spawn(vec![StubAction::Response { raw }]);
+    let err = execute_checked_http_post(
+        srv.addr,
+        "/v1/plan",
+        None,
+        Some("k-429-raw"),
+        b"{}",
+        timeout,
+        5_000,
+        || {},
+    )
+    .expect_err("expected 429 fault");
+    srv.join();
+    err
+}
+
+fn assert_unknown_non_retryable_429(diag: &PlannerFaultDiagnostic, secret_marker: Option<&str>) {
+    assert_eq!(diag.reason_code, PlannerFaultCode::RateLimited);
+    assert_eq!(diag.http_status, Some(429));
+    assert_eq!(diag.acceptance_state, AcceptanceState::Unknown);
+    assert_eq!(diag.usage_state, UsageState::Unknown);
+    assert!(!diag.retryable);
+    assert_eq!(diag.recommended_action, RecommendedAction::Reconcile);
+    let reported = diag.reported_usage.as_ref().expect("reported_usage");
+    assert_eq!(reported["usageKnown"], json!(false));
+    assert_eq!(reported["usageComplete"], json!(false));
+    if let Some(secret) = secret_marker {
+        let encoded = serde_json::to_string(diag).expect("serialize diag");
+        assert!(!diag.summary.contains(secret));
+        assert!(!encoded.contains(secret));
+    }
+}
+
+fn chunked_raw(body: &str, include_terminator: bool) -> String {
+    let end = if include_terminator { "0\r\n\r\n" } else { "" };
+    format!(
+        "HTTP/1.1 429 Too Many Requests\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\nRetry-After: 0\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n{end}",
+        body.len()
+    )
+}
+
+#[test]
+fn non_200_truncated_invalid_oversized_and_unframed_fail_closed() {
+    let secret = ["sk", "-", "r4failclosed999988887777"].concat();
+    let base_body = format!(r#"{{"error":"{secret}","usage":{{"total_tokens":500}}}}"#);
+    let raw_cases = [
+        format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{base_body}",
+            base_body.len() + 30
+        ),
+        format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            base_body.len(),
+            &base_body[..base_body.len() - 8]
+        ),
+        chunked_raw(&base_body, false),
+        http_response(
+            "429 Too Many Requests",
+            "Retry-After: 0\r\n",
+            &format!(r#"{{"error":"{secret}","usage":{{"total_t"#),
+        ),
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 4194305\r\nConnection: close\r\n\r\n{}"
+            .to_string(),
+        format!("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n{base_body}"),
+    ];
+    for raw in raw_cases {
+        let diag = send_raw_429(raw, Duration::from_secs(2));
+        assert_unknown_non_retryable_429(&diag, Some(&secret));
+    }
+}
+
+fn send_stalled_429_body(head: String) -> PlannerFaultDiagnostic {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stall stub");
+    let addr = listener.local_addr().expect("addr");
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        drain_http_request(&mut stream);
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.flush();
+        thread::sleep(Duration::from_millis(350));
+    });
+    let diag = execute_checked_http_post(
+        addr,
+        "/v1/plan",
+        None,
+        Some("k-429-stall"),
+        b"{}",
+        Duration::from_millis(150),
+        5_000,
+        || {},
+    )
+    .expect_err("stalled 429 body must fail closed");
+    handle.join().expect("join stall stub");
+    diag
+}
+
+#[test]
+fn non_200_body_timeouts_and_framed_positive_controls() {
+    let nonzero = r#"{"usage":{"prompt_tokens":900,"completion_tokens":100,"total_tokens":1000}}"#;
+    let fixed_nz = send_raw_429(
+        http_response("429 Too Many Requests", "Retry-After: 0\r\n", nonzero),
+        Duration::from_secs(2),
+    );
+    let chunk_nz = send_raw_429(chunked_raw(nonzero, true), Duration::from_secs(2));
+    for diag in [fixed_nz, chunk_nz] {
+        assert_unknown_non_retryable_429(&diag, None);
+        assert_eq!(
+            diag.reported_usage.unwrap()["partialKnownFloor"],
+            json!(1000)
+        );
+    }
+
+    let stalled_fixed = send_stalled_429_body(
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{\"a\":1"
+            .into(),
+    );
+    let stalled_chunk = send_stalled_429_body(
+        "HTTP/1.1 429 Too Many Requests\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\n{\"a\""
+            .into(),
+    );
+    assert_unknown_non_retryable_429(&stalled_fixed, None);
+    assert_unknown_non_retryable_429(&stalled_chunk, None);
+
+    let zero_body = r#"{"total_tokens":0,"usageKnown":true}"#;
+    let zero_wrap = format!(r#"{{"usage":{zero_body}}}"#);
+    for raw in [
+        http_response("429 Too Many Requests", "Retry-After: 0\r\n", &zero_wrap),
+        chunked_raw(&zero_wrap, true),
+    ] {
+        let diag = send_raw_429(raw, Duration::from_secs(2));
+        assert_eq!(diag.reason_code, PlannerFaultCode::RateLimited);
+        assert_eq!(diag.usage_state, UsageState::ZeroConfirmed);
+        assert_eq!(diag.acceptance_state, AcceptanceState::ConfirmedNotAccepted);
+        assert!(diag.retryable);
+    }
 }

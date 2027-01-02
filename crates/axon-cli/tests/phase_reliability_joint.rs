@@ -25,6 +25,7 @@ enum StubReply {
         headers: Vec<(String, String)>,
         body: String,
     },
+    RawWire(String),
     DropAfterRead,
 }
 
@@ -87,6 +88,11 @@ impl StubServer {
                                 ));
                                 let _ = stream.write_all(resp.as_bytes());
                                 let _ = stream.flush();
+                            }
+                            Some(StubReply::RawWire(raw)) => {
+                                let _ = stream.write_all(raw.as_bytes());
+                                let _ = stream.flush();
+                                let _ = stream.shutdown(std::net::Shutdown::Write);
                             }
                             Some(StubReply::DropAfterRead) | None => {
                                 drop(stream);
@@ -1402,4 +1408,200 @@ fn r3_bonus_writer_replay_blocks_when_candidate_file_tampered_or_deleted() {
     assert_eq!(r4["status"], "stopped", "{r4}");
     assert_eq!(r4["terminationReason"], "recovery_blocked", "{r4}");
     assert_eq!(srv.count(), 1);
+}
+
+fn chunked_wire(status: u16, body: &str, with_terminator: bool) -> String {
+    let end = if with_terminator { "0\r\n\r\n" } else { "" };
+    format!(
+        "HTTP/1.1 {status} Stub\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nRetry-After: 0\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n{end}",
+        body.len()
+    )
+}
+
+#[test]
+fn r4_p0_non_200_incomplete_chunked_truncated_and_invalid_json_never_retry() {
+    let ws = init_ws();
+    let model = "local-test";
+    let secret = ["sk", "-", "r4secret429truncguard987654321"].concat();
+    let body_full = json!({
+        "error": { "message": format!("rate limit; leaked={secret}") },
+        "usage": { "prompt_tokens": 900, "completion_tokens": 100, "total_tokens": 1000 }
+    })
+    .to_string();
+    let body_zero = json!({
+        "error": { "message": format!("rate limit; leaked={secret}") },
+        "usage": { "total_tokens": 0, "usageKnown": true }
+    })
+    .to_string();
+    let plan_json = json!({
+        "tasks": [{ "taskId": "exec1", "prompt": "follow up task", "files": [] }],
+        "maxCostTier": "free_pool",
+        "maxRetries": 0
+    })
+    .to_string();
+
+    let len = body_full.len();
+    let cut = &body_full[..len - 8];
+    let blocked_cases: Vec<(&str, String, u64, u64, &str)> = vec![
+        (
+            "fixed_full_1000",
+            format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nRetry-After: 0\r\nConnection: close\r\n\r\n{body_full}"
+            ),
+            1000,
+            0,
+            "budget_token_limit_exceeded",
+        ),
+        (
+            "fixed_declared_plus30_sent_full",
+            format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 0\r\nConnection: close\r\n\r\n{body_full}",
+                len + 30
+            ),
+            0,
+            1000,
+            "budget_usage_unknown",
+        ),
+        (
+            "chunked_full_1000",
+            chunked_wire(429, &body_full, true),
+            1000,
+            0,
+            "budget_token_limit_exceeded",
+        ),
+        (
+            "chunked_missing_terminator",
+            chunked_wire(429, &body_full, false),
+            0,
+            1000,
+            "budget_usage_unknown",
+        ),
+        (
+            "fixed_declared_full_sent_minus8",
+            format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nRetry-After: 0\r\nConnection: close\r\n\r\n{cut}"
+            ),
+            0,
+            1000,
+            "budget_usage_unknown",
+        ),
+        (
+            "fixed_exact_truncated_json",
+            format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 0\r\nConnection: close\r\n\r\n{cut}",
+                cut.len()
+            ),
+            0,
+            1000,
+            "budget_usage_unknown",
+        ),
+    ];
+
+    for (label, wire, expected_tokens, expected_rem, expected_term) in blocked_cases {
+        for max_retries in [0u8, 1u8] {
+            let srv = StubServer::start(vec![
+                StubReply::RawWire(wire.clone()),
+                chat_ok(model, &plan_json, 100, 20),
+                chat_ok(model, "should never run", 15, 5),
+            ]);
+            let mut proc = McpProc::start(ws.path(), srv.port, model);
+            let rep = proc.call_phase(json!({
+                "mode": "plan",
+                "goal": format!("r4 {label} retries={max_retries}"),
+                "acceptanceCriteria": ["never treat incomplete 429 as zero"],
+                "maxTotalTokens": 1000,
+                "maxRetries": max_retries,
+                "plannerModel": model
+            }));
+            let raw = rep.to_string();
+            assert!(!raw.contains(&secret), "{label}: secret leaked");
+            assert_eq!(srv.count(), 1, "{label} retries={max_retries}: {rep}");
+            assert_eq!(rep["status"], "stopped", "{label}: {rep}");
+            assert_eq!(rep["terminationReason"], expected_term, "{label}: {rep}");
+            assert_eq!(rep["usageComplete"], false, "{label}: {rep}");
+            assert_eq!(rep["totalTokensUsed"], expected_tokens, "{label}: {rep}");
+            assert_eq!(rep["budget"]["reservedTokens"], 0, "{label}: {rep}");
+            assert_eq!(
+                rep["budget"]["remainingAvailable"], expected_rem,
+                "{label}: {rep}"
+            );
+            assert_eq!(
+                rep["originalFailureReason"], "rate_limited",
+                "{label}: {rep}"
+            );
+            assert_eq!(
+                rep["plannerFault"]["reasonCode"], "rate_limited",
+                "{label}: {rep}"
+            );
+            assert_eq!(
+                rep["plannerFault"]["acceptanceState"], "unknown",
+                "{label}: {rep}"
+            );
+            assert_eq!(
+                rep["plannerFault"]["usageState"], "unknown",
+                "{label}: {rep}"
+            );
+            assert_eq!(
+                rep["plannerFault"]["recommendedAction"], "reconcile",
+                "{label}: {rep}"
+            );
+            let expected_stop = if max_retries == 0 {
+                "max_retries_zero"
+            } else {
+                "acceptance_unknown_no_retry"
+            };
+            assert_eq!(rep["retryStopReason"], expected_stop, "{label}: {rep}");
+            assert!(
+                rep["budget"]["events"]
+                    .as_array()
+                    .is_some_and(|e| e.len() >= 2),
+                "{label}: expected reserve+settle events"
+            );
+        }
+    }
+
+    // Positive controls: complete fixed-length and complete chunked 429 with explicit zero usage.
+    let zero_wires = [
+        (
+            "zero_fixed",
+            format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 0\r\nConnection: close\r\n\r\n{body_zero}",
+                body_zero.len()
+            ),
+        ),
+        ("zero_chunked", chunked_wire(429, &body_zero, true)),
+    ];
+    for (label, wire) in zero_wires {
+        for max_retries in [0u8, 1u8] {
+            let srv = StubServer::start(vec![
+                StubReply::RawWire(wire.clone()),
+                chat_ok(model, &plan_json, 100, 20),
+                chat_ok(model, "done", 15, 5),
+            ]);
+            let mut proc = McpProc::start(ws.path(), srv.port, model);
+            let rep = proc.call_phase(json!({
+                "mode": "plan",
+                "goal": format!("r4 {label} retries={max_retries}"),
+                "acceptanceCriteria": ["allow bounded retry on explicit zero"],
+                "maxTotalTokens": 1000,
+                "maxRetries": max_retries,
+                "plannerModel": model
+            }));
+            assert!(!rep.to_string().contains(&secret), "{label}: secret leaked");
+            if max_retries == 0 {
+                assert_eq!(srv.count(), 1, "{label}: {rep}");
+                assert_eq!(
+                    rep["plannerFault"]["usageState"], "zero_confirmed",
+                    "{label}: {rep}"
+                );
+                assert_eq!(rep["usageComplete"], true, "{label}: {rep}");
+                assert_eq!(rep["budget"]["remainingAvailable"], 1000, "{label}: {rep}");
+            } else {
+                assert_eq!(srv.count(), 3, "{label}: {rep}");
+                assert_eq!(rep["status"], "completed", "{label}: {rep}");
+                assert_eq!(rep["usageComplete"], true, "{label}: {rep}");
+                assert_eq!(rep["totalTokensUsed"], 140, "{label}: {rep}");
+            }
+        }
+    }
 }

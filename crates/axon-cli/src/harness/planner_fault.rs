@@ -818,14 +818,18 @@ fn read_response_body(
 fn read_non_200_body(
     reader: &mut BufReader<DeadlineReader>,
     headers: &ParsedHeaders,
-) -> Option<Vec<u8>> {
-    if headers.chunked || headers.content_length.is_some() {
-        return read_response_body(reader, headers).ok();
-    }
-    let mut buf = Vec::new();
-    let limit = (MAX_BODY_BYTES as u64).saturating_add(1);
-    reader.by_ref().take(limit).read_to_end(&mut buf).ok()?;
-    (buf.len() <= MAX_BODY_BYTES).then_some(buf)
+) -> Result<Vec<u8>, &'static str> {
+    read_response_body(reader, headers).map_err(|(io_timeout, detail)| {
+        if io_timeout == Some(true) {
+            "response_body_timeout"
+        } else {
+            detail
+        }
+    })
+}
+
+fn unknown_usage_payload() -> Value {
+    json!({"usageKnown": false, "usageComplete": false, "costKnown": false})
 }
 
 fn collect_u64_aliases_strict(candidates: &[Option<&Value>]) -> (Option<u64>, bool) {
@@ -868,35 +872,59 @@ fn collect_bool_aliases_strict(candidates: &[Option<&Value>]) -> (Option<bool>, 
     (seen, conflict)
 }
 
-fn force_unknown_non_200(diag: &mut PlannerFaultDiagnostic, reported: Value) {
+fn force_unknown_non_200(diag: &mut PlannerFaultDiagnostic, reason_detail: &str, reported: Value) {
     diag.acceptance_state = AcceptanceState::Unknown;
     diag.usage_state = UsageState::Unknown;
     diag.retryable = false;
     diag.recommended_action = RecommendedAction::Reconcile;
     diag.summary = format!(
-        "planner returned HTTP {} with non-zero, incomplete, or conflicting usage",
+        "planner returned HTTP {} with {reason_detail}",
         diag.http_status.unwrap_or(0)
     );
     diag.reported_usage = Some(reported);
 }
 
-fn apply_non_200_usage(diag: &mut PlannerFaultDiagnostic, body: Option<&[u8]>) {
-    let Some(bytes) = body else {
-        return;
+fn apply_non_200_usage(diag: &mut PlannerFaultDiagnostic, body_res: Result<&[u8], &'static str>) {
+    let bytes = match body_res {
+        Ok(bytes) => bytes,
+        Err(detail) => {
+            force_unknown_non_200(
+                diag,
+                &format!("incomplete or unreadable response body ({detail})"),
+                unknown_usage_payload(),
+            );
+            return;
+        }
     };
+    if bytes.is_empty() {
+        return;
+    }
     let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
+        force_unknown_non_200(diag, "unparseable response body", unknown_usage_payload());
         return;
     };
+    if !val.is_object() {
+        force_unknown_non_200(diag, "unparseable response body", unknown_usage_payload());
+        return;
+    }
     let Some(raw_usage) = val.get("usage").filter(|u| !u.is_null()) else {
         return;
     };
     let Some(obj) = raw_usage.as_object() else {
         force_unknown_non_200(
             diag,
+            "non-zero, incomplete, or conflicting usage",
             json!({"usageKnown": false, "usageComplete": false, "usageConflict": true, "costKnown": false}),
         );
         return;
     };
+    apply_non_200_usage_object(diag, obj);
+}
+
+fn apply_non_200_usage_object(
+    diag: &mut PlannerFaultDiagnostic,
+    obj: &serde_json::Map<String, Value>,
+) {
     let bad_details = ["prompt_tokens_details", "promptTokensDetails"]
         .iter()
         .any(|k| obj.get(*k).is_some_and(|v| !v.is_null() && !v.is_object()));
@@ -987,7 +1015,11 @@ fn apply_non_200_usage(diag: &mut PlannerFaultDiagnostic, body: Option<&[u8]>) {
     map.insert("usageComplete".into(), json!(false));
     map.insert("usageConflict".into(), json!(true));
     map.insert("costKnown".into(), json!(false));
-    force_unknown_non_200(diag, Value::Object(map));
+    force_unknown_non_200(
+        diag,
+        "non-zero, incomplete, or conflicting usage",
+        Value::Object(map),
+    );
 }
 
 fn connect_and_send(
@@ -1076,18 +1108,17 @@ pub fn execute_checked_http_post(
                 let mut diag = classify_http_status(status, headers.retry_after_ms, false)
                     .with_reconciliation(recon);
                 let mut inner = reader.into_inner();
-                let resp_body = read_non_200_body(&mut inner, &headers);
-                apply_non_200_usage(&mut diag, resp_body.as_deref());
+                let body_res = read_non_200_body(&mut inner, &headers);
+                apply_non_200_usage(&mut diag, body_res.as_deref().map_err(|e| *e));
                 diag
             }
             Err(_) => {
                 let mut diag = classify_http_status(status, None, false).with_reconciliation(recon);
-                diag.acceptance_state = AcceptanceState::Unknown;
-                diag.usage_state = UsageState::Unknown;
-                diag.retryable = false;
-                diag.recommended_action = RecommendedAction::Reconcile;
-                diag.summary =
-                    format!("planner returned HTTP {status} with incomplete or malformed headers");
+                force_unknown_non_200(
+                    &mut diag,
+                    "incomplete or malformed headers",
+                    unknown_usage_payload(),
+                );
                 diag
             }
         };
