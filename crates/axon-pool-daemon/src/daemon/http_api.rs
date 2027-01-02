@@ -130,6 +130,19 @@ pub(super) fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) 
         state.in_flight_http.fetch_add(1, Ordering::AcqRel);
         InFlightHttpGuard(Arc::clone(&state))
     });
+    if let Some(client) = state.miton_client.as_deref()
+        && super::miton_client::try_handle_miton_proxy(
+            &req.method,
+            route_path,
+            &req.path,
+            &req.headers,
+            &req.body,
+            &mut stream,
+            client,
+        )
+    {
+        return;
+    }
     if try_handle_subrouters(&req, route_path, &mut stream, &state) {
         return;
     }

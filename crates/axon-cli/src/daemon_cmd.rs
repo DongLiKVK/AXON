@@ -52,6 +52,8 @@ fn build_daemon_serve_args(
     worktree_dir: Option<&Path>,
     allow_writer: bool,
     no_probe: bool,
+    miton_url: Option<&str>,
+    miton_token_file: Option<&Path>,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "daemon".into(),
@@ -82,6 +84,14 @@ fn build_daemon_serve_args(
     }
     if no_probe {
         args.push("--no-probe".into());
+    }
+    if let Some(url) = miton_url {
+        args.push("--miton-url".into());
+        args.push(url.into());
+    }
+    if let Some(p) = miton_token_file {
+        args.push("--miton-token-file".into());
+        args.push(p.as_os_str().to_owned());
     }
     args
 }
@@ -136,6 +146,10 @@ pub(crate) enum DaemonAction {
         allow_writer: bool,
         #[arg(long = "no-probe")]
         no_probe: bool,
+        #[arg(long = "miton-url")]
+        miton_url: Option<String>,
+        #[arg(long = "miton-token-file")]
+        miton_token_file: Option<PathBuf>,
     },
     /// Start the pure-Rust loopback daemon detached in the background (idempotent if healthy).
     Start {
@@ -153,6 +167,10 @@ pub(crate) enum DaemonAction {
         allow_writer: bool,
         #[arg(long = "no-probe")]
         no_probe: bool,
+        #[arg(long = "miton-url")]
+        miton_url: Option<String>,
+        #[arg(long = "miton-token-file")]
+        miton_token_file: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -174,7 +192,12 @@ pub(crate) enum DaemonAction {
     },
 }
 
-fn serve_with_hooks(opts: DaemonOptions, scheduler: Arc<PoolScheduler>) -> Result<(), String> {
+fn serve_with_hooks(
+    opts: DaemonOptions,
+    scheduler: Arc<PoolScheduler>,
+    miton_url: Option<String>,
+    miton_token_file: Option<PathBuf>,
+) -> Result<(), String> {
     let hooks = axon_pool::DaemonHooks {
         context_packer: Some(Arc::new(|repo_root, owned_files, symbols, max_bytes| {
             axon_context::symbol_pack::pack_rust_symbols(repo_root, owned_files, symbols, max_bytes)
@@ -190,7 +213,8 @@ fn serve_with_hooks(opts: DaemonOptions, scheduler: Arc<PoolScheduler>) -> Resul
             .text
         })),
     };
-    axon_pool::serve_daemon_with_hooks(opts, scheduler, hooks).map_err(|e| e.to_string())
+    axon_pool::serve_daemon_with_miton(opts, scheduler, hooks, miton_url, miton_token_file)
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) fn run(action: DaemonAction) -> Result<bool, String> {
@@ -204,6 +228,8 @@ pub(crate) fn run(action: DaemonAction) -> Result<bool, String> {
             worktree_dir,
             allow_writer,
             no_probe,
+            miton_url,
+            miton_token_file,
         } => {
             let state_dir = state_dir.unwrap_or_else(DaemonOptions::default_state_dir);
             let worktree_dir = worktree_dir.unwrap_or_else(|| state_dir.join("worktrees"));
@@ -239,7 +265,7 @@ pub(crate) fn run(action: DaemonAction) -> Result<bool, String> {
                 inline_utf16_limit: axon_pool::daemon::DEFAULT_INLINE_UTF16_LIMIT,
                 mcp_token: None,
             };
-            serve_with_hooks(opts, scheduler)?;
+            serve_with_hooks(opts, scheduler, miton_url, miton_token_file)?;
             Ok(true)
         }
         DaemonAction::Start {
@@ -250,6 +276,8 @@ pub(crate) fn run(action: DaemonAction) -> Result<bool, String> {
             worktree_dir,
             allow_writer,
             no_probe,
+            miton_url,
+            miton_token_file,
             json,
         } => {
             if let Ok(health) = query_daemon_health(port) {
@@ -264,7 +292,7 @@ pub(crate) fn run(action: DaemonAction) -> Result<bool, String> {
                     super::print_json(&payload);
                 } else {
                     println!(
-                        "daemon already running on 127.0.0.1:{port} dashboard=http://127.0.0.1:{port}/"
+                        "daemon already running on 127.0.0.1:{port} dashboard=127.0.0.1:{port}/"
                     );
                 }
                 return Ok(true);
@@ -279,6 +307,8 @@ pub(crate) fn run(action: DaemonAction) -> Result<bool, String> {
                 worktree_dir.as_deref(),
                 allow_writer,
                 no_probe,
+                miton_url.as_deref(),
+                miton_token_file.as_deref(),
             );
             let child = spawn_detached_command(&exe, &args)
                 .map_err(|e| format!("failed to spawn axon daemon: {e}"))?;
@@ -454,6 +484,8 @@ mod tests {
             Some(&wt),
             true,
             true,
+            None,
+            None,
         );
         let strings: Vec<String> = args
             .iter()

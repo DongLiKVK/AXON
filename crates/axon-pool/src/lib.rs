@@ -98,8 +98,9 @@ pub use axon_pool_daemon::{
     DEFAULT_DAEMON_PORT, DEFAULT_INLINE_UTF16_LIMIT, DaemonHandle, DaemonHardeningConfig,
     DaemonOptions, DaemonRuntimeMeta, SandboxProbeHook, ServerBlockingState, query_daemon_health,
     query_daemon_status, request_daemon_shutdown, runtime_meta_path, serve_daemon,
-    serve_daemon_with_hardening, serve_daemon_with_hooks, slice_utf16, spawn_daemon,
-    spawn_daemon_with_hardening, spawn_daemon_with_hooks, wait_daemon_jobs,
+    serve_daemon_with_hardening, serve_daemon_with_hooks, serve_daemon_with_miton, slice_utf16,
+    spawn_daemon, spawn_daemon_with_hardening, spawn_daemon_with_hooks, spawn_daemon_with_miton,
+    wait_daemon_jobs,
 };
 pub use axon_pool_daemon::{daemon, dashboard};
 pub use axon_store::{MissionCheckpointRow, WaveLeaseAcquisition, WaveLeaseRecord};

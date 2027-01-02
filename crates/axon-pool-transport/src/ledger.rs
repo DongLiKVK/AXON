@@ -389,6 +389,10 @@ impl PoolLedger {
         Ok(self.store.load_slot_health()?)
     }
 
+    pub fn prune_orphan_slot_health(&self, active_slot_ids: &[String]) -> Result<usize, PoolError> {
+        Ok(self.store.prune_orphan_slot_health(active_slot_ids)?)
+    }
+
     pub fn recent_dispatches(&self, limit: usize) -> Result<Vec<DispatchLogEntry>, PoolError> {
         Ok(self.store.recent_dispatches(limit)?)
     }

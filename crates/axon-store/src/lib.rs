@@ -4,6 +4,7 @@ pub mod compute;
 pub mod error;
 pub mod managed_jobs;
 pub mod mission_leases;
+pub mod miton_split;
 pub mod negative_results;
 pub mod pool_ledger;
 mod pool_ledger_telemetry;
@@ -19,6 +20,7 @@ pub mod worktree_git;
 pub use error::StoreError;
 pub use managed_jobs::{ManagedJobRecord, ManagedJobStatus};
 pub use mission_leases::{MissionCheckpointRow, WaveLeaseAcquisition, WaveLeaseRecord};
+pub use miton_split::{AXON_TABLES, DbSplitReport, MITON_TABLES, split_legacy_db_offline};
 pub use negative_results::{
     MAX_NEGATIVE_SUMMARY_BYTES, NewNegativeResult, StoredNegativeResult,
     sanitize_and_truncate_summary,

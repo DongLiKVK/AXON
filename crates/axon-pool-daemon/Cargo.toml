@@ -29,5 +29,8 @@ uuid.workspace = true
 [target.'cfg(windows)'.dependencies]
 axon-sandbox = { path = "../axon-sandbox" }
 
+[dev-dependencies]
+miton-daemon = { path = "../miton-daemon" }
+
 [lints]
 workspace = true

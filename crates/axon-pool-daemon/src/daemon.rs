@@ -40,6 +40,7 @@ mod jobs_api;
 mod mcp;
 mod mission_http;
 mod mission_mcp;
+mod miton_client;
 mod openai_gateway;
 mod readonly_guard;
 mod retry;
@@ -297,6 +298,7 @@ struct DaemonState {
     sandbox_exec_inflight: Arc<std::sync::atomic::AtomicUsize>,
     sandbox_exec_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     sandbox_rate_window: Mutex<VecDeque<u64>>,
+    miton_client: Option<Arc<miton_client::MitonClient>>,
 }
 
 #[derive(Debug)]
@@ -483,6 +485,24 @@ pub fn spawn_daemon_with_compute_options(
     )
 }
 
+/// Spawn the daemon delegating compute-pool and OpenAI gateway calls to a standalone Miton process.
+pub fn spawn_daemon_with_miton(
+    opts: DaemonOptions,
+    scheduler: Arc<PoolScheduler>,
+    miton_url: String,
+    miton_token_file: Option<PathBuf>,
+) -> Result<DaemonHandle, PoolError> {
+    spawn_daemon_with_compute_options(
+        opts,
+        scheduler,
+        ComputeDaemonOptions {
+            miton_url: Some(miton_url),
+            miton_token_file,
+            ..ComputeDaemonOptions::default()
+        },
+    )
+}
+
 /// Spawn the daemon with explicit AECP test-control flag and optional `run_id` (loopback-only).
 pub fn spawn_daemon_with_compute_test_control(
     opts: DaemonOptions,
@@ -582,6 +602,27 @@ pub fn serve_daemon_with_compute_options(
         axon_pool_transport::context_pack::DaemonHooks::default(),
         DaemonHardeningConfig::default(),
         compute_opts,
+    )
+}
+
+/// Serve the daemon synchronously with hooks and optional Miton proxy delegation.
+pub fn serve_daemon_with_miton(
+    opts: DaemonOptions,
+    scheduler: Arc<PoolScheduler>,
+    hooks: axon_pool_transport::context_pack::DaemonHooks,
+    miton_url: Option<String>,
+    miton_token_file: Option<PathBuf>,
+) -> Result<(), PoolError> {
+    serve_daemon_inner(
+        opts,
+        scheduler,
+        hooks,
+        DaemonHardeningConfig::default(),
+        ComputeDaemonOptions {
+            miton_url,
+            miton_token_file,
+            ..ComputeDaemonOptions::default()
+        },
     )
 }
 
@@ -886,6 +927,22 @@ fn prepare_daemon_inner(
         scheduler.config().policy.network_connect_policy(),
     );
     let secret_store = Arc::clone(scheduler.secret_store());
+    let miton_url = compute_opts
+        .miton_url
+        .clone()
+        .or_else(|| env::var("AXON_MITON_URL").ok())
+        .filter(|s| !s.trim().is_empty());
+    let miton_token_file = compute_opts
+        .miton_token_file
+        .clone()
+        .or_else(|| env::var_os("AXON_MITON_TOKEN_FILE").map(PathBuf::from));
+    let miton_client = match miton_url {
+        Some(url) => Some(Arc::new(miton_client::MitonClient::from_url_and_token_file(
+            &url,
+            miton_token_file.as_deref(),
+        )?)),
+        None => None,
+    };
 
     let cboot = init_compute_runtime(&opts.db_path, &opts.state_dir, compute_opts)?;
     let policy_profile = Arc::clone(scheduler.policy_profile_store());
@@ -935,6 +992,7 @@ fn prepare_daemon_inner(
         sandbox_exec_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         sandbox_exec_cancels: Mutex::new(HashMap::new()),
         sandbox_rate_window: Mutex::new(VecDeque::new()),
+        miton_client,
     });
 
     Ok((listener, meta, state))

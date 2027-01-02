@@ -285,6 +285,36 @@ impl SqliteStore {
         }
         Ok(map)
     }
+
+    /// Delete `slot_health` rows whose `slot_id` is not present in `active_slot_ids`.
+    ///
+    /// Historical `dispatch_log` and `negative_results` tables are never modified.
+    pub fn prune_orphan_slot_health(
+        &self,
+        active_slot_ids: &[String],
+    ) -> Result<usize, StoreError> {
+        if self.read_only {
+            return Err(read_only_err());
+        }
+        if !table_exists(&self.conn, "slot_health")? {
+            return Ok(0);
+        }
+        if active_slot_ids.is_empty() {
+            let deleted = self.conn.execute("DELETE FROM slot_health", [])?;
+            return Ok(deleted);
+        }
+        let placeholders = (1..=active_slot_ids.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("DELETE FROM slot_health WHERE slot_id NOT IN ({placeholders})");
+        let params_refs: Vec<&dyn rusqlite::ToSql> = active_slot_ids
+            .iter()
+            .map(|s| s as &dyn rusqlite::ToSql)
+            .collect();
+        let deleted = self.conn.execute(&sql, params_refs.as_slice())?;
+        Ok(deleted)
+    }
 }
 
 #[cfg(test)]

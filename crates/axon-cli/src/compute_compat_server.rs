@@ -330,6 +330,7 @@ pub(crate) fn serve_compat_server(cfg: CompatServerConfig) -> Result<(), String>
         seed: Some(cfg.seed),
         contract_manifest_sha256: contract_manifest_sha256.clone(),
         binary_sha256: Some(binary_sha256.clone()),
+        ..axon_pool::daemon::ComputeDaemonOptions::default()
     };
     let handle = axon_pool::daemon::spawn_daemon_with_compute_options(
         opts,

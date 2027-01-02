@@ -299,6 +299,7 @@ dependencies = [
  "axon-sandbox",
  "axon-security",
  "axon-store",
+ "miton-daemon",
  "rusqlite",
  "rustls",
  "serde",
@@ -1709,6 +1710,25 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "miton-daemon"
+version = "0.2.2"
+dependencies = [
+ "axon-core",
+ "axon-pool-transport",
+ "axon-provider",
+ "axon-router",
+ "axon-security",
+ "axon-store",
+ "clap",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "uuid",
 ]
 
 [[package]]
