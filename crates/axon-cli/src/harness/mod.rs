@@ -1,11 +1,16 @@
 //! MCP stdio entry point. The host selects the root and the pool, never the model.
 mod board;
+mod budget_store;
 mod frozen;
 mod layout;
 mod native;
 mod native_writer;
 mod phase;
 mod phase_budget;
+mod phase_candidate;
+mod phase_contract;
+mod phase_projection;
+mod phase_reconcile;
 mod phase_recovery;
 mod placement;
 mod planner_fault;
@@ -13,6 +18,8 @@ mod policy;
 pub(super) use board::Topology;
 mod pool;
 mod scan;
+mod session_bind;
+mod strict_json;
 mod transport;
 mod view;
 
@@ -60,6 +67,24 @@ pub(super) struct Options {
     /// Read one SessionStart or UserPromptSubmit event and return additionalContext.
     #[arg(long, conflicts_with_all=["config","instructions"])]
     hook: bool,
+    /// Bind this session to a single project scope identifier.
+    #[arg(long)]
+    project: Option<String>,
+    /// Bind this session to a specific baseline Git commit SHA (40 or 64 lowercase hex).
+    #[arg(long)]
+    expected_head: Option<String>,
+    /// Require the workspace root to be a verified Git repository root (forbids umbrella dirs).
+    #[arg(long)]
+    require_git_root: bool,
+    /// Require the workspace root to be a linked Git worktree (`.git` file).
+    #[arg(long)]
+    worktree_only: bool,
+    /// Reject session requests once this Unix timestamp (seconds) is reached.
+    #[arg(long)]
+    auth_expires_at: Option<u64>,
+    /// Override directory for phase recovery, correlation, and persistent budget journals.
+    #[arg(long)]
+    journal_dir: Option<PathBuf>,
 }
 
 const CHILD: &str = "You are an Axon worker. Use axon_scan only. Do not delegate or start other workers. Report evidence and any limitations to the lead.";
@@ -79,6 +104,28 @@ impl Options {
                 || self.pool_port.is_some()
                 || !self.free_model.is_empty()
                 || self.board_dir.is_some())
+    }
+
+    fn build_session_binding(
+        &self,
+        root: &std::path::Path,
+        writer_enabled: bool,
+    ) -> io::Result<session_bind::SessionBinding> {
+        session_bind::SessionBinding::initialize(
+            root,
+            session_bind::SessionBindingConfig {
+                project: self.project.clone(),
+                expected_head: self.expected_head.clone(),
+                require_git_root: self.require_git_root,
+                worktree_only: self.worktree_only,
+                auth_expires_at: self.auth_expires_at,
+                journal_dir: self.journal_dir.clone(),
+                writer_enabled,
+                max_cost_tier: "free_pool".into(),
+                allow_recursion: false,
+            },
+        )
+        .map_err(io::Error::other)
     }
 
     pub(super) fn run(self) -> io::Result<()> {
@@ -112,7 +159,10 @@ impl Options {
         let board_dir = if worker {
             None
         } else {
-            self.board_dir.map(std::path::absolute).transpose()?
+            self.board_dir
+                .as_ref()
+                .map(std::path::absolute)
+                .transpose()?
         };
         if board_dir.as_ref().is_some_and(|dir| !dir.is_dir()) {
             return Err(io::Error::other(
@@ -155,8 +205,9 @@ impl Options {
                 "checked LAN requires an authorized writer host",
             ));
         }
-        let mut catalog =
-            policy::tools((lan_enabled || self.allow_writer || self.native_writer) && !worker);
+        let writer_enabled = (lan_enabled || self.allow_writer || self.native_writer) && !worker;
+        let binding = self.build_session_binding(&root, writer_enabled)?;
+        let mut catalog = policy::tools(writer_enabled);
         if lan_enabled {
             catalog["tools"]
                 .as_array_mut()
@@ -180,12 +231,13 @@ impl Options {
             instructions,
             catalog,
             initialized: false,
-            pool: pool::Pool::new(
+            pool: pool::Pool::with_binding(
                 root,
                 self.pool_port.map(NonZeroU16::get),
                 self.allow_writer,
                 worker,
                 native,
+                binding,
             ),
         };
         if let Some(path) = self.checked_lan {
@@ -251,9 +303,14 @@ impl Session {
             if n as u64 > FRAME_LIMIT {
                 return Err(io::Error::other("MCP input exceeds 128 KiB"));
             }
-            let response = match serde_json::from_slice(&buf) {
+            let response = match strict_json::parse_json_no_duplicate_keys(&buf) {
                 Ok(request) => self.handle(request),
-                Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
+                Err(strict_json::StrictJsonError::DuplicateKey) => {
+                    Some(error(&Value::Null, -32600, "Duplicate JSON key"))
+                }
+                Err(strict_json::StrictJsonError::Malformed) => {
+                    Some(error(&Value::Null, -32700, "Parse error"))
+                }
             };
             if let Some(value) = response {
                 serde_json::to_writer(&mut output, &value)?;

@@ -2,6 +2,7 @@
 
 mod evidence;
 mod phase_exec;
+mod phase_handoff;
 mod retention;
 
 pub(super) use evidence::apply_evidence_status;
@@ -11,12 +12,22 @@ use evidence::{
 };
 pub(super) use retention::*;
 
-use super::{native::NativePool, phase, scan, transport};
+use super::{
+    native::NativePool,
+    phase,
+    phase_contract,
+    phase_reconcile::{ExecutionPath, PhaseReconciler},
+    planner_fault,
+    scan,
+    session_bind::{PhaseBindingCheck, SessionBinding, SessionBindingConfig},
+    transport,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -140,10 +151,12 @@ struct ActiveJob {
 
 pub(super) struct Pool {
     lan: Option<super::placement::Inventory>,
-    root: PathBuf,
-    port: Option<u16>,
-    native: Option<NativePool>,
-    allow_writer: bool,
+    pub(super) root: PathBuf,
+    pub(super) port: Option<u16>,
+    pub(super) native: Option<Arc<Mutex<NativePool>>>,
+    pub(super) allow_writer: bool,
+    pub(super) binding: SessionBinding,
+    async_phases: HashMap<String, phase_handoff::AsyncPhaseHandle>,
     // IDs are capabilities scoped to this stdio session. Do not export the pool's global ledger.
     jobs: HashMap<String, ActiveJob>,
     terminal: TerminalStore,
@@ -172,6 +185,7 @@ fn parse<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
 }
 
 impl Pool {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn new(
         root: PathBuf,
         port: Option<u16>,
@@ -179,33 +193,78 @@ impl Pool {
         worker: bool,
         native: Option<NativePool>,
     ) -> Self {
-        Self::with_retention(
-            root,
-            port,
-            allow_writer,
-            worker,
-            native,
-            RetentionPolicy::default(),
+        let writer_enabled =
+            (allow_writer || native.as_ref().is_some_and(NativePool::writer_enabled)) && !worker;
+        let binding = SessionBinding::initialize(
+            &root,
+            SessionBindingConfig {
+                writer_enabled,
+                ..Default::default()
+            },
         )
+        .unwrap_or_else(|_| {
+            SessionBinding::initialize(
+                std::path::Path::new("."),
+                SessionBindingConfig::default(),
+            )
+            .expect("cwd binding fallback")
+        });
+        Self::with_binding(root, port, allow_writer, worker, native, binding)
     }
 
-    pub(super) fn with_retention(
+    pub(super) fn with_binding(
         root: PathBuf,
         port: Option<u16>,
         allow_writer: bool,
         worker: bool,
         native: Option<NativePool>,
-        policy: RetentionPolicy,
+        binding: SessionBinding,
     ) -> Self {
         Self {
             root,
             lan: None,
-            native: if worker { None } else { native },
+            native: if worker {
+                None
+            } else {
+                native.map(|n| Arc::new(Mutex::new(n)))
+            },
             port: if worker { None } else { port },
             allow_writer,
+            binding,
+            async_phases: HashMap::new(),
             jobs: HashMap::new(),
-            terminal: TerminalStore::new(policy),
+            terminal: TerminalStore::new(RetentionPolicy::default()),
         }
+    }
+
+    pub(super) fn for_async_worker(
+        root: PathBuf,
+        port: Option<u16>,
+        allow_writer: bool,
+        native: Option<Arc<Mutex<NativePool>>>,
+        binding: SessionBinding,
+    ) -> Self {
+        Self {
+            root,
+            lan: None,
+            native,
+            port,
+            allow_writer,
+            binding,
+            async_phases: HashMap::new(),
+            jobs: HashMap::new(),
+            terminal: TerminalStore::new(RetentionPolicy::default()),
+        }
+    }
+
+    pub(super) fn native_writer_enabled(&self) -> bool {
+        self.native
+            .as_ref()
+            .is_some_and(|n| n.lock().unwrap_or_else(|e| e.into_inner()).writer_enabled())
+    }
+
+    pub(super) fn effective_writer_enabled(&self) -> bool {
+        self.allow_writer || self.native_writer_enabled()
     }
 
     pub(super) fn enable_lan(&mut self, path: &Path) -> Result<(), String> {
@@ -219,20 +278,7 @@ impl Pool {
                 let Scan { query, files } = parse(args)?;
                 scan::scan(&self.root, &query, &files)
             }
-            "axon_status" if self.lan.is_some() => {
-                let result = self.lan.as_ref().ok_or("inventory missing")?.status(args)?;
-                Ok(result.to_string())
-            }
-            "axon_status" if args == json!({}) => {
-                if let Some(pool) = &self.native {
-                    return Ok(pool.status().to_string());
-                }
-                let Some(port) = self.port else {
-                    return Ok(json!({"mode":"local_only","readyForDispatch":false,
-                         "next":"Use axon_scan. Configure --free-model for a local model or --pool-port for an external pool."}).to_string());
-                };
-                Ok(self.status(port)?.to_string())
-            }
+            "axon_status" => self.handle_status(args),
             "axon_dispatch" => self.dispatch(parse(args)?),
             "axon_phase" => self.phase(args),
             "axon_job_status" => {
@@ -245,6 +291,41 @@ impl Pool {
             }
             _ => Err("unknown tool or invalid arguments".into()),
         }
+    }
+
+    fn handle_status(&self, mut args: Value) -> Result<String, String> {
+        let reconcile_req = args.as_object_mut().and_then(|m| m.remove("reconcile"));
+        let (mut payload, mode) = if let Some(lan) = &self.lan {
+            (lan.status(args)?, "checked_lan")
+        } else {
+            if args != json!({}) {
+                return Err("unknown tool or invalid arguments".into());
+            }
+            if let Some(pool) = &self.native {
+                (pool.lock().unwrap_or_else(|e| e.into_inner()).status(), "native")
+            } else if let Some(port) = self.port {
+                (self.status(port)?, "free_pool")
+            } else {
+                (
+                    json!({"mode":"local_only","readyForDispatch":false,
+                         "next":"Use axon_scan. Configure --free-model for a local model or --pool-port for an external pool."}),
+                    "local_only",
+                )
+            }
+        };
+        let hard_cap = self
+            .phase_budget_capability(self.effective_writer_enabled())
+            .total_token_hard_cap_guaranteed;
+        phase_handoff::attach_status_binding(
+            &mut payload,
+            &self.binding,
+            &self.root,
+            mode,
+            hard_cap,
+            reconcile_req.as_ref(),
+            &self.async_phases,
+        )?;
+        Ok(payload.to_string())
     }
 
     fn status(&self, port: u16) -> Result<Value, String> {
@@ -284,7 +365,7 @@ impl Pool {
             )?;
         }
         let writer = task.role == Role::Writer;
-        let native_writer = writer && self.native.as_ref().is_some_and(NativePool::writer_enabled);
+        let native_writer = writer && self.native_writer_enabled();
         if native_writer && !(1..=32).contains(&task.owned_files.len()) {
             return Err("Native writers require 1 to 32 ownedFiles.".into());
         }
@@ -432,6 +513,9 @@ impl Pool {
         if !hints.exclude_families.is_empty() {
             args["excludeFamilies"] = json!(hints.exclude_families);
         }
+        if let Some(key) = hints.idempotency_key.as_deref() {
+            args["idempotencyKey"] = json!(key);
+        }
         // A transport error may follow acceptance. Never replay without constraints.
         let receipt = transport::call(port, "axon_dispatch", args)?;
         let id = receipt["jobId"]
@@ -463,6 +547,15 @@ impl Pool {
             *model = phase::validate_model_hint(model, "model")?;
         }
         let (writer, native_writer, owned) = self.validate_dispatch_task(&task)?;
+        self.binding
+            .preflight_check(
+                &PhaseBindingCheck {
+                    requires_writer: writer,
+                    ..Default::default()
+                },
+                SessionBinding::now_unix_sec(),
+            )
+            .map_err(|v| v.to_string())?;
         let native_writer_owned = native_writer.then_some(owned.as_slice());
         let (prompt, evidence_lines) =
             self.build_dispatch_prompt(&task, writer, native_writer_owned)?;
@@ -492,8 +585,10 @@ impl Pool {
             effective_hints.max_output_tokens = Some(clamped);
             effective_hints.remaining_tokens = Some(rem);
         }
-        if let Some(pool) = &mut self.native {
+        if let Some(pool) = &self.native {
             return pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .submit_with_exclusions(
                     prompt,
                     evidence_lines,
@@ -587,100 +682,162 @@ impl Pool {
         }
     }
 
+    fn acquire_phase_guards(
+        &self,
+        root: &Path,
+        meta: &phase_exec::PhaseMeta,
+        raw_args: &Value,
+        req_sha: &str,
+        exec_path: ExecutionPath,
+        recon_base: &planner_fault::ReconciliationIdentity,
+    ) -> Result<
+        (
+            Option<(
+                PhaseReconciler,
+                super::phase_reconcile::CorrelationLock,
+                String,
+            )>,
+            Option<phase_exec::JournalCtx>,
+        ),
+        String,
+    > {
+        if meta.idempotency_key.is_some() {
+            return match phase_handoff::begin_correlation(
+                &self.binding,
+                root,
+                meta,
+                req_sha,
+                exec_path,
+            ) {
+                phase_handoff::CorrelationGate::Proceed {
+                    reconciler,
+                    guard,
+                    key,
+                } => Ok((Some((reconciler, guard, key)), None)),
+                phase_handoff::CorrelationGate::ReturnEarly(json_reply) => Err(json_reply),
+            };
+        }
+        let journal_ctx = phase_exec::open_phase_journal(
+            root,
+            self.binding.journal_dir(),
+            meta,
+            raw_args,
+            recon_base,
+        )?;
+        let corr = if phase_handoff::has_correlation_key(meta) {
+            match phase_handoff::begin_correlation(&self.binding, root, meta, req_sha, exec_path) {
+                phase_handoff::CorrelationGate::Proceed {
+                    reconciler,
+                    guard,
+                    key,
+                } => Some((reconciler, guard, key)),
+                phase_handoff::CorrelationGate::ReturnEarly(json_reply) => return Err(json_reply),
+            }
+        } else {
+            None
+        };
+        Ok((corr, journal_ctx))
+    }
+
     fn phase(&mut self, args: Value) -> Result<String, String> {
         let root = self.root.clone();
-        let writer_enabled =
-            self.allow_writer || self.native.as_ref().is_some_and(NativePool::writer_enabled);
+        let writer_enabled = self.effective_writer_enabled();
+        let hard_cap_guaranteed = self
+            .phase_budget_capability(writer_enabled)
+            .total_token_hard_cap_guaranteed;
         if args.get("frozenContext").is_some() {
-            return super::frozen::run(&root, self.native.as_ref(), self.lan.as_ref(), args)
+            self.binding
+                .preflight_check(
+                    &PhaseBindingCheck {
+                        requires_writer: true,
+                        ..Default::default()
+                    },
+                    SessionBinding::now_unix_sec(),
+                )
+                .map_err(|v| v.to_string())?;
+            let guard = self
+                .native
+                .as_ref()
+                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            return super::frozen::run(&root, guard.as_deref(), self.lan.as_ref(), args)
                 .map(|report| report.to_string());
         }
         if self.lan.is_some() {
             return Err("checked LAN requires a bound frozen phase".into());
         }
         let raw_args = args.clone();
+        let req_sha = phase_handoff::canonical_request_sha256(&raw_args);
+        if let Err(rej) = phase_contract::validate_and_negotiate_phase_raw(
+            &raw_args,
+            &self.binding,
+            writer_enabled,
+            hard_cap_guaranteed,
+            SessionBinding::now_unix_sec(),
+        ) {
+            return Ok(phase_handoff::rejection_with_projection(
+                &rej,
+                &self.binding,
+                &raw_args,
+                &req_sha,
+            ));
+        }
         let request = phase::parse_request(args)?;
-        let native_writer_enabled = self.native.as_ref().is_some_and(NativePool::writer_enabled);
+        let native_writer_enabled = self.native_writer_enabled();
         let Some(meta) = phase_exec::extract_phase_meta(&request) else {
             let phase::PhaseRequest::Loop(loop_req) = request else {
                 unreachable!()
             };
             return self.run_phase_loop(&root, writer_enabled, native_writer_enabled, &loop_req);
         };
-        let recon_base = super::planner_fault::ReconciliationIdentity {
+        let exec_path = if meta.async_mode {
+            ExecutionPath::Async
+        } else {
+            ExecutionPath::DirectReturn
+        };
+        let recon_base = planner_fault::ReconciliationIdentity {
             phase_id: meta.phase_id.clone().unwrap_or_else(|| "ephemeral".into()),
             request_sha256: axon_core::sha256_hex(
                 &serde_json::to_vec(&raw_args).unwrap_or_default(),
             ),
             ..Default::default()
         };
-        let journal_ctx = match phase_exec::open_phase_journal(&root, &meta, &raw_args, &recon_base)
-        {
-            Ok(j) => j,
-            Err(json_reply) => return Ok(json_reply),
-        };
-        let ledger = super::phase_budget::PhaseBudgetLedger::new(
-            meta.max_total_tokens,
-            meta.require_hard_cap,
-            self.phase_budget_capability(writer_enabled),
-        );
-        let (plan, planner) = match request {
-            phase::PhaseRequest::Loop(_) => unreachable!(),
-            phase::PhaseRequest::Plan(plan) => (plan, None),
-            phase::PhaseRequest::Goal(goal) => match phase_exec::run_phase_planner_with_retry(
-                self,
-                &root,
-                writer_enabled,
-                native_writer_enabled,
-                &goal,
-                &ledger,
-                &recon_base,
-            )? {
-                Ok((plan, receipt)) => (plan, Some(receipt)),
-                Err(mut report) => {
-                    if let Some(ctx) = journal_ctx.as_ref() {
-                        phase_exec::persist_phase_receipt(
-                            &ctx.journal,
-                            &ctx.binding,
-                            &recon_base,
-                            &mut report,
-                        );
-                    }
-                    return serde_json::to_string(&report)
-                        .map_err(|_| "cannot encode planner failure report".into());
-                }
-            },
-        };
-        let planner_tokens = planner
-            .as_ref()
-            .map_or(Some(0), phase::extract_receipt_tokens);
-        let raw_plan =
-            serde_json::to_value(plan).map_err(|_| "cannot encode phase plan".to_string())?;
-        let report = phase::run_metered_phase_with_ledger(
+        let (corr, journal_ctx) =
+            match self.acquire_phase_guards(&root, &meta, &raw_args, &req_sha, exec_path, &recon_base)
+            {
+                Ok(pair) => pair,
+                Err(json_reply) => return Ok(json_reply),
+            };
+        let ledger = phase_handoff::open_phase_ledger(
+            &self.binding,
             &root,
-            writer_enabled,
-            native_writer_enabled,
-            raw_plan,
-            &ledger,
-            |task, _attempt, prompt, hints| {
-                self.dispatch_and_poll(
-                    task_from_phase(task, prompt),
-                    hints,
-                    &format!("phase task `{}`", task.task_id),
-                )
-            },
+            &meta,
+            self.phase_budget_capability(writer_enabled),
         )?;
-        let mut report =
-            serde_json::to_value(report).map_err(|_| "cannot encode phase report".to_string())?;
-        report["planningMode"] = json!(if planner.is_some() {
-            "axon"
-        } else {
-            "provided"
-        });
-        if let Some(receipt) = planner {
-            report["plannerJobId"] = receipt["jobId"].clone();
-            report["plannerModel"] = receipt["model"].clone();
-            report["plannerTokensUsed"] = json!(planner_tokens);
+        if meta.async_mode {
+            return phase_handoff::launch_async_phase(
+                self, request, meta, raw_args, req_sha, ledger, corr, journal_ctx, recon_base,
+            );
+        }
+        let (mut report, state) = phase_handoff::run_phase_sync(
+            self,
+            request,
+            &meta,
+            &raw_args,
+            &req_sha,
+            None,
+            ExecutionPath::DirectReturn,
+            ledger,
+        )?;
+        if let Some((reconciler, _guard, key)) = corr {
+            phase_handoff::record_phase_outcome(
+                &reconciler,
+                self.binding.root_fingerprint(),
+                &key,
+                ExecutionPath::DirectReturn,
+                None,
+                state,
+                &report,
+            );
         }
         if let Some(ctx) = journal_ctx.as_ref() {
             phase_exec::persist_phase_receipt(&ctx.journal, &ctx.binding, &recon_base, &mut report);
@@ -771,24 +928,59 @@ impl Pool {
     }
 
     fn poll_inner(&mut self, id: &str, for_phase: bool) -> Result<String, String> {
-        if let Some(pool) = &mut self.native {
-            let receipt = pool.poll(id)?;
-            if !for_phase && receipt["status"] == "failed" {
-                return Err(receipt["error"]
-                    .as_str()
-                    .unwrap_or("native job failed")
-                    .to_owned());
+        if let Some(handle) = self.async_phases.get_mut(id) {
+            return Ok(handle.poll_response().to_string());
+        }
+        if let Some(pool) = &self.native {
+            let receipt = pool.lock().unwrap_or_else(|e| e.into_inner()).poll(id);
+            if let Ok(receipt) = receipt {
+                if !for_phase && receipt["status"] == "failed" {
+                    return Err(receipt["error"]
+                        .as_str()
+                        .unwrap_or("native job failed")
+                        .to_owned());
+                }
+                return Ok(receipt.to_string());
             }
-            return Ok(receipt.to_string());
+            if let Some(reconciled) = phase_handoff::reconcile_job_status(&self.binding, &self.root, id) {
+                return Ok(reconciled);
+            }
+            return Err(receipt.unwrap_err());
         }
         if !self.jobs.contains_key(id) {
+            if let Some(reconciled) = phase_handoff::reconcile_job_status(&self.binding, &self.root, id) {
+                return Ok(reconciled);
+            }
             return self
                 .terminal
                 .poll_non_active(id, Instant::now())
                 .map(|receipt| receipt.to_string());
         }
         let port = self.port.ok_or("No pool configured")?;
-        let reply = transport::call(port, "axon_job_status", json!({"jobId":id}))?;
+        let reply = match transport::call(port, "axon_job_status", json!({"jobId":id})) {
+            Ok(r) => r,
+            Err(err) => {
+                let reconciler = PhaseReconciler::new(phase_handoff::resolve_journal_dir(&self.binding, &self.root));
+                if let Ok(Some(rec)) = reconciler.reconcile_lookup(self.binding.root_fingerprint(), None, None, Some(id)) {
+                    let _ = reconciler.record_observation_degraded(
+                        self.binding.root_fingerprint(),
+                        &rec.correlation_key,
+                        &planner_fault::redact_diagnostic_text(&err),
+                        SessionBinding::now_unix_sec(),
+                    );
+                }
+                return Ok(json!({
+                    "jobId": id,
+                    "status": "running",
+                    "acceptanceState": "accepted",
+                    "observationDegraded": true,
+                    "receiptState": "active",
+                    "verified": false,
+                    "error": planner_fault::redact_diagnostic_text(&err)
+                })
+                .to_string());
+            }
+        };
         let job = &reply["job"];
         if job["jobId"] != id {
             return Err("Mismatched job receipt".into());

@@ -59,7 +59,10 @@ fn status_tool() -> Value {
         "description": "Inspect free routes. Slot availability is not machine identity. With checked LAN preview a phaseId and two models and bind the returned placementSha256 in frozenContext.",
         "inputSchema": {
             "type": "object",
-            "properties": {"preview":{"type":"object","additionalProperties":false,"required":["phaseId","plannerModel","workerModel"],"properties":{"phaseId":{"type":"string"},"plannerModel":{"type":"string"},"workerModel":{"type":"string"}}}},
+            "properties": {
+                "preview":{"type":"object","additionalProperties":false,"required":["phaseId","plannerModel","workerModel"],"properties":{"phaseId":{"type":"string"},"plannerModel":{"type":"string"},"workerModel":{"type":"string"}}},
+                "reconcile":{"type":"object","additionalProperties":false,"properties":{"phaseId":{"type":"string"},"idempotencyKey":{"type":"string"},"jobId":{"type":"string"}}}
+            },
             "additionalProperties": false
         },
         "outputSchema": {
@@ -76,6 +79,10 @@ fn status_tool() -> Value {
                 "placementSha256":{"type":"string"},
                 "writerEnabled": { "type": "boolean" },
                 "localScan": { "type": "boolean" },
+                "sessionBinding": { "type": "object" },
+                "capabilities": { "type": "object" },
+                "reconciliation": { "type": ["object", "null"] },
+                "synoeProjection": { "type": ["object", "null"] },
                 "next": { "type": "string" }
             },
             "required": ["mode", "readyForDispatch"]
@@ -229,6 +236,11 @@ fn job_status_tool() -> Value {
                 "expiredReason": { "type": "string" },
                 "retentionSeconds": { "type": "integer" },
                 "retentionCapacity": { "type": "integer" },
+                "synoeProjection": { "type": ["object", "null"] },
+                "phaseReport": { "type": ["object", "null"] },
+                "observationDegraded": { "type": "boolean" },
+                "executionPath": { "type": "string" },
+                "reconciliation": { "type": ["object", "null"] },
                 "next": { "type": "string" }
             },
             "required": ["jobId", "status"]
@@ -243,37 +255,57 @@ fn job_status_tool() -> Value {
 }
 
 fn phase_output_schema() -> Value {
+    let mut props = serde_json::Map::new();
+    let core = json!({
+        "status": { "type": "string" },
+        "verified": { "type": "boolean" },
+        "costTier": { "type": "string" },
+        "planningMode": { "type": "string" },
+        "plan": { "type": "array" },
+        "tasks": { "type": "array" },
+        "stopConditions": { "type": "array", "items": { "type": "string" } },
+        "maxTotalTokens": { "type": ["integer", "null"] },
+        "totalTokensUsed": { "type": "integer" },
+        "plannerTokensUsed": { "type": ["integer","null"] },
+        "usageComplete": { "type": "boolean" },
+        "plannerModel": { "type": ["string","null"] },
+        "terminationReason": { "type": ["string", "null"] },
+        "budget": { "type": ["object", "null"] },
+        "plannerFault": { "type": ["object", "null"] },
+        "originalFailureReason": { "type": ["string", "null"] },
+        "retryStopReason": { "type": ["string", "null"] },
+        "reconciliation": { "type": ["object", "null"] },
+        "replayed": { "type": "boolean" },
+        "newTokensUsed": { "type": ["integer", "null"] },
+        "receiptSha256": { "type": ["string", "null"] },
+        "independentReviewDegraded": { "type": "boolean" }
+    });
+    let ext = json!({
+        "mode": { "type": "string" },
+        "stopReason": { "type": "string" },
+        "lapsCompleted": { "type": "integer" },
+        "maxLaps": { "type": "integer" },
+        "laps": { "type": "array" },
+        "executionPath": { "type": "string" },
+        "jobId": { "type": ["string", "null"] },
+        "candidate": { "type": ["object", "null"] },
+        "testEvidence": { "type": ["object", "null"] },
+        "executorSummary": { "type": ["object", "null"] },
+        "synoeProjection": { "type": ["object", "null"] },
+        "rejectedFields": { "type": "array", "items": { "type": "string" } },
+        "unsupportedConstraints": { "type": "array", "items": { "type": "string" } },
+        "acceptableForPreaccept": { "type": "boolean" },
+        "rejectionReasons": { "type": "array", "items": { "type": "string" } }
+    });
+    if let Value::Object(map) = core {
+        props.extend(map);
+    }
+    if let Value::Object(map) = ext {
+        props.extend(map);
+    }
     json!({
         "type": "object",
-        "properties": {
-            "status": { "type": "string" },
-            "verified": { "type": "boolean" },
-            "costTier": { "type": "string" },
-            "planningMode": { "type": "string" },
-            "plan": { "type": "array" },
-            "tasks": { "type": "array" },
-            "stopConditions": { "type": "array", "items": { "type": "string" } },
-            "maxTotalTokens": { "type": ["integer", "null"] },
-            "totalTokensUsed": { "type": "integer" },
-            "plannerTokensUsed": { "type": ["integer","null"] },
-            "usageComplete": { "type": "boolean" },
-            "plannerModel": { "type": ["string","null"] },
-            "terminationReason": { "type": ["string", "null"] },
-            "budget": { "type": ["object", "null"] },
-            "plannerFault": { "type": ["object", "null"] },
-            "originalFailureReason": { "type": ["string", "null"] },
-            "retryStopReason": { "type": ["string", "null"] },
-            "reconciliation": { "type": ["object", "null"] },
-            "replayed": { "type": "boolean" },
-            "newTokensUsed": { "type": ["integer", "null"] },
-            "receiptSha256": { "type": ["string", "null"] },
-            "independentReviewDegraded": { "type": "boolean" },
-            "mode": { "type": "string" },
-            "stopReason": { "type": "string" },
-            "lapsCompleted": { "type": "integer" },
-            "maxLaps": { "type": "integer" },
-            "laps": { "type": "array" }
-        },
+        "properties": Value::Object(props),
         "required": ["status", "verified", "costTier"]
     })
 }
@@ -295,7 +327,17 @@ fn phase_tool() -> Value {
                         "maxTotalTokens":{"type":"integer", "minimum":1},
                         "phaseId":{"type":"string", "minLength":1, "maxLength":80, "pattern":"^[A-Za-z0-9_-]{1,80}$"},
                         "requireHardTokenCap":{"type":"boolean", "default":false},
-                        "retryDeadlineMs":{"type":"integer", "minimum":1, "maximum":600000}
+                        "retryDeadlineMs":{"type":"integer", "minimum":1, "maximum":600000},
+                        "project":{"type":"string", "minLength":1, "maxLength":128},
+                        "goalId":{"type":"string", "minLength":2, "maxLength":64},
+                        "runId":{"type":"string", "minLength":8, "maxLength":64},
+                        "attemptId":{"type":"string", "minLength":1, "maxLength":64},
+                        "epoch":{"type":"integer", "minimum":1},
+                        "expectedHead":{"type":"string", "pattern":"^[0-9a-f]{40}([0-9a-f]{24})?$"},
+                        "idempotencyKey":{"type":"string", "minLength":1, "maxLength":128},
+                        "expiresAt":{"type":"integer", "minimum":0},
+                        "async":{"type":"boolean", "default":false},
+                        "executionSource":{"type":"string", "enum":["fixture","synoe_live"]}
                     },
                     "required":["tasks"],
                     "additionalProperties":false
@@ -334,7 +376,17 @@ fn phase_tool() -> Value {
                         "maxTotalTokens":{"type":"integer", "minimum":1},
                         "phaseId":{"type":"string", "minLength":1, "maxLength":80, "pattern":"^[A-Za-z0-9_-]{1,80}$"},
                         "requireHardTokenCap":{"type":"boolean", "default":false},
-                        "retryDeadlineMs":{"type":"integer", "minimum":1, "maximum":600000}
+                        "retryDeadlineMs":{"type":"integer", "minimum":1, "maximum":600000},
+                        "project":{"type":"string", "minLength":1, "maxLength":128},
+                        "goalId":{"type":"string", "minLength":2, "maxLength":64},
+                        "runId":{"type":"string", "minLength":8, "maxLength":64},
+                        "attemptId":{"type":"string", "minLength":1, "maxLength":64},
+                        "epoch":{"type":"integer", "minimum":1},
+                        "expectedHead":{"type":"string", "pattern":"^[0-9a-f]{40}([0-9a-f]{24})?$"},
+                        "idempotencyKey":{"type":"string", "minLength":1, "maxLength":128},
+                        "expiresAt":{"type":"integer", "minimum":0},
+                        "async":{"type":"boolean", "default":false},
+                        "executionSource":{"type":"string", "enum":["fixture","synoe_live"]}
                     },
                     "required":["goal","acceptanceCriteria"],
                     "additionalProperties":false

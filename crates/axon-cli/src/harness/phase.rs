@@ -75,6 +75,27 @@ pub(super) struct PhasePlan {
     pub(super) require_hard_token_cap: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) retry_deadline_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) expected_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) idempotency_key: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) expires_at: Option<u64>,
+    #[serde(rename = "async", default, skip_serializing_if = "Option::is_none")]
+    pub(super) async_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) execution_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -139,6 +160,27 @@ pub(super) struct PhaseGoal {
     pub(super) require_hard_token_cap: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) retry_deadline_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) expected_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) idempotency_key: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) expires_at: Option<u64>,
+    #[serde(rename = "async", default, skip_serializing_if = "Option::is_none")]
+    pub(super) async_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) execution_source: Option<String>,
 }
 
 /// Optional exclusion and budget hints forwarded to the dispatcher.
@@ -293,6 +335,23 @@ pub(super) enum AttemptError {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct AttemptRecord {
+    attempt: u8,
+    task_id: String,
+    role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slot_id: Option<String>,
+    status: String,
+    usage_known: bool,
+    tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct PhaseReport {
     status: &'static str,
     verified: bool,
@@ -310,6 +369,8 @@ pub(super) struct PhaseReport {
     budget: Option<super::phase_budget::BudgetSnapshot>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     independent_review_degraded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attempts: Vec<AttemptRecord>,
     plan: Vec<TaskPlanSummary>,
     tasks: Vec<TaskOutcome>,
 }
@@ -336,6 +397,7 @@ struct PhaseRunCtx<'a> {
 struct PhaseRunState {
     outcomes: Vec<Option<TaskOutcome>>,
     provenances: Vec<Option<TaskProvenance>>,
+    attempts: Vec<AttemptRecord>,
     ledger: super::phase_budget::PhaseBudgetLedger,
     termination_reason: Option<&'static str>,
     any_review_degraded: bool,
@@ -343,6 +405,12 @@ struct PhaseRunState {
 
 impl PhaseRunState {
     fn budget_stop(&self, limit: Option<u64>) -> Option<&'static str> {
+        if !self.ledger.is_usage_complete()
+            && self.ledger.unknown_reason().as_deref()
+                == Some("zero_claimed_without_complete_metering")
+        {
+            return Some("budget_usage_unknown");
+        }
         let cap = limit?;
         if self.ledger.known_spent_floor() >= cap {
             Some("budget_token_limit_exceeded")
@@ -521,6 +589,7 @@ fn run_metered_phase_inner(
     let mut state = PhaseRunState {
         outcomes: vec![None; validated.plan.tasks.len()],
         provenances: vec![None; validated.plan.tasks.len()],
+        attempts: Vec::new(),
         ledger: ledger.clone(),
         termination_reason: None,
         any_review_degraded: false,
@@ -668,18 +737,7 @@ where
         hints.idempotency_key = Some(call_id.clone());
         res.attempts = attempt;
         let outcome = execute(task, attempt, &prompt, &hints);
-        match &outcome {
-            Ok(receipt) => {
-                let sample = super::phase_budget::usage_sample_from_value(receipt);
-                state.ledger.settle(&call_id, stage, sample);
-            }
-            Err(AttemptError::Retryable(_)) => {
-                state.ledger.abort_reservation(&call_id, false);
-            }
-            Err(AttemptError::Fatal(_)) => {
-                state.ledger.abort_reservation(&call_id, true);
-            }
-        }
+        settle_and_record_attempt(state, task, attempt, &call_id, stage, &outcome);
         let done = apply_attempt_result(task, outcome, &mut res);
         if let Some(reason) = state.budget_stop(ctx.validated.plan.max_total_tokens)
             && (res.status != "completed"
@@ -697,6 +755,94 @@ where
         }
     }
     res
+}
+
+fn settle_and_record_attempt(
+    state: &mut PhaseRunState,
+    task: &PhaseTask,
+    attempt: u8,
+    call_id: &str,
+    stage: super::phase_budget::BudgetStage,
+    outcome: &std::result::Result<Value, AttemptError>,
+) {
+    match outcome {
+        Ok(receipt) => {
+            let is_failed_attempt = receipt.get("status").and_then(Value::as_str)
+                != Some("completed")
+                || receipt.get("ok") == Some(&Value::Bool(false))
+                || receipt.get("isError") == Some(&Value::Bool(true));
+            let text_nonempty = receipt
+                .get("output")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let writer_changes = task.role == Role::Writer
+                && receipt
+                    .get("changedFiles")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+            let output_nonempty = text_nonempty || writer_changes;
+            let sample = super::phase_budget::usage_sample_from_value(receipt);
+            let (charged, complete) = super::phase_budget::evaluate_usage_sample(&sample);
+            let attempt_known =
+                complete && !(!is_failed_attempt && output_nonempty && charged == 0);
+            let settled = state.ledger.settle_with_outcome(
+                call_id,
+                stage,
+                sample,
+                is_failed_attempt,
+                output_nonempty,
+            );
+            let prov = extract_provenance(Some(receipt));
+            let err_text = receipt
+                .get("error")
+                .or_else(|| receipt.get("reason"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            state.attempts.push(AttemptRecord {
+                attempt,
+                task_id: task.task_id.clone(),
+                role: task.role.as_str().into(),
+                model: prov.model,
+                slot_id: prov.slot_id,
+                status: receipt
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned(),
+                usage_known: attempt_known,
+                tokens: settled.charged_tokens,
+                error: err_text,
+            });
+        }
+        Err(AttemptError::Retryable(err)) => {
+            state.ledger.abort_reservation(call_id, false);
+            state.attempts.push(AttemptRecord {
+                attempt,
+                task_id: task.task_id.clone(),
+                role: task.role.as_str().into(),
+                model: task.model.clone(),
+                slot_id: None,
+                status: "retryable_error".into(),
+                usage_known: true,
+                tokens: 0,
+                error: Some(err.clone()),
+            });
+        }
+        Err(AttemptError::Fatal(err)) => {
+            state.ledger.abort_reservation(call_id, true);
+            state.attempts.push(AttemptRecord {
+                attempt,
+                task_id: task.task_id.clone(),
+                role: task.role.as_str().into(),
+                model: task.model.clone(),
+                slot_id: None,
+                status: "fatal_error".into(),
+                usage_known: false,
+                tokens: 0,
+                error: Some(err.clone()),
+            });
+        }
+    }
 }
 
 fn estimate_task_input_tokens(
@@ -776,7 +922,11 @@ fn apply_attempt_result(
             ReceiptState::Fatal(error) => {
                 res.attempt_errors.push(error.clone());
                 res.error = Some(error);
-                res.receipt = None;
+                res.receipt = (receipt
+                    .pointer("/fault/acceptanceState")
+                    .and_then(Value::as_str)
+                    == Some("unknown"))
+                .then_some(receipt);
                 true
             }
         },
@@ -906,6 +1056,7 @@ fn build_phase_report(validated: ValidatedPlan, mut state: PhaseRunState) -> Res
         termination_reason: state.termination_reason,
         budget: Some(snap),
         independent_review_degraded: state.any_review_degraded,
+        attempts: state.attempts,
         plan,
         tasks,
     })

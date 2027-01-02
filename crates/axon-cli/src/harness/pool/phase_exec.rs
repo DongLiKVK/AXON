@@ -475,10 +475,17 @@ pub(super) fn run_phase_planner_with_retry(
             ..Default::default()
         };
         let receipt = run_phase_planner_once(pool, goal, &prompt, &hints)?;
-        let settled = ledger.settle(
+        let is_failed = receipt["status"] != "completed";
+        let output_nonempty = receipt
+            .get("output")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let settled = ledger.settle_with_outcome(
             &call_id,
             BudgetStage::Planner,
             usage_sample_from_value(&receipt),
+            is_failed,
+            output_nonempty,
         );
         let tokens = if settled.usage_complete || settled.charged_tokens > 0 {
             phase::extract_receipt_tokens(&receipt)
@@ -563,7 +570,10 @@ fn run_phase_planner_once(
     .map(str::trim)
     {
         let available = if let Some(native) = &pool.native {
-            native.has_idle_model(model)
+            native
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .has_idle_model(model)
         } else if let Some(port) = pool.port {
             let status = crate::harness::transport::call(
                 port,
@@ -605,6 +615,16 @@ pub(super) struct PhaseMeta {
     pub(super) input_files: Vec<String>,
     pub(super) writable_files: Vec<String>,
     pub(super) query_bindings: Vec<(Vec<String>, String)>,
+    pub(super) project: Option<String>,
+    pub(super) goal_id: Option<String>,
+    pub(super) run_id: Option<String>,
+    pub(super) attempt_id: Option<String>,
+    pub(super) epoch: Option<u64>,
+    #[allow(dead_code)]
+    pub(super) expected_head: Option<String>,
+    pub(super) idempotency_key: Option<String>,
+    pub(super) async_mode: bool,
+    pub(super) execution_source: Option<String>,
 }
 
 fn dedup_sorted(items: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -624,6 +644,15 @@ pub(super) fn extract_phase_meta(request: &phase::PhaseRequest) -> Option<PhaseM
             input_files: dedup_sorted(g.context_files.clone()),
             writable_files: dedup_sorted(g.writable_files.clone()),
             query_bindings: Vec::new(),
+            project: g.project.clone(),
+            goal_id: g.goal_id.clone(),
+            run_id: g.run_id.clone(),
+            attempt_id: g.attempt_id.clone(),
+            epoch: g.epoch,
+            expected_head: g.expected_head.clone(),
+            idempotency_key: g.idempotency_key.clone(),
+            async_mode: g.async_mode.unwrap_or(false),
+            execution_source: g.execution_source.clone(),
         }),
         phase::PhaseRequest::Plan(p) => {
             let mut inputs = Vec::new();
@@ -643,6 +672,15 @@ pub(super) fn extract_phase_meta(request: &phase::PhaseRequest) -> Option<PhaseM
                 input_files: dedup_sorted(inputs),
                 writable_files: dedup_sorted(writables),
                 query_bindings: queries,
+                project: p.project.clone(),
+                goal_id: p.goal_id.clone(),
+                run_id: p.run_id.clone(),
+                attempt_id: p.attempt_id.clone(),
+                epoch: p.epoch,
+                expected_head: p.expected_head.clone(),
+                idempotency_key: p.idempotency_key.clone(),
+                async_mode: p.async_mode.unwrap_or(false),
+                execution_source: p.execution_source.clone(),
             })
         }
     }
@@ -695,6 +733,7 @@ fn check_saved_writer_worktrees(
 
 pub(super) fn open_phase_journal(
     root: &Path,
+    override_dir: Option<&Path>,
     meta: &PhaseMeta,
     raw_args: &Value,
     recon_base: &planner_fault::ReconciliationIdentity,
@@ -702,7 +741,7 @@ pub(super) fn open_phase_journal(
     let Some(pid) = meta.phase_id.as_deref() else {
         return Ok(None);
     };
-    let dir = phase_recovery::PhaseReceiptJournal::resolve_journal_dir(root, None);
+    let dir = phase_recovery::PhaseReceiptJournal::resolve_journal_dir(root, override_dir);
     let journal = phase_recovery::PhaseReceiptJournal::new(dir);
     let binding = match build_phase_binding(root, meta, pid, raw_args) {
         Ok(b) => b,

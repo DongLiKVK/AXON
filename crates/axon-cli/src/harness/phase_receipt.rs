@@ -49,6 +49,11 @@ pub(super) fn inspect_receipt(task: &PhaseTask, receipt: &mut Value) -> ReceiptS
     if receipt["modelMismatch"] == true {
         return ReceiptState::Fatal("model mismatch in terminal receipt".into());
     }
+    if receipt.get("truncated") == Some(&Value::Bool(true))
+        || receipt.get("fullTextTruncated") == Some(&Value::Bool(true))
+    {
+        return ReceiptState::Fatal("executor receipt output is truncated".into());
+    }
     let receipt_bytes = serde_json::to_vec(receipt).map_or(usize::MAX, |bytes| bytes.len());
     if receipt_bytes > MAX_RECEIPT_BYTES {
         return ReceiptState::Fatal("executor receipt exceeds 128 KiB".into());
@@ -57,6 +62,15 @@ pub(super) fn inspect_receipt(task: &PhaseTask, receipt: &mut Value) -> ReceiptS
         return ReceiptState::Fatal("executor returned a non-object receipt".into());
     };
     object.insert("verified".into(), Value::Bool(false));
+    if receipt.pointer("/fault/acceptanceState").and_then(Value::as_str) == Some("unknown") {
+        let msg = receipt
+            .get("error")
+            .or_else(|| receipt.pointer("/fault/summary"))
+            .or_else(|| receipt.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("request acceptance is unknown after send");
+        return ReceiptState::Fatal(msg.to_owned());
+    }
     if receipt.get("ok") == Some(&Value::Bool(false))
         || receipt.get("isError") == Some(&Value::Bool(true))
     {

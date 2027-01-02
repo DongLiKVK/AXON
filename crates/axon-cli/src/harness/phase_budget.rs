@@ -4,7 +4,8 @@
 //! Tracks reservations across planner, execute, retry, and review stages without double-counting
 //! cached prompt tokens, truncating overruns, or allowing unknown usage to continue unguarded.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -179,7 +180,11 @@ pub struct BudgetEvent {
 pub struct BudgetSnapshot {
     pub max_total_tokens: Option<u64>,
     pub known_spent_floor: u64,
+    #[serde(default)]
+    pub failed_attempts_tokens: u64,
     pub usage_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_reason: Option<String>,
     pub overrun_tokens: u64,
     pub reserved_tokens: u64,
     pub remaining_available: Option<u64>,
@@ -187,6 +192,59 @@ pub struct BudgetSnapshot {
     pub require_hard_token_cap: bool,
     pub capability: BudgetEnforcementCapability,
     pub events: Vec<BudgetEvent>,
+}
+
+/// Serializable state used to persist and restore a [`PhaseBudgetLedger`] across restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerRestoreState {
+    pub max_total_tokens: Option<u64>,
+    pub known_spent_floor: u64,
+    #[serde(default)]
+    pub failed_attempts_tokens: u64,
+    pub usage_complete: bool,
+    #[serde(default)]
+    pub unknown_reason: Option<String>,
+    pub active_reservations: BTreeMap<String, u64>,
+    pub settled_calls: BTreeSet<String>,
+    pub stop_reason: Option<String>,
+    pub events: Vec<BudgetEvent>,
+}
+
+type PersistCallback = Arc<dyn Fn(&LedgerRestoreState) + Send + Sync>;
+
+struct LedgerInner {
+    limit: Option<u64>,
+    known_spent_floor: u64,
+    failed_attempts_tokens: u64,
+    usage_complete: bool,
+    unknown_reason: Option<String>,
+    active_reservations: BTreeMap<String, u64>,
+    settled_calls: HashSet<String>,
+    stop_reason: Option<String>,
+    require_hard_cap: bool,
+    capability: BudgetEnforcementCapability,
+    events: Vec<BudgetEvent>,
+    persist_hook: Option<PersistCallback>,
+}
+
+impl fmt::Debug for LedgerInner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LedgerInner")
+            .field("limit", &self.limit)
+            .field("known_spent_floor", &self.known_spent_floor)
+            .field("failed_attempts_tokens", &self.failed_attempts_tokens)
+            .field("usage_complete", &self.usage_complete)
+            .field("unknown_reason", &self.unknown_reason)
+            .field("active_reservations", &self.active_reservations)
+            .field("settled_calls", &self.settled_calls)
+            .field("stop_reason", &self.stop_reason)
+            .field("require_hard_cap", &self.require_hard_cap)
+            .field("capability", &self.capability)
+            .field("events", &self.events)
+            .field("has_persist_hook", &self.persist_hook.is_some())
+            .finish()
+    }
 }
 
 /// Fail-closed refusal returned when a reservation cannot be safely admitted.
@@ -209,19 +267,6 @@ pub struct SettlementOutcome {
     pub usage_complete: bool,
     pub overrun_tokens: u64,
     pub snapshot: BudgetSnapshot,
-}
-
-#[derive(Debug)]
-struct LedgerInner {
-    limit: Option<u64>,
-    known_spent_floor: u64,
-    usage_complete: bool,
-    active_reservations: BTreeMap<String, u64>,
-    settled_calls: HashSet<String>,
-    stop_reason: Option<String>,
-    require_hard_cap: bool,
-    capability: BudgetEnforcementCapability,
-    events: Vec<BudgetEvent>,
 }
 
 impl LedgerInner {
@@ -267,13 +312,29 @@ impl LedgerInner {
         BudgetSnapshot {
             max_total_tokens: self.limit,
             known_spent_floor: self.known_spent_floor,
+            failed_attempts_tokens: self.failed_attempts_tokens,
             usage_complete: self.usage_complete,
+            unknown_reason: self.unknown_reason.clone(),
             overrun_tokens: self.overrun_tokens(),
             reserved_tokens: self.total_reserved(),
             remaining_available: self.remaining_available(),
             stop_reason: self.stop_reason.clone(),
             require_hard_token_cap: self.require_hard_cap,
             capability: self.capability.clone(),
+            events: self.events.clone(),
+        }
+    }
+
+    fn export_state(&self) -> LedgerRestoreState {
+        LedgerRestoreState {
+            max_total_tokens: self.limit,
+            known_spent_floor: self.known_spent_floor,
+            failed_attempts_tokens: self.failed_attempts_tokens,
+            usage_complete: self.usage_complete,
+            unknown_reason: self.unknown_reason.clone(),
+            active_reservations: self.active_reservations.clone(),
+            settled_calls: self.settled_calls.iter().cloned().collect(),
+            stop_reason: self.stop_reason.clone(),
             events: self.events.clone(),
         }
     }
@@ -378,15 +439,49 @@ impl PhaseBudgetLedger {
             inner: Arc::new(Mutex::new(LedgerInner {
                 limit,
                 known_spent_floor: 0,
+                failed_attempts_tokens: 0,
                 usage_complete: true,
+                unknown_reason: None,
                 active_reservations: BTreeMap::new(),
                 settled_calls: HashSet::new(),
                 stop_reason: None,
                 require_hard_cap,
                 capability,
                 events: Vec::new(),
+                persist_hook: None,
             })),
         }
+    }
+
+    pub fn from_restored(
+        state: LedgerRestoreState,
+        require_hard_cap: bool,
+        capability: BudgetEnforcementCapability,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(LedgerInner {
+                limit: state.max_total_tokens,
+                known_spent_floor: state.known_spent_floor,
+                failed_attempts_tokens: state.failed_attempts_tokens,
+                usage_complete: state.usage_complete,
+                unknown_reason: state.unknown_reason,
+                active_reservations: state.active_reservations,
+                settled_calls: state.settled_calls.into_iter().collect(),
+                stop_reason: state.stop_reason,
+                require_hard_cap,
+                capability,
+                events: state.events,
+                persist_hook: None,
+            })),
+        }
+    }
+
+    pub fn export_state(&self) -> LedgerRestoreState {
+        self.lock_inner().export_state()
+    }
+
+    pub fn set_persist_hook(&self, hook: impl Fn(&LedgerRestoreState) + Send + Sync + 'static) {
+        self.lock_inner().persist_hook = Some(Arc::new(hook));
     }
 
     /// Conservative, UTF-8-aware, non-zero input token estimate.
@@ -466,6 +561,11 @@ impl PhaseBudgetLedger {
             None,
             None,
         );
+        let hook_payload = inner.persist_hook.as_ref().map(|h| (Arc::clone(h), inner.export_state()));
+        drop(inner);
+        if let Some((hook, state)) = hook_payload {
+            hook(&state);
+        }
 
         Ok(BudgetReservation {
             call_id: req.call_id,
@@ -482,6 +582,17 @@ impl PhaseBudgetLedger {
         call_id: &str,
         stage: BudgetStage,
         sample: UsageSample,
+    ) -> SettlementOutcome {
+        self.settle_with_outcome(call_id, stage, sample, false, false)
+    }
+
+    pub fn settle_with_outcome(
+        &self,
+        call_id: &str,
+        stage: BudgetStage,
+        sample: UsageSample,
+        is_failed_attempt: bool,
+        output_nonempty: bool,
     ) -> SettlementOutcome {
         let mut inner = self.lock_inner();
         if inner.settled_calls.contains(call_id) {
@@ -500,14 +611,37 @@ impl PhaseBudgetLedger {
         inner.active_reservations.remove(call_id);
         inner.settled_calls.insert(call_id.to_owned());
 
-        let (charged_tokens, sample_complete) = evaluate_usage_sample(&sample);
+        let (charged_tokens, mut sample_complete) = evaluate_usage_sample(&sample);
+        let has_complete_three_tuple = sample.prompt_tokens.is_some()
+            && sample.completion_tokens.is_some()
+            && sample.total_tokens.is_some();
+        let mut detail_reason: Option<&str> = None;
+        if !is_failed_attempt {
+            if !sample_complete {
+                detail_reason = Some("incomplete_or_conflicting_usage");
+            } else if output_nonempty && charged_tokens == 0 && !has_complete_three_tuple {
+                sample_complete = false;
+                detail_reason = Some("zero_claimed_without_complete_metering");
+            }
+        }
         inner.known_spent_floor = inner.known_spent_floor.saturating_add(charged_tokens);
+        if is_failed_attempt {
+            inner.failed_attempts_tokens =
+                inner.failed_attempts_tokens.saturating_add(charged_tokens);
+        }
 
         let mut reason: Option<&str> = None;
         if !sample_complete {
             inner.usage_complete = false;
             inner.stop_reason = Some("budget_usage_unknown".to_string());
-            reason = Some("budget_usage_unknown");
+            if inner.unknown_reason.is_none() {
+                inner.unknown_reason = Some(
+                    detail_reason
+                        .unwrap_or("incomplete_or_conflicting_usage")
+                        .to_owned(),
+                );
+            }
+            reason = Some(detail_reason.unwrap_or("budget_usage_unknown"));
         } else if inner
             .limit
             .is_some_and(|cap| inner.known_spent_floor >= cap)
@@ -523,11 +657,16 @@ impl PhaseBudgetLedger {
             "settled",
             charged_tokens,
             reason,
-            None,
+            detail_reason.map(str::to_owned),
         );
         let overrun_tokens = inner.overrun_tokens();
         let usage_complete = inner.usage_complete;
         let snapshot = inner.snapshot();
+        let hook_payload = inner.persist_hook.as_ref().map(|h| (Arc::clone(h), inner.export_state()));
+        drop(inner);
+        if let Some((hook, state)) = hook_payload {
+            hook(&state);
+        }
 
         SettlementOutcome {
             call_id: call_id.to_owned(),
@@ -546,6 +685,9 @@ impl PhaseBudgetLedger {
         if request_sent {
             inner.usage_complete = false;
             inner.stop_reason = Some("budget_usage_unknown".to_string());
+            if inner.unknown_reason.is_none() {
+                inner.unknown_reason = Some("request_aborted_after_send".to_string());
+            }
             inner.record_event(
                 Some(call_id),
                 None,
@@ -564,7 +706,13 @@ impl PhaseBudgetLedger {
                 Some("reservation released before request was sent".to_string()),
             );
         }
-        inner.snapshot()
+        let snapshot = inner.snapshot();
+        let hook_payload = inner.persist_hook.as_ref().map(|h| (Arc::clone(h), inner.export_state()));
+        drop(inner);
+        if let Some((hook, state)) = hook_payload {
+            hook(&state);
+        }
+        snapshot
     }
 
     pub fn snapshot(&self) -> BudgetSnapshot {
@@ -577,6 +725,14 @@ impl PhaseBudgetLedger {
 
     pub fn known_spent_floor(&self) -> u64 {
         self.lock_inner().known_spent_floor
+    }
+
+    pub fn failed_attempts_tokens(&self) -> u64 {
+        self.lock_inner().failed_attempts_tokens
+    }
+
+    pub fn unknown_reason(&self) -> Option<String> {
+        self.lock_inner().unknown_reason.clone()
     }
 
     pub fn is_usage_complete(&self) -> bool {
