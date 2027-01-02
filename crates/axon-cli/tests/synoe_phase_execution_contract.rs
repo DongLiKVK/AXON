@@ -499,6 +499,8 @@ fn a2_contract_accepts_synoe_binding_and_auto_plan_enforces_free_pool() {
     assert_eq!(rep["executionPath"], "direct_return");
     assert!(rep["jobId"].is_null());
     assert_eq!(rep["candidate"]["acceptableForPreaccept"], true, "candidate: {}", rep["candidate"]);
+    assert_eq!(rep["candidate"]["assemblyMode"], "multi_worktree_assembled");
+    assert_eq!(rep["candidate"]["branches"].as_array().unwrap().len(), 2);
     assert_eq!(rep["candidate"]["changedFiles"], json!(["a.rs", "b.rs"]));
     let proj = &rep["synoeProjection"];
     assert_handoff_invariants(proj, &[fix.repo.path(), &fix.wt_path, jdir.path()]);
@@ -607,7 +609,13 @@ fn a4_native_writer_candidate_evidence_and_no_repo_mutation() {
 
     let ev = &rep["testEvidence"];
     assert_eq!(ev["allPassed"], true, "evidence: {ev}");
-    assert!(ev["items"].as_array().unwrap().iter().any(|i| i["name"] == "writer_scope_and_candidate" && i["status"] == "passed"));
+    assert_eq!(ev["phaseChecksPassed"], true, "evidence: {ev}");
+    assert_eq!(ev["projectTestsExecuted"], false, "evidence: {ev}");
+    assert!(ev["projectTestsPassed"].is_null(), "evidence: {ev}");
+    assert_eq!(ev["hasUnverifiedItems"], true, "evidence: {ev}");
+    let ev_items = ev["items"].as_array().unwrap();
+    assert!(ev_items.iter().any(|i| i["name"] == "writer_scope_and_candidate" && i["evidenceKind"] == "phase_check" && i["status"] == "passed"));
+    assert!(ev_items.iter().any(|i| i["name"] == "project_tests" && i["evidenceKind"] == "project_test" && i["status"] == "not_run" && i["source"] == "not_run"));
 
     assert_eq!(main_idx_before, fs::read(fix.repo.path().join(".git").join("index")).unwrap());
     assert_eq!(wt_idx_before, fs::read(&wt_idx_abs).unwrap());

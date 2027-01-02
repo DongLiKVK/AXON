@@ -8,6 +8,7 @@ mod native_writer;
 mod phase;
 mod phase_budget;
 mod phase_candidate;
+mod phase_candidate_assemble;
 mod phase_contract;
 mod phase_projection;
 mod phase_reconcile;

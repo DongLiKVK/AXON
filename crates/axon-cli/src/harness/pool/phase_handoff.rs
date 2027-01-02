@@ -8,8 +8,8 @@ use crate::harness::{
     phase_budget::{BudgetEnforcementCapability, PhaseBudgetLedger},
     phase_candidate::{
         CandidateArtifact, build_runtime_test_evidence, evaluate_phase_acceptability,
-        inspect_worktree_candidate,
     },
+    phase_candidate_assemble::{WriterBranchInput, assemble_worktree_candidates},
     phase_contract::ContractRejection,
     phase_projection::{ProjectionInput, ProjectionState, build_synoe_projection},
     phase_reconcile::{
@@ -21,7 +21,7 @@ use crate::harness::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
@@ -594,55 +594,57 @@ fn owned_files_for_writer_task(report: &Value, task: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn task_role_str<'a>(report: &'a Value, task: &'a Value) -> &'a str {
+    let tid = task.get("taskId").and_then(Value::as_str).unwrap_or("");
+    task.get("role")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            report
+                .get("plan")
+                .and_then(Value::as_array)
+                .and_then(|plan| {
+                    plan.iter()
+                        .find(|p| p.get("taskId").and_then(Value::as_str) == Some(tid))
+                })
+                .and_then(|p| p.get("role"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+}
+
 fn inspect_phase_candidates(binding: &SessionBinding, report: &Value) -> Option<CandidateArtifact> {
     let base_head = binding.initial_head()?;
     let tasks = report.get("tasks").and_then(Value::as_array)?;
-    let mut writer_entries: Vec<(String, Vec<String>)> = Vec::new();
-    let mut seen_wts = BTreeSet::new();
+    let mut entries: Vec<WriterBranchInput> = Vec::new();
     for task in tasks {
-        if task.get("role").and_then(Value::as_str) != Some("writer") {
+        if !task_role_str(report, task).eq_ignore_ascii_case("writer") {
             continue;
         }
-        let Some(wt) = task
+        let task_id = task
+            .get("taskId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let worktree_path = task
             .get("receipt")
             .and_then(|r| r.get("worktreePath"))
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        else {
-            continue;
-        };
-        if !seen_wts.insert(wt.to_owned()) {
-            continue;
-        }
-        writer_entries.push((wt.to_owned(), owned_files_for_writer_task(report, task)));
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let task_completed = task.get("status").and_then(Value::as_str) == Some("completed");
+        entries.push(WriterBranchInput {
+            task_id,
+            worktree_path,
+            owned_files: owned_files_for_writer_task(report, task),
+            task_completed,
+        });
     }
-    if writer_entries.is_empty() {
+    if entries.is_empty() {
         return None;
     }
-    let mut artifacts: Vec<CandidateArtifact> = writer_entries
-        .iter()
-        .map(|(wt, owned)| inspect_worktree_candidate(Path::new(wt), base_head, owned))
-        .collect();
-    if artifacts.len() == 1 {
-        return artifacts.pop();
-    }
-    let mut primary = artifacts.remove(0);
-    for other in artifacts {
-        primary.diff_bytes = primary.diff_bytes.saturating_add(other.diff_bytes);
-        primary.has_changes |= other.has_changes;
-        primary.acceptable_for_preaccept &= other.acceptable_for_preaccept;
-        for f in other.changed_files {
-            if !primary.changed_files.contains(&f) {
-                primary.changed_files.push(f);
-            }
-        }
-        for r in other.rejection_reasons {
-            if !primary.rejection_reasons.contains(&r) {
-                primary.rejection_reasons.push(r);
-            }
-        }
-    }
-    Some(primary)
+    let live_head = binding.live_head();
+    assemble_worktree_candidates(base_head, live_head.as_deref(), &entries)
 }
 
 fn derive_acceptance_state(report: &Value, state: ProjectionState) -> &str {

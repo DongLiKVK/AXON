@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -19,6 +20,27 @@ const GIT_EMAIL: &str = "axon-candidate@local";
 const GIT_DATE: &str = "1700000000 +0000";
 const MAX_SUMMARY_CHARS: usize = 160;
 const REDACTED_TEXT: &str = "diagnostic details redacted";
+
+fn default_phase_check_kind() -> String {
+    "phase_check".to_owned()
+}
+
+/// Per-branch candidate snapshot summary used for multi-worktree assembly audit trails.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchCandidateArtifact {
+    pub task_id: String,
+    pub worktree_fingerprint: String,
+    pub base_head: String,
+    pub candidate_commit: Option<String>,
+    pub candidate_tree: Option<String>,
+    pub diff_sha256: Option<String>,
+    pub diff_bytes: u64,
+    pub changed_files: Vec<String>,
+    pub has_changes: bool,
+    pub acceptable_for_preaccept: bool,
+    pub rejection_reasons: Vec<String>,
+}
 
 /// Serializable summary of a candidate Git worktree snapshot against an expected base HEAD.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +56,10 @@ pub struct CandidateArtifact {
     pub has_changes: bool,
     pub acceptable_for_preaccept: bool,
     pub rejection_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assembly_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<BranchCandidateArtifact>,
 }
 
 /// Truthful evidence record for a single verification or runtime check.
@@ -42,6 +68,8 @@ pub struct CandidateArtifact {
 pub struct TestEvidenceItem {
     pub source: String,
     pub name: String,
+    #[serde(default = "default_phase_check_kind")]
+    pub evidence_kind: String,
     pub status: String,
     pub exit_code: Option<i32>,
     pub collected: u64,
@@ -63,21 +91,34 @@ pub struct TestEvidenceSummary {
     pub total_failed: u64,
     pub all_passed: bool,
     pub has_unverified_items: bool,
+    #[serde(default)]
+    pub phase_checks_passed: bool,
+    #[serde(default)]
+    pub project_tests_executed: bool,
+    #[serde(default)]
+    pub project_tests_passed: Option<bool>,
 }
 
 #[derive(Debug)]
-struct TempIndexGuard {
-    path: PathBuf,
+pub(super) struct TempIndexGuard {
+    pub(super) path: PathBuf,
 }
 
 impl TempIndexGuard {
-    fn create(existing_index: Option<&Path>) -> Result<Self, String> {
+    pub(super) fn create(existing_index: Option<&Path>) -> Result<Self, String> {
         let path = std::env::temp_dir().join(format!("axon-cand-idx-{}.tmp", Uuid::new_v4()));
         OpenOptions::new().write(true).create_new(true).open(&path)
             .map_err(|_| "cannot create temp index".to_string())?;
         let guard = Self { path };
-        if let Some(src) = existing_index && src.is_file() {
-            fs::copy(src, &guard.path).map_err(|_| "cannot copy git index".to_string())?;
+        match existing_index {
+            Some(src) if src.is_file() => {
+                fs::copy(src, &guard.path).map_err(|_| "cannot copy git index".to_string())?;
+            }
+            _ => {
+                // Remove empty placeholder so `git read-tree` creates a fresh index
+                // instead of failing with "index file smaller than expected".
+                let _ = fs::remove_file(&guard.path);
+            }
         }
         Ok(guard)
     }
@@ -87,18 +128,18 @@ impl Drop for TempIndexGuard {
     fn drop(&mut self) { let _ = fs::remove_file(&self.path); }
 }
 
-fn is_valid_commit_hex(s: &str) -> bool {
+pub(super) fn is_valid_commit_hex(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn fingerprint_path(path: &Path) -> String { sha256_hex(path.to_string_lossy().as_bytes()) }
+pub(super) fn fingerprint_path(path: &Path) -> String { sha256_hex(path.to_string_lossy().as_bytes()) }
 
-fn normalize_rel_path(raw: &str) -> String {
+pub(super) fn normalize_rel_path(raw: &str) -> String {
     let r = raw.trim().replace('\\', "/");
     r.strip_prefix("./").unwrap_or(&r).to_ascii_lowercase()
 }
 
-fn is_within_allowed_owned(changed: &str, allowed_norm: &[String]) -> bool {
+pub(super) fn is_within_allowed_owned(changed: &str, allowed_norm: &[String]) -> bool {
     let norm = changed.trim().replace('\\', "/");
     let safe = !norm.is_empty() && !norm.starts_with('/') && !norm.contains([':', '\0'])
         && !norm.split('/').any(|s| s.is_empty() || s == "." || s == "..");
@@ -107,7 +148,7 @@ fn is_within_allowed_owned(changed: &str, allowed_norm: &[String]) -> bool {
     allowed_norm.iter().any(|o| if o.ends_with('/') { key.starts_with(o.as_str()) } else { key == *o })
 }
 
-fn git_path_arg(path: &Path) -> Result<String, String> {
+pub(super) fn git_path_arg(path: &Path) -> Result<String, String> {
     let raw = path.to_str().ok_or_else(|| "non utf-8 path".to_string())?;
     if !cfg!(windows) { return Ok(raw.to_owned()); }
     Ok(raw.strip_prefix(r"\\?\UNC\").map_or_else(
@@ -116,7 +157,7 @@ fn git_path_arg(path: &Path) -> Result<String, String> {
     ))
 }
 
-fn run_git_bytes(wt: &Path, idx: Option<&Path>, commit_env: bool, args: &[&str]) -> Result<Vec<u8>, String> {
+fn build_git_cmd(wt: &Path, idx: Option<&Path>, commit_env: bool, args: &[&str]) -> Result<Command, String> {
     let mut cmd = Command::new("git");
     axon_store::worktree_git::hide_console_window(&mut cmd);
     for (k, _) in std::env::vars_os() {
@@ -132,19 +173,45 @@ fn run_git_bytes(wt: &Path, idx: Option<&Path>, commit_env: bool, args: &[&str])
             .env("GIT_AUTHOR_DATE", GIT_DATE).env("GIT_COMMITTER_NAME", GIT_ID)
             .env("GIT_COMMITTER_EMAIL", GIT_EMAIL).env("GIT_COMMITTER_DATE", GIT_DATE);
     }
-    let out = cmd
-        .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-               "-c", "submodule.recurse=false", "-c", "core.untrackedCache=false"])
-        .args(args).stdin(Stdio::null()).output().map_err(|_| "git_launch_failed".to_string())?;
+    cmd.args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+              "-c", "submodule.recurse=false", "-c", "core.untrackedCache=false"])
+        .args(args);
+    Ok(cmd)
+}
+
+pub(super) fn run_git_bytes(wt: &Path, idx: Option<&Path>, commit_env: bool, args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut cmd = build_git_cmd(wt, idx, commit_env, args)?;
+    let out = cmd.stdin(Stdio::null()).output().map_err(|_| "git_launch_failed".to_string())?;
     if !out.status.success() { return Err("git_command_failed".to_string()); }
     Ok(out.stdout)
 }
 
-fn run_git_utf8(wt: &Path, idx: Option<&Path>, commit_env: bool, args: &[&str]) -> Result<String, String> {
+pub(super) fn run_git_with_stdin(
+    wt: &Path, idx: Option<&Path>, commit_env: bool, stdin_bytes: &[u8], args: &[&str],
+) -> Result<Vec<u8>, String> {
+    let mut cmd = build_git_cmd(wt, idx, commit_env, args)?;
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|_| "git_launch_failed".to_string())?;
+    let stdin = child.stdin.take();
+    let (out_res, write_res) = std::thread::scope(|s| {
+        let handle = stdin.map(|mut pipe| s.spawn(move || pipe.write_all(stdin_bytes)));
+        let res = child.wait_with_output();
+        let w = handle.map(std::thread::ScopedJoinHandle::join);
+        (res, w)
+    });
+    if let Some(res) = write_res && !matches!(res, Ok(Ok(()))) {
+        return Err("git_stdin_failed".to_string());
+    }
+    let out = out_res.map_err(|_| "git_wait_failed".to_string())?;
+    if !out.status.success() { return Err("git_command_failed".to_string()); }
+    Ok(out.stdout)
+}
+
+pub(super) fn run_git_utf8(wt: &Path, idx: Option<&Path>, commit_env: bool, args: &[&str]) -> Result<String, String> {
     String::from_utf8(run_git_bytes(wt, idx, commit_env, args)?).map_err(|_| "git_invalid_utf8".into())
 }
 
-fn push_unique(reasons: &mut Vec<String>, code: &str) {
+pub(super) fn push_unique(reasons: &mut Vec<String>, code: &str) {
     if !reasons.iter().any(|r| r == code) { reasons.push(code.to_owned()); }
 }
 
@@ -153,10 +220,11 @@ fn rejected(base_head: &str, fp: String, reason: &str) -> CandidateArtifact {
         base_head: base_head.to_ascii_lowercase(), candidate_commit: None, candidate_tree: None,
         diff_sha256: None, diff_bytes: 0, changed_files: Vec::new(), worktree_fingerprint: fp,
         has_changes: false, acceptable_for_preaccept: false, rejection_reasons: vec![reason.into()],
+        assembly_mode: Some("blocked".into()), branches: Vec::new(),
     }
 }
 
-fn resolve_git_index_path(worktree: &Path) -> Option<PathBuf> {
+pub(super) fn resolve_git_index_path(worktree: &Path) -> Option<PathBuf> {
     let raw = run_git_utf8(worktree, None, false, &["rev-parse", "--git-path", "index"]).ok()?;
     let trimmed = raw.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty() { return None; }
@@ -214,11 +282,13 @@ pub fn inspect_worktree_candidate(worktree_path: &Path, expected_base_head: &str
     };
     let candidate_tree = is_valid_commit_hex(&tree).then_some(tree);
     if candidate_tree.is_none() { push_unique(&mut rejection_reasons, "git_inspect_failed"); }
-    let acceptable_for_preaccept = rejection_reasons.is_empty() && has_changes
+    let acceptable = rejection_reasons.is_empty() && has_changes
         && candidate_tree.is_some() && candidate_commit.is_some() && diff_sha256.is_some();
     CandidateArtifact {
         base_head: expected, candidate_commit, candidate_tree, diff_sha256, diff_bytes,
-        changed_files, worktree_fingerprint: fp, has_changes, acceptable_for_preaccept, rejection_reasons,
+        changed_files, worktree_fingerprint: fp, has_changes, acceptable_for_preaccept: acceptable,
+        rejection_reasons, assembly_mode: Some(if acceptable { "single_worktree" } else { "blocked" }.into()),
+        branches: Vec::new(),
     }
 }
 
@@ -320,31 +390,43 @@ fn sanitize_summary(raw: &str) -> String {
 }
 
 fn make_evidence_item(
-    source: &str, name: &str, status: &str, counts: (u64, u64, u64, u64),
-    truncated: bool, evidence_sha256: Option<String>, summary: &str,
+    source: &str, name: &str, evidence_kind: &str, status: &str,
+    counts: (u64, u64, u64, u64), sha_and_trunc: (Option<String>, bool), summary: &str,
 ) -> TestEvidenceItem {
     let (collected, passed, failed, skipped) = counts;
+    let (evidence_sha256, truncated) = sha_and_trunc;
     TestEvidenceItem {
-        source: source.into(), name: name.into(), status: status.into(), exit_code: None,
-        collected, passed, failed, skipped, truncated, evidence_sha256,
-        summary: sanitize_summary(summary),
+        source: source.into(), name: name.into(), evidence_kind: evidence_kind.into(),
+        status: status.into(), exit_code: None, collected, passed, failed, skipped,
+        truncated, evidence_sha256, summary: sanitize_summary(summary),
     }
+}
+
+fn is_candidate_scope_failure(reason: &str) -> bool {
+    reason.starts_with("writer_") || matches!(
+        reason,
+        "out_of_bounds_file" | "empty_worktree" | "missing_candidate_artifact"
+            | "candidate_path_conflict" | "duplicate_writer_worktree" | "missing_worktree_path"
+            | "incomplete_branch_candidate" | "assembly_verification_failed"
+            | "base_head_mismatch" | "unsafe_git_mode"
+    )
 }
 
 fn writer_evidence_item(has_writer: bool, candidate: Option<&CandidateArtifact>, reasons: &[String]) -> TestEvidenceItem {
     if !has_writer && candidate.is_none() {
-        return make_evidence_item("not_run", "writer_scope_and_candidate", "not_run", (0, 0, 0, 0), false, None, "no writer tasks in phase");
+        return make_evidence_item("not_run", "writer_scope_and_candidate", "phase_check", "not_run",
+            (0, 0, 0, 0), (None, false), "no writer tasks in phase");
     }
-    let scope_failed = reasons.iter().any(|r| {
-        r.starts_with("writer_") || matches!(r.as_str(), "out_of_bounds_file" | "empty_worktree" | "missing_candidate_artifact")
-    });
+    let scope_failed = reasons.iter().any(|r| is_candidate_scope_failure(r));
     let ok = candidate.is_some_and(|c| c.acceptable_for_preaccept) && !scope_failed;
-    let msg = if ok { "candidate diff captured within ownedFiles" } else { "candidate missing, empty, or out of ownedFiles bounds" };
-    make_evidence_item("real_process", "writer_scope_and_candidate", if ok { "passed" } else { "failed" },
-        (1, u64::from(ok), u64::from(!ok), 0), false, candidate.and_then(|c| c.diff_sha256.clone()), msg)
+    let msg = if ok { "candidate diff captured within ownedFiles" } else { "candidate missing, empty, blocked, or out of ownedFiles bounds" };
+    make_evidence_item("real_process", "writer_scope_and_candidate", "phase_check", if ok { "passed" } else { "failed" },
+        (1, u64::from(ok), u64::from(!ok), 0), (candidate.and_then(|c| c.diff_sha256.clone()), false), msg)
 }
 
-/// Build truthful runtime test/check evidence from a phase report and candidate artifact.
+/// Build truthful runtime check evidence from a phase report and candidate artifact.
+///
+/// Phase checks are explicitly separated from `project_tests`, which `axon_phase` never runs.
 pub fn build_runtime_test_evidence(
     report: &Value, candidate: Option<&CandidateArtifact>, acceptability_reasons: &[String],
 ) -> TestEvidenceSummary {
@@ -367,29 +449,33 @@ pub fn build_runtime_test_evidence(
     let count = tasks.len() as u64;
     let src = if count > 0 { "real_process" } else { "not_run" };
     let phase_ok = count > 0 && completed == count && !any_trunc && !any_mm;
-    let phase_item = make_evidence_item(src, "phase_tasks", if count == 0 { "not_run" } else if phase_ok { "passed" } else { "failed" },
-        (count, completed, failed, skipped), any_trunc, None,
+    let phase_item = make_evidence_item(src, "phase_tasks", "phase_check", if count == 0 { "not_run" } else if phase_ok { "passed" } else { "failed" },
+        (count, completed, failed, skipped), (None, any_trunc),
         &format!("{completed}/{count} phase tasks completed ({failed} failed, {skipped} skipped)"));
     let cite_ok = count > 0 && !any_trunc && !any_mm && !any_needs_ev;
     let cite_msg = if cite_ok { "no truncation, mismatch, or needs_evidence flags" }
         else if count == 0 { "no phase tasks executed" }
         else { "receipt integrity check flagged truncation, mismatch, or needs_evidence" };
-    let cite_item = make_evidence_item(src, "evidence_citations", if count == 0 { "not_run" } else if cite_ok { "passed" } else { "failed" },
-        (count, if cite_ok { count } else { 0 }, u64::from(count > 0 && !cite_ok), 0), any_trunc, None, cite_msg);
+    let cite_item = make_evidence_item(src, "evidence_citations", "phase_check", if count == 0 { "not_run" } else if cite_ok { "passed" } else { "failed" },
+        (count, if cite_ok { count } else { 0 }, u64::from(count > 0 && !cite_ok), 0), (None, any_trunc), cite_msg);
     let writer_item = writer_evidence_item(has_writer, candidate, acceptability_reasons);
     let usage_ok = report.get("usageComplete").and_then(Value::as_bool) == Some(true);
-    let usage_item = make_evidence_item("real_process", "usage_completeness", if usage_ok { "passed" } else { "failed" },
-        (1, u64::from(usage_ok), u64::from(!usage_ok), 0), false, None,
+    let usage_item = make_evidence_item("real_process", "usage_completeness", "phase_check", if usage_ok { "passed" } else { "failed" },
+        (1, u64::from(usage_ok), u64::from(!usage_ok), 0), (None, false),
         if usage_ok { "token usage accounting reported complete" } else { "token usage accounting incomplete" });
-    let items = vec![phase_item, cite_item, writer_item, usage_item];
+    let project_item = make_evidence_item("not_run", "project_tests", "project_test", "not_run",
+        (0, 0, 0, 0), (None, false), "project test suite not executed by axon_phase; independent test run required");
+    let items = vec![phase_item, cite_item, writer_item, usage_item, project_item];
     let total_collected: u64 = items.iter().map(|i| i.collected).sum();
     let total_passed: u64 = items.iter().map(|i| i.passed).sum();
     let total_failed: u64 = items.iter().map(|i| i.failed).sum();
-    let has_unverified_items = items.iter().any(|i| i.source != "real_process" || i.status == "not_run" || i.truncated)
-        || !acceptability_reasons.is_empty() || candidate.is_none();
     let all_passed = total_collected > 0 && total_failed == 0 && total_passed == total_collected
         && acceptability_reasons.is_empty() && items.iter().all(|i| !i.truncated && i.status != "failed" && i.status != "blocked");
-    TestEvidenceSummary { items, total_collected, total_passed, total_failed, all_passed, has_unverified_items }
+    TestEvidenceSummary {
+        items, total_collected, total_passed, total_failed, all_passed,
+        has_unverified_items: true, phase_checks_passed: all_passed,
+        project_tests_executed: false, project_tests_passed: None,
+    }
 }
 
 #[cfg(test)]
@@ -419,6 +505,7 @@ mod tests {
         let (dir, head) = init_temp_repo();
         let empty = inspect_worktree_candidate(dir.path(), &head, &["a.rs".into()]);
         assert!(!empty.has_changes && !empty.acceptable_for_preaccept);
+        assert_eq!(empty.assembly_mode.as_deref(), Some("blocked"));
         assert!(empty.rejection_reasons.contains(&"empty_worktree".to_string()));
         assert!(!empty.worktree_fingerprint.contains(':'));
         let index_path = dir.path().join(".git").join("index");
@@ -426,6 +513,7 @@ mod tests {
         fs::write(dir.path().join("a.rs"), "pub fn a() -> i32 { 2 }\n").expect("edit");
         let edited = inspect_worktree_candidate(dir.path(), &head, &["a.rs".into()]);
         assert!(edited.has_changes && edited.acceptable_for_preaccept);
+        assert_eq!(edited.assembly_mode.as_deref(), Some("single_worktree"));
         assert!(edited.candidate_commit.is_some() && edited.candidate_tree.is_some() && edited.diff_sha256.is_some());
         assert_eq!(edited.changed_files, vec!["a.rs"]);
         assert_eq!(before, fs::read(&index_path).expect("read index after"));
@@ -459,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn acceptability_fails_closed_for_writer_and_receipt_defects() {
+    fn acceptability_fails_closed_and_separates_project_tests() {
         let report = json!({
             "status": "completed", "usageComplete": true,
             "tasks": [{ "taskId": "t1", "role": "writer", "status": "completed",
@@ -472,18 +560,30 @@ mod tests {
             assert!(reasons.contains(&key.to_string()), "missing {key}");
         }
         let ev = build_runtime_test_evidence(&report, None, &reasons);
-        assert!(!ev.all_passed && ev.has_unverified_items);
+        assert!(!ev.all_passed && !ev.phase_checks_passed && ev.has_unverified_items);
+        assert!(!ev.project_tests_executed && ev.project_tests_passed.is_none());
+        let proj = ev.items.iter().find(|i| i.name == "project_tests").expect("project_tests");
+        assert_eq!(proj.evidence_kind, "project_test");
+        assert_eq!(proj.status, "not_run");
     }
 
     #[test]
-    fn acceptability_catches_needs_evidence_and_incomplete_usage() {
+    fn writer_evidence_flags_assembly_rejection_reasons() {
         let report = json!({
-            "status": "completed", "usageComplete": false,
-            "tasks": [{ "taskId": "t1", "role": "readonly", "status": "needs_evidence" }]
+            "status": "completed", "usageComplete": true,
+            "tasks": [{ "taskId": "t1", "role": "readonly", "status": "completed" }]
         });
-        let (ok, reasons) = evaluate_phase_acceptability(&report, None);
-        assert!(!ok);
-        assert!(reasons.contains(&"usage_incomplete".to_string()));
-        assert!(reasons.contains(&"task_needs_evidence".to_string()));
+        let cand = CandidateArtifact {
+            base_head: "a".repeat(40), candidate_commit: None, candidate_tree: None,
+            diff_sha256: None, diff_bytes: 0, changed_files: Vec::new(),
+            worktree_fingerprint: "b".repeat(64), has_changes: false,
+            acceptable_for_preaccept: false,
+            rejection_reasons: vec!["candidate_path_conflict".into()],
+            assembly_mode: Some("blocked".into()), branches: Vec::new(),
+        };
+        let ev = build_runtime_test_evidence(&report, Some(&cand), &cand.rejection_reasons);
+        let writer = ev.items.iter().find(|i| i.name == "writer_scope_and_candidate").expect("writer");
+        assert_eq!(writer.status, "failed");
+        assert!(!ev.all_passed && ev.has_unverified_items);
     }
 }

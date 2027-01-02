@@ -283,6 +283,18 @@ fn redacted_candidate(cand: Option<&CandidateArtifact>) -> Value {
         .into_iter()
         .map(|r| redact_text(&r))
         .collect();
+    for branch in &mut sanitized.branches {
+        branch.changed_files = branch
+            .changed_files
+            .iter()
+            .map(|f| redact_text(f))
+            .collect();
+        branch.rejection_reasons = branch
+            .rejection_reasons
+            .iter()
+            .map(|r| redact_text(r))
+            .collect();
+    }
     serde_json::to_value(sanitized).unwrap_or(Value::Null)
 }
 
@@ -398,6 +410,8 @@ mod tests {
             has_changes: acceptable,
             acceptable_for_preaccept: acceptable,
             rejection_reasons: if acceptable { Vec::new() } else { vec!["empty_worktree".into()] },
+            assembly_mode: Some(if acceptable { "single_worktree" } else { "blocked" }.into()),
+            branches: Vec::new(),
         }
     }
 
@@ -456,6 +470,7 @@ mod tests {
             items: vec![TestEvidenceItem {
                 source: "real_process".into(),
                 name: "phase_tasks".into(),
+                evidence_kind: "phase_check".into(),
                 status: "passed".into(),
                 exit_code: None,
                 collected: 1,
@@ -471,6 +486,9 @@ mod tests {
             total_failed: 0,
             all_passed: true,
             has_unverified_items: false,
+            phase_checks_passed: true,
+            project_tests_executed: false,
+            project_tests_passed: None,
         };
         let proj = build_synoe_projection(base_input(
             ProjectionState::CompletedUnverified,
@@ -524,6 +542,7 @@ mod tests {
             items: vec![TestEvidenceItem {
                 source: "real_process".into(),
                 name: "check".into(),
+                evidence_kind: "phase_check".into(),
                 status: "failed".into(),
                 exit_code: Some(1),
                 collected: 1,
@@ -539,6 +558,9 @@ mod tests {
             total_failed: 1,
             all_passed: false,
             has_unverified_items: true,
+            phase_checks_passed: false,
+            project_tests_executed: false,
+            project_tests_passed: None,
         };
         let proj = build_synoe_projection(base_input(
             ProjectionState::CompletedUnverified,

@@ -302,6 +302,7 @@ impl SessionBinding {
     pub(super) fn common_dir_fingerprint(&self) -> Option<&str> { self.common_dir_fingerprint.as_deref() }
     pub(super) fn project(&self) -> Option<&str> { self.project.as_deref() }
     pub(super) fn initial_head(&self) -> Option<&str> { self.initial_head.as_deref() }
+    pub(super) fn live_head(&self) -> Option<String> { probe_git(&self.canonical_root).0.current_head }
     pub(super) fn journal_dir(&self) -> Option<&Path> { self.journal_dir.as_deref() }
     pub(super) fn writer_enabled(&self) -> bool { self.writer_enabled }
     pub(super) fn auth_expires_at(&self) -> Option<u64> { self.auth_expires_at }
