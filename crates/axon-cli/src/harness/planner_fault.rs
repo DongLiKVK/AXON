@@ -827,9 +827,11 @@ fn connect_and_send(
     stream
         .set_write_timeout(Some(write_remaining))
         .map_err(|_| (FailureStage::Connect, false, false))?;
+    let mut wire = Vec::with_capacity(req_head.len() + body.len());
+    wire.extend_from_slice(req_head.as_bytes());
+    wire.extend_from_slice(body);
     stream
-        .write_all(req_head.as_bytes())
-        .and_then(|()| stream.write_all(body))
+        .write_all(&wire)
         .and_then(|()| stream.flush())
         .map_err(|e| (FailureStage::Send, true, is_io_timeout(&e)))?;
     on_sent();

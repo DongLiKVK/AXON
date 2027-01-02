@@ -588,14 +588,19 @@ impl PhaseBudgetLedger {
 
 /// Evaluate a usage sample without double-counting cached prompt tokens.
 /// Returns `(known_floor_tokens, is_complete_and_consistent)`.
-fn evaluate_usage_sample(sample: &UsageSample) -> (u64, bool) {
+pub fn evaluate_usage_sample(sample: &UsageSample) -> (u64, bool) {
     let sum_pc = match (sample.prompt_tokens, sample.completion_tokens) {
         (Some(p), Some(c)) => Some(p.saturating_add(c)),
+        _ => None,
+    };
+    let sum_cc = match (sample.cached_prompt_tokens, sample.completion_tokens) {
+        (Some(cp), Some(c)) => Some(cp.saturating_add(c)),
         _ => None,
     };
     let floor = [
         sample.total_tokens,
         sum_pc,
+        sum_cc,
         sample.prompt_tokens,
         sample.completion_tokens,
         sample.cached_prompt_tokens,
@@ -609,6 +614,16 @@ fn evaluate_usage_sample(sample: &UsageSample) -> (u64, bool) {
     let cached_conflict = matches!(
         (sample.prompt_tokens, sample.cached_prompt_tokens),
         (Some(p), Some(cp)) if cp > p
+    ) || matches!(
+        (sample.total_tokens, sample.cached_prompt_tokens),
+        (Some(t), Some(cp)) if cp > t
+    ) || matches!(
+        (
+            sample.total_tokens,
+            sample.cached_prompt_tokens,
+            sample.completion_tokens,
+        ),
+        (Some(t), Some(cp), Some(c)) if cp.saturating_add(c) > t
     );
     let total_conflict = matches!(
         (sample.total_tokens, sum_pc),
@@ -619,6 +634,9 @@ fn evaluate_usage_sample(sample: &UsageSample) -> (u64, bool) {
     ) || matches!(
         (sample.total_tokens, sample.completion_tokens),
         (Some(t), Some(c)) if t < c
+    ) || matches!(
+        (sample.total_tokens, sample.partial_known_floor),
+        (Some(t), Some(pf)) if pf > t
     );
 
     if !sample.usage_known || cached_conflict || total_conflict {
@@ -644,8 +662,9 @@ pub fn usage_sample_from_value(v: &Value) -> UsageSample {
             .and_then(Value::as_u64)
     };
     let prompt_tokens = get_u64("promptTokens", "prompt_tokens");
-    let cached_prompt_tokens =
-        get_u64("cachedPromptTokens", "cached_prompt_tokens").or_else(|| {
+    let cached_prompt_tokens = get_u64("cachedPromptTokens", "cached_prompt_tokens")
+        .or_else(|| get_u64("cachedTokens", "cached_tokens"))
+        .or_else(|| {
             obj.get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
                 .or_else(|| {
@@ -662,9 +681,17 @@ pub fn usage_sample_from_value(v: &Value) -> UsageSample {
         .get("usageKnown")
         .or_else(|| obj.get("usage_known"))
         .and_then(Value::as_bool);
-    let usage_known = explicit_known.unwrap_or_else(|| {
-        total_tokens.is_some() || (prompt_tokens.is_some() && completion_tokens.is_some())
-    });
+    let explicit_complete = obj
+        .get("usageComplete")
+        .or_else(|| obj.get("usage_complete"))
+        .and_then(Value::as_bool);
+    let usage_known = if explicit_known == Some(false) || explicit_complete == Some(false) {
+        false
+    } else {
+        explicit_known.or(explicit_complete).unwrap_or_else(|| {
+            total_tokens.is_some() || (prompt_tokens.is_some() && completion_tokens.is_some())
+        })
+    };
 
     UsageSample {
         prompt_tokens,

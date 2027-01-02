@@ -253,26 +253,10 @@ pub(super) fn compact_dependency_receipt(receipt: &Value) -> Value {
 }
 
 pub(in crate::harness) fn extract_receipt_tokens(receipt: &Value) -> Option<u64> {
-    let usage = receipt.get("usage")?.as_object()?;
-    if usage.get("usageKnown").and_then(Value::as_bool) == Some(false) {
-        return None;
-    }
-    if let Some(total) = usage
-        .get("totalTokens")
-        .or_else(|| usage.get("total_tokens"))
-        .and_then(Value::as_u64)
-    {
-        return Some(total);
-    }
-    let prompt = usage
-        .get("promptTokens")
-        .or_else(|| usage.get("prompt_tokens"))
-        .and_then(Value::as_u64)?;
-    let completion = usage
-        .get("completionTokens")
-        .or_else(|| usage.get("completion_tokens"))
-        .and_then(Value::as_u64)?;
-    Some(prompt.saturating_add(completion))
+    receipt.get("usage").and_then(Value::as_object)?;
+    let sample = crate::harness::phase_budget::usage_sample_from_value(receipt);
+    let (floor, is_complete) = crate::harness::phase_budget::evaluate_usage_sample(&sample);
+    is_complete.then_some(floor)
 }
 
 fn infer_model_family(model: &str) -> Option<String> {

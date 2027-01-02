@@ -127,9 +127,9 @@ pub(super) fn complete_with_options(
         match completion_text(&data) {
             Ok(ok) => ok,
             Err(reason) => {
-                let usage_state = if usage["totalTokens"].is_u64()
-                    || (usage["promptTokens"].is_u64() && usage["completionTokens"].is_u64())
-                {
+                let sample = super::phase_budget::usage_sample_from_value(&usage);
+                let (_, is_complete) = super::phase_budget::evaluate_usage_sample(&sample);
+                let usage_state = if is_complete {
                     super::planner_fault::UsageState::Known
                 } else {
                     super::planner_fault::UsageState::Unknown
@@ -168,18 +168,36 @@ fn completion_usage(data: &Value) -> Value {
     let prompt = usage["prompt_tokens"].as_u64();
     let cached = usage["prompt_tokens_details"]["cached_tokens"]
         .as_u64()
-        .or_else(|| usage["cached_tokens"].as_u64());
+        .or_else(|| usage["promptTokensDetails"]["cachedTokens"].as_u64())
+        .or_else(|| usage["cached_tokens"].as_u64())
+        .or_else(|| usage["cachedPromptTokens"].as_u64())
+        .or_else(|| usage["cachedTokens"].as_u64());
     let completion = usage["completion_tokens"].as_u64();
     let total = usage["total_tokens"].as_u64();
-    let known = total.is_some() || (prompt.is_some() && completion.is_some());
-    json!({
+    let explicit_known = usage["usageKnown"]
+        .as_bool()
+        .or_else(|| usage["usage_known"].as_bool());
+    let explicit_complete = usage["usageComplete"]
+        .as_bool()
+        .or_else(|| usage["usage_complete"].as_bool());
+    let has_counts = total.is_some() || (prompt.is_some() && completion.is_some());
+    let known = if explicit_known == Some(false) || explicit_complete == Some(false) {
+        false
+    } else {
+        explicit_known.or(explicit_complete).unwrap_or(has_counts)
+    };
+    let mut out = json!({
         "promptTokens": prompt,
         "cachedPromptTokens": cached,
         "completionTokens": completion,
         "totalTokens": total,
         "usageKnown": known,
         "costKnown": false
-    })
+    });
+    if let Some(complete) = explicit_complete {
+        out["usageComplete"] = json!(complete);
+    }
+    out
 }
 
 // A per-read socket timeout alone lets a slow trickle pin a slot indefinitely.

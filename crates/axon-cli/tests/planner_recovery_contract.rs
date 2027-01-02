@@ -8,7 +8,7 @@ mod phase_recovery;
 mod planner_recovery_tests;
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::thread;
 use std::time::Duration;
 
@@ -16,9 +16,47 @@ use phase_recovery::{
     PersistedPhaseReceipt, PhaseBinding, PhaseJournalState, PhaseReceiptJournal, RecoveryAction,
     SCHEMA_VERSION,
 };
-use planner_fault::{ReconciliationIdentity, execute_checked_http_post, extract_server_job_id};
+use planner_fault::{
+    AcceptanceState, PlannerFaultCode, ReconciliationIdentity, RetryDecision, RetryPolicy,
+    RetryStopReason, UsageState, evaluate_retry_decision, execute_checked_http_post,
+    extract_server_job_id,
+};
 use serde_json::json;
 use tempfile::tempdir;
+
+fn drain_http_request(stream: &mut TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let mut header_end = None;
+    let mut content_length = 0usize;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&buf[..pos]);
+                    for line in head.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
 
 #[test]
 fn chunked_200_decodes_and_completed_replay_makes_zero_http_requests() {
@@ -27,14 +65,14 @@ fn chunked_200_decodes_and_completed_replay_makes_zero_http_requests() {
     let addr = listener.local_addr().expect("addr");
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
-        let mut buf = [0u8; 512];
-        let _ = stream.read(&mut buf);
+        drain_http_request(&mut stream);
         let chunk = format!(
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n",
             payload.len()
         );
         let _ = stream.write_all(chunk.as_bytes());
         let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Write);
     });
 
     let tmp = tempdir().expect("tempdir");
@@ -93,4 +131,48 @@ fn chunked_200_decodes_and_completed_replay_makes_zero_http_requests() {
         .begin_attempt(&binding, &recon, true)
         .expect("replay");
     assert!(matches!(action, RecoveryAction::ReplayCompleted(_)));
+}
+
+#[test]
+fn disconnected_after_send_never_auto_retries_in_contract() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind drop stub");
+    let addr = listener.local_addr().expect("addr");
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        drain_http_request(&mut stream);
+        drop(stream);
+    });
+
+    let err = execute_checked_http_post(
+        addr,
+        "/v1/plan",
+        None,
+        Some("idem-drop-contract"),
+        br#"{"goal":"drop"}"#,
+        Duration::from_secs(2),
+        5_000,
+        || {},
+    )
+    .expect_err("drop after send must fail");
+    handle.join().expect("join stub");
+
+    assert_eq!(err.reason_code, PlannerFaultCode::DisconnectedAfterSend);
+    assert_eq!(err.acceptance_state, AcceptanceState::Unknown);
+    assert_eq!(err.usage_state, UsageState::Unknown);
+
+    let policy = RetryPolicy {
+        max_retries: 2,
+        base_backoff_ms: 10,
+        max_backoff_ms: 100,
+        deadline_ms: 1_000,
+        verified_server_idempotent: false,
+    };
+    let decision = evaluate_retry_decision(&err, &policy, 1, 0, Ok(()));
+    assert!(matches!(
+        decision,
+        RetryDecision::Stop {
+            reason: RetryStopReason::AcceptanceUnknownNoRetry,
+            ..
+        }
+    ));
 }

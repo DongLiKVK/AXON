@@ -329,6 +329,7 @@ struct TaskPlanSummary {
 struct PhaseRunCtx<'a> {
     root: &'a Path,
     native_writer: bool,
+    include_pool_wrapper: bool,
     validated: &'a ValidatedPlan,
 }
 
@@ -466,10 +467,11 @@ pub(super) fn run_metered_phase(
             );
         }
     }
-    run_metered_phase_with_ledger(
+    run_metered_phase_inner(
         root,
         writer_enabled,
         native_writer,
+        false,
         raw_plan,
         &ledger,
         execute,
@@ -480,6 +482,31 @@ pub(super) fn run_metered_phase_with_ledger(
     root: &Path,
     writer_enabled: bool,
     native_writer: bool,
+    raw_plan: Value,
+    ledger: &super::phase_budget::PhaseBudgetLedger,
+    execute: impl FnMut(
+        &PhaseTask,
+        u8,
+        &str,
+        &DispatchHints,
+    ) -> std::result::Result<Value, AttemptError>,
+) -> Result<PhaseReport> {
+    run_metered_phase_inner(
+        root,
+        writer_enabled,
+        native_writer,
+        true,
+        raw_plan,
+        ledger,
+        execute,
+    )
+}
+
+fn run_metered_phase_inner(
+    root: &Path,
+    writer_enabled: bool,
+    native_writer: bool,
+    include_pool_wrapper: bool,
     raw_plan: Value,
     ledger: &super::phase_budget::PhaseBudgetLedger,
     mut execute: impl FnMut(
@@ -501,6 +528,7 @@ pub(super) fn run_metered_phase_with_ledger(
     let ctx = PhaseRunCtx {
         root,
         native_writer,
+        include_pool_wrapper,
         validated: &validated,
     };
 
@@ -610,31 +638,28 @@ where
             super::phase_budget::BudgetStage::Execute
         };
         let call_id = format!("task:{}:attempt:{attempt}", task.task_id);
-        let est_in = super::phase_budget::PhaseBudgetLedger::estimate_input_tokens(&prompt);
-        let reservation = match state
-            .ledger
-            .try_reserve(super::phase_budget::ReserveRequest {
-                call_id: call_id.clone(),
-                stage,
-                estimated_input_tokens: est_in,
-                desired_output_cap: None,
-                min_output_tokens: 1,
-                explicit_reserve: None,
-            }) {
+        let native_writer_owned =
+            (ctx.native_writer && task.role == Role::Writer).then_some(task.owned_files.as_slice());
+        let est_in = match estimate_task_input_tokens(ctx, task, &prompt, native_writer_owned) {
+            Ok(n) => n,
+            Err(error) => {
+                res.error = Some(error);
+                break;
+            }
+        };
+        let reservation = match reserve_task_attempt(&state.ledger, &call_id, stage, est_in) {
             Ok(r) => r,
-            Err(block) => {
-                let reason = static_budget_reason(&block.reason_code);
+            Err(reason) => {
                 state.termination_reason = Some(reason);
                 res.status = "stopped";
                 res.error = Some(reason.into());
                 break;
             }
         };
-        hints.remaining_tokens = ctx
-            .validated
-            .plan
-            .max_total_tokens
-            .map(|cap| cap.saturating_sub(state.ledger.known_spent_floor()));
+        let call_headroom = reservation
+            .estimated_input_tokens
+            .saturating_add(reservation.max_output_tokens);
+        hints.remaining_tokens = ctx.validated.plan.max_total_tokens.map(|_| call_headroom);
         hints.max_output_tokens = ctx
             .validated
             .plan
@@ -672,6 +697,51 @@ where
         }
     }
     res
+}
+
+fn estimate_task_input_tokens(
+    ctx: &PhaseRunCtx<'_>,
+    task: &PhaseTask,
+    prompt: &str,
+    native_writer_owned: Option<&[String]>,
+) -> Result<u64> {
+    if ctx.include_pool_wrapper {
+        let wire_preview = super::pool::preview_outbound_prompt(
+            ctx.root,
+            prompt,
+            &task.query,
+            &task.files,
+            task.role == Role::Writer,
+            native_writer_owned,
+        )?;
+        Ok(super::phase_budget::PhaseBudgetLedger::estimate_input_tokens(&wire_preview))
+    } else {
+        let mut direct = prompt.to_owned();
+        if (!task.files.is_empty() || !task.query.is_empty())
+            && let Ok(snippets) = super::scan::scan(ctx.root, &task.query, &task.files)
+        {
+            direct.push_str(&snippets);
+        }
+        Ok(super::phase_budget::PhaseBudgetLedger::estimate_input_tokens(&direct))
+    }
+}
+
+fn reserve_task_attempt(
+    ledger: &super::phase_budget::PhaseBudgetLedger,
+    call_id: &str,
+    stage: super::phase_budget::BudgetStage,
+    estimated_input_tokens: u64,
+) -> std::result::Result<super::phase_budget::BudgetReservation, &'static str> {
+    ledger
+        .try_reserve(super::phase_budget::ReserveRequest {
+            call_id: call_id.to_owned(),
+            stage,
+            estimated_input_tokens,
+            desired_output_cap: None,
+            min_output_tokens: 1,
+            explicit_reserve: None,
+        })
+        .map_err(|block| static_budget_reason(&block.reason_code))
 }
 
 fn static_budget_reason(code: &str) -> &'static str {

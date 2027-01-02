@@ -10,7 +10,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const PREPARE_SUFFIX: &str = "\nReturn ONLY JSON {\"files\":[{\"path\":\"relative/path\",\"content\":\"complete new text\"}]}. No commands, markdown or extra fields. Only changed files from ownedFiles: ";
+pub(super) const PREPARE_SUFFIX: &str = "\nReturn ONLY JSON {\"files\":[{\"path\":\"relative/path\",\"content\":\"complete new text\"}]}. No commands, markdown or extra fields. Only changed files from ownedFiles: ";
 const PREPARE_REPLACE_SUFFIX: &str = "\nReturn ONLY JSON {\"edits\":[{\"path\":\"relative/path\",\"old\":\"exact unique existing snippet\",\"new\":\"replacement text\"}]}. Each old snippet must match verbatim and uniquely in the target file, and old must differ from new. No commands, markdown or extra fields. Only changed files from ownedFiles: ";
 
 type Result<T> = std::result::Result<T, String>;

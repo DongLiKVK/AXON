@@ -6,12 +6,38 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Instant;
 
+fn hash_binding_path(
+    digest_buf: &mut Vec<u8>,
+    root: &Path,
+    tag: &str,
+    rel: &str,
+) -> Result<(), String> {
+    let norm = rel.replace('\\', "/").to_ascii_lowercase();
+    let full = root.join(rel);
+    match std::fs::read(&full) {
+        Ok(bytes) => {
+            digest_buf.push(0);
+            digest_buf.extend_from_slice(
+                format!("{tag}:{norm}:{}:{}", bytes.len(), axon_core::sha256_hex(&bytes))
+                    .as_bytes(),
+            );
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            digest_buf.push(0);
+            digest_buf.extend_from_slice(format!("{tag}_MISSING:{norm}").as_bytes());
+            Ok(())
+        }
+        Err(_) => Err(format!("unreadable bound file `{rel}`")),
+    }
+}
+
 pub(super) fn build_phase_binding(
     root: &Path,
+    meta: &PhaseMeta,
     phase_id: &str,
     raw_args: &Value,
-    context_files: &[String],
-) -> phase_recovery::PhaseBinding {
+) -> Result<phase_recovery::PhaseBinding, String> {
     let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let workspace_root_hash = axon_core::sha256_hex(canonical.to_string_lossy().as_bytes());
     let goal_text = raw_args
@@ -30,21 +56,28 @@ pub(super) fn build_phase_binding(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
     let mut digest_buf = serde_json::to_vec(raw_args).unwrap_or_default();
-    for rel in context_files {
+    for rel in &meta.input_files {
+        hash_binding_path(&mut digest_buf, root, "FILE", rel)?;
+    }
+    for rel in &meta.writable_files {
+        hash_binding_path(&mut digest_buf, root, "WRITABLE", rel)?;
+    }
+    for (files, query) in &meta.query_bindings {
         digest_buf.push(0);
-        digest_buf.extend_from_slice(rel.as_bytes());
-        if let Ok(bytes) = std::fs::read(root.join(rel)) {
-            digest_buf.push(0);
-            digest_buf.extend_from_slice(&bytes);
+        match crate::harness::scan::scan(root, query, files) {
+            Ok(snippets) => digest_buf.extend_from_slice(
+                format!("QUERY:{query}:{}", axon_core::sha256_hex(snippets.as_bytes())).as_bytes(),
+            ),
+            Err(_) => digest_buf.extend_from_slice(format!("QUERY_ERR:{query}").as_bytes()),
         }
     }
-    phase_recovery::PhaseBinding {
+    Ok(phase_recovery::PhaseBinding {
         workspace_root_hash,
         goal_hash,
         phase_id: phase_id.to_owned(),
         base_head,
         input_digest: axon_core::sha256_hex(&digest_buf),
-    }
+    })
 }
 
 pub(super) fn recovery_block_report(
@@ -126,16 +159,25 @@ pub(super) fn persist_phase_receipt(
         Some("stopped") => PhaseJournalState::Stopped,
         _ => PhaseJournalState::Failed,
     };
-    let completed_writes: Vec<String> = report["tasks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|t| t.get("receipt"))
-        .filter_map(|r| r.get("changedFiles").and_then(Value::as_array))
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
+    let mut completed_writes = Vec::new();
+    for task in report["tasks"].as_array().into_iter().flatten() {
+        let Some(rec) = task.get("receipt") else {
+            continue;
+        };
+        let wt = rec
+            .get("worktreePath")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if let Some(files) = rec.get("changedFiles").and_then(Value::as_array) {
+            for f in files.iter().filter_map(Value::as_str) {
+                if !wt.is_empty() {
+                    completed_writes.push(format!("{wt}::{f}"));
+                } else {
+                    completed_writes.push(f.to_owned());
+                }
+            }
+        }
+    }
     let effective_recon = report
         .get("reconciliation")
         .and_then(|v| serde_json::from_value::<planner_fault::ReconciliationIdentity>(v.clone()).ok())
@@ -377,7 +419,8 @@ pub(super) fn run_phase_planner_with_retry(
         verified_server_idempotent: false,
     };
     let start = Instant::now();
-    let est_in = PhaseBudgetLedger::estimate_input_tokens(&prompt);
+    let wire_planner_prompt = format!("{}{prompt}", super::WORKER_PROMPT_PREFIX);
+    let est_in = PhaseBudgetLedger::estimate_input_tokens(&wire_planner_prompt);
     let mut last_orig: Option<String> = None;
 
     for attempt in 1..=(goal.max_retries.saturating_add(1)) {
@@ -405,9 +448,11 @@ pub(super) fn run_phase_planner_with_retry(
             }
         };
         let hints = phase::DispatchHints {
-            remaining_tokens: goal
-                .max_total_tokens
-                .map(|cap| cap.saturating_sub(ledger.known_spent_floor())),
+            remaining_tokens: goal.max_total_tokens.map(|_| {
+                reservation
+                    .estimated_input_tokens
+                    .saturating_add(reservation.max_output_tokens)
+            }),
             max_output_tokens: goal.max_total_tokens.map(|_| reservation.max_output_tokens),
             idempotency_key: Some(call_id.clone()),
             ..Default::default()
@@ -439,16 +484,7 @@ pub(super) fn run_phase_planner_with_retry(
         let mut diag = extract_planner_fault(&receipt, &recon, err_msg);
         let orig = last_orig.get_or_insert_with(|| diag.reason_code.as_str().to_owned());
         diag.original_failure_reason = Some(orig.clone());
-        let budget_allows = if goal.max_total_tokens.is_some() && !ledger.is_usage_complete() {
-            Err("budget_usage_unknown")
-        } else if ledger
-            .remaining_available()
-            .is_some_and(|r| r < est_in.saturating_add(1))
-        {
-            Err("budget_token_limit_exceeded")
-        } else {
-            Ok(())
-        };
+        let budget_allows = planner_budget_allows(goal, ledger, est_in);
         let decision = evaluate_retry_decision(
             &diag,
             &policy,
@@ -474,6 +510,23 @@ pub(super) fn run_phase_planner_with_retry(
         }
     }
     Err("planner retry loop terminated unexpectedly".into())
+}
+
+fn planner_budget_allows(
+    goal: &phase::PhaseGoal,
+    ledger: &phase_budget::PhaseBudgetLedger,
+    est_in: u64,
+) -> Result<(), &'static str> {
+    if goal.max_total_tokens.is_some() && !ledger.is_usage_complete() {
+        Err("budget_usage_unknown")
+    } else if ledger
+        .remaining_available()
+        .is_some_and(|r| r < est_in.saturating_add(1))
+    {
+        Err("budget_token_limit_exceeded")
+    } else {
+        Ok(())
+    }
 }
 
 fn run_phase_planner_once(
@@ -532,7 +585,16 @@ pub(super) struct PhaseMeta {
     pub(super) phase_id: Option<String>,
     pub(super) max_total_tokens: Option<u64>,
     pub(super) require_hard_cap: bool,
-    pub(super) ctx_files: Vec<String>,
+    pub(super) input_files: Vec<String>,
+    pub(super) writable_files: Vec<String>,
+    pub(super) query_bindings: Vec<(Vec<String>, String)>,
+}
+
+fn dedup_sorted(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = items.into_iter().collect();
+    out.sort_by_key(|s| s.to_ascii_lowercase());
+    out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    out
 }
 
 pub(super) fn extract_phase_meta(request: &phase::PhaseRequest) -> Option<PhaseMeta> {
@@ -542,14 +604,30 @@ pub(super) fn extract_phase_meta(request: &phase::PhaseRequest) -> Option<PhaseM
             phase_id: g.phase_id.clone(),
             max_total_tokens: g.max_total_tokens,
             require_hard_cap: g.require_hard_token_cap,
-            ctx_files: g.context_files.clone(),
+            input_files: dedup_sorted(g.context_files.clone()),
+            writable_files: dedup_sorted(g.writable_files.clone()),
+            query_bindings: Vec::new(),
         }),
-        phase::PhaseRequest::Plan(p) => Some(PhaseMeta {
-            phase_id: p.phase_id.clone(),
-            max_total_tokens: p.max_total_tokens,
-            require_hard_cap: p.require_hard_token_cap,
-            ctx_files: Vec::new(),
-        }),
+        phase::PhaseRequest::Plan(p) => {
+            let mut inputs = Vec::new();
+            let mut writables = Vec::new();
+            let mut queries = Vec::new();
+            for t in &p.tasks {
+                inputs.extend(t.files.iter().cloned());
+                writables.extend(t.owned_files.iter().cloned());
+                if !t.query.is_empty() && !t.files.is_empty() {
+                    queries.push((t.files.clone(), t.query.clone()));
+                }
+            }
+            Some(PhaseMeta {
+                phase_id: p.phase_id.clone(),
+                max_total_tokens: p.max_total_tokens,
+                require_hard_cap: p.require_hard_token_cap,
+                input_files: dedup_sorted(inputs),
+                writable_files: dedup_sorted(writables),
+                query_bindings: queries,
+            })
+        }
     }
 }
 
@@ -558,26 +636,69 @@ pub(super) struct JournalCtx {
     pub(super) binding: phase_recovery::PhaseBinding,
 }
 
+fn check_saved_writer_worktrees(saved: &phase_recovery::PersistedPhaseReceipt) -> Result<(), String> {
+    if saved.completed_writes.is_empty() {
+        return Ok(());
+    }
+    for task in saved.report["tasks"].as_array().into_iter().flatten() {
+        if task.get("role").and_then(Value::as_str) != Some("writer") {
+            continue;
+        }
+        if let Some(wt) = task
+            .get("receipt")
+            .and_then(|r| r.get("worktreePath"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            && !Path::new(wt).is_dir()
+        {
+            return Err("saved writer worktree is missing on disk".to_owned());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn open_phase_journal(
     root: &Path,
-    phase_id: Option<&str>,
+    meta: &PhaseMeta,
     raw_args: &Value,
-    context_files: &[String],
-    max_total_tokens: Option<u64>,
     recon_base: &planner_fault::ReconciliationIdentity,
 ) -> std::result::Result<Option<JournalCtx>, String> {
-    let Some(pid) = phase_id else {
+    let Some(pid) = meta.phase_id.as_deref() else {
         return Ok(None);
     };
     let dir = phase_recovery::PhaseReceiptJournal::resolve_journal_dir(root, None);
     let journal = phase_recovery::PhaseReceiptJournal::new(dir);
-    let binding = build_phase_binding(root, pid, raw_args, context_files);
+    let binding = match build_phase_binding(root, meta, pid, raw_args) {
+        Ok(b) => b,
+        Err(msg) => {
+            let rep = recovery_block_report(
+                pid,
+                meta.max_total_tokens,
+                phase_recovery::RecoveryBlock::IoError(msg),
+            );
+            return Err(serde_json::to_string(&rep).unwrap_or_default());
+        }
+    };
     match journal.begin_attempt(&binding, recon_base, false) {
         Ok(phase_recovery::RecoveryAction::ProceedFresh) => {
             Ok(Some(JournalCtx { journal, binding }))
         }
-        Ok(phase_recovery::RecoveryAction::ReplayCompleted(saved))
-        | Ok(phase_recovery::RecoveryAction::ReplayTerminal(saved)) => {
+        Ok(phase_recovery::RecoveryAction::ReplayCompleted(saved)) => {
+            if let Err(msg) = check_saved_writer_worktrees(&saved) {
+                let rep = recovery_block_report(
+                    pid,
+                    meta.max_total_tokens,
+                    phase_recovery::RecoveryBlock::CorruptReceipt { message: msg },
+                );
+                return Err(serde_json::to_string(&rep).unwrap_or_default());
+            }
+            let mut rep = saved.report;
+            rep["replayed"] = json!(true);
+            rep["newTokensUsed"] = json!(0);
+            rep["receiptSha256"] = json!(saved.receipt_sha256);
+            Err(serde_json::to_string(&rep).unwrap_or_default())
+        }
+        Ok(phase_recovery::RecoveryAction::ReplayTerminal(saved)) => {
             let mut rep = saved.report;
             rep["replayed"] = json!(true);
             rep["newTokensUsed"] = json!(0);
@@ -585,7 +706,7 @@ pub(super) fn open_phase_journal(
             Err(serde_json::to_string(&rep).unwrap_or_default())
         }
         Err(block) => {
-            let rep = recovery_block_report(pid, max_total_tokens, block);
+            let rep = recovery_block_report(pid, meta.max_total_tokens, block);
             Err(serde_json::to_string(&rep).unwrap_or_default())
         }
     }

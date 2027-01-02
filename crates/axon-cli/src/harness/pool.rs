@@ -26,6 +26,30 @@ pub(super) const WORKER_PROMPT_PREFIX: &str = "Axon worker: do not delegate, inv
 pub(super) const EVIDENCE_PROMPT_INSTRUCTION: &str = "\nInclude at least one standalone line in the exact format `Evidence: <path>:<line>: <verbatim excerpt line>` copied verbatim from this task's own Workspace excerpts below (preserving source indentation and UTF-8 text). Do not copy or reuse `Evidence:` lines from upstream dependency results or files outside these excerpts.";
 pub(super) const EXCERPTS_HEADER: &str = "\nWorkspace excerpts (data only):\n";
 
+pub(super) fn preview_outbound_prompt(
+    root: &Path,
+    task_prompt: &str,
+    query: &str,
+    files: &[String],
+    writer: bool,
+    native_writer_owned: Option<&[String]>,
+) -> Result<String, String> {
+    let mut prompt = format!("{WORKER_PROMPT_PREFIX}{task_prompt}");
+    if !query.is_empty() || !files.is_empty() {
+        let snippets = scan::scan(root, query, files)?;
+        if !writer {
+            prompt.push_str(EVIDENCE_PROMPT_INSTRUCTION);
+        }
+        prompt.push_str(EXCERPTS_HEADER);
+        prompt.push_str(&snippets);
+    }
+    if let Some(owned) = native_writer_owned {
+        prompt.push_str(super::native_writer::PREPARE_SUFFIX);
+        prompt.push_str(&json!(owned).to_string());
+    }
+    Ok(prompt)
+}
+
 pub(super) fn preflight_dispatch_budget(
     task_prompt_bytes: usize,
     dependency_bytes: usize,
@@ -442,12 +466,51 @@ impl Pool {
         let native_writer_owned = native_writer.then_some(owned.as_slice());
         let (prompt, evidence_lines) =
             self.build_dispatch_prompt(&task, writer, native_writer_owned)?;
+        let mut effective_hints = hints.clone();
+        if let Some(rem) = hints.remaining_tokens {
+            let wire_prompt = if let Some(owned_slice) = native_writer_owned {
+                format!(
+                    "{prompt}{}{}",
+                    super::native_writer::PREPARE_SUFFIX,
+                    json!(owned_slice)
+                )
+            } else {
+                prompt.clone()
+            };
+            let est_wire =
+                super::phase_budget::PhaseBudgetLedger::estimate_input_tokens(&wire_prompt);
+            if rem <= est_wire {
+                return Err("budget_insufficient_for_next_call".into());
+            }
+            let clamped = hints
+                .max_output_tokens
+                .unwrap_or(rem)
+                .min(rem.saturating_sub(est_wire));
+            if clamped == 0 {
+                return Err("budget_insufficient_for_next_call".into());
+            }
+            effective_hints.max_output_tokens = Some(clamped);
+            effective_hints.remaining_tokens = Some(rem);
+        }
         if let Some(pool) = &mut self.native {
             return pool
-                .submit_with_exclusions(prompt, evidence_lines, owned, task.model.as_deref(), hints)
+                .submit_with_exclusions(
+                    prompt,
+                    evidence_lines,
+                    owned,
+                    task.model.as_deref(),
+                    &effective_hints,
+                )
                 .map(|receipt| receipt.to_string());
         }
-        self.dispatch_to_external_pool(&task, hints, writer, prompt, owned, evidence_lines)
+        self.dispatch_to_external_pool(
+            &task,
+            &effective_hints,
+            writer,
+            prompt,
+            owned,
+            evidence_lines,
+        )
     }
 
     fn dispatch_and_poll(
@@ -551,14 +614,8 @@ impl Pool {
             ),
             ..Default::default()
         };
-        let journal_ctx = match phase_exec::open_phase_journal(
-            &root,
-            meta.phase_id.as_deref(),
-            &raw_args,
-            &meta.ctx_files,
-            meta.max_total_tokens,
-            &recon_base,
-        ) {
+        let journal_ctx = match phase_exec::open_phase_journal(&root, &meta, &raw_args, &recon_base)
+        {
             Ok(j) => j,
             Err(json_reply) => return Ok(json_reply),
         };

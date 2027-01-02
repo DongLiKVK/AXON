@@ -424,3 +424,66 @@ fn estimate_and_usage_value_parser_handle_utf8_and_formats() {
     assert!(!s3.usage_known);
     assert_eq!(s3.partial_known_floor, Some(77));
 }
+
+#[test]
+fn evaluate_usage_sample_catches_cached_partial_and_completeness_conflicts() {
+    let eval = |v: serde_json::Value| evaluate_usage_sample(&usage_sample_from_value(&v));
+
+    assert_eq!(eval(serde_json::json!({ "prompt_tokens": 87 })), (87, false));
+    assert_eq!(
+        eval(serde_json::json!({ "total_tokens": 0, "prompt_tokens": 87 })),
+        (87, false)
+    );
+    assert_eq!(
+        eval(serde_json::json!({
+            "total_tokens": 0,
+            "prompt_tokens_details": { "cached_tokens": 87 }
+        })),
+        (87, false)
+    );
+    assert_eq!(
+        eval(serde_json::json!({
+            "total_tokens": 25,
+            "prompt_tokens_details": { "cached_tokens": 87 }
+        })),
+        (87, false)
+    );
+    assert_eq!(
+        eval(serde_json::json!({
+            "total_tokens": 90,
+            "cached_tokens": 87,
+            "completion_tokens": 15
+        })),
+        (102, false)
+    );
+    assert_eq!(
+        eval(serde_json::json!({ "total_tokens": 50, "partial_known_floor": 87 })),
+        (87, false)
+    );
+    assert_eq!(
+        eval(serde_json::json!({ "total_tokens": 0, "usageKnown": false })),
+        (0, false)
+    );
+    assert_eq!(
+        eval(serde_json::json!({ "total_tokens": 87, "usageComplete": false })),
+        (87, false)
+    );
+    assert_eq!(
+        eval(serde_json::json!({
+            "prompt_tokens": 90,
+            "cached_tokens": 87,
+            "completion_tokens": 15,
+            "total_tokens": 105
+        })),
+        (105, true)
+    );
+    assert_eq!(
+        eval(serde_json::json!({
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0
+        })),
+        (0, true)
+    );
+    assert_eq!(eval(serde_json::json!({})), (0, false));
+}

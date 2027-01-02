@@ -159,14 +159,26 @@ struct McpProc {
 
 impl McpProc {
     fn start(ws: &Path, port: u16, model: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_axon"))
-            .args([
-                "mcp",
-                "--workspace",
-                &ws.display().to_string(),
-                "--free-model",
-                &format!("{port}/{model}"),
-            ])
+        Self::start_inner(ws, port, model, false)
+    }
+
+    fn start_with_writer(ws: &Path, port: u16, model: &str) -> Self {
+        Self::start_inner(ws, port, model, true)
+    }
+
+    fn start_inner(ws: &Path, port: u16, model: &str, native_writer: bool) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_axon"));
+        cmd.args([
+            "mcp",
+            "--workspace",
+            &ws.display().to_string(),
+            "--free-model",
+            &format!("{port}/{model}"),
+        ]);
+        if native_writer {
+            cmd.arg("--native-writer");
+        }
+        let mut child = cmd
             .env_remove("AXON_MCP_TOKEN")
             .env_remove("AXON_WORKER")
             .stdin(Stdio::piped())
@@ -631,4 +643,355 @@ fn scenario5_legacy_client_compatibility_and_verified_stays_false() {
     assert!(rep["plan"].is_array());
     assert!(rep["tasks"].is_array());
     assert_eq!(srv.count(), 1);
+}
+
+fn estimate_ascii_or_utf8_tokens(prompt: &str) -> u64 {
+    let mut ascii_bytes = 0u64;
+    let mut non_ascii_bytes = 0u64;
+    for ch in prompt.chars() {
+        if ch.is_ascii() {
+            ascii_bytes += 1;
+        } else {
+            non_ascii_bytes += ch.len_utf8() as u64;
+        }
+    }
+    ascii_bytes
+        .div_ceil(4)
+        .saturating_add(non_ascii_bytes.div_ceil(2))
+        .max(1)
+}
+
+#[test]
+fn r2_p0_1_budget_preflight_counts_full_outbound_excerpts_and_planner_prefix() {
+    let ws = tempfile::tempdir().expect("tempdir");
+    // ~1.4 KiB ASCII file so full outbound message content exceeds 320 estimated tokens.
+    let big_content = (0..45)
+        .map(|i| format!("pub fn sample_line_{i:02}() -> i32 {{ {i} }}\n"))
+        .collect::<String>();
+    fs::write(ws.path().join("sample.rs"), &big_content).unwrap();
+    let model = "local-test";
+
+    // A: without files -> 1 request, wire max_tokens <= 320 - estimate(wire_content).
+    let srv_no_file = StubServer::start(vec![chat_ok(model, "ok without file", 34, 10)]);
+    let mut p_no = McpProc::start(ws.path(), srv_no_file.port, model);
+    let r_no = p_no.call_phase(json!({
+        "maxTotalTokens": 320,
+        "maxRetries": 0,
+        "tasks": [{ "taskId": "plain", "prompt": "Read input." }]
+    }));
+    assert_eq!(srv_no_file.count(), 1);
+    assert_eq!(r_no["status"], "completed");
+    assert_eq!(r_no["verified"], false);
+    let no_file_req = &srv_no_file.recorded()[0];
+    let no_file_content = no_file_req["messages"][0]["content"].as_str().unwrap();
+    let no_file_est = estimate_ascii_or_utf8_tokens(no_file_content);
+    let no_file_max = no_file_req["max_tokens"].as_u64().expect("max_tokens");
+    assert!(
+        no_file_max <= 320u64.saturating_sub(no_file_est),
+        "wire max_tokens={no_file_max} exceeded 320 - est({no_file_est}) for len={}",
+        no_file_content.len()
+    );
+    drop(p_no);
+
+    // B: with sample.rs -> full outbound excerpt exceeds cap 320 -> 0 requests!
+    let srv_with_file = StubServer::start(vec![]);
+    let mut p_with = McpProc::start(ws.path(), srv_with_file.port, model);
+    let r_with = p_with.call_phase(json!({
+        "maxTotalTokens": 320,
+        "maxRetries": 1,
+        "tasks": [{ "taskId": "excerpt", "prompt": "Read input.", "files": ["sample.rs"] }]
+    }));
+    assert_eq!(
+        srv_with_file.count(),
+        0,
+        "excerpts exceeding cap must send zero HTTP requests (including retries)"
+    );
+    assert_eq!(r_with["status"], "stopped");
+    assert_eq!(
+        r_with["terminationReason"],
+        "budget_insufficient_for_next_call"
+    );
+    assert_eq!(r_with["tasks"][0]["attempts"], 0);
+    drop(p_with);
+
+    // C: planner with cap 10,000 -> wire max_tokens <= 10,000 - estimate(wire_planner_content).
+    let plan_json = json!({
+        "tasks": [{ "taskId": "t1", "prompt": "done", "files": [] }],
+        "maxCostTier": "free_pool",
+        "maxRetries": 0
+    })
+    .to_string();
+    let srv_plan = StubServer::start(vec![
+        chat_ok(model, &plan_json, 480, 50),
+        chat_ok(model, "ok", 40, 10),
+    ]);
+    let mut p_plan = McpProc::start(ws.path(), srv_plan.port, model);
+    let r_plan = p_plan.call_phase(json!({
+        "mode": "plan",
+        "goal": "verify planner wire estimate",
+        "acceptanceCriteria": ["match full wire prefix"],
+        "maxTotalTokens": 10000,
+        "maxRetries": 0,
+        "plannerModel": model
+    }));
+    assert_eq!(srv_plan.count(), 2);
+    assert_eq!(r_plan["status"], "completed");
+    let plan_req = &srv_plan.recorded()[0];
+    let plan_content = plan_req["messages"][0]["content"].as_str().unwrap();
+    let plan_est = estimate_ascii_or_utf8_tokens(plan_content);
+    let plan_max = plan_req["max_tokens"].as_u64().expect("planner max_tokens");
+    assert!(
+        plan_max <= 10000u64.saturating_sub(plan_est),
+        "planner max_tokens={plan_max} exceeded 10000 - est({plan_est}) for len={}",
+        plan_content.len()
+    );
+}
+
+#[test]
+fn r2_p0_2_conflicting_and_incomplete_usage_blocks_next_call_across_processes() {
+    let ws = init_ws();
+    let model = "local-test";
+    let plan_json = json!({
+        "tasks": [{ "taskId": "after", "prompt": "follow up", "files": [] }],
+        "maxCostTier": "free_pool",
+        "maxRetries": 0
+    })
+    .to_string();
+
+    let blocked_cases = [
+        ("prompt_only_87", json!({ "prompt_tokens": 87 }), 87u64),
+        (
+            "total_0_prompt_87",
+            json!({ "total_tokens": 0, "prompt_tokens": 87 }),
+            87u64,
+        ),
+        (
+            "total_0_cached_87_no_prompt",
+            json!({ "total_tokens": 0, "prompt_tokens_details": { "cached_tokens": 87 } }),
+            87u64,
+        ),
+        (
+            "total_25_cached_87_no_prompt",
+            json!({ "total_tokens": 25, "prompt_tokens_details": { "cached_tokens": 87 } }),
+            87u64,
+        ),
+        (
+            "total_0_explicit_false",
+            json!({ "total_tokens": 0, "usageKnown": false, "usageComplete": false }),
+            0u64,
+        ),
+        (
+            "total_87_explicit_false",
+            json!({ "total_tokens": 87, "usageKnown": false, "usageComplete": false }),
+            87u64,
+        ),
+        ("missing_usage", Value::Null, 0u64),
+    ];
+
+    for (label, usage_val, expected_floor) in blocked_cases {
+        let mut reply_body = json!({
+            "model": model,
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "role": "assistant", "content": &plan_json }
+            }]
+        });
+        if !usage_val.is_null() {
+            reply_body["usage"] = usage_val;
+        }
+        let srv = StubServer::start(vec![
+            StubReply::JsonOk(reply_body),
+            chat_ok(model, "should never run", 10, 10),
+        ]);
+        let mut proc = McpProc::start(ws.path(), srv.port, model);
+        let rep = proc.call_phase(json!({
+            "mode": "plan",
+            "goal": format!("case {label}"),
+            "acceptanceCriteria": ["halt on invalid usage"],
+            "maxTotalTokens": 5000,
+            "maxRetries": 0,
+            "plannerModel": model
+        }));
+        assert_eq!(srv.count(), 1, "{label}: task must not run -> {rep}");
+        assert_eq!(rep["status"], "stopped", "{label}: {rep}");
+        assert_eq!(
+            rep["terminationReason"], "budget_usage_unknown",
+            "{label}: {rep}"
+        );
+        assert_eq!(rep["usageComplete"], false, "{label}: {rep}");
+        assert_eq!(rep["totalTokensUsed"], expected_floor, "{label}: {rep}");
+        assert_eq!(rep["tasks"][0]["attempts"], 0, "{label}: {rep}");
+    }
+
+    // Positive control 1: confirmed zero (prompt=0, completion=0, total=0) allows next call.
+    let srv_zero = StubServer::start(vec![
+        chat_ok(model, &plan_json, 0, 0),
+        chat_ok(model, "after zero ok", 12, 8),
+    ]);
+    let mut p_zero = McpProc::start(ws.path(), srv_zero.port, model);
+    let r_zero = p_zero.call_phase(json!({
+        "mode": "plan",
+        "goal": "confirmed zero control",
+        "acceptanceCriteria": ["continue after zero"],
+        "maxTotalTokens": 5000,
+        "maxRetries": 0,
+        "plannerModel": model
+    }));
+    assert_eq!(srv_zero.count(), 2);
+    assert_eq!(r_zero["status"], "completed");
+    assert_eq!(r_zero["usageComplete"], true);
+    assert_eq!(r_zero["totalTokensUsed"], 20);
+    drop(p_zero);
+
+    // Positive control 2: valid cached (prompt=90, cached=87, completion=15, total=105) no double-count.
+    let srv_cached = StubServer::start(vec![
+        StubReply::JsonOk(json!({
+            "model": model,
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "role": "assistant", "content": &plan_json }
+            }],
+            "usage": {
+                "prompt_tokens": 90,
+                "completion_tokens": 15,
+                "total_tokens": 105,
+                "prompt_tokens_details": { "cached_tokens": 87 }
+            }
+        })),
+        chat_ok(model, "after cached ok", 12, 8),
+    ]);
+    let mut p_cached = McpProc::start(ws.path(), srv_cached.port, model);
+    let r_cached = p_cached.call_phase(json!({
+        "mode": "plan",
+        "goal": "valid cached control",
+        "acceptanceCriteria": ["do not double count cached"],
+        "maxTotalTokens": 5000,
+        "maxRetries": 0,
+        "plannerModel": model
+    }));
+    assert_eq!(srv_cached.count(), 2);
+    assert_eq!(r_cached["status"], "completed");
+    assert_eq!(r_cached["usageComplete"], true);
+    assert_eq!(r_cached["totalTokensUsed"], 125);
+}
+
+#[test]
+fn r2_p1_1_plan_mode_file_drift_blocks_replay_and_writer_restart_is_idempotent() {
+    // Sub-test A: Plan mode with tasks[].files & query binds file contents and detects drift/deletion.
+    let ws = init_ws();
+    git_cmd(ws.path(), &["init"]);
+    git_cmd(ws.path(), &["config", "user.email", "test@axon.local"]);
+    git_cmd(ws.path(), &["config", "user.name", "Axon Test"]);
+    git_cmd(ws.path(), &["add", "."]);
+    git_cmd(ws.path(), &["commit", "-m", "initial"]);
+
+    let model = "local-test";
+    let srv = StubServer::start(vec![chat_ok(
+        model,
+        "analysis ok\nEvidence: sample.rs:1: pub fn answer() -> i32 { 42 }",
+        80,
+        20,
+    )]);
+    let plan_req = json!({
+        "phaseId": "plan-bind-001",
+        "maxTotalTokens": 2000,
+        "maxRetries": 0,
+        "tasks": [{
+            "taskId": "inspect",
+            "prompt": "inspect answer",
+            "files": ["sample.rs"],
+            "query": "answer"
+        }]
+    });
+
+    let mut p1 = McpProc::start(ws.path(), srv.port, model);
+    let r1 = p1.call_phase(plan_req.clone());
+    assert_eq!(r1["status"], "completed", "{r1}");
+    assert_eq!(r1["verified"], false);
+    assert_eq!(r1["replayed"], false);
+    assert_eq!(srv.count(), 1);
+    drop(p1);
+
+    // Unchanged file & HEAD -> replays with 0 new requests.
+    let mut p2 = McpProc::start(ws.path(), srv.port, model);
+    let r2 = p2.call_phase(plan_req.clone());
+    assert_eq!(r2["status"], "completed");
+    assert_eq!(r2["replayed"], true);
+    assert_eq!(r2["newTokensUsed"], 0);
+    assert_eq!(srv.count(), 1);
+    drop(p2);
+
+    // Modify sample.rs WITHOUT moving HEAD -> recovery_blocked, 0 new requests.
+    fs::write(
+        ws.path().join("sample.rs"),
+        "pub fn answer() -> i32 { 99 }\n",
+    )
+    .unwrap();
+    let mut p3 = McpProc::start(ws.path(), srv.port, model);
+    let r3 = p3.call_phase(plan_req.clone());
+    assert_eq!(r3["status"], "stopped", "{r3}");
+    assert_eq!(r3["terminationReason"], "recovery_blocked", "{r3}");
+    assert_eq!(srv.count(), 1);
+    drop(p3);
+
+    // Delete sample.rs -> recovery_blocked, 0 new requests.
+    fs::remove_file(ws.path().join("sample.rs")).unwrap();
+    let mut p4 = McpProc::start(ws.path(), srv.port, model);
+    let r4 = p4.call_phase(plan_req);
+    assert_eq!(r4["status"], "stopped", "{r4}");
+    assert_eq!(r4["terminationReason"], "recovery_blocked", "{r4}");
+    assert_eq!(srv.count(), 1);
+    drop(p4);
+
+    // Sub-test B: controlled native writer completes once; restart replays same worktree with 0 new requests.
+    let ws_w = init_ws();
+    git_cmd(ws_w.path(), &["init"]);
+    git_cmd(ws_w.path(), &["config", "user.email", "test@axon.local"]);
+    git_cmd(ws_w.path(), &["config", "user.name", "Axon Test"]);
+    git_cmd(ws_w.path(), &["add", "."]);
+    git_cmd(ws_w.path(), &["commit", "-m", "initial"]);
+
+    let writer_json = json!({
+        "files": [{ "path": "sample.rs", "content": "pub fn answer() -> i32 { 7 }\n" }]
+    })
+    .to_string();
+    let srv_w = StubServer::start(vec![chat_ok(model, &writer_json, 120, 40)]);
+    let writer_req = json!({
+        "phaseId": "writer-replay-001",
+        "maxTotalTokens": 2000,
+        "maxRetries": 0,
+        "tasks": [{
+            "taskId": "edit",
+            "role": "writer",
+            "prompt": "change answer to 7",
+            "ownedFiles": ["sample.rs"]
+        }]
+    });
+    let mut pw1 = McpProc::start_with_writer(ws_w.path(), srv_w.port, model);
+    let rw1 = pw1.call_phase(writer_req.clone());
+    assert_eq!(rw1["status"], "completed", "{rw1}");
+    assert_eq!(rw1["verified"], false);
+    assert_eq!(rw1["replayed"], false);
+    assert_eq!(srv_w.count(), 1);
+    assert_eq!(git_cmd(ws_w.path(), &["status", "--short"]), "");
+    let wt1 = rw1["tasks"][0]["receipt"]["worktreePath"]
+        .as_str()
+        .expect("worktreePath")
+        .to_owned();
+    let sha1 = rw1["receiptSha256"]
+        .as_str()
+        .expect("receiptSha256")
+        .to_owned();
+    assert!(Path::new(&wt1).is_dir());
+    drop(pw1);
+
+    let mut pw2 = McpProc::start_with_writer(ws_w.path(), srv_w.port, model);
+    let rw2 = pw2.call_phase(writer_req);
+    assert_eq!(rw2["status"], "completed", "{rw2}");
+    assert_eq!(rw2["verified"], false);
+    assert_eq!(rw2["replayed"], true);
+    assert_eq!(rw2["newTokensUsed"], 0);
+    assert_eq!(rw2["receiptSha256"], sha1);
+    assert_eq!(rw2["tasks"][0]["receipt"]["worktreePath"], wt1);
+    assert_eq!(srv_w.count(), 1, "writer restart must not re-dispatch");
 }

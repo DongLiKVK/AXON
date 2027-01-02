@@ -158,18 +158,44 @@ pub(in crate::harness) fn sanitize_usage(usage: Option<&Value>) -> Option<Value>
             .or_else(|| obj.get(alt).and_then(Value::as_u64))
     };
     let prompt_tokens = count("promptTokens", "prompt_tokens");
-    let cached_prompt_tokens = count("cachedPromptTokens", "cached_tokens");
+    let cached_prompt_tokens = count("cachedPromptTokens", "cached_prompt_tokens")
+        .or_else(|| count("cachedTokens", "cached_tokens"))
+        .or_else(|| {
+            obj.get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .or_else(|| {
+                    obj.get("promptTokensDetails")
+                        .and_then(|d| d.get("cachedTokens"))
+                })
+                .and_then(Value::as_u64)
+        });
     let completion_tokens = count("completionTokens", "completion_tokens");
     let total_tokens = count("totalTokens", "total_tokens");
-    let usage_known = obj.get("usageKnown").and_then(Value::as_bool);
-    Some(json!({
+    let explicit_known = obj
+        .get("usageKnown")
+        .or_else(|| obj.get("usage_known"))
+        .and_then(Value::as_bool);
+    let explicit_complete = obj
+        .get("usageComplete")
+        .or_else(|| obj.get("usage_complete"))
+        .and_then(Value::as_bool);
+    let usage_known = if explicit_known == Some(false) || explicit_complete == Some(false) {
+        Some(false)
+    } else {
+        explicit_known
+    };
+    let mut out = json!({
         "promptTokens": prompt_tokens,
         "cachedPromptTokens": cached_prompt_tokens,
         "completionTokens": completion_tokens,
         "totalTokens": total_tokens,
         "usageKnown": usage_known,
         "costKnown": false,
-    }))
+    });
+    if let Some(complete) = explicit_complete {
+        out["usageComplete"] = json!(complete);
+    }
+    Some(out)
 }
 
 impl TerminalStore {
