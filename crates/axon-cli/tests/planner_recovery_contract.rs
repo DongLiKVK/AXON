@@ -1,9 +1,9 @@
 //! Standalone contract test suite for Track 2 planner fault diagnostics and phase recovery.
 
-#[path = "../src/harness/planner_fault.rs"]
-mod planner_fault;
 #[path = "../src/harness/phase_recovery.rs"]
 mod phase_recovery;
+#[path = "../src/harness/planner_fault.rs"]
+mod planner_fault;
 #[path = "../src/harness/planner_recovery_tests.rs"]
 mod planner_recovery_tests;
 
@@ -159,6 +159,69 @@ fn disconnected_after_send_never_auto_retries_in_contract() {
     assert_eq!(err.reason_code, PlannerFaultCode::DisconnectedAfterSend);
     assert_eq!(err.acceptance_state, AcceptanceState::Unknown);
     assert_eq!(err.usage_state, UsageState::Unknown);
+
+    let policy = RetryPolicy {
+        max_retries: 2,
+        base_backoff_ms: 10,
+        max_backoff_ms: 100,
+        deadline_ms: 1_000,
+        verified_server_idempotent: false,
+    };
+    let decision = evaluate_retry_decision(&err, &policy, 1, 0, Ok(()));
+    assert!(matches!(
+        decision,
+        RetryDecision::Stop {
+            reason: RetryStopReason::AcceptanceUnknownNoRetry,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn non_200_429_usage_contract_blocks_retry_and_redacts_secrets() {
+    let dynamic_key = ["sk", "-", "secret429leaktest1234567890"].concat();
+    let bearer_tok = ["Bearer ", "contract_429_tok"].concat();
+    let body = format!(
+        r#"{{"error":"denied {dynamic_key} {bearer_tok}","usage":{{"prompt_tokens":900,"completion_tokens":100,"total_tokens":1000}}}}"#
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 429 usage stub");
+    let addr = listener.local_addr().expect("addr");
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        drain_http_request(&mut stream);
+        let resp = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 0\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Write);
+    });
+
+    let err = execute_checked_http_post(
+        addr,
+        "/v1/plan",
+        None,
+        Some("idem-429-usage"),
+        br#"{"goal":"quota"}"#,
+        Duration::from_secs(2),
+        5_000,
+        || {},
+    )
+    .expect_err("429 with non-zero usage must fail");
+    handle.join().expect("join stub");
+
+    assert_eq!(err.reason_code, PlannerFaultCode::RateLimited);
+    assert_eq!(err.acceptance_state, AcceptanceState::Unknown);
+    assert_eq!(err.usage_state, UsageState::Unknown);
+    assert!(!err.retryable);
+    let reported = err.reported_usage.as_ref().expect("reported_usage");
+    assert_eq!(reported["partialKnownFloor"], json!(1000));
+    assert_eq!(reported["usageKnown"], json!(false));
+
+    let serialized = serde_json::to_string(&err).expect("serialize");
+    assert!(!serialized.contains(&dynamic_key));
+    assert!(!serialized.contains("contract_429_tok"));
 
     let policy = RetryPolicy {
         max_retries: 2,

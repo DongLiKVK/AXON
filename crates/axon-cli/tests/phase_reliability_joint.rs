@@ -995,3 +995,411 @@ fn r2_p1_1_plan_mode_file_drift_blocks_replay_and_writer_restart_is_idempotent()
     assert_eq!(rw2["tasks"][0]["receipt"]["worktreePath"], wt1);
     assert_eq!(srv_w.count(), 1, "writer restart must not re-dispatch");
 }
+
+#[test]
+fn r3_p0_a_rate_limit_429_usage_contradiction_blocks_retry_and_preserves_privacy() {
+    let ws = init_ws();
+    let model = "local-test";
+    let secret = ["sk", "-", "r3secret429leakguard987654321"].concat();
+    let bearer_tok = ["Bearer", " ", "r3-top-secret-token-xyz"].concat();
+    let plan_json = json!({
+        "tasks": [{ "taskId": "exec1", "prompt": "follow up task", "files": [] }],
+        "maxCostTier": "free_pool",
+        "maxRetries": 0
+    })
+    .to_string();
+
+    let make_429 = |usage: Value| StubReply::RawHttp {
+        status: 429,
+        headers: vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Retry-After".into(), "0".into()),
+        ],
+        body: json!({
+            "error": {
+                "message": format!("rate limit hit; leaked={secret}; auth={bearer_tok}"),
+                "type": "rate_limit_error"
+            },
+            "usage": usage
+        })
+        .to_string(),
+    };
+
+    // Case 1: confirmed-zero usage on 429 keeps zero_confirmed at 0 retries and bounded retry at 1 retry.
+    for max_retries in [0u8, 1u8] {
+        let srv = StubServer::start(vec![
+            make_429(json!({ "total_tokens": 0, "usageKnown": true })),
+            chat_ok(model, &plan_json, 100, 20),
+            chat_ok(model, "done", 15, 5),
+        ]);
+        let mut proc = McpProc::start(ws.path(), srv.port, model);
+        let rep = proc.call_phase(json!({
+            "mode": "plan",
+            "goal": format!("429 zero retries={max_retries}"),
+            "acceptanceCriteria": ["allow bounded retry only on confirmed zero"],
+            "maxTotalTokens": 1000,
+            "maxRetries": max_retries,
+            "plannerModel": model
+        }));
+        let serialized = rep.to_string();
+        assert!(!serialized.contains(&secret), "secret leaked: {serialized}");
+        assert!(
+            !serialized.contains(&bearer_tok),
+            "bearer leaked: {serialized}"
+        );
+        if max_retries == 0 {
+            assert_eq!(srv.count(), 1, "{rep}");
+            assert_eq!(rep["status"], "stopped", "{rep}");
+            assert_eq!(rep["plannerFault"]["usageState"], "zero_confirmed", "{rep}");
+            assert_eq!(rep["usageComplete"], true, "{rep}");
+            assert_eq!(rep["totalTokensUsed"], 0, "{rep}");
+            assert_eq!(rep["budget"]["remainingAvailable"], 1000, "{rep}");
+        } else {
+            assert_eq!(srv.count(), 3, "{rep}");
+            assert_eq!(rep["status"], "completed", "{rep}");
+            assert_eq!(rep["usageComplete"], true, "{rep}");
+            assert_eq!(rep["totalTokensUsed"], 140, "{rep}");
+        }
+    }
+
+    // Cases 2 & 3: non-zero (900/100/1000) and explicit incomplete (87 + false/false) MUST block retry.
+    let blocked_cases = [
+        (
+            "nonzero_1000",
+            json!({ "prompt_tokens": 900, "completion_tokens": 100, "total_tokens": 1000 }),
+            1000u64,
+            0u64,
+            "budget_token_limit_exceeded",
+        ),
+        (
+            "incomplete_87",
+            json!({ "total_tokens": 87, "usageKnown": false, "usageComplete": false }),
+            87u64,
+            913u64,
+            "budget_usage_unknown",
+        ),
+    ];
+
+    for (label, usage, expected_floor, expected_rem, expected_term) in blocked_cases {
+        for max_retries in [0u8, 1u8] {
+            let srv = StubServer::start(vec![
+                make_429(usage.clone()),
+                chat_ok(model, &plan_json, 100, 20),
+                chat_ok(model, "should never execute", 15, 5),
+            ]);
+            let mut proc = McpProc::start(ws.path(), srv.port, model);
+            let rep = proc.call_phase(json!({
+                "mode": "plan",
+                "goal": format!("429 {label} retries={max_retries}"),
+                "acceptanceCriteria": ["block retry on contradictory 429 usage"],
+                "maxTotalTokens": 1000,
+                "maxRetries": max_retries,
+                "plannerModel": model
+            }));
+            let serialized = rep.to_string();
+            assert!(!serialized.contains(&secret), "{label}: secret leaked");
+            assert!(!serialized.contains(&bearer_tok), "{label}: bearer leaked");
+            assert_eq!(srv.count(), 1, "{label} retries={max_retries}: {rep}");
+            assert_eq!(
+                rep["status"], "stopped",
+                "{label} retries={max_retries}: {rep}"
+            );
+            assert_eq!(
+                rep["terminationReason"], expected_term,
+                "{label} retries={max_retries}: {rep}"
+            );
+            assert_eq!(
+                rep["usageComplete"], false,
+                "{label} retries={max_retries}: {rep}"
+            );
+            assert_eq!(
+                rep["totalTokensUsed"], expected_floor,
+                "{label} retries={max_retries}: {rep}"
+            );
+            assert_eq!(
+                rep["budget"]["remainingAvailable"], expected_rem,
+                "{label} retries={max_retries}: {rep}"
+            );
+            assert_eq!(
+                rep["originalFailureReason"], "rate_limited",
+                "{label} retries={max_retries}: {rep}"
+            );
+            assert_eq!(
+                rep["plannerFault"]["usageState"], "unknown",
+                "{label} retries={max_retries}: {rep}"
+            );
+            assert_eq!(
+                rep["plannerFault"]["acceptanceState"], "unknown",
+                "{label} retries={max_retries}: {rep}"
+            );
+            let expected_stop = if max_retries == 0 {
+                "max_retries_zero"
+            } else {
+                "acceptance_unknown_no_retry"
+            };
+            assert_eq!(
+                rep["retryStopReason"], expected_stop,
+                "{label} retries={max_retries}: {rep}"
+            );
+        }
+    }
+}
+
+#[test]
+fn r3_p0_b_duplicate_and_conflicting_usage_aliases_order_independent() {
+    let ws = init_ws();
+    let model = "local-test";
+    let plan_json = json!({
+        "tasks": [{ "taskId": "after", "prompt": "second call", "files": [] }],
+        "maxCostTier": "free_pool",
+        "maxRetries": 0
+    })
+    .to_string();
+
+    let cases: Vec<(&str, Value, bool, u64)> = vec![
+        (
+            "nested_cached_75_only",
+            json!({
+                "prompt_tokens": 80,
+                "completion_tokens": 20,
+                "total_tokens": 100,
+                "prompt_tokens_details": { "cached_tokens": 75 }
+            }),
+            true,
+            120,
+        ),
+        (
+            "identical_duplicates_valid",
+            json!({
+                "prompt_tokens": 80,
+                "completion_tokens": 20,
+                "total_tokens": 100,
+                "cached_tokens": 75,
+                "prompt_tokens_details": { "cached_tokens": 75 },
+                "usageComplete": true,
+                "usage_complete": true
+            }),
+            true,
+            120,
+        ),
+        (
+            "top_cached_120_only",
+            json!({
+                "prompt_tokens": 80,
+                "completion_tokens": 20,
+                "total_tokens": 100,
+                "cached_tokens": 120
+            }),
+            false,
+            140,
+        ),
+        (
+            "nested_75_top_120",
+            json!({
+                "prompt_tokens": 80,
+                "completion_tokens": 20,
+                "total_tokens": 100,
+                "prompt_tokens_details": { "cached_tokens": 75 },
+                "cached_tokens": 120
+            }),
+            false,
+            140,
+        ),
+        (
+            "nested_120_top_75",
+            json!({
+                "prompt_tokens": 80,
+                "completion_tokens": 20,
+                "total_tokens": 100,
+                "prompt_tokens_details": { "cached_tokens": 120 },
+                "cached_tokens": 75
+            }),
+            false,
+            140,
+        ),
+        (
+            "complete_true_snake_false",
+            json!({
+                "prompt_tokens": 80,
+                "completion_tokens": 20,
+                "total_tokens": 100,
+                "usageComplete": true,
+                "usage_complete": false
+            }),
+            false,
+            100,
+        ),
+        (
+            "complete_false_snake_true",
+            json!({
+                "prompt_tokens": 80,
+                "completion_tokens": 20,
+                "total_tokens": 100,
+                "usageComplete": false,
+                "usage_complete": true
+            }),
+            false,
+            100,
+        ),
+        (
+            "negative_cached_count",
+            json!({
+                "prompt_tokens": 80,
+                "completion_tokens": 20,
+                "total_tokens": 100,
+                "cached_tokens": -5
+            }),
+            false,
+            100,
+        ),
+    ];
+
+    for (label, usage, should_complete, expected_total) in cases {
+        // Path A: planner response carries the usage aliases.
+        let srv_plan = StubServer::start(vec![
+            StubReply::JsonOk(json!({
+                "model": model,
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": { "role": "assistant", "content": &plan_json }
+                }],
+                "usage": usage.clone()
+            })),
+            chat_ok(model, "second ok", 15, 5),
+        ]);
+        let mut p_plan = McpProc::start(ws.path(), srv_plan.port, model);
+        let r_plan = p_plan.call_phase(json!({
+            "mode": "plan",
+            "goal": format!("alias planner {label}"),
+            "acceptanceCriteria": ["strict alias consistency"],
+            "maxTotalTokens": 2000,
+            "maxRetries": 0,
+            "plannerModel": model
+        }));
+        if should_complete {
+            assert_eq!(srv_plan.count(), 2, "planner {label}: {r_plan}");
+            assert_eq!(r_plan["status"], "completed", "planner {label}: {r_plan}");
+            assert_eq!(r_plan["usageComplete"], true, "planner {label}: {r_plan}");
+        } else {
+            assert_eq!(srv_plan.count(), 1, "planner {label}: {r_plan}");
+            assert_eq!(r_plan["status"], "stopped", "planner {label}: {r_plan}");
+            assert_eq!(
+                r_plan["terminationReason"], "budget_usage_unknown",
+                "planner {label}: {r_plan}"
+            );
+            assert_eq!(r_plan["usageComplete"], false, "planner {label}: {r_plan}");
+        }
+        assert_eq!(
+            r_plan["totalTokensUsed"], expected_total,
+            "planner {label}: {r_plan}"
+        );
+        drop(p_plan);
+
+        // Path B: first execution task response carries the usage aliases.
+        let srv_exec = StubServer::start(vec![
+            StubReply::JsonOk(json!({
+                "model": model,
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": { "role": "assistant", "content": "first ok" }
+                }],
+                "usage": usage
+            })),
+            chat_ok(model, "second ok", 15, 5),
+        ]);
+        let mut p_exec = McpProc::start(ws.path(), srv_exec.port, model);
+        let r_exec = p_exec.call_phase(json!({
+            "maxTotalTokens": 2000,
+            "maxRetries": 0,
+            "tasks": [
+                { "taskId": "t1", "prompt": "first task", "files": [] },
+                { "taskId": "t2", "prompt": "second task", "dependsOn": ["t1"], "files": [] }
+            ]
+        }));
+        if should_complete {
+            assert_eq!(srv_exec.count(), 2, "exec {label}: {r_exec}");
+            assert_eq!(r_exec["status"], "completed", "exec {label}: {r_exec}");
+            assert_eq!(r_exec["usageComplete"], true, "exec {label}: {r_exec}");
+        } else {
+            assert_eq!(srv_exec.count(), 1, "exec {label}: {r_exec}");
+            assert_eq!(r_exec["status"], "stopped", "exec {label}: {r_exec}");
+            assert_eq!(
+                r_exec["terminationReason"], "budget_usage_unknown",
+                "exec {label}: {r_exec}"
+            );
+            assert_eq!(r_exec["usageComplete"], false, "exec {label}: {r_exec}");
+        }
+        assert_eq!(
+            r_exec["totalTokensUsed"], expected_total,
+            "exec {label}: {r_exec}"
+        );
+    }
+}
+
+#[test]
+fn r3_bonus_writer_replay_blocks_when_candidate_file_tampered_or_deleted() {
+    let ws = init_ws();
+    git_cmd(ws.path(), &["init"]);
+    git_cmd(ws.path(), &["config", "user.email", "test@axon.local"]);
+    git_cmd(ws.path(), &["config", "user.name", "Axon Test"]);
+    git_cmd(ws.path(), &["add", "."]);
+    git_cmd(ws.path(), &["commit", "-m", "initial"]);
+
+    let model = "local-test";
+    let writer_json = json!({
+        "files": [{ "path": "sample.rs", "content": "pub fn answer() -> i32 { 77 }\n" }]
+    })
+    .to_string();
+    let srv = StubServer::start(vec![chat_ok(model, &writer_json, 120, 40)]);
+    let req = json!({
+        "phaseId": "writer-digest-001",
+        "maxTotalTokens": 2000,
+        "maxRetries": 0,
+        "tasks": [{
+            "taskId": "edit",
+            "role": "writer",
+            "prompt": "change answer to 77",
+            "ownedFiles": ["sample.rs"]
+        }]
+    });
+
+    let mut p1 = McpProc::start_with_writer(ws.path(), srv.port, model);
+    let r1 = p1.call_phase(req.clone());
+    assert_eq!(r1["status"], "completed", "{r1}");
+    assert_eq!(r1["verified"], false);
+    assert_eq!(r1["replayed"], false);
+    assert_eq!(srv.count(), 1);
+    let wt = r1["tasks"][0]["receipt"]["worktreePath"]
+        .as_str()
+        .expect("worktreePath")
+        .to_owned();
+    let candidate_file = Path::new(&wt).join("sample.rs");
+    assert!(candidate_file.exists());
+    drop(p1);
+
+    // Unchanged candidate file inside intact worktree replays with 0 new requests.
+    let mut p2 = McpProc::start_with_writer(ws.path(), srv.port, model);
+    let r2 = p2.call_phase(req.clone());
+    assert_eq!(r2["status"], "completed", "{r2}");
+    assert_eq!(r2["replayed"], true);
+    assert_eq!(r2["newTokensUsed"], 0);
+    assert_eq!(srv.count(), 1);
+    drop(p2);
+
+    // Tamper candidate file bytes while keeping worktree directory intact -> recovery_blocked.
+    fs::write(&candidate_file, "pub fn answer() -> i32 { 999 }\n").unwrap();
+    let mut p3 = McpProc::start_with_writer(ws.path(), srv.port, model);
+    let r3 = p3.call_phase(req.clone());
+    assert_eq!(r3["status"], "stopped", "{r3}");
+    assert_eq!(r3["terminationReason"], "recovery_blocked", "{r3}");
+    assert_eq!(srv.count(), 1);
+    drop(p3);
+
+    // Delete candidate file while keeping worktree directory intact -> recovery_blocked.
+    fs::remove_file(&candidate_file).unwrap();
+    let mut p4 = McpProc::start_with_writer(ws.path(), srv.port, model);
+    let r4 = p4.call_phase(req);
+    assert_eq!(r4["status"], "stopped", "{r4}");
+    assert_eq!(r4["terminationReason"], "recovery_blocked", "{r4}");
+    assert_eq!(srv.count(), 1);
+}

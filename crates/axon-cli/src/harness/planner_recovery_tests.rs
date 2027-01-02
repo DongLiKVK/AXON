@@ -26,14 +26,9 @@ use super::planner_fault::{
 };
 
 enum StubAction {
-    Response {
-        raw: String,
-    },
+    Response { raw: String },
     DropAfterRead,
-    SleepThenResponse {
-        sleep: Duration,
-        raw: String,
-    },
+    SleepThenResponse { sleep: Duration, raw: String },
 }
 
 struct StubServer {
@@ -205,7 +200,10 @@ fn run_planner_with_retry(
 #[test]
 fn parses_http_status_and_retry_after_strictly() {
     assert_eq!(parse_http_status_code("HTTP/1.1 200 OK\r\n"), Some(200));
-    assert_eq!(parse_http_status_code("HTTP/1.0 429 Too Many\r\n"), Some(429));
+    assert_eq!(
+        parse_http_status_code("HTTP/1.0 429 Too Many\r\n"),
+        Some(429)
+    );
     assert_eq!(parse_http_status_code("HTTP/1.1 503\r\n"), Some(503));
     for malformed in [
         "",
@@ -218,7 +216,11 @@ fn parses_http_status_and_retry_after_strictly() {
         "HTTP/1.1 2000 OK",
         " HTTP/1.1 200 OK",
     ] {
-        assert_eq!(parse_http_status_code(malformed), None, "input={malformed:?}");
+        assert_eq!(
+            parse_http_status_code(malformed),
+            None,
+            "input={malformed:?}"
+        );
     }
 
     assert_eq!(parse_retry_after_ms("3", 5_000), Some(3_000));
@@ -228,8 +230,19 @@ fn parses_http_status_and_retry_after_strictly() {
         parse_retry_after_ms("99999999999999999999999999", 5_000),
         Some(5_000)
     );
-    for invalid in ["", "-1", "+2", "2.5", "soon", "Wed, 21 Oct 2015 07:28:00 GMT"] {
-        assert_eq!(parse_retry_after_ms(invalid, 5_000), None, "input={invalid:?}");
+    for invalid in [
+        "",
+        "-1",
+        "+2",
+        "2.5",
+        "soon",
+        "Wed, 21 Oct 2015 07:28:00 GMT",
+    ] {
+        assert_eq!(
+            parse_retry_after_ms(invalid, 5_000),
+            None,
+            "input={invalid:?}"
+        );
     }
 }
 
@@ -532,7 +545,10 @@ fn redacts_secrets_headers_bodies_and_loopback_addresses() {
         for leak in secrets {
             assert!(!serialized.contains(leak), "leaked {leak} in {serialized}");
         }
-        assert!(!serialized.contains(&addr_str), "leaked addr in {serialized}");
+        assert!(
+            !serialized.contains(&addr_str),
+            "leaked addr in {serialized}"
+        );
         assert!(!serialized.contains("127.0.0.1"), "leaked loopback IP");
         srv.join();
     }
@@ -547,10 +563,16 @@ fn redacts_secrets_headers_bodies_and_loopback_addresses() {
         r#"{"raw":"body"}"#,
     ] {
         let clean = redact_diagnostic_text(unsafe_text);
-        assert_eq!(clean, "upstream diagnostic details redacted", "raw={unsafe_text}");
+        assert_eq!(
+            clean, "upstream diagnostic details redacted",
+            "raw={unsafe_text}"
+        );
     }
     assert_eq!(redact_diagnostic_text("malformed_json"), "malformed_json");
-    let invalid_diag = classify_invalid_response("Bearer secret_tok_abc http://127.0.0.1:99", UsageState::Unknown);
+    let invalid_diag = classify_invalid_response(
+        "Bearer secret_tok_abc http://127.0.0.1:99",
+        UsageState::Unknown,
+    );
     assert!(!invalid_diag.summary.contains("secret_tok_abc"));
     assert!(!invalid_diag.summary.contains("127.0.0.1"));
 }
@@ -574,7 +596,11 @@ fn retry_loop_enforces_bounds_and_idempotency() {
             raw: http_response("429 Too Many Requests", "Retry-After: 0\r\n", "{}"),
         },
         StubAction::Response {
-            raw: http_response("200 OK", "", r#"{"tasks":[{"id":"t1"}],"jobId":"job-real-42"}"#),
+            raw: http_response(
+                "200 OK",
+                "",
+                r#"{"tasks":[{"id":"t1"}],"jobId":"job-real-42"}"#,
+            ),
         },
     ]);
     let (res, hits) = run_planner_with_retry(srv_429_ok.addr, &policy, &[]);
@@ -726,7 +752,9 @@ fn journal_replays_completed_and_blocks_in_flight() {
         receipt_sha256: String::new(),
         completed_writes: vec!["src/a.rs".into()],
     };
-    let digest = journal.record_terminal(completed).expect("record completed");
+    let digest = journal
+        .record_terminal(completed)
+        .expect("record completed");
     assert_eq!(digest.len(), 64);
 
     let restarted = PhaseReceiptJournal::new(tmp.path().join("journal"));
@@ -758,13 +786,39 @@ fn journal_blocks_binding_mismatch_corruption_and_handles_confirmed_failure() {
         receipt_sha256: String::new(),
         completed_writes: vec!["src/a.rs".into()],
     };
-    journal.record_terminal(completed).expect("record completed");
+    journal
+        .record_terminal(completed)
+        .expect("record completed");
 
     for (field, bad_binding) in [
-        ("workspaceRootHash", PhaseBinding { workspace_root_hash: "other-ws".into(), ..binding.clone() }),
-        ("goalHash", PhaseBinding { goal_hash: "other-goal".into(), ..binding.clone() }),
-        ("baseHead", PhaseBinding { base_head: Some("cafebabe".into()), ..binding.clone() }),
-        ("inputDigest", PhaseBinding { input_digest: "other-input".into(), ..binding.clone() }),
+        (
+            "workspaceRootHash",
+            PhaseBinding {
+                workspace_root_hash: "other-ws".into(),
+                ..binding.clone()
+            },
+        ),
+        (
+            "goalHash",
+            PhaseBinding {
+                goal_hash: "other-goal".into(),
+                ..binding.clone()
+            },
+        ),
+        (
+            "baseHead",
+            PhaseBinding {
+                base_head: Some("cafebabe".into()),
+                ..binding.clone()
+            },
+        ),
+        (
+            "inputDigest",
+            PhaseBinding {
+                input_digest: "other-input".into(),
+                ..binding.clone()
+            },
+        ),
     ] {
         match journal.begin_attempt(&bad_binding, &recon, false) {
             Err(RecoveryBlock::BindingMismatch { mismatched_fields }) => {
@@ -774,55 +828,35 @@ fn journal_blocks_binding_mismatch_corruption_and_handles_confirmed_failure() {
         }
     }
 
-    let src_file = tmp.path().join("journal").join("phase-01.receipt.json");
-    let dst_file = tmp.path().join("journal").join("phase-02.receipt.json");
+    let jdir = tmp.path().join("journal");
+    let src_file = jdir.join("phase-01.receipt.json");
+    let dst_file = jdir.join("phase-02.receipt.json");
     fs::copy(&src_file, &dst_file).expect("copy receipt");
-    match journal.begin_attempt(&sample_binding("phase-02"), &sample_recon("phase-02", "a1"), false) {
-        Err(RecoveryBlock::BindingMismatch { mismatched_fields }) => {
-            assert_eq!(mismatched_fields, vec!["phaseId"]);
-        }
-        other => panic!("expected BindingMismatch(phaseId), got {other:?}"),
-    }
+    let bad_id = journal.begin_attempt(&sample_binding("phase-02"), &sample_recon("phase-02", "a1"), false);
+    assert!(matches!(bad_id, Err(RecoveryBlock::BindingMismatch { mismatched_fields }) if mismatched_fields == vec!["phaseId"]));
 
-    let corrupt_path = tmp.path().join("journal").join("phase-corrupt.receipt.json");
-    fs::write(&corrupt_path, b"{\"schemaVersion\":1,").expect("write truncated");
-    assert!(matches!(
-        journal.begin_attempt(&sample_binding("phase-corrupt"), &sample_recon("phase-corrupt", "a1"), false),
-        Err(RecoveryBlock::CorruptReceipt { .. })
-    ));
+    fs::write(jdir.join("phase-corrupt.receipt.json"), b"{\"schemaVersion\":1,").expect("write truncated");
+    let bad_c = journal.begin_attempt(&sample_binding("phase-corrupt"), &sample_recon("phase-corrupt", "a1"), false);
+    assert!(matches!(bad_c, Err(RecoveryBlock::CorruptReceipt { .. })));
 
-    let tampered = fs::read_to_string(&src_file)
-        .expect("read receipt")
-        .replace("src/a.rs", "src/evil.rs");
-    fs::write(tmp.path().join("journal").join("phase-tampered.receipt.json"), tampered)
-        .expect("write tampered");
-    assert!(matches!(
-        journal.read_receipt("phase-tampered"),
-        Err(RecoveryBlock::CorruptReceipt { .. })
-    ));
+    let tampered = fs::read_to_string(&src_file).expect("read receipt").replace("src/a.rs", "src/evil.rs");
+    fs::write(jdir.join("phase-tampered.receipt.json"), tampered).expect("write tampered");
+    assert!(matches!(journal.read_receipt("phase-tampered"), Err(RecoveryBlock::CorruptReceipt { .. })));
 
     let failed_binding = sample_binding("phase-failed");
-    journal
-        .record_terminal(PersistedPhaseReceipt {
-            schema_version: SCHEMA_VERSION,
-            binding: failed_binding.clone(),
-            state: PhaseJournalState::Failed,
-            reconciliation: sample_recon("phase-failed", "f1"),
-            report: json!({"usageComplete": true, "acceptanceState": "confirmed_not_accepted"}),
-            receipt_sha256: String::new(),
-            completed_writes: Vec::new(),
-        })
-        .expect("record failed");
-    assert!(matches!(
-        journal.begin_attempt(&failed_binding, &sample_recon("phase-failed", "f2"), false),
-        Ok(RecoveryAction::ReplayTerminal(_))
-    ));
-    assert_eq!(
-        journal
-            .begin_attempt(&failed_binding, &sample_recon("phase-failed", "f2"), true)
-            .expect("retry confirmed failure"),
-        RecoveryAction::ProceedFresh
-    );
+    let failed_rec = PersistedPhaseReceipt {
+        schema_version: SCHEMA_VERSION,
+        binding: failed_binding.clone(),
+        state: PhaseJournalState::Failed,
+        reconciliation: sample_recon("phase-failed", "f1"),
+        report: json!({"usageComplete": true, "acceptanceState": "confirmed_not_accepted"}),
+        receipt_sha256: String::new(),
+        completed_writes: Vec::new(),
+    };
+    journal.record_terminal(failed_rec).expect("record failed");
+    let f2 = sample_recon("phase-failed", "f2");
+    assert!(matches!(journal.begin_attempt(&failed_binding, &f2, false), Ok(RecoveryAction::ReplayTerminal(_))));
+    assert_eq!(journal.begin_attempt(&failed_binding, &f2, true).expect("retry confirmed failure"), RecoveryAction::ProceedFresh);
 }
 
 #[test]
@@ -862,4 +896,120 @@ fn resolve_journal_dir_never_pollutes_git_status() {
         "git status polluted: {}",
         String::from_utf8_lossy(&status.stdout)
     );
+}
+
+#[test]
+fn non_200_usage_inspection_guards_zero_nonzero_conflicts_and_secrets() {
+    let dynamic_key = ["sk", "-", "secret429leaktest1234567890"].concat();
+    let bearer_tok = ["Bearer ", "tok_429_hidden_xyz"].concat();
+
+    // 429 with confirmed-zero usage stays ZeroConfirmed and retryable.
+    let srv_zero = StubServer::spawn(vec![StubAction::Response {
+        raw: http_response(
+            "429 Too Many Requests",
+            "Retry-After: 1\r\n",
+            r#"{"error":"rate limit","usage":{"total_tokens":0,"usageKnown":true}}"#,
+        ),
+    }]);
+    let err = execute_checked_http_post(
+        srv_zero.addr,
+        "/v1/plan",
+        None,
+        Some("k-429-zero"),
+        b"{}",
+        Duration::from_secs(2),
+        5_000,
+        || {},
+    )
+    .expect_err("expected 429");
+    srv_zero.join();
+    assert_eq!(err.usage_state, UsageState::ZeroConfirmed);
+    assert_eq!(err.acceptance_state, AcceptanceState::ConfirmedNotAccepted);
+    assert!(err.retryable);
+    assert_eq!(
+        err.reported_usage
+            .as_ref()
+            .and_then(|u| u.get("totalTokens")),
+        Some(&json!(0))
+    );
+    assert_eq!(
+        err.reported_usage
+            .as_ref()
+            .and_then(|u| u.get("usageKnown")),
+        Some(&json!(true))
+    );
+
+    // 429 with non-zero, incomplete, zero-but-incomplete, conflicting, or secret-bearing bodies.
+    let cases = [
+        (
+            r#"{"usage":{"prompt_tokens":900,"completion_tokens":100,"total_tokens":1000}}"#,
+            Some(1000u64),
+        ),
+        (
+            r#"{"usage":{"total_tokens":87,"usageKnown":false,"usageComplete":false}}"#,
+            Some(87u64),
+        ),
+        (
+            r#"{"usage":{"total_tokens":0,"usageComplete":false}}"#,
+            None,
+        ),
+        (
+            r#"{"usage":{"prompt_tokens":80,"completion_tokens":20,"total_tokens":-5,"cached_tokens":75,"cachedPromptTokens":120}}"#,
+            Some(140u64),
+        ),
+    ];
+    for (body, expected_floor) in cases {
+        let srv = StubServer::spawn(vec![StubAction::Response {
+            raw: http_response("429 Too Many Requests", "Retry-After: 0\r\n", body),
+        }]);
+        let err = execute_checked_http_post(
+            srv.addr,
+            "/v1/plan",
+            None,
+            Some("k-429-case"),
+            b"{}",
+            Duration::from_secs(2),
+            5_000,
+            || {},
+        )
+        .expect_err("expected 429");
+        srv.join();
+        assert_eq!(
+            err.acceptance_state,
+            AcceptanceState::Unknown,
+            "body={body}"
+        );
+        assert_eq!(err.usage_state, UsageState::Unknown, "body={body}");
+        assert!(!err.retryable, "body={body}");
+        let reported = err.reported_usage.expect("reported_usage required");
+        assert_eq!(reported["usageKnown"], json!(false));
+        assert_eq!(reported["usageComplete"], json!(false));
+        assert_eq!(reported["partialKnownFloor"].as_u64(), expected_floor);
+    }
+
+    // Secret-bearing 429 body with non-zero usage must not leak into summary, reported_usage, or JSON.
+    let secret_body = format!(
+        r#"{{"error":"bad {dynamic_key} {bearer_tok}","usage":{{"prompt_tokens":50,"completion_tokens":10,"total_tokens":60}}}}"#
+    );
+    let srv_sec = StubServer::spawn(vec![StubAction::Response {
+        raw: http_response("429 Too Many Requests", "", &secret_body),
+    }]);
+    let err = execute_checked_http_post(
+        srv_sec.addr,
+        "/v1/plan",
+        None,
+        Some("k-429-sec"),
+        b"{}",
+        Duration::from_secs(2),
+        5_000,
+        || {},
+    )
+    .expect_err("expected 429");
+    srv_sec.join();
+    let encoded = serde_json::to_string(&err).expect("serialize diag");
+    assert!(!err.summary.contains(&dynamic_key));
+    assert!(!encoded.contains(&dynamic_key));
+    assert!(!encoded.contains("tok_429_hidden_xyz"));
+    assert_eq!(err.usage_state, UsageState::Unknown);
+    assert!(!err.retryable);
 }

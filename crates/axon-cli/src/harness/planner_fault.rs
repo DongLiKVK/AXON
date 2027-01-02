@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use axon_security::l0_redact::{OutboundSecretPolicy, scan_outbound_text};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -193,6 +193,8 @@ pub struct PlannerFaultDiagnostic {
     pub summary: String,
     pub original_failure_reason: Option<String>,
     pub retry_stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_usage: Option<Value>,
     pub reconciliation: ReconciliationIdentity,
 }
 
@@ -449,6 +451,7 @@ pub fn classify_http_status(
         summary,
         original_failure_reason: None,
         retry_stop_reason: None,
+        reported_usage: None,
         reconciliation: ReconciliationIdentity::default(),
     }
 }
@@ -486,6 +489,7 @@ pub fn classify_transport_io(
             summary: summary.to_string(),
             original_failure_reason: None,
             retry_stop_reason: None,
+            reported_usage: None,
             reconciliation: ReconciliationIdentity::default(),
         };
     }
@@ -514,6 +518,7 @@ pub fn classify_transport_io(
         summary: summary.to_string(),
         original_failure_reason: None,
         retry_stop_reason: None,
+        reported_usage: None,
         reconciliation: ReconciliationIdentity::default(),
     }
 }
@@ -537,6 +542,7 @@ pub fn classify_invalid_response(
         summary: format!("invalid planner response: {safe_detail}"),
         original_failure_reason: None,
         retry_stop_reason: None,
+        reported_usage: None,
         reconciliation: ReconciliationIdentity::default(),
     }
 }
@@ -556,6 +562,7 @@ pub fn classify_empty_plan(accepted_usage: UsageState) -> PlannerFaultDiagnostic
         summary: "planner returned an empty plan with zero tasks".to_string(),
         original_failure_reason: None,
         retry_stop_reason: None,
+        reported_usage: None,
         reconciliation: ReconciliationIdentity::default(),
     }
 }
@@ -648,6 +655,7 @@ fn preflight_error(summary: &str, recon: ReconciliationIdentity) -> PlannerFault
         summary: summary.to_string(),
         original_failure_reason: None,
         retry_stop_reason: None,
+        reported_usage: None,
         reconciliation: recon,
     }
 }
@@ -807,6 +815,181 @@ fn read_response_body(
     }
 }
 
+fn read_non_200_body(
+    reader: &mut BufReader<DeadlineReader>,
+    headers: &ParsedHeaders,
+) -> Option<Vec<u8>> {
+    if headers.chunked || headers.content_length.is_some() {
+        return read_response_body(reader, headers).ok();
+    }
+    let mut buf = Vec::new();
+    let limit = (MAX_BODY_BYTES as u64).saturating_add(1);
+    reader.by_ref().take(limit).read_to_end(&mut buf).ok()?;
+    (buf.len() <= MAX_BODY_BYTES).then_some(buf)
+}
+
+fn collect_u64_aliases_strict(candidates: &[Option<&Value>]) -> (Option<u64>, bool) {
+    let mut max_seen: Option<u64> = None;
+    let mut conflict = false;
+    for candidate in candidates.iter().copied().flatten() {
+        if candidate.is_null() {
+            continue;
+        }
+        if let Some(val) = candidate.as_u64() {
+            if max_seen.is_some_and(|prev| prev != val) {
+                conflict = true;
+            }
+            max_seen = Some(max_seen.map_or(val, |prev| prev.max(val)));
+        } else {
+            conflict = true;
+        }
+    }
+    (max_seen, conflict)
+}
+
+fn collect_bool_aliases_strict(candidates: &[Option<&Value>]) -> (Option<bool>, bool) {
+    let mut seen: Option<bool> = None;
+    let mut conflict = false;
+    for candidate in candidates.iter().copied().flatten() {
+        if candidate.is_null() {
+            continue;
+        }
+        if let Some(val) = candidate.as_bool() {
+            if seen.is_some_and(|prev| prev != val) {
+                conflict = true;
+                seen = Some(false);
+            } else if seen.is_none() {
+                seen = Some(val);
+            }
+        } else {
+            conflict = true;
+        }
+    }
+    (seen, conflict)
+}
+
+fn force_unknown_non_200(diag: &mut PlannerFaultDiagnostic, reported: Value) {
+    diag.acceptance_state = AcceptanceState::Unknown;
+    diag.usage_state = UsageState::Unknown;
+    diag.retryable = false;
+    diag.recommended_action = RecommendedAction::Reconcile;
+    diag.summary = format!(
+        "planner returned HTTP {} with non-zero, incomplete, or conflicting usage",
+        diag.http_status.unwrap_or(0)
+    );
+    diag.reported_usage = Some(reported);
+}
+
+fn apply_non_200_usage(diag: &mut PlannerFaultDiagnostic, body: Option<&[u8]>) {
+    let Some(bytes) = body else {
+        return;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
+        return;
+    };
+    let Some(raw_usage) = val.get("usage").filter(|u| !u.is_null()) else {
+        return;
+    };
+    let Some(obj) = raw_usage.as_object() else {
+        force_unknown_non_200(
+            diag,
+            json!({"usageKnown": false, "usageComplete": false, "usageConflict": true, "costKnown": false}),
+        );
+        return;
+    };
+    let bad_details = ["prompt_tokens_details", "promptTokensDetails"]
+        .iter()
+        .any(|k| obj.get(*k).is_some_and(|v| !v.is_null() && !v.is_object()));
+    let d_snake = obj
+        .get("prompt_tokens_details")
+        .and_then(Value::as_object)
+        .and_then(|d| d.get("cached_tokens"));
+    let d_camel = obj
+        .get("promptTokensDetails")
+        .and_then(Value::as_object)
+        .and_then(|d| d.get("cachedTokens"));
+    let (prompt, c_p) =
+        collect_u64_aliases_strict(&[obj.get("promptTokens"), obj.get("prompt_tokens")]);
+    let (completion, c_c) =
+        collect_u64_aliases_strict(&[obj.get("completionTokens"), obj.get("completion_tokens")]);
+    let (total, c_t) =
+        collect_u64_aliases_strict(&[obj.get("totalTokens"), obj.get("total_tokens")]);
+    let (cached, c_ca) = collect_u64_aliases_strict(&[
+        obj.get("cachedPromptTokens"),
+        obj.get("cached_prompt_tokens"),
+        obj.get("cachedTokens"),
+        obj.get("cached_tokens"),
+        d_snake,
+        d_camel,
+    ]);
+    let (partial_floor, c_pf) =
+        collect_u64_aliases_strict(&[obj.get("partialKnownFloor"), obj.get("partial_known_floor")]);
+    let (known, c_k) =
+        collect_bool_aliases_strict(&[obj.get("usageKnown"), obj.get("usage_known")]);
+    let (complete, c_co) =
+        collect_bool_aliases_strict(&[obj.get("usageComplete"), obj.get("usage_complete")]);
+    let prior_conflict = obj
+        .get("usageConflict")
+        .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
+    let cross_flag = matches!(
+        (known, complete),
+        (Some(true), Some(false)) | (Some(false), Some(true))
+    );
+    let any_conflict = bad_details
+        || c_p
+        || c_c
+        || c_t
+        || c_ca
+        || c_pf
+        || c_k
+        || c_co
+        || prior_conflict
+        || cross_flag;
+    let sum_pc = prompt.zip(completion).map(|(p, c)| p.saturating_add(c));
+    let sum_cc = cached.zip(completion).map(|(cp, c)| cp.saturating_add(c));
+    let floor = [
+        total,
+        sum_pc,
+        sum_cc,
+        prompt,
+        completion,
+        cached,
+        partial_floor,
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(0);
+    let is_confirmed_zero = !any_conflict
+        && known != Some(false)
+        && complete != Some(false)
+        && floor == 0
+        && (total == Some(0) || (prompt == Some(0) && completion == Some(0)));
+    if is_confirmed_zero {
+        diag.reported_usage = Some(json!({
+            "promptTokens": prompt.unwrap_or(0),
+            "completionTokens": completion.unwrap_or(0),
+            "totalTokens": 0,
+            "usageKnown": true,
+            "costKnown": false
+        }));
+        return;
+    }
+    let mut map = serde_json::Map::new();
+    map.insert("promptTokens".into(), json!(prompt));
+    map.insert("cachedPromptTokens".into(), json!(cached));
+    map.insert("completionTokens".into(), json!(completion));
+    map.insert("totalTokens".into(), json!(total));
+    if floor > 0 {
+        map.insert("partialKnownFloor".into(), json!(floor));
+    }
+    map.insert("usageKnown".into(), json!(false));
+    map.insert("usageComplete".into(), json!(false));
+    map.insert("usageConflict".into(), json!(true));
+    map.insert("costKnown".into(), json!(false));
+    force_unknown_non_200(diag, Value::Object(map));
+}
+
 fn connect_and_send(
     addr: SocketAddr,
     req_head: &str,
@@ -860,12 +1043,14 @@ pub fn execute_checked_http_post(
     let req_head = build_http_request(addr, path, auth_header, idempotency_key, body.len())
         .map_err(|msg| preflight_error(msg, recon.clone()))?;
     let deadline = Instant::now() + timeout;
-    let stream = connect_and_send(addr, &req_head, body, timeout, deadline, on_sent)
-        .map_err(|(stage, sent, timed_out)| {
+    let stream = connect_and_send(addr, &req_head, body, timeout, deadline, on_sent).map_err(
+        |(stage, sent, timed_out)| {
             classify_transport_io(stage, sent, timed_out).with_reconciliation(recon.clone())
-        })?;
+        },
+    )?;
 
-    let mut reader = BufReader::new(DeadlineReader { stream, deadline }).take(MAX_HEADER_BYTES as u64);
+    let mut reader =
+        BufReader::new(DeadlineReader { stream, deadline }).take(MAX_HEADER_BYTES as u64);
     let mut status_line = String::new();
     let status_len = reader.read_line(&mut status_line).map_err(|e| {
         classify_transport_io(FailureStage::AwaitResponse, true, is_io_timeout(&e))
@@ -886,8 +1071,27 @@ pub fn execute_checked_http_post(
 
     let header_result = read_headers(&mut reader, status_len, max_retry_after_ms);
     if status != 200 {
-        let retry_after_ms = header_result.ok().and_then(|h| h.retry_after_ms);
-        return Err(classify_http_status(status, retry_after_ms, false).with_reconciliation(recon));
+        let diag = match header_result {
+            Ok(headers) => {
+                let mut diag = classify_http_status(status, headers.retry_after_ms, false)
+                    .with_reconciliation(recon);
+                let mut inner = reader.into_inner();
+                let resp_body = read_non_200_body(&mut inner, &headers);
+                apply_non_200_usage(&mut diag, resp_body.as_deref());
+                diag
+            }
+            Err(_) => {
+                let mut diag = classify_http_status(status, None, false).with_reconciliation(recon);
+                diag.acceptance_state = AcceptanceState::Unknown;
+                diag.usage_state = UsageState::Unknown;
+                diag.retryable = false;
+                diag.recommended_action = RecommendedAction::Reconcile;
+                diag.summary =
+                    format!("planner returned HTTP {status} with incomplete or malformed headers");
+                diag
+            }
+        };
+        return Err(diag);
     }
 
     let headers = header_result.map_err(|(timed_out, detail)| {
@@ -900,14 +1104,17 @@ pub fn execute_checked_http_post(
         }
     })?;
     let mut inner = reader.into_inner();
-    let resp_body = read_response_body(&mut inner, &headers).map_err(|(io_timeout, detail)| {
-        match io_timeout {
-            Some(is_timeout) => classify_transport_io(FailureStage::AwaitResponse, true, is_timeout)
-                .with_reconciliation(recon.clone()),
-            None => classify_invalid_response(detail, UsageState::Unknown)
-                .with_reconciliation(recon.clone()),
-        }
-    })?;
+    let resp_body =
+        read_response_body(&mut inner, &headers).map_err(
+            |(io_timeout, detail)| match io_timeout {
+                Some(is_timeout) => {
+                    classify_transport_io(FailureStage::AwaitResponse, true, is_timeout)
+                        .with_reconciliation(recon.clone())
+                }
+                None => classify_invalid_response(detail, UsageState::Unknown)
+                    .with_reconciliation(recon.clone()),
+            },
+        )?;
     serde_json::from_slice::<Value>(&resp_body).map_err(|_| {
         classify_invalid_response("malformed_json", UsageState::Unknown).with_reconciliation(recon)
     })

@@ -133,6 +133,8 @@ pub struct UsageSample {
     pub total_tokens: Option<u64>,
     pub usage_known: bool,
     pub partial_known_floor: Option<u64>,
+    #[serde(default)]
+    pub field_conflict: bool,
 }
 
 /// Request to atomically reserve token allowance before issuing a provider call.
@@ -639,56 +641,158 @@ pub fn evaluate_usage_sample(sample: &UsageSample) -> (u64, bool) {
         (Some(t), Some(pf)) if pf > t
     );
 
-    if !sample.usage_known || cached_conflict || total_conflict {
+    if sample.field_conflict || !sample.usage_known || cached_conflict || total_conflict {
         return (floor, false);
     }
     let has_complete_count = sample.total_tokens.is_some() || sum_pc.is_some();
     (floor, has_complete_count)
 }
 
+fn collect_u64_aliases(candidates: &[Option<&Value>]) -> (Option<u64>, bool) {
+    let mut max_seen: Option<u64> = None;
+    let mut has_conflict = false;
+    for candidate in candidates.iter().copied().flatten() {
+        if candidate.is_null() {
+            continue;
+        }
+        match candidate.as_u64() {
+            Some(n) => {
+                if let Some(prev) = max_seen {
+                    if prev != n {
+                        has_conflict = true;
+                    }
+                    max_seen = Some(prev.max(n));
+                } else {
+                    max_seen = Some(n);
+                }
+            }
+            None => has_conflict = true,
+        }
+    }
+    (max_seen, has_conflict)
+}
+
+fn collect_bool_aliases(candidates: &[Option<&Value>]) -> (Option<bool>, bool) {
+    let mut seen: Option<bool> = None;
+    let mut has_conflict = false;
+    for candidate in candidates.iter().copied().flatten() {
+        if candidate.is_null() {
+            continue;
+        }
+        match candidate.as_bool() {
+            Some(b) => match seen {
+                Some(prev) if prev != b => {
+                    has_conflict = true;
+                    seen = Some(false);
+                }
+                None => seen = Some(b),
+                _ => {}
+            },
+            None => has_conflict = true,
+        }
+    }
+    (seen, has_conflict)
+}
+
+fn extract_nested_cached<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    container: &str,
+    field: &str,
+    field_conflict: &mut bool,
+) -> Option<&'a Value> {
+    match obj.get(container) {
+        Some(d) if d.is_object() => d.get(field),
+        Some(Value::Null) | None => None,
+        Some(_) => {
+            *field_conflict = true;
+            None
+        }
+    }
+}
+
 /// Extract a [`UsageSample`] from a receipt or raw usage JSON object (camelCase or snake_case).
 pub fn usage_sample_from_value(v: &Value) -> UsageSample {
-    let usage = v.get("usage").filter(|u| u.is_object()).unwrap_or(v);
+    let usage = match v.get("usage") {
+        Some(u) if u.is_object() => u,
+        Some(Value::Null) => {
+            return UsageSample {
+                usage_known: false,
+                ..Default::default()
+            };
+        }
+        Some(_) => {
+            return UsageSample {
+                usage_known: false,
+                field_conflict: true,
+                ..Default::default()
+            };
+        }
+        None => v,
+    };
     let Some(obj) = usage.as_object() else {
         return UsageSample {
             usage_known: false,
+            field_conflict: !usage.is_null(),
             ..Default::default()
         };
     };
 
-    let get_u64 = |camel: &str, snake: &str| {
-        obj.get(camel)
-            .or_else(|| obj.get(snake))
-            .and_then(Value::as_u64)
-    };
-    let prompt_tokens = get_u64("promptTokens", "prompt_tokens");
-    let cached_prompt_tokens = get_u64("cachedPromptTokens", "cached_prompt_tokens")
-        .or_else(|| get_u64("cachedTokens", "cached_tokens"))
-        .or_else(|| {
-            obj.get("prompt_tokens_details")
-                .and_then(|d| d.get("cached_tokens"))
-                .or_else(|| {
-                    obj.get("promptTokensDetails")
-                        .and_then(|d| d.get("cachedTokens"))
-                })
-                .and_then(Value::as_u64)
-        });
-    let completion_tokens = get_u64("completionTokens", "completion_tokens");
-    let total_tokens = get_u64("totalTokens", "total_tokens");
-    let partial_known_floor = get_u64("partialKnownFloor", "partial_known_floor");
+    let mut field_conflict = false;
+    let snake_details = extract_nested_cached(
+        obj,
+        "prompt_tokens_details",
+        "cached_tokens",
+        &mut field_conflict,
+    );
+    let camel_details = extract_nested_cached(
+        obj,
+        "promptTokensDetails",
+        "cachedTokens",
+        &mut field_conflict,
+    );
 
-    let explicit_known = obj
-        .get("usageKnown")
-        .or_else(|| obj.get("usage_known"))
-        .and_then(Value::as_bool);
-    let explicit_complete = obj
-        .get("usageComplete")
-        .or_else(|| obj.get("usage_complete"))
-        .and_then(Value::as_bool);
-    let usage_known = if explicit_known == Some(false) || explicit_complete == Some(false) {
+    let (prompt_tokens, p_conf) =
+        collect_u64_aliases(&[obj.get("promptTokens"), obj.get("prompt_tokens")]);
+    let (cached_prompt_tokens, ca_conf) = collect_u64_aliases(&[
+        obj.get("cachedPromptTokens"),
+        obj.get("cached_prompt_tokens"),
+        obj.get("cachedTokens"),
+        obj.get("cached_tokens"),
+        snake_details,
+        camel_details,
+    ]);
+    let (completion_tokens, c_conf) =
+        collect_u64_aliases(&[obj.get("completionTokens"), obj.get("completion_tokens")]);
+    let (total_tokens, t_conf) =
+        collect_u64_aliases(&[obj.get("totalTokens"), obj.get("total_tokens")]);
+    let (partial_known_floor, pf_conf) =
+        collect_u64_aliases(&[obj.get("partialKnownFloor"), obj.get("partial_known_floor")]);
+    let (known, k_conf) = collect_bool_aliases(&[obj.get("usageKnown"), obj.get("usage_known")]);
+    let (complete, co_conf) =
+        collect_bool_aliases(&[obj.get("usageComplete"), obj.get("usage_complete")]);
+    let prior_conflict = match obj.get("usageConflict") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Null) | None => false,
+        Some(_) => true,
+    };
+    let cross_flag_conflict = matches!(
+        (known, complete),
+        (Some(true), Some(false)) | (Some(false), Some(true))
+    );
+    field_conflict = field_conflict
+        || p_conf
+        || c_conf
+        || t_conf
+        || ca_conf
+        || pf_conf
+        || k_conf
+        || co_conf
+        || prior_conflict
+        || cross_flag_conflict;
+    let usage_known = if field_conflict || known == Some(false) || complete == Some(false) {
         false
     } else {
-        explicit_known.or(explicit_complete).unwrap_or_else(|| {
+        known.or(complete).unwrap_or_else(|| {
             total_tokens.is_some() || (prompt_tokens.is_some() && completion_tokens.is_some())
         })
     };
@@ -700,7 +804,44 @@ pub fn usage_sample_from_value(v: &Value) -> UsageSample {
         total_tokens,
         usage_known,
         partial_known_floor,
+        field_conflict,
     }
+}
+
+/// Strictly parse and canonicalize a raw usage JSON value without hiding conflicts or floors.
+pub fn sanitize_strict_usage_value(raw_usage: &Value) -> Value {
+    let sample = usage_sample_from_value(raw_usage);
+    let (floor, is_complete) = evaluate_usage_sample(&sample);
+    let mut out = serde_json::json!({
+        "promptTokens": sample.prompt_tokens,
+        "cachedPromptTokens": sample.cached_prompt_tokens,
+        "completionTokens": sample.completion_tokens,
+        "totalTokens": sample.total_tokens,
+        "usageKnown": !sample.field_conflict && is_complete,
+        "costKnown": false,
+    });
+    if sample.field_conflict || !is_complete {
+        out["usageKnown"] = Value::Bool(false);
+        out["usageComplete"] = Value::Bool(false);
+        if sample.field_conflict {
+            out["usageConflict"] = Value::Bool(true);
+        }
+        if floor > 0 {
+            out["partialKnownFloor"] = serde_json::json!(floor);
+        }
+    } else if let Some(obj) = raw_usage
+        .get("usage")
+        .filter(|u| u.is_object())
+        .unwrap_or(raw_usage)
+        .as_object()
+    {
+        let (complete_flag, c_conf) =
+            collect_bool_aliases(&[obj.get("usageComplete"), obj.get("usage_complete")]);
+        if !c_conf && let Some(flag) = complete_flag {
+            out["usageComplete"] = Value::Bool(flag);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

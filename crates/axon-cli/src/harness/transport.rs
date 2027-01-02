@@ -101,7 +101,9 @@ pub(super) fn complete_with_options(
     ) {
         Ok(data) => data,
         Err(diag) => {
-            let usage = if diag.usage_state == super::planner_fault::UsageState::ZeroConfirmed {
+            let usage = if let Some(reported) = diag.reported_usage.clone() {
+                reported
+            } else if diag.usage_state == super::planner_fault::UsageState::ZeroConfirmed {
                 json!({
                     "promptTokens": 0,
                     "completionTokens": 0,
@@ -164,40 +166,7 @@ pub(super) fn completion_text(data: &Value) -> Result<Value, String> {
 }
 
 fn completion_usage(data: &Value) -> Value {
-    let usage = &data["usage"];
-    let prompt = usage["prompt_tokens"].as_u64();
-    let cached = usage["prompt_tokens_details"]["cached_tokens"]
-        .as_u64()
-        .or_else(|| usage["promptTokensDetails"]["cachedTokens"].as_u64())
-        .or_else(|| usage["cached_tokens"].as_u64())
-        .or_else(|| usage["cachedPromptTokens"].as_u64())
-        .or_else(|| usage["cachedTokens"].as_u64());
-    let completion = usage["completion_tokens"].as_u64();
-    let total = usage["total_tokens"].as_u64();
-    let explicit_known = usage["usageKnown"]
-        .as_bool()
-        .or_else(|| usage["usage_known"].as_bool());
-    let explicit_complete = usage["usageComplete"]
-        .as_bool()
-        .or_else(|| usage["usage_complete"].as_bool());
-    let has_counts = total.is_some() || (prompt.is_some() && completion.is_some());
-    let known = if explicit_known == Some(false) || explicit_complete == Some(false) {
-        false
-    } else {
-        explicit_known.or(explicit_complete).unwrap_or(has_counts)
-    };
-    let mut out = json!({
-        "promptTokens": prompt,
-        "cachedPromptTokens": cached,
-        "completionTokens": completion,
-        "totalTokens": total,
-        "usageKnown": known,
-        "costKnown": false
-    });
-    if let Some(complete) = explicit_complete {
-        out["usageComplete"] = json!(complete);
-    }
-    out
+    super::phase_budget::sanitize_strict_usage_value(&data["usage"])
 }
 
 // A per-read socket timeout alone lets a slow trickle pin a slot indefinitely.

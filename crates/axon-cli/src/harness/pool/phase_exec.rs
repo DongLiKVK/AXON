@@ -18,8 +18,12 @@ fn hash_binding_path(
         Ok(bytes) => {
             digest_buf.push(0);
             digest_buf.extend_from_slice(
-                format!("{tag}:{norm}:{}:{}", bytes.len(), axon_core::sha256_hex(&bytes))
-                    .as_bytes(),
+                format!(
+                    "{tag}:{norm}:{}:{}",
+                    bytes.len(),
+                    axon_core::sha256_hex(&bytes)
+                )
+                .as_bytes(),
             );
             Ok(())
         }
@@ -66,7 +70,11 @@ pub(super) fn build_phase_binding(
         digest_buf.push(0);
         match crate::harness::scan::scan(root, query, files) {
             Ok(snippets) => digest_buf.extend_from_slice(
-                format!("QUERY:{query}:{}", axon_core::sha256_hex(snippets.as_bytes())).as_bytes(),
+                format!(
+                    "QUERY:{query}:{}",
+                    axon_core::sha256_hex(snippets.as_bytes())
+                )
+                .as_bytes(),
             ),
             Err(_) => digest_buf.extend_from_slice(format!("QUERY_ERR:{query}").as_bytes()),
         }
@@ -128,6 +136,7 @@ pub(super) fn recovery_block_report(
         original_failure_reason: Some(summary),
         retry_stop_reason: Some("recovery_blocked".to_owned()),
         reconciliation: recon.clone(),
+        reported_usage: None,
     };
     json!({
         "status": "stopped",
@@ -171,7 +180,11 @@ pub(super) fn persist_phase_receipt(
         if let Some(files) = rec.get("changedFiles").and_then(Value::as_array) {
             for f in files.iter().filter_map(Value::as_str) {
                 if !wt.is_empty() {
-                    completed_writes.push(format!("{wt}::{f}"));
+                    let entry = match std::fs::read(Path::new(wt).join(f)) {
+                        Ok(bytes) => format!("{wt}::{f}::{}", axon_core::sha256_hex(&bytes)),
+                        Err(_) => format!("{wt}::{f}"),
+                    };
+                    completed_writes.push(entry);
                 } else {
                     completed_writes.push(f.to_owned());
                 }
@@ -180,7 +193,9 @@ pub(super) fn persist_phase_receipt(
     }
     let effective_recon = report
         .get("reconciliation")
-        .and_then(|v| serde_json::from_value::<planner_fault::ReconciliationIdentity>(v.clone()).ok())
+        .and_then(|v| {
+            serde_json::from_value::<planner_fault::ReconciliationIdentity>(v.clone()).ok()
+        })
         .unwrap_or_else(|| recon.clone());
     let rec = PersistedPhaseReceipt {
         schema_version: phase_recovery::SCHEMA_VERSION,
@@ -306,6 +321,7 @@ pub(super) fn extract_planner_fault(
         original_failure_reason: None,
         retry_stop_reason: None,
         reconciliation: r,
+        reported_usage: None,
     }
 }
 
@@ -340,6 +356,7 @@ pub(super) fn budget_block_report(
         original_failure_reason: Some(last_orig.unwrap_or(block.reason_code.as_str()).to_owned()),
         retry_stop_reason: Some(stop_reason.as_str().to_owned()),
         reconciliation: recon,
+        reported_usage: None,
     };
     planner_failure_report(goal, ledger, diag, Value::Null, Value::Null, None)
 }
@@ -636,7 +653,9 @@ pub(super) struct JournalCtx {
     pub(super) binding: phase_recovery::PhaseBinding,
 }
 
-fn check_saved_writer_worktrees(saved: &phase_recovery::PersistedPhaseReceipt) -> Result<(), String> {
+fn check_saved_writer_worktrees(
+    saved: &phase_recovery::PersistedPhaseReceipt,
+) -> Result<(), String> {
     if saved.completed_writes.is_empty() {
         return Ok(());
     }
@@ -652,6 +671,23 @@ fn check_saved_writer_worktrees(saved: &phase_recovery::PersistedPhaseReceipt) -
             && !Path::new(wt).is_dir()
         {
             return Err("saved writer worktree is missing on disk".to_owned());
+        }
+    }
+    for entry in &saved.completed_writes {
+        let mut parts = entry.splitn(3, "::");
+        let (Some(wt), Some(file), Some(expected_sha)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if wt.is_empty() || file.is_empty() || expected_sha.len() != 64 {
+            continue;
+        }
+        let target = Path::new(wt).join(file);
+        match std::fs::read(&target) {
+            Ok(bytes) if axon_core::sha256_hex(&bytes) == expected_sha => {}
+            _ => {
+                return Err("saved writer candidate file changed or missing on disk".to_owned());
+            }
         }
     }
     Ok(())
