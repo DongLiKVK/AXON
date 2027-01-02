@@ -193,10 +193,18 @@ impl NativePool {
         let port = slot.port;
         let model = slot.model.clone();
         let thread_model = model.clone();
+        let max_tokens = hints.max_output_tokens.or(hints.remaining_tokens);
+        let idempotency_key = hints.idempotency_key.clone();
         let handle = thread::Builder::new()
             .name(format!("axon-native-{port}"))
             .spawn(move || {
-                let data = super::transport::complete(port, &thread_model, &prompt)?;
+                let data = super::transport::complete_with_options(
+                    port,
+                    &thread_model,
+                    &prompt,
+                    max_tokens,
+                    idempotency_key.as_deref(),
+                )?;
                 if data["status"] == "failed" {
                     return Ok(data);
                 }

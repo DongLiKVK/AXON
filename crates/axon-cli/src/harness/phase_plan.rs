@@ -194,6 +194,15 @@ pub(in crate::harness) fn parse_generated_plan_with_mode(
     if plan.stop_conditions.is_empty() && !goal.stop_conditions.is_empty() {
         plan.stop_conditions = goal.stop_conditions.clone();
     }
+    if plan.phase_id.is_none() {
+        plan.phase_id = goal.phase_id.clone();
+    }
+    if goal.require_hard_token_cap {
+        plan.require_hard_token_cap = true;
+    }
+    if plan.retry_deadline_ms.is_none() {
+        plan.retry_deadline_ms = goal.retry_deadline_ms;
+    }
     if let Some(goal_max) = goal.max_total_tokens {
         if plan.max_total_tokens.is_some_and(|p| p > goal_max) {
             return Err("planner exceeded the requested maxTotalTokens limit".into());
@@ -357,6 +366,28 @@ fn validate_goal_fields(goal: &PhaseGoal) -> Result<()> {
     if goal.max_total_tokens == Some(0) {
         return Err("maxTotalTokens must be >= 1".into());
     }
+    validate_reliability_fields(goal.phase_id.as_deref(), goal.retry_deadline_ms)?;
+    Ok(())
+}
+
+fn validate_reliability_fields(
+    phase_id: Option<&str>,
+    retry_deadline_ms: Option<u64>,
+) -> Result<()> {
+    if let Some(id) = phase_id
+        && (id.is_empty()
+            || id.len() > 80
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    {
+        return Err("phaseId must be 1 to 80 ASCII [A-Za-z0-9_-] characters".into());
+    }
+    if let Some(ms) = retry_deadline_ms
+        && !(1..=600_000).contains(&ms)
+    {
+        return Err("retryDeadlineMs must be from 1 to 600000".into());
+    }
     Ok(())
 }
 
@@ -442,6 +473,7 @@ pub(super) fn validate_plan_with_mode(
     if plan.max_total_tokens == Some(0) {
         return Err("maxTotalTokens must be >= 1".into());
     }
+    validate_reliability_fields(plan.phase_id.as_deref(), plan.retry_deadline_ms)?;
 
     let mut ids = HashMap::with_capacity(plan.tasks.len());
     for (index, task) in plan.tasks.iter().enumerate() {

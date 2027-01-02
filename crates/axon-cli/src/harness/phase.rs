@@ -69,6 +69,12 @@ pub(super) struct PhasePlan {
     pub(super) stop_conditions: Vec<String>,
     #[serde(default)]
     pub(super) max_total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) phase_id: Option<String>,
+    #[serde(default)]
+    pub(super) require_hard_token_cap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) retry_deadline_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -127,12 +133,20 @@ pub(super) struct PhaseGoal {
     pub(super) stop_conditions: Vec<String>,
     #[serde(default)]
     pub(super) max_total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) phase_id: Option<String>,
+    #[serde(default)]
+    pub(super) require_hard_token_cap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) retry_deadline_ms: Option<u64>,
 }
 
-/// Optional exclusion hints forwarded to the dispatcher for heterogeneous review scheduling.
+/// Optional exclusion and budget hints forwarded to the dispatcher.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct DispatchHints {
     pub(super) remaining_tokens: Option<u64>,
+    pub(super) max_output_tokens: Option<u64>,
+    pub(super) idempotency_key: Option<String>,
     pub(super) exclude_slots: Vec<String>,
     pub(super) exclude_models: Vec<String>,
     pub(super) exclude_families: Vec<String>,
@@ -288,10 +302,12 @@ pub(super) struct PhaseReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_total_tokens: Option<u64>,
     #[serde(default)]
-    total_tokens_used: u64,
+    pub(super) total_tokens_used: u64,
     usage_complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     termination_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget: Option<super::phase_budget::BudgetSnapshot>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     independent_review_degraded: bool,
     plan: Vec<TaskPlanSummary>,
@@ -319,8 +335,7 @@ struct PhaseRunCtx<'a> {
 struct PhaseRunState {
     outcomes: Vec<Option<TaskOutcome>>,
     provenances: Vec<Option<TaskProvenance>>,
-    total_tokens_used: u64,
-    usage_complete: bool,
+    ledger: super::phase_budget::PhaseBudgetLedger,
     termination_reason: Option<&'static str>,
     any_review_degraded: bool,
 }
@@ -328,9 +343,9 @@ struct PhaseRunState {
 impl PhaseRunState {
     fn budget_stop(&self, limit: Option<u64>) -> Option<&'static str> {
         let cap = limit?;
-        if self.total_tokens_used >= cap {
+        if self.ledger.known_spent_floor() >= cap {
             Some("budget_token_limit_exceeded")
-        } else if !self.usage_complete {
+        } else if !self.ledger.is_usage_complete() {
             Some("budget_usage_unknown")
         } else {
             None
@@ -410,6 +425,63 @@ pub(super) fn run_metered_phase(
     native_writer: bool,
     raw_plan: Value,
     planner_tokens: Option<u64>,
+    execute: impl FnMut(
+        &PhaseTask,
+        u8,
+        &str,
+        &DispatchHints,
+    ) -> std::result::Result<Value, AttemptError>,
+) -> Result<PhaseReport> {
+    let cap = raw_plan.get("maxTotalTokens").and_then(Value::as_u64);
+    let require_hard = raw_plan
+        .get("requireHardTokenCap")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ledger = super::phase_budget::PhaseBudgetLedger::new(
+        cap,
+        require_hard,
+        super::phase_budget::BudgetEnforcementCapability::native_openai_loopback(),
+    );
+    match planner_tokens {
+        Some(0) => {}
+        Some(n) => {
+            ledger.settle(
+                "planner",
+                super::phase_budget::BudgetStage::Planner,
+                super::phase_budget::UsageSample {
+                    total_tokens: Some(n),
+                    usage_known: true,
+                    ..Default::default()
+                },
+            );
+        }
+        None => {
+            ledger.settle(
+                "planner",
+                super::phase_budget::BudgetStage::Planner,
+                super::phase_budget::UsageSample {
+                    usage_known: false,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    run_metered_phase_with_ledger(
+        root,
+        writer_enabled,
+        native_writer,
+        raw_plan,
+        &ledger,
+        execute,
+    )
+}
+
+pub(super) fn run_metered_phase_with_ledger(
+    root: &Path,
+    writer_enabled: bool,
+    native_writer: bool,
+    raw_plan: Value,
+    ledger: &super::phase_budget::PhaseBudgetLedger,
     mut execute: impl FnMut(
         &PhaseTask,
         u8,
@@ -422,8 +494,7 @@ pub(super) fn run_metered_phase(
     let mut state = PhaseRunState {
         outcomes: vec![None; validated.plan.tasks.len()],
         provenances: vec![None; validated.plan.tasks.len()],
-        total_tokens_used: planner_tokens.unwrap_or_default(),
-        usage_complete: planner_tokens.is_some(),
+        ledger: ledger.clone(),
         termination_reason: None,
         any_review_degraded: false,
     };
@@ -531,34 +602,68 @@ where
                 break;
             }
         };
+        let stage = if attempt > 1 {
+            super::phase_budget::BudgetStage::Retry
+        } else if !ctx.validated.review_targets[index].is_empty() {
+            super::phase_budget::BudgetStage::Review
+        } else {
+            super::phase_budget::BudgetStage::Execute
+        };
+        let call_id = format!("task:{}:attempt:{attempt}", task.task_id);
+        let est_in = super::phase_budget::PhaseBudgetLedger::estimate_input_tokens(&prompt);
+        let reservation = match state
+            .ledger
+            .try_reserve(super::phase_budget::ReserveRequest {
+                call_id: call_id.clone(),
+                stage,
+                estimated_input_tokens: est_in,
+                desired_output_cap: None,
+                min_output_tokens: 1,
+                explicit_reserve: None,
+            }) {
+            Ok(r) => r,
+            Err(block) => {
+                let reason = static_budget_reason(&block.reason_code);
+                state.termination_reason = Some(reason);
+                res.status = "stopped";
+                res.error = Some(reason.into());
+                break;
+            }
+        };
         hints.remaining_tokens = ctx
             .validated
             .plan
             .max_total_tokens
-            .map(|cap| cap.saturating_sub(state.total_tokens_used));
+            .map(|cap| cap.saturating_sub(state.ledger.known_spent_floor()));
+        hints.max_output_tokens = ctx
+            .validated
+            .plan
+            .max_total_tokens
+            .map(|_| reservation.max_output_tokens);
+        hints.idempotency_key = Some(call_id.clone());
         res.attempts = attempt;
         let outcome = execute(task, attempt, &prompt, &hints);
-        let tokens = outcome.as_ref().ok().and_then(extract_receipt_tokens);
-        if let Some(n) = tokens {
-            state.total_tokens_used = state.total_tokens_used.saturating_add(n);
-        } else {
-            // A multi-turn writer may know the cost of only its earlier calls.
-            if let Ok(receipt) = &outcome
-                && let Some(partial) = receipt["usage"]["totalTokens"].as_u64()
-            {
-                state.total_tokens_used = state.total_tokens_used.saturating_add(partial);
+        match &outcome {
+            Ok(receipt) => {
+                let sample = super::phase_budget::usage_sample_from_value(receipt);
+                state.ledger.settle(&call_id, stage, sample);
             }
-            state.usage_complete = false;
+            Err(AttemptError::Retryable(_)) => {
+                state.ledger.abort_reservation(&call_id, false);
+            }
+            Err(AttemptError::Fatal(_)) => {
+                state.ledger.abort_reservation(&call_id, true);
+            }
         }
         let done = apply_attempt_result(task, outcome, &mut res);
         if let Some(reason) = state.budget_stop(ctx.validated.plan.max_total_tokens)
             && (res.status != "completed"
-                || !state.usage_complete
+                || !state.ledger.is_usage_complete()
                 || ctx
                     .validated
                     .plan
                     .max_total_tokens
-                    .is_some_and(|l| state.total_tokens_used > l))
+                    .is_some_and(|l| state.ledger.known_spent_floor() > l))
         {
             state.termination_reason = Some(reason);
         }
@@ -567,6 +672,15 @@ where
         }
     }
     res
+}
+
+fn static_budget_reason(code: &str) -> &'static str {
+    match code {
+        "budget_hard_cap_unsupported" => "budget_hard_cap_unsupported",
+        "budget_usage_unknown" => "budget_usage_unknown",
+        "budget_insufficient_for_next_call" => "budget_insufficient_for_next_call",
+        _ => "budget_token_limit_exceeded",
+    }
 }
 
 fn apply_attempt_result(
@@ -710,15 +824,17 @@ fn build_phase_report(validated: ValidatedPlan, mut state: PhaseRunState) -> Res
             model: task.model.clone(),
         })
         .collect();
+    let snap = state.ledger.snapshot();
     Ok(PhaseReport {
         status,
         verified: false,
         cost_tier: "free_pool",
         stop_conditions: validated.plan.stop_conditions,
         max_total_tokens: validated.plan.max_total_tokens,
-        total_tokens_used: state.total_tokens_used,
-        usage_complete: state.usage_complete,
+        total_tokens_used: snap.known_spent_floor,
+        usage_complete: snap.usage_complete,
         termination_reason: state.termination_reason,
+        budget: Some(snap),
         independent_review_degraded: state.any_review_degraded,
         plan,
         tasks,

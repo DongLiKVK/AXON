@@ -1,6 +1,7 @@
 //! Small, allow-listed surface between the harness and the user-selected Axon pool.
 
 mod evidence;
+mod phase_exec;
 mod retention;
 
 pub(super) use evidence::apply_evidence_status;
@@ -381,6 +382,9 @@ impl Pool {
             args["model"] = json!(model);
             args["exactModel"] = json!(model);
         }
+        if let Some(max_out) = hints.max_output_tokens.filter(|n| *n > 0) {
+            args["maxTokens"] = json!(max_out.min(u32::MAX as u64));
+        }
         if writer {
             if let Some(remaining) = hints.remaining_tokens {
                 if health["exactModelLock"] != true {
@@ -471,13 +475,9 @@ impl Pool {
                     "{label} timed out while polling job `{job_id}`. The job may still be active. Poll axon_job_status with this jobId."
                 )));
             }
-            let receipt = self.poll_inner(job_id, true).map_err(|error| {
-                if self.native.is_some() {
-                    phase::AttemptError::Retryable(error)
-                } else {
-                    classify_phase_error(error)
-                }
-            })?;
+            let receipt = self
+                .poll_inner(job_id, true)
+                .map_err(classify_phase_error)?;
             let receipt: Value = serde_json::from_str(&receipt)
                 .map_err(|_| phase::AttemptError::Fatal("invalid job status receipt".into()))?;
             if !matches!(
@@ -513,61 +513,15 @@ impl Pool {
         serde_json::to_string(&report).map_err(|_| "cannot encode loop report".into())
     }
 
-    fn run_phase_planner(
-        &mut self,
-        root: &Path,
+    fn phase_budget_capability(
+        &self,
         writer_enabled: bool,
-        goal: &phase::PhaseGoal,
-    ) -> Result<Value, String> {
-        let prompt = phase::planner_prompt(root, goal, writer_enabled)
-            .map_err(|error| format!("cannot build phase plan prompt: {error}"))?;
-        // Check both known constraints before any planning spend. Revalidate
-        // each assignment in the dispatcher because capacity can change.
-        for model in [
-            goal.planner_model.as_deref(),
-            goal.worker_model
-                .as_deref()
-                .filter(|m| goal.lock_worker_model && Some(*m) != goal.planner_model.as_deref()),
-        ]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        {
-            let available = if let Some(native) = &self.native {
-                native.has_idle_model(model)
-            } else if let Some(port) = self.port {
-                let status = transport::call(
-                    port,
-                    "axon_status",
-                    json!({"workspaceKey": self.root, "checkModel":model}),
-                )?;
-                let summary = &status["pool"]["summary"];
-                summary["exactModelLock"] == true && summary["modelAvailable"] == true
-            } else {
-                false
-            };
-            if !available {
-                return Ok(
-                    json!({"status":"failed","error":format!("no exact free slot for {model}"),
-                    "usage":{"totalTokens":0}}),
-                );
-            }
+    ) -> super::phase_budget::BudgetEnforcementCapability {
+        if self.native.is_some() {
+            super::phase_budget::BudgetEnforcementCapability::native_openai_loopback()
+        } else {
+            super::phase_budget::BudgetEnforcementCapability::external_pool(false, writer_enabled)
         }
-        let task = Task {
-            prompt,
-            role: Role::Readonly,
-            owned_files: Vec::new(),
-            query: String::new(),
-            files: Vec::new(),
-            model: goal.planner_model.clone(),
-        };
-        Ok(self
-            .dispatch_and_poll(task, &phase::DispatchHints::default(), "phase planner")
-            .unwrap_or_else(|err| {
-                let (phase::AttemptError::Fatal(reason) | phase::AttemptError::Retryable(reason)) =
-                    err;
-                json!({"status":"failed", "error":reason})
-            }))
     }
 
     fn phase(&mut self, args: Value) -> Result<String, String> {
@@ -581,66 +535,76 @@ impl Pool {
         if self.lan.is_some() {
             return Err("checked LAN requires a bound frozen phase".into());
         }
+        let raw_args = args.clone();
         let request = phase::parse_request(args)?;
         let native_writer_enabled = self.native.as_ref().is_some_and(NativePool::writer_enabled);
+        let Some(meta) = phase_exec::extract_phase_meta(&request) else {
+            let phase::PhaseRequest::Loop(loop_req) = request else {
+                unreachable!()
+            };
+            return self.run_phase_loop(&root, writer_enabled, native_writer_enabled, &loop_req);
+        };
+        let recon_base = super::planner_fault::ReconciliationIdentity {
+            phase_id: meta.phase_id.clone().unwrap_or_else(|| "ephemeral".into()),
+            request_sha256: axon_core::sha256_hex(
+                &serde_json::to_vec(&raw_args).unwrap_or_default(),
+            ),
+            ..Default::default()
+        };
+        let journal_ctx = match phase_exec::open_phase_journal(
+            &root,
+            meta.phase_id.as_deref(),
+            &raw_args,
+            &meta.ctx_files,
+            meta.max_total_tokens,
+            &recon_base,
+        ) {
+            Ok(j) => j,
+            Err(json_reply) => return Ok(json_reply),
+        };
+        let ledger = super::phase_budget::PhaseBudgetLedger::new(
+            meta.max_total_tokens,
+            meta.require_hard_cap,
+            self.phase_budget_capability(writer_enabled),
+        );
         let (plan, planner) = match request {
-            phase::PhaseRequest::Loop(loop_req) => {
-                return self.run_phase_loop(
-                    &root,
-                    writer_enabled,
-                    native_writer_enabled,
-                    &loop_req,
-                );
-            }
+            phase::PhaseRequest::Loop(_) => unreachable!(),
             phase::PhaseRequest::Plan(plan) => (plan, None),
-            phase::PhaseRequest::Goal(goal) => {
-                let receipt = self.run_phase_planner(&root, writer_enabled, &goal)?;
-                let tokens = phase::extract_receipt_tokens(&receipt);
-                let parsed = if receipt["status"] == "completed" {
-                    phase::parse_generated_plan_with_mode(
-                        &root,
-                        writer_enabled,
-                        native_writer_enabled,
-                        &goal,
-                        receipt["output"].as_str().unwrap_or_default(),
-                    )
-                } else {
-                    Err(receipt["error"]
-                        .as_str()
-                        .unwrap_or("phase planner failed")
-                        .to_owned())
-                };
-                match parsed {
-                    Ok(plan) => (plan, Some(receipt)),
-                    Err(error) => {
-                        let over = goal
-                            .max_total_tokens
-                            .zip(tokens)
-                            .is_some_and(|(cap, n)| n >= cap);
-                        return Ok(json!({
-                            "status": if over {"stopped"} else {"failed"},
-                            "terminationReason": if over {"budget_token_limit_exceeded"} else {"planner_failed"},
-                            "error":error,"verified":false,"costTier":"free_pool","planningMode":"axon",
-                            "plannerJobId":receipt["jobId"],"plannerModel":receipt["model"],
-                            "plannerTokensUsed":tokens,"totalTokensUsed":tokens.unwrap_or_default(),
-                            "usageComplete":tokens.is_some(),"maxTotalTokens":goal.max_total_tokens,
-                            "tasks":[],"plan":[]
-                        }).to_string());
+            phase::PhaseRequest::Goal(goal) => match phase_exec::run_phase_planner_with_retry(
+                self,
+                &root,
+                writer_enabled,
+                native_writer_enabled,
+                &goal,
+                &ledger,
+                &recon_base,
+            )? {
+                Ok((plan, receipt)) => (plan, Some(receipt)),
+                Err(mut report) => {
+                    if let Some(ctx) = journal_ctx.as_ref() {
+                        phase_exec::persist_phase_receipt(
+                            &ctx.journal,
+                            &ctx.binding,
+                            &recon_base,
+                            &mut report,
+                        );
                     }
+                    return serde_json::to_string(&report)
+                        .map_err(|_| "cannot encode planner failure report".into());
                 }
-            }
+            },
         };
         let planner_tokens = planner
             .as_ref()
             .map_or(Some(0), phase::extract_receipt_tokens);
         let raw_plan =
             serde_json::to_value(plan).map_err(|_| "cannot encode phase plan".to_string())?;
-        let report = phase::run_metered_phase(
+        let report = phase::run_metered_phase_with_ledger(
             &root,
             writer_enabled,
             native_writer_enabled,
             raw_plan,
-            planner_tokens,
+            &ledger,
             |task, _attempt, prompt, hints| {
                 self.dispatch_and_poll(
                     task_from_phase(task, prompt),
@@ -660,6 +624,9 @@ impl Pool {
             report["plannerJobId"] = receipt["jobId"].clone();
             report["plannerModel"] = receipt["model"].clone();
             report["plannerTokensUsed"] = json!(planner_tokens);
+        }
+        if let Some(ctx) = journal_ctx.as_ref() {
+            phase_exec::persist_phase_receipt(&ctx.journal, &ctx.binding, &recon_base, &mut report);
         }
         serde_json::to_string(&report).map_err(|_| "cannot encode phase report".into())
     }

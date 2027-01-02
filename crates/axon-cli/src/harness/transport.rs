@@ -57,7 +57,18 @@ pub(super) fn call(port: u16, name: &str, args: Value) -> Result<Value, String> 
 
 // The native pool speaks the local model protocol directly. It never receives
 // the bridge token, and never retries through the legacy service.
+#[allow(dead_code)]
 pub(super) fn complete(port: u16, model: &str, prompt: &str) -> Result<Value, String> {
+    complete_with_options(port, model, prompt, None, None)
+}
+
+pub(super) fn complete_with_options(
+    port: u16,
+    model: &str,
+    prompt: &str,
+    max_tokens: Option<u64>,
+    idempotency_key: Option<&str>,
+) -> Result<Value, String> {
     let l0 = axon_security::l0_redact::scan_outbound_text(
         prompt,
         axon_security::l0_redact::OutboundSecretPolicy::Block,
@@ -69,18 +80,66 @@ pub(super) fn complete(port: u16, model: &str, prompt: &str) -> Result<Value, St
             l0.categories_csv()
         ));
     }
-    let body = serde_json::to_vec(&json!({
+    let mut payload = json!({
         "model":model, "stream":false,
         "messages":[{"role":"user","content":prompt}]
-    }))
-    .map_err(|_| "invalid model request")?;
-    let data = post(port, "/v1/chat/completions", None, &body)?;
+    });
+    if let Some(cap) = max_tokens.filter(|n| *n > 0) {
+        payload["max_tokens"] = json!(cap);
+    }
+    let body = serde_json::to_vec(&payload).map_err(|_| "invalid model request")?;
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let data = match super::planner_fault::execute_checked_http_post(
+        addr,
+        "/v1/chat/completions",
+        None,
+        idempotency_key,
+        &body,
+        IO_TIMEOUT,
+        60_000,
+        || {},
+    ) {
+        Ok(data) => data,
+        Err(diag) => {
+            let usage = if diag.usage_state == super::planner_fault::UsageState::ZeroConfirmed {
+                json!({
+                    "promptTokens": 0,
+                    "completionTokens": 0,
+                    "totalTokens": 0,
+                    "usageKnown": true,
+                    "costKnown": false
+                })
+            } else {
+                json!({ "usageKnown": false, "costKnown": false })
+            };
+            return Ok(json!({
+                "status": "failed",
+                "error": diag.summary,
+                "fault": diag,
+                "usage": usage,
+            }));
+        }
+    };
+    let usage = completion_usage(&data);
     let mut result = if data.get("model").is_some_and(|m| m.as_str() != Some(model)) {
         json!({"status":"failed","modelMismatch":true,"error":"native response model mismatch"})
     } else {
-        completion_text(&data).unwrap_or_else(|reason| json!({"status":"failed","error":reason}))
+        match completion_text(&data) {
+            Ok(ok) => ok,
+            Err(reason) => {
+                let usage_state = if usage["totalTokens"].is_u64()
+                    || (usage["promptTokens"].is_u64() && usage["completionTokens"].is_u64())
+                {
+                    super::planner_fault::UsageState::Known
+                } else {
+                    super::planner_fault::UsageState::Unknown
+                };
+                let diag = super::planner_fault::classify_invalid_response(&reason, usage_state);
+                json!({"status":"failed","error":reason,"fault":diag})
+            }
+        }
     };
-    result["usage"] = completion_usage(&data);
+    result["usage"] = usage;
     Ok(result)
 }
 
@@ -106,11 +165,20 @@ pub(super) fn completion_text(data: &Value) -> Result<Value, String> {
 
 fn completion_usage(data: &Value) -> Value {
     let usage = &data["usage"];
+    let prompt = usage["prompt_tokens"].as_u64();
+    let cached = usage["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .or_else(|| usage["cached_tokens"].as_u64());
+    let completion = usage["completion_tokens"].as_u64();
+    let total = usage["total_tokens"].as_u64();
+    let known = total.is_some() || (prompt.is_some() && completion.is_some());
     json!({
-        "promptTokens":usage["prompt_tokens"].as_u64(),
-        "completionTokens":usage["completion_tokens"].as_u64(),
-        "totalTokens":usage["total_tokens"].as_u64(),
-        "costKnown":false
+        "promptTokens": prompt,
+        "cachedPromptTokens": cached,
+        "completionTokens": completion,
+        "totalTokens": total,
+        "usageKnown": known,
+        "costKnown": false
     })
 }
 

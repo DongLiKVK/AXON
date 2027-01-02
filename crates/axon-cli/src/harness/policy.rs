@@ -242,6 +242,42 @@ fn job_status_tool() -> Value {
     })
 }
 
+fn phase_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "status": { "type": "string" },
+            "verified": { "type": "boolean" },
+            "costTier": { "type": "string" },
+            "planningMode": { "type": "string" },
+            "plan": { "type": "array" },
+            "tasks": { "type": "array" },
+            "stopConditions": { "type": "array", "items": { "type": "string" } },
+            "maxTotalTokens": { "type": ["integer", "null"] },
+            "totalTokensUsed": { "type": "integer" },
+            "plannerTokensUsed": { "type": ["integer","null"] },
+            "usageComplete": { "type": "boolean" },
+            "plannerModel": { "type": ["string","null"] },
+            "terminationReason": { "type": ["string", "null"] },
+            "budget": { "type": ["object", "null"] },
+            "plannerFault": { "type": ["object", "null"] },
+            "originalFailureReason": { "type": ["string", "null"] },
+            "retryStopReason": { "type": ["string", "null"] },
+            "reconciliation": { "type": ["object", "null"] },
+            "replayed": { "type": "boolean" },
+            "newTokensUsed": { "type": ["integer", "null"] },
+            "receiptSha256": { "type": ["string", "null"] },
+            "independentReviewDegraded": { "type": "boolean" },
+            "mode": { "type": "string" },
+            "stopReason": { "type": "string" },
+            "lapsCompleted": { "type": "integer" },
+            "maxLaps": { "type": "integer" },
+            "laps": { "type": "array" }
+        },
+        "required": ["status", "verified", "costTier"]
+    })
+}
+
 fn phase_tool() -> Value {
     json!({
         "name": "axon_phase",
@@ -256,7 +292,10 @@ fn phase_tool() -> Value {
                         "maxCostTier":{"type":"string", "enum":["free_pool"], "default":"free_pool"},
                         "maxRetries":{"type":"integer", "minimum":0, "maximum":2},
                         "stopConditions":{"type":"array", "maxItems":16, "items":{"type":"string", "minLength":1, "maxLength":512}},
-                        "maxTotalTokens":{"type":"integer", "minimum":1}
+                        "maxTotalTokens":{"type":"integer", "minimum":1},
+                        "phaseId":{"type":"string", "minLength":1, "maxLength":80, "pattern":"^[A-Za-z0-9_-]{1,80}$"},
+                        "requireHardTokenCap":{"type":"boolean", "default":false},
+                        "retryDeadlineMs":{"type":"integer", "minimum":1, "maximum":600000}
                     },
                     "required":["tasks"],
                     "additionalProperties":false
@@ -292,7 +331,10 @@ fn phase_tool() -> Value {
                             }
                         },
                         "stopConditions":{"type":"array", "maxItems":16, "items":{"type":"string", "minLength":1, "maxLength":512}},
-                        "maxTotalTokens":{"type":"integer", "minimum":1}
+                        "maxTotalTokens":{"type":"integer", "minimum":1},
+                        "phaseId":{"type":"string", "minLength":1, "maxLength":80, "pattern":"^[A-Za-z0-9_-]{1,80}$"},
+                        "requireHardTokenCap":{"type":"boolean", "default":false},
+                        "retryDeadlineMs":{"type":"integer", "minimum":1, "maximum":600000}
                     },
                     "required":["goal","acceptanceCriteria"],
                     "additionalProperties":false
@@ -317,31 +359,7 @@ fn phase_tool() -> Value {
                 }
             ]
         },
-        "outputSchema": {
-            "type": "object",
-            "properties": {
-                "status": { "type": "string" },
-                "verified": { "type": "boolean" },
-                "costTier": { "type": "string" },
-                "planningMode": { "type": "string" },
-                "plan": { "type": "array" },
-                "tasks": { "type": "array" },
-                "stopConditions": { "type": "array", "items": { "type": "string" } },
-                "maxTotalTokens": { "type": ["integer", "null"] },
-                "totalTokensUsed": { "type": "integer" },
-                "plannerTokensUsed": { "type": ["integer","null"] },
-                "usageComplete": { "type": "boolean" },
-                "plannerModel": { "type": ["string","null"] },
-                "terminationReason": { "type": ["string", "null"] },
-                "independentReviewDegraded": { "type": "boolean" },
-                "mode": { "type": "string" },
-                "stopReason": { "type": "string" },
-                "lapsCompleted": { "type": "integer" },
-                "maxLaps": { "type": "integer" },
-                "laps": { "type": "array" }
-            },
-            "required": ["status", "verified", "costTier"]
-        },
+        "outputSchema": phase_output_schema(),
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,

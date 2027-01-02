@@ -76,8 +76,9 @@ impl BudgetEnforcementCapability {
             );
         }
         if !exact_model_lock {
-            limitations
-                .push("model is not exact-locked across external pool retries or routes".to_string());
+            limitations.push(
+                "model is not exact-locked across external pool retries or routes".to_string(),
+            );
         }
         Self {
             per_request_output_cap_supported: is_writer,
@@ -411,14 +412,9 @@ impl PhaseBudgetLedger {
                 "provider '{}' does not guarantee a hard total token cap",
                 inner.capability.provider_kind
             );
-            return Err(inner.block(
-                &req.call_id,
-                req.stage,
-                "budget_hard_cap_unsupported",
-                msg,
-            ));
+            return Err(inner.block(&req.call_id, req.stage, "budget_hard_cap_unsupported", msg));
         }
-        if !inner.usage_complete {
+        if inner.limit.is_some() && !inner.usage_complete {
             return Err(inner.block(
                 &req.call_id,
                 req.stage,
@@ -479,7 +475,12 @@ impl PhaseBudgetLedger {
         })
     }
 
-    pub fn settle(&self, call_id: &str, stage: BudgetStage, sample: UsageSample) -> SettlementOutcome {
+    pub fn settle(
+        &self,
+        call_id: &str,
+        stage: BudgetStage,
+        sample: UsageSample,
+    ) -> SettlementOutcome {
         let mut inner = self.lock_inner();
         if inner.settled_calls.contains(call_id) {
             let snapshot = inner.snapshot();
@@ -643,15 +644,16 @@ pub fn usage_sample_from_value(v: &Value) -> UsageSample {
             .and_then(Value::as_u64)
     };
     let prompt_tokens = get_u64("promptTokens", "prompt_tokens");
-    let cached_prompt_tokens = get_u64("cachedPromptTokens", "cached_prompt_tokens").or_else(|| {
-        obj.get("prompt_tokens_details")
-            .and_then(|d| d.get("cached_tokens"))
-            .or_else(|| {
-                obj.get("promptTokensDetails")
-                    .and_then(|d| d.get("cachedTokens"))
-            })
-            .and_then(Value::as_u64)
-    });
+    let cached_prompt_tokens =
+        get_u64("cachedPromptTokens", "cached_prompt_tokens").or_else(|| {
+            obj.get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .or_else(|| {
+                    obj.get("promptTokensDetails")
+                        .and_then(|d| d.get("cachedTokens"))
+                })
+                .and_then(Value::as_u64)
+        });
     let completion_tokens = get_u64("completionTokens", "completion_tokens");
     let total_tokens = get_u64("totalTokens", "total_tokens");
     let partial_known_floor = get_u64("partialKnownFloor", "partial_known_floor");
@@ -660,8 +662,9 @@ pub fn usage_sample_from_value(v: &Value) -> UsageSample {
         .get("usageKnown")
         .or_else(|| obj.get("usage_known"))
         .and_then(Value::as_bool);
-    let usage_known = explicit_known
-        .unwrap_or_else(|| total_tokens.is_some() || (prompt_tokens.is_some() && completion_tokens.is_some()));
+    let usage_known = explicit_known.unwrap_or_else(|| {
+        total_tokens.is_some() || (prompt_tokens.is_some() && completion_tokens.is_some())
+    });
 
     UsageSample {
         prompt_tokens,
