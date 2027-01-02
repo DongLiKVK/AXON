@@ -136,11 +136,15 @@ pub(super) fn persist_phase_receipt(
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
+    let effective_recon = report
+        .get("reconciliation")
+        .and_then(|v| serde_json::from_value::<planner_fault::ReconciliationIdentity>(v.clone()).ok())
+        .unwrap_or_else(|| recon.clone());
     let rec = PersistedPhaseReceipt {
         schema_version: phase_recovery::SCHEMA_VERSION,
         binding: binding.clone(),
         state,
-        reconciliation: recon.clone(),
+        reconciliation: effective_recon,
         report: report.clone(),
         receipt_sha256: String::new(),
         completed_writes,

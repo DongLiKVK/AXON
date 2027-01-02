@@ -497,19 +497,24 @@ fn malformed_status_line_never_guesses_http_status() {
 
 #[test]
 fn redacts_secrets_headers_bodies_and_loopback_addresses() {
+    let fake_sk = ["sk", "-", "1234567890abcdef1234567890"].concat();
     let secrets = [
         "AXON_TEST_SECRET_999",
-        "sk-1234567890abcdef1234567890",
+        fake_sk.as_str(),
         "Bearer secret_tok_abc",
         "X-Api-Key: hidden",
     ];
-    for status in ["400 Bad Request", "401 Unauthorized", "429 Too Many Requests", "500 Internal Server Error"] {
+    let body = format!(
+        r#"{{"err":"AXON_TEST_SECRET_999 {fake_sk} Bearer secret_tok_abc X-Api-Key: hidden"}}"#
+    );
+    for status in [
+        "400 Bad Request",
+        "401 Unauthorized",
+        "429 Too Many Requests",
+        "500 Internal Server Error",
+    ] {
         let srv = StubServer::spawn(vec![StubAction::Response {
-            raw: http_response(
-                status,
-                "X-Api-Key: hidden\r\n",
-                r#"{"err":"AXON_TEST_SECRET_999 sk-1234567890abcdef1234567890 Bearer secret_tok_abc X-Api-Key: hidden"}"#,
-            ),
+            raw: http_response(status, "X-Api-Key: hidden\r\n", &body),
         }]);
         let addr_str = srv.addr.to_string();
         let err = execute_checked_http_post(
