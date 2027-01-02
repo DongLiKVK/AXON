@@ -73,7 +73,7 @@ def _validate_state(base, state, budget):
             or (attempt == 1 and prior != 0)
             or (attempt > 1 and budget - prior < 5000)):
         raise ValueError('Invalid attempt checkpoint')
-    if status in ('done', 'manual'):
+    if status in ('done', 'manual', 'paused'):
         return status
     if status not in ('ready', 'pending'):
         raise ValueError('Unknown checkpoint status')
@@ -166,8 +166,34 @@ def _log_metric(root, req, task, policy, cargo_spec, attempt, prior, budget,
             'bundle_path': bundle_path,
         }
         _load_sibling('specs').append_metric(root, row)
+        if outcome in ('accepted', 'manual', 'paused'):
+            import os
+            from datetime import datetime
+            trace_path = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'Synoe' / 'mcp_trace.jsonl'
+            if trace_path.parent.exists():
+                ev = {
+                    'call_id': f'daily_{task}',
+                    'ts': datetime.now().astimezone().isoformat(timespec='seconds'),
+                    'source': 'daily-1311',
+                    'tool': 'daily_1311.job_done',
+                    'phase': 'completed',
+                    'status': 'ok' if outcome == 'accepted' else ('blocked_redline' if outcome == 'paused' else 'error'),
+                    'duration_ms': ph.get('dispatchElapsedMs'),
+                    'args_summary': {'job_id': task, 'spec': row.get('spec'), 'attempt': attempt},
+                    'result_summary': f'Daily-1311 {task} -> {outcome}' + (f' ({error_code})' if error_code else ''),
+                    'redline_reason': 'paused_by_controller' if outcome == 'paused' else None,
+                    'payload': {'job_id': task, 'outcome': outcome, 'error_code': error_code, 'bundle_path': bundle_path},
+                    'payload_truncated': False,
+                }
+                with trace_path.open('a', encoding='utf-8') as tf:
+                    tf.write(json.dumps(ev, ensure_ascii=False) + '\n')
     except Exception:
         pass
+
+
+def _is_pause_requested(root, task):
+    pause_file = Path(root) / 'commands' / f'{task}.pause.json'
+    return pause_file.is_file() and not pause_file.is_symlink()
 
 
 def _bind_or_retry(verify, policy, folder, review, session, task, attempt,
@@ -326,6 +352,14 @@ def advance(root, req, config, phase, verify, emit):
             done = _validate_state(base, state, budget)
             if done is not None:
                 return done
+            if _is_pause_requested(root, task):
+                state['status'] = 'paused'
+                _save(checkpoint, state)
+                _log_metric(root, req, task, policy, cargo_spec, attempt, prior, budget,
+                            config.get('model', ''), cur_folder, 'paused', job=state.get('job', ''),
+                            error_code='paused_by_controller')
+                emit('paused', state.get('job', ''), f'Paused by controller signal commands/{task}.pause.json')
+                return 'paused'
             if state['status'] == 'pending':
                 last_job = state.get('job', '')
             outcome, payload = _step_attempt(

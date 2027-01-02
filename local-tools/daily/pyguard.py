@@ -10,7 +10,7 @@ import sys
 import time
 
 
-_SAFE_REL = re.compile(r'[A-Za-z0-9_./-]{1,160}\.py')
+_SAFE_REL = re.compile(r'[A-Za-z0-9_./-]{1,160}')
 _SAFE_ENV = (
     'PATH', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT',
     'TEMP', 'TMP', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA',
@@ -19,15 +19,18 @@ _SAFE_ENV = (
 
 
 def _validate(args):
-    if len(args) < 2 or args[0] != 'unittest':
-        raise SystemExit('Only unittest mode is permitted in pyguard')
+    if len(args) < 2 or args[0] not in ('unittest', 'pytest'):
+        raise SystemExit('Only unittest or pytest mode is permitted in pyguard')
+    mode = args[0]
     targets = []
     for item in args[1:]:
         if (not _SAFE_REL.fullmatch(item) or item.startswith(('/', '-'))
                 or '..' in item.split('/')):
+            raise SystemExit(f'Unsafe {mode} target: ' + str(item))
+        if mode == 'unittest' and not item.endswith('.py'):
             raise SystemExit('Unsafe unittest target: ' + str(item))
         targets.append(item)
-    return targets
+    return mode, targets
 
 
 def _attach_windows_limits():
@@ -42,7 +45,7 @@ def _attach_windows_limits():
     mod.attach()
 
 
-def _lock_and_run(lock_dir, repo, logfile, targets):
+def _lock_and_run(lock_dir, repo, logfile, targets, mode='unittest'):
     env = {k: os.environ[k] for k in _SAFE_ENV if k in os.environ}
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     env['PYTHONUTF8'] = '1'
@@ -53,7 +56,10 @@ def _lock_and_run(lock_dir, repo, logfile, targets):
     flags = getattr(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0) | getattr(
         subprocess, 'CREATE_NO_WINDOW', 0
     )
-    cmd = [sys.executable, '-B', '-X', 'utf8', '-m', 'unittest', *targets]
+    if mode == 'pytest':
+        cmd = [sys.executable, '-B', '-X', 'utf8', '-m', 'pytest', '-q', '--tb=short', *targets]
+    else:
+        cmd = [sys.executable, '-B', '-X', 'utf8', '-m', 'unittest', *targets]
     lock_file = Path(lock_dir) / 'pyguard.lock'
     lock_file.parent.mkdir(parents=True, exist_ok=True)
     with lock_file.open('a+b') as lock:
@@ -85,11 +91,11 @@ def _lock_and_run(lock_dir, repo, logfile, targets):
 def main(argv=None):
     raw = list(sys.argv[1:] if argv is None else argv)
     if len(raw) < 4:
-        raise SystemExit('Usage: pyguard.py LOCK_DIR REPO LOGFILE unittest TESTS...')
+        raise SystemExit('Usage: pyguard.py LOCK_DIR REPO LOGFILE (unittest|pytest) TESTS...')
     lock_dir, repo_str, logfile = raw[0], raw[1], raw[2]
-    targets = _validate(raw[3:])
+    mode, targets = _validate(raw[3:])
     _attach_windows_limits()
-    return _lock_and_run(lock_dir, Path(repo_str).resolve(), logfile, targets)
+    return _lock_and_run(lock_dir, Path(repo_str).resolve(), logfile, targets, mode=mode)
 
 
 if __name__ == '__main__':
