@@ -125,7 +125,7 @@ impl MitonState {
     }
 
     pub(crate) fn reload_config_and_prune(&self, cfg: PoolConfig) -> usize {
-        let active_ids: Vec<String> = cfg.endpoints.iter().map(|e| e.id.clone()).collect();
+        let active_ids = active_slot_ids(&cfg);
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = cfg;
         let pruned = {
             let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
@@ -255,6 +255,14 @@ fn write_runtime_meta_atomic(path: &Path, meta: &MitonRuntimeMeta) -> Result<(),
     Ok(())
 }
 
+fn active_slot_ids(cfg: &PoolConfig) -> Vec<String> {
+    let mut ids: Vec<String> = cfg.endpoints.iter().map(|e| e.id.clone()).collect();
+    for acc in &cfg.cli_accounts {
+        ids.push(format!("cli:{}", acc.account));
+    }
+    ids
+}
+
 /// Start the standalone Miton HTTP server on a background thread.
 pub fn start_miton_server(options: MitonOptions) -> Result<MitonHandle, PoolError> {
     let ip = validate_loopback_host(&options.host)?;
@@ -271,7 +279,7 @@ pub fn start_miton_server(options: MitonOptions) -> Result<MitonHandle, PoolErro
         .map_err(|e| PoolError::InvalidConfig(format!("open miton compute store: {e}")))?;
 
     // Startup zombie-row cleanup: prune defunct slot_health entries without touching dispatch_log.
-    let active_ids: Vec<String> = cfg.endpoints.iter().map(|e| e.id.clone()).collect();
+    let active_ids = active_slot_ids(&cfg);
     let initial_pruned = ledger.prune_orphan_slot_health(&active_ids).unwrap_or(0);
 
     let listener = TcpListener::bind(SocketAddr::new(ip, options.port))?;
