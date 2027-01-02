@@ -8,7 +8,8 @@ pub use daemon::{
     DaemonHardeningConfig, DaemonOptions, DaemonRuntimeMeta, SandboxProbeHook, ServerBlockingState,
     query_daemon_health, query_daemon_status, request_daemon_shutdown, runtime_meta_path,
     serve_daemon, serve_daemon_with_compute_options, serve_daemon_with_compute_test_control,
-    serve_daemon_with_hardening, serve_daemon_with_hooks, slice_utf16, spawn_daemon,
-    spawn_daemon_with_compute_options, spawn_daemon_with_compute_test_control,
-    spawn_daemon_with_hardening, spawn_daemon_with_hooks, wait_daemon_jobs,
+    serve_daemon_with_hardening, serve_daemon_with_hooks, serve_daemon_with_miton, slice_utf16,
+    spawn_daemon, spawn_daemon_with_compute_options, spawn_daemon_with_compute_test_control,
+    spawn_daemon_with_hardening, spawn_daemon_with_hooks, spawn_daemon_with_miton,
+    wait_daemon_jobs,
 };

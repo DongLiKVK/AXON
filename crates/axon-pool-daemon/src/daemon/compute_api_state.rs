@@ -19,6 +19,8 @@ pub struct ComputeDaemonOptions {
     pub seed: Option<u64>,
     pub contract_manifest_sha256: Option<String>,
     pub binary_sha256: Option<String>,
+    pub miton_url: Option<String>,
+    pub miton_token_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Default)]

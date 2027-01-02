@@ -17,6 +17,7 @@ members = [
     "crates/axon-swarm",
     "crates/axon-monty",
     "crates/axon-cli",
+    "crates/miton-daemon",
 ]
 
 [workspace.package]
