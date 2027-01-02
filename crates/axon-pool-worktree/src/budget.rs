@@ -23,6 +23,79 @@ pub fn accept(cap: u64, charges: &[Option<u64>]) -> bool {
         && matches!(total(charges), Some(used) if used <= cap)
 }
 
+/// Conservative non-zero token estimate from UTF-8 payload byte length.
+pub fn estimate_prompt_tokens_utf8(messages_bytes: usize) -> u64 {
+    (messages_bytes as u64).div_ceil(3).max(1)
+}
+
+/// Compute the effective per-turn `max_tokens` cap under an optional phase token limit.
+///
+/// Returns `None` when a token limit is active and zero output tokens remain, signaling the caller
+/// to fail closed instead of sending an uncapped request.
+pub fn effective_turn_max_tokens(
+    token_limit: Option<u64>,
+    spent: u64,
+    estimated_input: u64,
+    configured_max_tokens: Option<u32>,
+) -> Option<u32> {
+    let Some(cap) = token_limit else {
+        return configured_max_tokens;
+    };
+    let available = cap.saturating_sub(spent).saturating_sub(estimated_input);
+    let clamped = configured_max_tokens
+        .map_or(available, |cfg| available.min(u64::from(cfg)))
+        .min(u64::from(u32::MAX));
+    (clamped > 0).then_some(clamped as u32)
+}
+
+fn message_bytes(messages: &[axon_pool_transport::http::ToolChatMessage]) -> usize {
+    messages
+        .iter()
+        .map(|m| {
+            let content = m.content.as_deref().map_or(0, str::len);
+            let calls = m.tool_calls.as_ref().map_or(0, |tcs| {
+                tcs.iter()
+                    .map(|tc| tc.function.name.len().saturating_add(tc.function.arguments.len()))
+                    .sum()
+            });
+            let id = m.tool_call_id.as_deref().map_or(0, str::len);
+            m.role
+                .len()
+                .saturating_add(content)
+                .saturating_add(calls)
+                .saturating_add(id)
+                .saturating_add(16)
+        })
+        .sum()
+}
+
+#[allow(clippy::result_large_err)]
+pub(super) fn resolve_turn_max_tokens(
+    state: &super::WriterState,
+    phase_budget: (Option<u64>, u64),
+    messages: &[axon_pool_transport::http::ToolChatMessage],
+    configured_max_tokens: Option<u32>,
+) -> Result<Option<u32>, super::HttpWriterError> {
+    use super::{PoolError, build_writer_error};
+
+    let (limit, spent) = phase_budget;
+    check(state, limit, spent, false)?;
+    let Some(cap) = limit else {
+        return Ok(configured_max_tokens);
+    };
+    let est = estimate_prompt_tokens_utf8(message_bytes(messages));
+    effective_turn_max_tokens(Some(cap), spent, est, configured_max_tokens)
+        .map(Some)
+        .ok_or_else(|| {
+            build_writer_error(
+                state,
+                PoolError::InvalidRequest("phase token limit reached".into()),
+                "phase_token_limit",
+                None,
+            )
+        })
+}
+
 #[allow(clippy::result_large_err)]
 pub(super) fn check(
     state: &super::WriterState,
@@ -95,5 +168,38 @@ mod tests {
         }
         assert!(accept(u64::MAX, &[Some(u64::MAX)]));
         assert_eq!(allowance(u64::MAX, u64::MAX, &[], 0), Some(u64::MAX));
+    }
+
+    #[test]
+    fn effective_turn_max_tokens_clamps_and_fails_closed() {
+        assert_eq!(estimate_prompt_tokens_utf8(0), 1);
+        assert_eq!(estimate_prompt_tokens_utf8(300), 100);
+        assert_eq!(estimate_prompt_tokens_utf8(301), 101);
+
+        assert_eq!(effective_turn_max_tokens(None, 5_000, 1_000, None), None);
+        assert_eq!(
+            effective_turn_max_tokens(None, 5_000, 1_000, Some(2_048)),
+            Some(2_048)
+        );
+        assert_eq!(
+            effective_turn_max_tokens(Some(10_000), 1_100, 2_000, None),
+            Some(6_900)
+        );
+        assert_eq!(
+            effective_turn_max_tokens(Some(10_000), 1_100, 2_000, Some(4_096)),
+            Some(4_096)
+        );
+        assert_eq!(
+            effective_turn_max_tokens(Some(10_000), 8_000, 2_000, None),
+            None
+        );
+        assert_eq!(
+            effective_turn_max_tokens(Some(10_000), 9_000, 2_000, Some(4_096)),
+            None
+        );
+        assert_eq!(
+            effective_turn_max_tokens(Some(u64::MAX), 0, 1, None),
+            Some(u32::MAX)
+        );
     }
 }

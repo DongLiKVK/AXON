@@ -1,0 +1,678 @@
+#![allow(dead_code)]
+//! Thread-safe phase budget ledger, capability metadata, and fail-closed usage accounting.
+//!
+//! Tracks reservations across planner, execute, retry, and review stages without double-counting
+//! cached prompt tokens, truncating overruns, or allowing unknown usage to continue unguarded.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Stage within a phase lifecycle that consumes token budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BudgetStage {
+    Planner,
+    Execute,
+    Retry,
+    Review,
+}
+
+impl BudgetStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Planner => "planner",
+            Self::Execute => "execute",
+            Self::Retry => "retry",
+            Self::Review => "review",
+        }
+    }
+}
+
+/// Honest runtime declaration of what token-budget guarantees a provider path can enforce.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetEnforcementCapability {
+    pub per_request_output_cap_supported: bool,
+    pub total_token_hard_cap_guaranteed: bool,
+    pub input_token_estimation_mode: String,
+    pub stream_abort_may_bill: bool,
+    pub provider_kind: String,
+    pub limitations: Vec<String>,
+}
+
+impl BudgetEnforcementCapability {
+    /// Native OpenAI-compatible HTTP loopback server.
+    pub fn native_openai_loopback() -> Self {
+        Self {
+            per_request_output_cap_supported: true,
+            total_token_hard_cap_guaranteed: false,
+            input_token_estimation_mode: "conservative_utf8_bytes".to_string(),
+            stream_abort_may_bill: true,
+            provider_kind: "native_openai_loopback".to_string(),
+            limitations: vec![
+                "input tokens are estimated locally rather than tokenized by the provider"
+                    .to_string(),
+                "provider framing or reasoning tokens may overrun the requested cap".to_string(),
+                "aborting an in-flight stream may still bill server-side tokens".to_string(),
+            ],
+        }
+    }
+
+    /// External pool dispatch path.
+    pub fn external_pool(exact_model_lock: bool, is_writer: bool) -> Self {
+        let mut limitations = vec![
+            "external pool cannot guarantee a strict total token hard cap across providers"
+                .to_string(),
+            "input tokens are estimated locally rather than tokenized by the provider".to_string(),
+            "aborting an in-flight request may still bill upstream tokens".to_string(),
+        ];
+        if !is_writer {
+            limitations.push(
+                "non-writer external pool calls may not support per-request output token caps"
+                    .to_string(),
+            );
+        }
+        if !exact_model_lock {
+            limitations
+                .push("model is not exact-locked across external pool retries or routes".to_string());
+        }
+        Self {
+            per_request_output_cap_supported: is_writer,
+            total_token_hard_cap_guaranteed: false,
+            input_token_estimation_mode: "conservative_utf8_bytes".to_string(),
+            stream_abort_may_bill: true,
+            provider_kind: if is_writer {
+                "external_pool_writer".to_string()
+            } else {
+                "external_pool".to_string()
+            },
+            limitations,
+        }
+    }
+
+    /// Checked LAN Ollama endpoint.
+    pub fn checked_lan_ollama() -> Self {
+        Self {
+            per_request_output_cap_supported: true,
+            total_token_hard_cap_guaranteed: false,
+            input_token_estimation_mode: "conservative_utf8_bytes".to_string(),
+            stream_abort_may_bill: true,
+            provider_kind: "checked_lan_ollama".to_string(),
+            limitations: vec![
+                "local Ollama tokenizer differs from conservative UTF-8 byte estimation"
+                    .to_string(),
+                "interrupted requests may still consume or report partial tokens".to_string(),
+            ],
+        }
+    }
+
+    /// Synthetic capability preset for unit and contract tests requiring hard-cap guarantees.
+    pub fn guaranteed_hard_cap_for_test() -> Self {
+        Self {
+            per_request_output_cap_supported: true,
+            total_token_hard_cap_guaranteed: true,
+            input_token_estimation_mode: "exact_test_oracle".to_string(),
+            stream_abort_may_bill: false,
+            provider_kind: "test_hard_cap".to_string(),
+            limitations: Vec::new(),
+        }
+    }
+}
+
+/// Token usage reported by a single call receipt.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSample {
+    pub prompt_tokens: Option<u64>,
+    pub cached_prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub usage_known: bool,
+    pub partial_known_floor: Option<u64>,
+}
+
+/// Request to atomically reserve token allowance before issuing a provider call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReserveRequest {
+    pub call_id: String,
+    pub stage: BudgetStage,
+    pub estimated_input_tokens: u64,
+    pub desired_output_cap: Option<u64>,
+    pub min_output_tokens: u64,
+    pub explicit_reserve: Option<u64>,
+}
+
+/// Successful atomic reservation held against the phase budget until settled or aborted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetReservation {
+    pub call_id: String,
+    pub stage: BudgetStage,
+    pub estimated_input_tokens: u64,
+    pub max_output_tokens: u64,
+    pub reserved_tokens: u64,
+    pub remaining_after_reserve: Option<u64>,
+}
+
+/// Audit event recorded on budget transitions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetEvent {
+    pub call_id: Option<String>,
+    pub stage: Option<BudgetStage>,
+    pub kind: String,
+    pub tokens: u64,
+    pub reason_code: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// Serializable point-in-time snapshot of the phase budget ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetSnapshot {
+    pub max_total_tokens: Option<u64>,
+    pub known_spent_floor: u64,
+    pub usage_complete: bool,
+    pub overrun_tokens: u64,
+    pub reserved_tokens: u64,
+    pub remaining_available: Option<u64>,
+    pub stop_reason: Option<String>,
+    pub require_hard_token_cap: bool,
+    pub capability: BudgetEnforcementCapability,
+    pub events: Vec<BudgetEvent>,
+}
+
+/// Fail-closed refusal returned when a reservation cannot be safely admitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetBlock {
+    pub reason_code: String,
+    pub message: String,
+    pub snapshot: BudgetSnapshot,
+}
+
+/// Idempotent result of settling a call's observed token usage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettlementOutcome {
+    pub call_id: String,
+    pub stage: BudgetStage,
+    pub already_settled: bool,
+    pub charged_tokens: u64,
+    pub usage_complete: bool,
+    pub overrun_tokens: u64,
+    pub snapshot: BudgetSnapshot,
+}
+
+#[derive(Debug)]
+struct LedgerInner {
+    limit: Option<u64>,
+    known_spent_floor: u64,
+    usage_complete: bool,
+    active_reservations: BTreeMap<String, u64>,
+    settled_calls: HashSet<String>,
+    stop_reason: Option<String>,
+    require_hard_cap: bool,
+    capability: BudgetEnforcementCapability,
+    events: Vec<BudgetEvent>,
+}
+
+impl LedgerInner {
+    fn total_reserved(&self) -> u64 {
+        self.active_reservations
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add)
+    }
+
+    fn overrun_tokens(&self) -> u64 {
+        self.limit
+            .map_or(0, |cap| self.known_spent_floor.saturating_sub(cap))
+    }
+
+    fn remaining_available(&self) -> Option<u64> {
+        self.limit.map(|cap| {
+            cap.saturating_sub(self.known_spent_floor)
+                .saturating_sub(self.total_reserved())
+        })
+    }
+
+    fn record_event(
+        &mut self,
+        call_id: Option<&str>,
+        stage: Option<BudgetStage>,
+        kind: &str,
+        tokens: u64,
+        reason_code: Option<&str>,
+        detail: Option<String>,
+    ) {
+        self.events.push(BudgetEvent {
+            call_id: call_id.map(str::to_owned),
+            stage,
+            kind: kind.to_string(),
+            tokens,
+            reason_code: reason_code.map(str::to_owned),
+            detail,
+        });
+    }
+
+    fn snapshot(&self) -> BudgetSnapshot {
+        BudgetSnapshot {
+            max_total_tokens: self.limit,
+            known_spent_floor: self.known_spent_floor,
+            usage_complete: self.usage_complete,
+            overrun_tokens: self.overrun_tokens(),
+            reserved_tokens: self.total_reserved(),
+            remaining_available: self.remaining_available(),
+            stop_reason: self.stop_reason.clone(),
+            require_hard_token_cap: self.require_hard_cap,
+            capability: self.capability.clone(),
+            events: self.events.clone(),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn compute_capped_allocation(
+        &mut self,
+        req: &ReserveRequest,
+        cap: u64,
+    ) -> Result<(u64, u64, Option<u64>), BudgetBlock> {
+        if self.known_spent_floor >= cap {
+            if self.stop_reason.is_none() {
+                self.stop_reason = Some("budget_token_limit_exceeded".to_string());
+            }
+            let msg = format!(
+                "spent floor {} already reached cap {cap}",
+                self.known_spent_floor
+            );
+            return Err(self.block(&req.call_id, req.stage, "budget_token_limit_exceeded", msg));
+        }
+        let remaining = cap
+            .saturating_sub(self.known_spent_floor)
+            .saturating_sub(self.total_reserved());
+        let min_out = req.min_output_tokens.max(1);
+        if remaining < req.estimated_input_tokens.saturating_add(min_out) {
+            return Err(self.block(
+                &req.call_id,
+                req.stage,
+                "budget_insufficient_for_next_call",
+                format!(
+                    "remaining {remaining} cannot cover input {} + min_output {min_out}",
+                    req.estimated_input_tokens
+                ),
+            ));
+        }
+        let max_output = remaining
+            .saturating_sub(req.estimated_input_tokens)
+            .min(req.desired_output_cap.unwrap_or(u64::MAX));
+        if max_output < min_out {
+            return Err(self.block(
+                &req.call_id,
+                req.stage,
+                "budget_insufficient_for_next_call",
+                format!("effective max_output {max_output} is below min_output {min_out}"),
+            ));
+        }
+        let reserve_tokens = req
+            .explicit_reserve
+            .unwrap_or_else(|| req.estimated_input_tokens.saturating_add(max_output));
+        if reserve_tokens == 0 || reserve_tokens > remaining {
+            return Err(self.block(
+                &req.call_id,
+                req.stage,
+                "budget_insufficient_for_next_call",
+                format!("requested reserve {reserve_tokens} invalid for remaining {remaining}"),
+            ));
+        }
+        Ok((
+            max_output,
+            reserve_tokens,
+            Some(remaining.saturating_sub(reserve_tokens)),
+        ))
+    }
+
+    fn block(
+        &mut self,
+        call_id: &str,
+        stage: BudgetStage,
+        reason_code: &'static str,
+        message: impl Into<String>,
+    ) -> BudgetBlock {
+        let message = message.into();
+        self.record_event(
+            Some(call_id),
+            Some(stage),
+            "reserve_blocked",
+            0,
+            Some(reason_code),
+            Some(message.clone()),
+        );
+        BudgetBlock {
+            reason_code: reason_code.to_string(),
+            message,
+            snapshot: self.snapshot(),
+        }
+    }
+}
+
+/// Thread-safe ledger enforcing phase-level token reservations, usage floors, and stop reasons.
+#[derive(Debug, Clone)]
+pub struct PhaseBudgetLedger {
+    inner: Arc<Mutex<LedgerInner>>,
+}
+
+impl PhaseBudgetLedger {
+    pub fn new(
+        limit: Option<u64>,
+        require_hard_cap: bool,
+        capability: BudgetEnforcementCapability,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(LedgerInner {
+                limit,
+                known_spent_floor: 0,
+                usage_complete: true,
+                active_reservations: BTreeMap::new(),
+                settled_calls: HashSet::new(),
+                stop_reason: None,
+                require_hard_cap,
+                capability,
+                events: Vec::new(),
+            })),
+        }
+    }
+
+    /// Conservative, UTF-8-aware, non-zero input token estimate.
+    pub fn estimate_input_tokens(prompt: &str) -> u64 {
+        let mut ascii_bytes = 0u64;
+        let mut non_ascii_bytes = 0u64;
+        for ch in prompt.chars() {
+            if ch.is_ascii() {
+                ascii_bytes = ascii_bytes.saturating_add(1);
+            } else {
+                non_ascii_bytes = non_ascii_bytes.saturating_add(ch.len_utf8() as u64);
+            }
+        }
+        ascii_bytes
+            .div_ceil(4)
+            .saturating_add(non_ascii_bytes.div_ceil(2))
+            .max(1)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub fn try_reserve(&self, req: ReserveRequest) -> Result<BudgetReservation, BudgetBlock> {
+        let mut inner = self.lock_inner();
+        if inner.require_hard_cap && !inner.capability.total_token_hard_cap_guaranteed {
+            let msg = format!(
+                "provider '{}' does not guarantee a hard total token cap",
+                inner.capability.provider_kind
+            );
+            return Err(inner.block(
+                &req.call_id,
+                req.stage,
+                "budget_hard_cap_unsupported",
+                msg,
+            ));
+        }
+        if !inner.usage_complete {
+            return Err(inner.block(
+                &req.call_id,
+                req.stage,
+                "budget_usage_unknown",
+                "prior call usage is incomplete or unknown; refusing further calls",
+            ));
+        }
+        if req.call_id.trim().is_empty() {
+            return Err(inner.block(
+                &req.call_id,
+                req.stage,
+                "budget_invalid_call_id",
+                "call_id must not be empty",
+            ));
+        }
+        if inner.active_reservations.contains_key(&req.call_id)
+            || inner.settled_calls.contains(&req.call_id)
+        {
+            return Err(inner.block(
+                &req.call_id,
+                req.stage,
+                "budget_duplicate_call_id",
+                format!("call_id '{}' was already reserved or settled", req.call_id),
+            ));
+        }
+
+        let (max_output_tokens, reserved_tokens, remaining_after_reserve) = match inner.limit {
+            Some(cap) => inner.compute_capped_allocation(&req, cap)?,
+            None => {
+                let max_output = req.desired_output_cap.unwrap_or(u64::MAX);
+                let reserve_tokens = req.explicit_reserve.unwrap_or_else(|| {
+                    req.estimated_input_tokens
+                        .saturating_add(req.desired_output_cap.unwrap_or(0))
+                });
+                (max_output, reserve_tokens, None)
+            }
+        };
+
+        inner
+            .active_reservations
+            .insert(req.call_id.clone(), reserved_tokens);
+        inner.record_event(
+            Some(&req.call_id),
+            Some(req.stage),
+            "reserved",
+            reserved_tokens,
+            None,
+            None,
+        );
+
+        Ok(BudgetReservation {
+            call_id: req.call_id,
+            stage: req.stage,
+            estimated_input_tokens: req.estimated_input_tokens,
+            max_output_tokens,
+            reserved_tokens,
+            remaining_after_reserve,
+        })
+    }
+
+    pub fn settle(&self, call_id: &str, stage: BudgetStage, sample: UsageSample) -> SettlementOutcome {
+        let mut inner = self.lock_inner();
+        if inner.settled_calls.contains(call_id) {
+            let snapshot = inner.snapshot();
+            return SettlementOutcome {
+                call_id: call_id.to_owned(),
+                stage,
+                already_settled: true,
+                charged_tokens: 0,
+                usage_complete: inner.usage_complete,
+                overrun_tokens: inner.overrun_tokens(),
+                snapshot,
+            };
+        }
+
+        inner.active_reservations.remove(call_id);
+        inner.settled_calls.insert(call_id.to_owned());
+
+        let (charged_tokens, sample_complete) = evaluate_usage_sample(&sample);
+        inner.known_spent_floor = inner.known_spent_floor.saturating_add(charged_tokens);
+
+        let mut reason: Option<&str> = None;
+        if !sample_complete {
+            inner.usage_complete = false;
+            inner.stop_reason = Some("budget_usage_unknown".to_string());
+            reason = Some("budget_usage_unknown");
+        } else if inner
+            .limit
+            .is_some_and(|cap| inner.known_spent_floor >= cap)
+            && inner.usage_complete
+        {
+            inner.stop_reason = Some("budget_token_limit_exceeded".to_string());
+            reason = Some("budget_token_limit_exceeded");
+        }
+
+        inner.record_event(
+            Some(call_id),
+            Some(stage),
+            "settled",
+            charged_tokens,
+            reason,
+            None,
+        );
+        let overrun_tokens = inner.overrun_tokens();
+        let usage_complete = inner.usage_complete;
+        let snapshot = inner.snapshot();
+
+        SettlementOutcome {
+            call_id: call_id.to_owned(),
+            stage,
+            already_settled: false,
+            charged_tokens,
+            usage_complete,
+            overrun_tokens,
+            snapshot,
+        }
+    }
+
+    pub fn abort_reservation(&self, call_id: &str, request_sent: bool) -> BudgetSnapshot {
+        let mut inner = self.lock_inner();
+        let released = inner.active_reservations.remove(call_id).unwrap_or(0);
+        if request_sent {
+            inner.usage_complete = false;
+            inner.stop_reason = Some("budget_usage_unknown".to_string());
+            inner.record_event(
+                Some(call_id),
+                None,
+                "aborted_sent",
+                released,
+                Some("budget_usage_unknown"),
+                Some("in-flight request aborted after send; usage unknown".to_string()),
+            );
+        } else {
+            inner.record_event(
+                Some(call_id),
+                None,
+                "aborted_unsent",
+                released,
+                None,
+                Some("reservation released before request was sent".to_string()),
+            );
+        }
+        inner.snapshot()
+    }
+
+    pub fn snapshot(&self) -> BudgetSnapshot {
+        self.lock_inner().snapshot()
+    }
+
+    pub fn remaining_available(&self) -> Option<u64> {
+        self.lock_inner().remaining_available()
+    }
+
+    pub fn known_spent_floor(&self) -> u64 {
+        self.lock_inner().known_spent_floor
+    }
+
+    pub fn is_usage_complete(&self) -> bool {
+        self.lock_inner().usage_complete
+    }
+
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, LedgerInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Evaluate a usage sample without double-counting cached prompt tokens.
+/// Returns `(known_floor_tokens, is_complete_and_consistent)`.
+fn evaluate_usage_sample(sample: &UsageSample) -> (u64, bool) {
+    let sum_pc = match (sample.prompt_tokens, sample.completion_tokens) {
+        (Some(p), Some(c)) => Some(p.saturating_add(c)),
+        _ => None,
+    };
+    let floor = [
+        sample.total_tokens,
+        sum_pc,
+        sample.prompt_tokens,
+        sample.completion_tokens,
+        sample.cached_prompt_tokens,
+        sample.partial_known_floor,
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(0);
+
+    let cached_conflict = matches!(
+        (sample.prompt_tokens, sample.cached_prompt_tokens),
+        (Some(p), Some(cp)) if cp > p
+    );
+    let total_conflict = matches!(
+        (sample.total_tokens, sum_pc),
+        (Some(t), Some(pc)) if t != pc
+    ) || matches!(
+        (sample.total_tokens, sample.prompt_tokens),
+        (Some(t), Some(p)) if t < p
+    ) || matches!(
+        (sample.total_tokens, sample.completion_tokens),
+        (Some(t), Some(c)) if t < c
+    );
+
+    if !sample.usage_known || cached_conflict || total_conflict {
+        return (floor, false);
+    }
+    let has_complete_count = sample.total_tokens.is_some() || sum_pc.is_some();
+    (floor, has_complete_count)
+}
+
+/// Extract a [`UsageSample`] from a receipt or raw usage JSON object (camelCase or snake_case).
+pub fn usage_sample_from_value(v: &Value) -> UsageSample {
+    let usage = v.get("usage").filter(|u| u.is_object()).unwrap_or(v);
+    let Some(obj) = usage.as_object() else {
+        return UsageSample {
+            usage_known: false,
+            ..Default::default()
+        };
+    };
+
+    let get_u64 = |camel: &str, snake: &str| {
+        obj.get(camel)
+            .or_else(|| obj.get(snake))
+            .and_then(Value::as_u64)
+    };
+    let prompt_tokens = get_u64("promptTokens", "prompt_tokens");
+    let cached_prompt_tokens = get_u64("cachedPromptTokens", "cached_prompt_tokens").or_else(|| {
+        obj.get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .or_else(|| {
+                obj.get("promptTokensDetails")
+                    .and_then(|d| d.get("cachedTokens"))
+            })
+            .and_then(Value::as_u64)
+    });
+    let completion_tokens = get_u64("completionTokens", "completion_tokens");
+    let total_tokens = get_u64("totalTokens", "total_tokens");
+    let partial_known_floor = get_u64("partialKnownFloor", "partial_known_floor");
+
+    let explicit_known = obj
+        .get("usageKnown")
+        .or_else(|| obj.get("usage_known"))
+        .and_then(Value::as_bool);
+    let usage_known = explicit_known
+        .unwrap_or_else(|| total_tokens.is_some() || (prompt_tokens.is_some() && completion_tokens.is_some()));
+
+    UsageSample {
+        prompt_tokens,
+        cached_prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        usage_known,
+        partial_known_floor,
+    }
+}
+
+#[cfg(test)]
+#[path = "phase_budget_tests.rs"]
+mod tests;

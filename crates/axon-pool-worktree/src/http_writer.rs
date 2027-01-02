@@ -276,7 +276,6 @@ pub fn run_http_tool_writer_with_limits(
     let mut progress = turns::TurnWindow::new(session.max_turns);
     for turn in 1..=session.max_turns {
         turns::admit(&mut progress, turn, &state)?;
-        budget::check(&state, token_limit, spent, false)?;
         let step = run_single_writer_turn(
             turn,
             base_url,
@@ -288,6 +287,7 @@ pub fn run_http_tool_writer_with_limits(
             &mut session,
             &mut state,
             &mut last_model,
+            (token_limit, spent),
         )?;
 
         check_phase_turn(
@@ -601,6 +601,7 @@ fn run_single_writer_turn(
     session: &mut PreparedSession<'_>,
     state: &mut WriterState,
     last_model: &mut String,
+    phase_budget: (Option<u64>, u64),
 ) -> Result<ToolCallResult, HttpWriterError> {
     let _ = fold::fold_stale_tool_outputs(&mut session.messages, turn);
     if cancel.load(Ordering::Acquire) {
@@ -630,6 +631,7 @@ fn run_single_writer_turn(
         ));
     }
 
+    let max_tokens = budget::resolve_turn_max_tokens(state, phase_budget, &session.messages, cfg.max_tokens_per_turn)?;
     let step = post_openai_chat_with_tools_with_effort(
         base_url,
         key_opt,
@@ -637,7 +639,7 @@ fn run_single_writer_turn(
         model,
         &session.messages,
         &session.tools,
-        cfg.max_tokens_per_turn,
+        max_tokens,
         cfg.reasoning_effort.as_deref(),
         remaining_ms,
         cancel,
