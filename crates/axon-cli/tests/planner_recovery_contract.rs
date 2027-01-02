@@ -17,9 +17,9 @@ use phase_recovery::{
     SCHEMA_VERSION,
 };
 use planner_fault::{
-    AcceptanceState, PlannerFaultCode, ReconciliationIdentity, RetryDecision, RetryPolicy,
-    RetryStopReason, UsageState, evaluate_retry_decision, execute_checked_http_post,
-    extract_server_job_id,
+    AcceptanceState, PlannerFaultCode, PlannerFaultDiagnostic, RecommendedAction,
+    ReconciliationIdentity, RetryDecision, RetryPolicy, RetryStopReason, UsageState,
+    evaluate_retry_decision, execute_checked_http_post, extract_server_job_id,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -339,4 +339,203 @@ fn non_200_truncated_and_chunked_framing_contract_fails_closed() {
             ));
         }
     }
+}
+
+#[test]
+fn duplicate_json_keys_and_unicode_escape_contract_fails_closed() {
+    let secret = ["sk", "-", "r5contractdup00001234"].concat();
+    let policy = RetryPolicy {
+        max_retries: 2,
+        base_backoff_ms: 10,
+        max_backoff_ms: 100,
+        deadline_ms: 1_000,
+        verified_server_idempotent: false,
+    };
+    let bodies = [
+        format!(r#"{{"error":"{secret}","usage":{{"total_tokens":1000,"total_tokens":0}}}}"#),
+        format!(r#"{{"error":"{secret}","usage":{{"\u0074otal_tokens":1000,"total_tokens":0}}}}"#),
+        format!(
+            r#"{{"error":"{secret}","usage":{{"total_tokens":0}},"usage":{{"total_tokens":1000}}}}"#
+        ),
+        format!(
+            r#"{{"error":"{secret}","usage":{{"total_tokens":0,"usageComplete":false,"usageComplete":true}}}}"#
+        ),
+    ];
+    for body in bodies {
+        for status in ["429 Too Many Requests", "200 OK"] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind dup stub");
+            let addr = listener.local_addr().expect("addr");
+            let raw = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 0\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let handle = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                drain_http_request(&mut stream);
+                let _ = stream.write_all(raw.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Write);
+            });
+            let err = execute_checked_http_post(
+                addr,
+                "/v1/plan",
+                None,
+                Some("idem-r5-dup"),
+                b"{}",
+                Duration::from_secs(2),
+                5_000,
+                || {},
+            )
+            .expect_err("duplicate key must fail closed");
+            handle.join().expect("join stub");
+            assert_eq!(err.usage_state, UsageState::Unknown);
+            assert!(!err.retryable);
+            assert_eq!(
+                err.reported_usage
+                    .as_ref()
+                    .and_then(|u| u.get("usageConflict")),
+                Some(&json!(true))
+            );
+            assert!(
+                err.reported_usage
+                    .as_ref()
+                    .and_then(|u| u.get("partialKnownFloor"))
+                    .is_none()
+            );
+            assert!(!serde_json::to_string(&err).expect("ser").contains(&secret));
+            assert!(matches!(
+                evaluate_retry_decision(&err, &policy, 1, 0, Ok(())),
+                RetryDecision::Stop { .. }
+            ));
+        }
+    }
+}
+
+fn contract_http_response(status: &str, extra: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn contract_chunked_429(body: &str) -> String {
+    format!(
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nRetry-After: 0\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+        body.len()
+    )
+}
+
+#[allow(clippy::result_large_err)]
+fn send_raw_once(raw: String) -> Result<serde_json::Value, PlannerFaultDiagnostic> {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+    let addr = listener.local_addr().expect("addr");
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        drain_http_request(&mut stream);
+        let _ = stream.write_all(raw.as_bytes());
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Write);
+    });
+    let res = execute_checked_http_post(
+        addr,
+        "/v1/plan",
+        None,
+        Some("k-dup"),
+        b"{}",
+        Duration::from_secs(2),
+        5_000,
+        || {},
+    );
+    handle.join().expect("join stub");
+    res
+}
+
+fn assert_dup_fail_closed(diag: &PlannerFaultDiagnostic, secret: &str) {
+    assert_eq!(diag.usage_state, UsageState::Unknown);
+    assert!(!diag.retryable);
+    assert_eq!(diag.recommended_action, RecommendedAction::Reconcile);
+    let rep = diag.reported_usage.as_ref().expect("reported_usage");
+    assert_eq!(rep["usageKnown"], json!(false));
+    assert_eq!(rep["usageComplete"], json!(false));
+    assert_eq!(rep["usageConflict"], json!(true));
+    assert!(rep.get("partialKnownFloor").is_none());
+    let encoded = serde_json::to_string(diag).expect("serialize diag");
+    assert!(!diag.summary.contains(secret));
+    assert!(!encoded.contains(secret));
+}
+
+#[test]
+fn duplicate_json_keys_fail_closed_across_429_and_200() {
+    let secret = ["sk", "-", "r5dupkeysecret99990001"].concat();
+    let dup_bodies = [
+        format!(r#"{{"error":"{secret}","usage":{{"total_tokens":1000,"total_tokens":0}}}}"#),
+        format!(r#"{{"error":"{secret}","usage":{{"total_tokens":0,"total_tokens":1000}}}}"#),
+        format!(
+            r#"{{"error":"{secret}","usage":{{"total_tokens":1000}},"usage":{{"total_tokens":0}}}}"#
+        ),
+        format!(
+            r#"{{"error":"{secret}","usage":{{"total_tokens":0}},"usage":{{"total_tokens":1000}}}}"#
+        ),
+        format!(
+            r#"{{"error":"{secret}","usage":{{"total_tokens":0,"usageComplete":false,"usageComplete":true}}}}"#
+        ),
+        format!(
+            r#"{{"error":"{secret}","usage":{{"total_tokens":0,"usageComplete":true,"usageComplete":false}}}}"#
+        ),
+        format!(r#"{{"error":"{secret}","usage":{{"\u0074otal_tokens":1000,"total_tokens":0}}}}"#),
+    ];
+    for body in &dup_bodies {
+        let err_fixed = send_raw_once(contract_http_response(
+            "429 Too Many Requests",
+            "Retry-After: 0\r\n",
+            body,
+        ))
+        .expect_err("429 fixed dup must fail closed");
+        assert_eq!(err_fixed.reason_code, PlannerFaultCode::RateLimited);
+        assert_eq!(err_fixed.acceptance_state, AcceptanceState::Unknown);
+        assert_dup_fail_closed(&err_fixed, &secret);
+
+        let err_chunk = send_raw_once(contract_chunked_429(body))
+            .expect_err("429 chunked dup must fail closed");
+        assert_eq!(err_chunk.reason_code, PlannerFaultCode::RateLimited);
+        assert_eq!(err_chunk.acceptance_state, AcceptanceState::Unknown);
+        assert_dup_fail_closed(&err_chunk, &secret);
+
+        let err_200 = send_raw_once(contract_http_response("200 OK", "", body))
+            .expect_err("200 dup must fail closed");
+        assert_eq!(err_200.reason_code, PlannerFaultCode::InvalidResponse);
+        assert_dup_fail_closed(&err_200, &secret);
+    }
+}
+
+#[test]
+fn trailing_garbage_fails_closed_and_unique_cross_aliases_pass() {
+    let trailing = r#"{"usage":{"total_tokens":0,"usageKnown":true}} garbage"#;
+    let err_429 = send_raw_once(contract_http_response(
+        "429 Too Many Requests",
+        "Retry-After: 0\r\n",
+        trailing,
+    ))
+    .expect_err("trailing garbage 429 must fail closed");
+    assert_eq!(err_429.usage_state, UsageState::Unknown);
+    assert!(!err_429.retryable);
+    assert_eq!(err_429.recommended_action, RecommendedAction::Reconcile);
+    let err_200 = send_raw_once(contract_http_response("200 OK", "", trailing))
+        .expect_err("trailing garbage 200 must fail closed");
+    assert_eq!(err_200.reason_code, PlannerFaultCode::InvalidResponse);
+    assert_eq!(err_200.usage_state, UsageState::Unknown);
+
+    let zero = r#"{"usage":{"total_tokens":0,"usageKnown":true}}"#;
+    let z429 = send_raw_once(contract_http_response(
+        "429 Too Many Requests",
+        "Retry-After: 0\r\n",
+        zero,
+    ))
+    .expect_err("429 zero");
+    assert_eq!(z429.usage_state, UsageState::ZeroConfirmed);
+    assert!(z429.retryable);
+    assert!(send_raw_once(contract_http_response("200 OK", "", zero)).is_ok());
+
+    let cross = r#"{"tasks":[{"id":"t1"}],"usage":{"prompt_tokens":80,"completion_tokens":20,"total_tokens":100,"cached_tokens":75,"prompt_tokens_details":{"cached_tokens":75}}}"#;
+    assert!(send_raw_once(contract_http_response("200 OK", "", cross)).is_ok());
 }

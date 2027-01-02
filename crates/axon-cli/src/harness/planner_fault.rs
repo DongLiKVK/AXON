@@ -9,6 +9,9 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
+#[path = "strict_json.rs"]
+mod strict_json;
+
 use axon_security::l0_redact::{OutboundSecretPolicy, scan_outbound_text};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -899,9 +902,20 @@ fn apply_non_200_usage(diag: &mut PlannerFaultDiagnostic, body_res: Result<&[u8]
     if bytes.is_empty() {
         return;
     }
-    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
-        force_unknown_non_200(diag, "unparseable response body", unknown_usage_payload());
-        return;
+    let val = match strict_json::parse_json_no_duplicate_keys(bytes) {
+        Ok(val) => val,
+        Err(strict_json::StrictJsonError::DuplicateKey) => {
+            force_unknown_non_200(
+                diag,
+                "ambiguous duplicate JSON keys",
+                json!({"usageKnown": false, "usageComplete": false, "usageConflict": true, "costKnown": false}),
+            );
+            return;
+        }
+        Err(strict_json::StrictJsonError::Malformed) => {
+            force_unknown_non_200(diag, "unparseable response body", unknown_usage_payload());
+            return;
+        }
     };
     if !val.is_object() {
         force_unknown_non_200(diag, "unparseable response body", unknown_usage_payload());
@@ -1146,7 +1160,23 @@ pub fn execute_checked_http_post(
                     .with_reconciliation(recon.clone()),
             },
         )?;
-    serde_json::from_slice::<Value>(&resp_body).map_err(|_| {
-        classify_invalid_response("malformed_json", UsageState::Unknown).with_reconciliation(recon)
-    })
+    match strict_json::parse_json_no_duplicate_keys(&resp_body) {
+        Ok(val) => Ok(val),
+        Err(strict_json::StrictJsonError::DuplicateKey) => {
+            let mut diag = classify_invalid_response("duplicate_json_key", UsageState::Unknown)
+                .with_reconciliation(recon);
+            diag.reported_usage = Some(json!({
+                "usageKnown": false,
+                "usageComplete": false,
+                "usageConflict": true,
+                "costKnown": false
+            }));
+            Err(diag)
+        }
+        Err(strict_json::StrictJsonError::Malformed) => Err(classify_invalid_response(
+            "malformed_json",
+            UsageState::Unknown,
+        )
+        .with_reconciliation(recon)),
+    }
 }

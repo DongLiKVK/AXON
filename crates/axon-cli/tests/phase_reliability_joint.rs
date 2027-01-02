@@ -1605,3 +1605,226 @@ fn r4_p0_non_200_incomplete_chunked_truncated_and_invalid_json_never_retry() {
         }
     }
 }
+
+fn fixed_wire(status: u16, reason: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 0\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[test]
+fn r5_p0_duplicate_json_keys_in_raw_wire_block_both_orders_across_all_paths() {
+    let ws = init_ws();
+    let model = "local-test";
+    let secret = ["sk", "-", "r5secretdupkeyguard987654321"].concat();
+    let plan_obj = json!({
+        "tasks": [{ "taskId": "exec1", "prompt": "follow up task", "files": [] }],
+        "maxCostTier": "free_pool",
+        "maxRetries": 0
+    })
+    .to_string();
+    let plan_esc = serde_json::to_string(&plan_obj).unwrap();
+
+    let usage_shapes: Vec<(&str, String)> = vec![
+        (
+            "dup_total_1000_then_0",
+            r#"{"prompt_tokens":0,"completion_tokens":0,"total_tokens":1000,"total_tokens":0,"usageKnown":true}"#.into(),
+        ),
+        (
+            "dup_total_0_then_1000",
+            r#"{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"total_tokens":1000,"usageKnown":true}"#.into(),
+        ),
+        (
+            "dup_complete_false_then_true",
+            r#"{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"usageComplete":false,"usageComplete":true}"#.into(),
+        ),
+        (
+            "dup_complete_true_then_false",
+            r#"{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"usageComplete":true,"usageComplete":false}"#.into(),
+        ),
+    ];
+
+    let dup_usage_bodies: Vec<(&str, String, String)> = vec![
+        (
+            "dup_usage_1000_then_0",
+            format!(
+                r#"{{"error":"limit {secret}","usage":{{"prompt_tokens":900,"completion_tokens":100,"total_tokens":1000}},"usage":{{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"usageKnown":true}}}}"#
+            ),
+            format!(
+                r#"{{"model":"{model}","choices":[{{"finish_reason":"stop","message":{{"role":"assistant","content":{plan_esc}}}}}],"usage":{{"prompt_tokens":900,"completion_tokens":100,"total_tokens":1000}},"usage":{{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"usageKnown":true}}}}"#
+            ),
+        ),
+        (
+            "dup_usage_0_then_1000",
+            format!(
+                r#"{{"error":"limit {secret}","usage":{{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"usageKnown":true}},"usage":{{"prompt_tokens":900,"completion_tokens":100,"total_tokens":1000}}}}"#
+            ),
+            format!(
+                r#"{{"model":"{model}","choices":[{{"finish_reason":"stop","message":{{"role":"assistant","content":{plan_esc}}}}}],"usage":{{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"usageKnown":true}},"usage":{{"prompt_tokens":900,"completion_tokens":100,"total_tokens":1000}}}}"#
+            ),
+        ),
+    ];
+
+    let mut all_cases: Vec<(String, String, String, String)> = usage_shapes
+        .into_iter()
+        .map(|(label, usage_json)| {
+            let b429 = format!(r#"{{"error":"limit {secret}","usage":{usage_json}}}"#);
+            let b200_plan = format!(
+                r#"{{"model":"{model}","choices":[{{"finish_reason":"stop","message":{{"role":"assistant","content":{plan_esc}}}}}],"usage":{usage_json}}}"#
+            );
+            let b200_exec = format!(
+                r#"{{"model":"{model}","choices":[{{"finish_reason":"stop","message":{{"role":"assistant","content":"first ok {secret}"}}}}],"usage":{usage_json}}}"#
+            );
+            (label.to_string(), b429, b200_plan, b200_exec)
+        })
+        .collect();
+    for (label, b429, b200_plan) in dup_usage_bodies {
+        let b200_exec = b200_plan.replace(&plan_esc, &format!(r#""first ok {secret}""#));
+        all_cases.push((label.to_string(), b429, b200_plan, b200_exec));
+    }
+
+    for (label, b429, b200_plan, b200_exec) in all_cases {
+        // Paths 1 & 2: 429 fixed-length and 429 chunked (complete) at maxRetries = 0 and 1.
+        for (kind, wire) in [
+            ("429_fixed", fixed_wire(429, "Too Many Requests", &b429)),
+            ("429_chunked", chunked_wire(429, &b429, true)),
+        ] {
+            for max_retries in [0u8, 1u8] {
+                let srv = StubServer::start(vec![
+                    StubReply::RawWire(wire.clone()),
+                    chat_ok(model, &plan_obj, 100, 20),
+                    chat_ok(model, "should never run", 15, 5),
+                ]);
+                let mut proc = McpProc::start(ws.path(), srv.port, model);
+                let rep = proc.call_phase(json!({
+                    "mode": "plan",
+                    "goal": format!("r5 {label} {kind} r={max_retries}"),
+                    "acceptanceCriteria": ["reject duplicate keys in both orders"],
+                    "maxTotalTokens": 1000,
+                    "maxRetries": max_retries,
+                    "plannerModel": model
+                }));
+                assert!(!rep.to_string().contains(&secret), "{label} {kind}: leaked");
+                assert_eq!(srv.count(), 1, "{label} {kind} r={max_retries}: {rep}");
+                assert_eq!(rep["status"], "stopped", "{label} {kind}: {rep}");
+                assert_eq!(
+                    rep["terminationReason"], "budget_usage_unknown",
+                    "{label} {kind}: {rep}"
+                );
+                assert_eq!(rep["usageComplete"], false, "{label} {kind}: {rep}");
+                assert_eq!(rep["totalTokensUsed"], 0, "{label} {kind}: {rep}");
+                assert_eq!(rep["budget"]["reservedTokens"], 0, "{label} {kind}: {rep}");
+                assert_eq!(
+                    rep["budget"]["remainingAvailable"], 1000,
+                    "{label} {kind}: {rep}"
+                );
+                assert_eq!(
+                    rep["originalFailureReason"], "rate_limited",
+                    "{label} {kind}: {rep}"
+                );
+                assert_eq!(
+                    rep["plannerFault"]["reasonCode"], "rate_limited",
+                    "{label} {kind}: {rep}"
+                );
+                assert_eq!(
+                    rep["plannerFault"]["acceptanceState"], "unknown",
+                    "{label} {kind}: {rep}"
+                );
+                assert_eq!(
+                    rep["plannerFault"]["usageState"], "unknown",
+                    "{label} {kind}: {rep}"
+                );
+                assert_eq!(
+                    rep["plannerFault"]["recommendedAction"], "reconcile",
+                    "{label} {kind}: {rep}"
+                );
+                let exp_stop = if max_retries == 0 {
+                    "max_retries_zero"
+                } else {
+                    "acceptance_unknown_no_retry"
+                };
+                assert_eq!(rep["retryStopReason"], exp_stop, "{label} {kind}: {rep}");
+            }
+        }
+
+        // Path 3: 200 planner response.
+        let srv_plan = StubServer::start(vec![
+            StubReply::RawWire(fixed_wire(200, "OK", &b200_plan)),
+            chat_ok(model, "should never run", 15, 5),
+        ]);
+        let mut p_plan = McpProc::start(ws.path(), srv_plan.port, model);
+        let r_plan = p_plan.call_phase(json!({
+            "mode": "plan",
+            "goal": format!("r5 {label} 200_plan"),
+            "acceptanceCriteria": ["reject duplicate keys in planner 200"],
+            "maxTotalTokens": 1000,
+            "maxRetries": 1,
+            "plannerModel": model
+        }));
+        assert!(
+            !r_plan.to_string().contains(&secret),
+            "{label} 200_plan: leaked"
+        );
+        assert_eq!(srv_plan.count(), 1, "{label} 200_plan: {r_plan}");
+        assert_eq!(r_plan["status"], "stopped", "{label} 200_plan: {r_plan}");
+        assert_eq!(
+            r_plan["terminationReason"], "budget_usage_unknown",
+            "{label} 200_plan: {r_plan}"
+        );
+        assert_eq!(r_plan["usageComplete"], false, "{label} 200_plan: {r_plan}");
+        assert_eq!(r_plan["totalTokensUsed"], 0, "{label} 200_plan: {r_plan}");
+        assert_eq!(
+            r_plan["budget"]["reservedTokens"], 0,
+            "{label} 200_plan: {r_plan}"
+        );
+        assert_eq!(
+            r_plan["originalFailureReason"], "invalid_response",
+            "{label} 200_plan: {r_plan}"
+        );
+        assert_eq!(
+            r_plan["plannerFault"]["usageState"], "unknown",
+            "{label} 200_plan: {r_plan}"
+        );
+        assert_eq!(
+            r_plan["plannerFault"]["recommendedAction"], "reconcile",
+            "{label} 200_plan: {r_plan}"
+        );
+        drop(p_plan);
+
+        // Path 4: 200 execution node with downstream dependency.
+        let srv_exec = StubServer::start(vec![
+            StubReply::RawWire(fixed_wire(200, "OK", &b200_exec)),
+            chat_ok(model, "should never run", 15, 5),
+        ]);
+        let mut p_exec = McpProc::start(ws.path(), srv_exec.port, model);
+        let r_exec = p_exec.call_phase(json!({
+            "maxTotalTokens": 1000,
+            "maxRetries": 0,
+            "tasks": [
+                { "taskId": "t1", "prompt": "first", "files": [] },
+                { "taskId": "t2", "prompt": "second", "dependsOn": ["t1"], "files": [] }
+            ]
+        }));
+        assert!(
+            !r_exec.to_string().contains(&secret),
+            "{label} 200_exec: leaked"
+        );
+        assert_eq!(srv_exec.count(), 1, "{label} 200_exec: {r_exec}");
+        assert_eq!(r_exec["status"], "stopped", "{label} 200_exec: {r_exec}");
+        assert_eq!(
+            r_exec["terminationReason"], "budget_usage_unknown",
+            "{label} 200_exec: {r_exec}"
+        );
+        assert_eq!(r_exec["usageComplete"], false, "{label} 200_exec: {r_exec}");
+        assert_eq!(r_exec["totalTokensUsed"], 0, "{label} 200_exec: {r_exec}");
+        assert_eq!(
+            r_exec["budget"]["reservedTokens"], 0,
+            "{label} 200_exec: {r_exec}"
+        );
+        assert_eq!(
+            r_exec["tasks"][1]["attempts"], 0,
+            "{label} 200_exec: {r_exec}"
+        );
+    }
+}
