@@ -211,6 +211,24 @@ def _pack_direct_dispatch(tool_fn, brief, context_files, writable_files, criteri
     return header + clipped, packed
 
 
+def _resolve_worker_routing(cargo_spec, config):
+    spec = cargo_spec if isinstance(cargo_spec, dict) else {}
+    cfg = config if isinstance(config, dict) else {}
+    lock_raw = spec.get('lockWorkerModel', cfg.get('lockWorkerModel', False))
+    lock_worker = bool(lock_raw)
+    worker_model = spec.get('workerModel') or cfg.get('workerModel') or None
+    if isinstance(worker_model, str):
+        worker_model = worker_model.strip() or None
+    else:
+        worker_model = None
+    raw_retries = spec.get('maxRetries', cfg.get('maxRetries', 1))
+    try:
+        max_retries = max(0, min(2, int(raw_retries)))
+    except (TypeError, ValueError):
+        max_retries = 1
+    return lock_worker, worker_model, max_retries
+
+
 def _plan(proc, lab, model, limit, brief, cargo_spec=None, config=None):
     sequence = 0
 
@@ -266,8 +284,9 @@ def _plan(proc, lab, model, limit, brief, cargo_spec=None, config=None):
     if hello.get('protocolVersion') != _VERSION:
         raise RuntimeError('Unsupported MCP protocol version')
     send({'method': 'notifications/initialized'})
+    lock_worker, worker_model, max_retries = _resolve_worker_routing(cargo_spec, config)
     status = tool('axon_status')
-    if status.get('readyForDispatch') is not True or status.get('exactModelLock') is not True:
+    if status.get('readyForDispatch') is not True or (lock_worker and status.get('exactModelLock') is not True):
         raise RuntimeError('Dispatch readiness or exact model lock unavailable')
 
     context_files, writable_files, criteria, goal = _resolve_context(lab, brief, cargo_spec, config)
@@ -275,20 +294,28 @@ def _plan(proc, lab, model, limit, brief, cargo_spec=None, config=None):
         prompt, packed_files = _pack_direct_dispatch(
             tool, brief, context_files, writable_files, criteria
         )
+        direct_task = {
+            'taskId': 'direct-writer', 'role': 'writer',
+            'costTier': 'free_pool', 'maxRetries': max_retries,
+            'files': packed_files, 'ownedFiles': writable_files, 'prompt': prompt,
+        }
+        if lock_worker or worker_model:
+            direct_task['model'] = worker_model or model
         return tool(
-            'axon_phase', maxCostTier='free_pool', maxRetries=1, maxTotalTokens=limit,
+            'axon_phase', maxCostTier='free_pool', maxRetries=max_retries, maxTotalTokens=limit,
             stopConditions=['Stop after updating ' + ', '.join(writable_files)],
-            tasks=[{
-                'taskId': 'direct-writer', 'role': 'writer', 'model': model,
-                'costTier': 'free_pool', 'maxRetries': 1,
-                'files': packed_files, 'ownedFiles': writable_files, 'prompt': prompt,
-            }],
+            tasks=[direct_task],
         )
     tool('axon_scan', files=context_files)
-    return tool('axon_phase', mode='plan', maxCostTier='free_pool', maxRetries=0,
-                maxTasks=1, maxTotalTokens=limit, contextFiles=context_files,
-                writableFiles=writable_files, goal=goal, acceptanceCriteria=criteria,
-                plannerModel=model, workerModel=model, lockWorkerModel=True)
+    plan_args = {
+        'mode': 'plan', 'maxCostTier': 'free_pool', 'maxRetries': max_retries,
+        'maxTasks': 1, 'maxTotalTokens': limit, 'contextFiles': context_files,
+        'writableFiles': writable_files, 'goal': goal, 'acceptanceCriteria': criteria,
+        'plannerModel': model, 'lockWorkerModel': lock_worker,
+    }
+    if lock_worker or worker_model:
+        plan_args['workerModel'] = worker_model or model
+    return tool('axon_phase', **plan_args)
 
 
 def run(folder, binary, model, limit, brief, cargo_spec=None, config=None):
