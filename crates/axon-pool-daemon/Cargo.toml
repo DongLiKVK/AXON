@@ -30,7 +30,6 @@ uuid.workspace = true
 axon-sandbox = { path = "../axon-sandbox" }
 
 [dev-dependencies]
-miton-daemon = { path = "../miton-daemon" }
 
 [lints]
 workspace = true
